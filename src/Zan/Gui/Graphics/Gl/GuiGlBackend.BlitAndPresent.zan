@@ -1,0 +1,1298 @@
+// GuiGlBackend.BlitAndPresent.zan: Glyph runs, bitmap/surface/YUV blitting, vector tiles,
+// region save/restore, surface presentation, GPU frame handoff, and lifecycle disposal.
+
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Gpu;
+
+namespace Zan.Gui.Graphics.Gl;
+
+public partial class GuiGlBackend {
+    // ---- IGuiBackend: Glyphs, bitmaps, surface compositing ----
+
+    public void GlyphRun(GuiSurface surface, GuiGlyphRun run) {
+        if (surface == null || !surface.IsValid() || run == null) { return; }
+        int n = run.ItemCount();
+        if (n <= 0) { return; }
+        if (!BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.cpuFallback.GlyphRun(surface, run);
+            return;
+        }
+        float clipX0;
+        float clipY0;
+        float clipX1;
+        float clipY1;
+        this.batcher.ResolveClipBounds(surface, out clipX0, out clipY0, out clipX1, out clipY1);
+        if (clipX1 <= clipX0 || clipY1 <= clipY0) { return; }
+        if (this.batcher.CanFastOpaqueBatch(surface)) {
+            float cr = 0.0f;
+            float cg = 0.0f;
+            float cb = 0.0f;
+            float ca = 0.0f;
+            GuiGlBatcher.UnpackArgb(run.Color, out cr, out cg, out cb, out ca);
+            ulong ep1 = this.context.Atlas1Epoch;
+            ulong ep4 = this.context.Atlas4Epoch;
+            ulong epMsdf = this.context.AtlasMsdfEpoch;
+            float dirtyX0 = clipX1;
+            float dirtyY0 = clipY1;
+            float dirtyX1 = clipX0;
+            float dirtyY1 = clipY0;
+            bool anyDirty = false;
+            for (int i = 0; i < n; i = i + 1) {
+                int x;
+                int y;
+                GuiGlyphTile tile = run.TileAt(i, out x, out y);
+                if (tile == null) { continue; }
+                // 图集满时上传会提前 flush，先剔除裁剪区外的字形，避免挤走可见瓦片。
+                float dx = (float)(x + tile.Left);
+                float dy = (float)(y - tile.Top);
+                float dw = (float)tile.Width;
+                float dh = (float)tile.Height;
+                if (dx >= clipX1 || dy >= clipY1 || dx + dw <= clipX0 || dy + dh <= clipY0 || dw <= 0.0f || dh <= 0.0f) { continue; }
+                float u0;
+                float v0;
+                float u1;
+                float v1;
+                int glyphKind;
+                ulong wantEp = tile.IsMsdf ? epMsdf : ((tile.IsRgba || tile.Bpp == 4) ? ep4 : ep1);
+                if (tile.Id != 0U && tile.GpuAtlasEpoch == wantEp) {
+                    u0 = tile.GpuU0;
+                    v0 = tile.GpuV0;
+                    u1 = tile.GpuU1;
+                    v1 = tile.GpuV1;
+                    glyphKind = tile.GpuKind;
+                } else {
+                    if (!tile.IsValid()) { continue; }
+                    if (this.context.NeedsGlyphAtlasFlush(tile)) {
+                        this.batcher.Flush();
+                    }
+                    if (!this.context.UploadGlyphTile(tile, out u0, out v0, out u1, out v1, out glyphKind)) {
+                        continue;
+                    }
+                    ep1 = this.context.Atlas1Epoch;
+                    ep4 = this.context.Atlas4Epoch;
+                    epMsdf = this.context.AtlasMsdfEpoch;
+                }
+                if (glyphKind == GuiGlBatcher.KindTextMsdf) {
+                    float pxRange = tile.MsdfPxRange > 0.0f ? tile.MsdfPxRange : 4.0f;
+                    this.batcher.PushMsdfGlyphQuad(
+                        surface, dx, dy, dw, dh, u0, v0, u1, v1, run.Color,
+                        this.context.AtlasMsdfTexture, (float)this.context.AtlasMsdfSize, pxRange
+                    );
+                } else {
+                    this.batcher.PushGlyphQuadOpaqueFast(
+                        dx, dy, dw, dh, u0, v0, u1, v1, glyphKind,
+                        cr, cg, cb, ca, clipX0, clipY0, clipX1, clipY1
+                    );
+                }
+                if (dx < dirtyX0) { dirtyX0 = dx; }
+                if (dy < dirtyY0) { dirtyY0 = dy; }
+                if (dx + dw > dirtyX1) { dirtyX1 = dx + dw; }
+                if (dy + dh > dirtyY1) { dirtyY1 = dy + dh; }
+                anyDirty = true;
+            }
+            if (anyDirty) {
+                if (dirtyX0 < clipX0) { dirtyX0 = clipX0; }
+                if (dirtyY0 < clipY0) { dirtyY0 = clipY0; }
+                if (dirtyX1 > clipX1) { dirtyX1 = clipX1; }
+                if (dirtyY1 > clipY1) { dirtyY1 = clipY1; }
+                this.batcher.MarkTargetDirtyRect(surface, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+            }
+            return;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            int x;
+            int y;
+            GuiGlyphTile tile = run.TileAt(i, out x, out y);
+            if (tile == null || !tile.IsValid()) { continue; }
+            float dx = (float)(x + tile.Left);
+            float dy = (float)(y - tile.Top);
+            if (dx >= clipX1 || dy >= clipY1 || dx + (float)tile.Width <= clipX0 || dy + (float)tile.Height <= clipY0) { continue; }
+            float u0 = 0.0f;
+            float v0 = 0.0f;
+            float u1 = 0.0f;
+            float v1 = 0.0f;
+            int glyphKind = GuiGlBatcher.KindText1;
+            if (this.context.NeedsGlyphAtlasFlush(tile)) {
+                this.batcher.Flush();
+            }
+            if (!this.context.UploadGlyphTile(tile, out u0, out v0, out u1, out v1, out glyphKind)) {
+                continue;
+            }
+            if (glyphKind == GuiGlBatcher.KindTextMsdf) {
+                float pxRange = tile.MsdfPxRange > 0.0f ? tile.MsdfPxRange : 4.0f;
+                this.batcher.PushMsdfGlyphQuad(
+                    surface, dx, dy, (float)tile.Width, (float)tile.Height,
+                    u0, v0, u1, v1, run.Color,
+                    this.context.AtlasMsdfTexture, (float)this.context.AtlasMsdfSize, pxRange
+                );
+            } else {
+                this.batcher.PushGlyphQuad(
+                    surface, dx, dy, (float)tile.Width, (float)tile.Height,
+                    u0, v0, u1, v1, glyphKind, run.Color
+                );
+            }
+        }
+    }
+
+    // 任意尺寸硬件矢量 MSDF 字形绘制入口（单张 32×32 MSDF 图块可无损渲染 12px–512px 锐利字形）。
+    public bool DrawMsdfGlyph(
+        GuiSurface surface,
+        GuiGlyphTile msdfTile,
+        float dx,
+        float dy,
+        float dw,
+        float dh,
+        uint color
+    ) {
+        if (surface == null || !surface.IsValid() || msdfTile == null || !msdfTile.IsMsdf || !msdfTile.IsValid()) {
+            return false;
+        }
+        if (dw <= 0.0f || dh <= 0.0f) { return false; }
+        if (!BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) { return false; }
+        float u0 = 0.0f; float v0 = 0.0f; float u1 = 0.0f; float v1 = 0.0f; int kind = 0;
+        if (this.context.NeedsGlyphAtlasFlush(msdfTile)) {
+            this.batcher.Flush();
+        }
+        if (!this.context.UploadGlyphTile(msdfTile, out u0, out v0, out u1, out v1, out kind)) {
+            return false;
+        }
+        float pxRange = msdfTile.MsdfPxRange > 0.0f ? msdfTile.MsdfPxRange : 4.0f;
+        return this.batcher.PushMsdfGlyphQuad(
+            surface, dx, dy, dw, dh, u0, v0, u1, v1, color,
+            this.context.AtlasMsdfTexture, (float)this.context.AtlasMsdfSize, pxRange
+        );
+    }
+
+    public void BlitPixels(
+        GuiSurface surface,
+        GuiBitmap bitmap,
+        int dx,
+        int dy,
+        int dw,
+        int dh,
+        int sx,
+        int sy,
+        int sw,
+        int sh
+    ) {
+        if (surface == null || !surface.IsValid() || bitmap == null || !bitmap.IsValid()) { return; }
+        if (BlitNativePixels(
+            surface,
+            (nint)bitmap.Pixels,
+            bitmap.Width,
+            bitmap.Height,
+            bitmap.StridePixels,
+            (ulong)bitmap.Serial,
+            dx, dy, dw, dh, sx, sy, sw, sh
+        )) {
+            return;
+        }
+        SyncToCpu(surface);
+        this.cpuFallback.BlitPixels(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh);
+    }
+
+    public bool BlitNativePixels(
+        GuiSurface surface,
+        nint pixelsPtr,
+        int width,
+        int height,
+        int stridePixels,
+        ulong serial,
+        int dx,
+        int dy,
+        int dw,
+        int dh,
+        int sx,
+        int sy,
+        int sw,
+        int sh
+    ) {
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive) { return false; }
+        // Cull before texture lookup/upload and before changing the current batch.
+        if (dx >= surface.ClipX1 || dy >= surface.ClipY1 ||
+            (long)dx + (long)(dw > 0 ? dw : width) <= (long)surface.ClipX0 ||
+            (long)dy + (long)(dh > 0 ? dh : height) <= (long)surface.ClipY0) { return true; }
+        uint tex = this.GetOrUploadNativeTexture(pixelsPtr, width, height, stridePixels, serial);
+        if (tex == 0U || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+        this.batcher.SetBoundTexture(tex);
+        float fiw = (float)width;
+        float fih = (float)height;
+        float invW = fiw > 0.0f ? (1.0f / fiw) : 0.0f;
+        float invH = fih > 0.0f ? (1.0f / fih) : 0.0f;
+        float fdw = dw > 0 ? (float)dw : fiw;
+        float fdh = dh > 0 ? (float)dh : fih;
+        float fsx = sw > 0 ? (float)sx : 0.0f;
+        float fsw = sw > 0 ? (float)sw : fiw;
+        float fsy = sh > 0 ? (float)sy : 0.0f;
+        float fsh = sh > 0 ? (float)sh : fih;
+        this.batcher.PushTexturedQuad(
+            surface, (float)dx, (float)dy, fdw, fdh,
+            fsx * invW, fsy * invH, (fsx + fsw) * invW, (fsy + fsh) * invH,
+            0xFFFFFFFFU, false
+        );
+        return true;
+    }
+
+    public int ActiveNativeBackendKind {
+        get { return (this.IsGpuActive && this.Dev != null) ? this.Dev.NativeBackendKind() : 0; }
+    }
+
+    public nint ActiveNativeDevicePtr {
+        get { return (this.IsGpuActive && this.Dev != null) ? this.Dev.NativeDevicePtr() : (nint)0; }
+    }
+
+    public bool BlitExternalGpuTexture(
+        GuiSurface surface,
+        int backendKind,
+        nint nativeDevice,
+        nint nativeTex,
+        int texWidth,
+        int texHeight,
+        uint resourceState,
+        bool flipY,
+        int dx,
+        int dy,
+        int dw,
+        int dh
+    ) {
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive || nativeTex == (nint)0 || texWidth <= 0 || texHeight <= 0) {
+            return false;
+        }
+        if (this.ActiveNativeBackendKind != backendKind) {
+            return false;
+        }
+        int outW = dw > 0 ? dw : texWidth;
+        int outH = dh > 0 ? dh : texHeight;
+        if (outW <= 0 || outH <= 0) { return true; }
+        if (dx >= surface.ClipX1 || dy >= surface.ClipY1 ||
+            (long)dx + (long)outW <= (long)surface.ClipX0 ||
+            (long)dy + (long)outH <= (long)surface.ClipY0) {
+            return true;
+        }
+        uint tex = this.context.GetOrImportExternalTexture(backendKind, nativeDevice, nativeTex, texWidth, texHeight, resourceState);
+        if (tex == 0U || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+        this.batcher.SetBoundTexture(tex);
+        float v0 = flipY ? 1.0f : 0.0f;
+        float v1 = flipY ? 0.0f : 1.0f;
+        this.batcher.PushTexturedQuad(
+            surface, (float)dx, (float)dy, (float)outW, (float)outH,
+            0.0f, v0, 1.0f, v1,
+            0xFFFFFFFFU, false
+        );
+        this.batcher.Flush();
+        this.batcher.SetBoundTexture(0U);
+        this.Dev.RestoreExternalTexture(tex);
+        return true;
+    }
+
+    public void EvictExternalGpuTexture(nint nativeTex) {
+        if (!this.IsGpuActive || nativeTex == (nint)0) { return; }
+        this.batcher.Flush();
+        this.context.EvictExternalTexture(nativeTex);
+    }
+
+    public void EvictYuvStream(ulong streamId) {
+        if (!this.IsGpuActive || streamId == 0UL) { return; }
+        this.batcher.Flush();
+        this.context.EvictYuvStream(streamId);
+    }
+
+    public bool BlitYuv(
+        GuiSurface surface,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        ulong streamId, ulong serial,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh
+    ) {
+        return this.BlitYuvRounded(
+            surface, format, colorSpace,
+            yPtr, yStride, uPtr, uStride, vPtr, vStride,
+            width, height, streamId, serial,
+            dx, dy, dw, dh, sx, sy, sw, sh, 0, 15
+        );
+    }
+
+    public bool BlitYuvRounded(
+        GuiSurface surface,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        ulong streamId, ulong serial,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh,
+        int radius, int cornerMask
+    ) {
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive) { return false; }
+        if (dx >= surface.ClipX1 || dy >= surface.ClipY1 ||
+            (long)dx + (long)(dw > 0 ? dw : width) <= (long)surface.ClipX0 ||
+            (long)dy + (long)(dh > 0 ? dh : height) <= (long)surface.ClipY0) { return true; }
+        uint texY = 0U;
+        uint texU = 0U;
+        uint texV = 0U;
+        if (!this.context.GetOrUploadYuvTextures(
+            format, yPtr, yStride, uPtr, uStride, vPtr, vStride,
+            width, height, streamId, serial, out texY, out texU, out texV
+        )) {
+            return false;
+        }
+        if (!BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+        this.batcher.SetBoundYuvTextures(texY, texU, texV);
+        float fiw = (float)width;
+        float fih = (float)height;
+        float invW = fiw > 0.0f ? (1.0f / fiw) : 0.0f;
+        float invH = fih > 0.0f ? (1.0f / fih) : 0.0f;
+        float fdw = dw > 0 ? (float)dw : fiw;
+        float fdh = dh > 0 ? (float)dh : fih;
+        float fsx = sw > 0 ? (float)sx : 0.0f;
+        float fsw = sw > 0 ? (float)sw : fiw;
+        float fsy = sh > 0 ? (float)sy : 0.0f;
+        float fsh = sh > 0 ? (float)sh : fih;
+        int kind = format == 2 ? GuiGlBatcher.KindNv12 : GuiGlBatcher.KindYuv420;
+        this.batcher.PushYuvQuad(
+            surface, kind, colorSpace,
+            (float)dx, (float)dy, fdw, fdh,
+            fsx * invW, fsy * invH, (fsx + fsw) * invW, (fsy + fsh) * invH,
+            radius > 0 ? (float)radius : 0.0f, cornerMask
+        );
+        // 立即提交并释放 U/V 单元覆盖，确保后续文本字形批次始终绑定 Atlas1/Atlas4。
+        this.batcher.ClearBoundYuvTextures();
+        return true;
+    }
+
+    public bool BlitNativePixelsBatch(
+        GuiSurface surface,
+        nint pixelsPtr,
+        int width,
+        int height,
+        int stridePixels,
+        ulong serial,
+        nint quadsPtr,
+        int count
+    ) {
+        if (surface == null || !surface.IsValid() || quadsPtr == (nint)0 || count <= 0 || !this.IsGpuActive) {
+            return false;
+        }
+        int first = this.batcher.FirstSpriteCandidate(surface, quadsPtr, count, width, height);
+        if (first == count) { return true; }
+        uint tex = this.GetOrUploadNativeTexture(pixelsPtr, width, height, stridePixels, serial);
+        if (tex == 0U || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+        this.SubmitSprites(surface, tex, width, height, quadsPtr + (nint)((long)first * 40L), count - first);
+        return true;
+    }
+
+    private void SubmitSprites(GuiSurface surface, uint tex, int width, int height, nint quadsPtr, int count) {
+        this.batcher.SetBoundTexture(tex);
+        float fiw = (float)width;
+        float fih = (float)height;
+        float invW = fiw > 0.0f ? (1.0f / fiw) : 0.0f;
+        float invH = fih > 0.0f ? (1.0f / fih) : 0.0f;
+        if (this.batcher.CanFastOpaqueBatch(surface)) {
+            this.batcher.PushTexturedQuadsNativeFast(surface, quadsPtr, count, fiw, fih, invW, invH);
+            return;
+        }
+        Span<float> quads = new Span<float>(quadsPtr, count * 10);
+        for (int i = 0; i < count; i = i + 1) {
+            int qOff = i * 10;
+            float dx = quads[qOff + 0];
+            float dy = quads[qOff + 1];
+            float dw = quads[qOff + 2];
+            float dh = quads[qOff + 3];
+            float sx = quads[qOff + 4];
+            float sy = quads[qOff + 5];
+            float sw = quads[qOff + 6];
+            float sh = quads[qOff + 7];
+            uint tint = unchecked((uint)NativeMemory.AsI32(quads[qOff + 8]));
+            if (sw <= 0.0f) { sx = 0.0f; sw = fiw; }
+            if (sh <= 0.0f) { sy = 0.0f; sh = fih; }
+            if (dw <= 0.0f) { dw = sw; }
+            if (dh <= 0.0f) { dh = sh; }
+            this.batcher.PushTexturedQuad(
+                surface, dx, dy, dw, dh,
+                sx * invW, sy * invH, (sx + sw) * invW, (sy + sh) * invH,
+                tint, false, quads[qOff + 9]
+            );
+        }
+    }
+
+    public void BlitPixelsBatch(GuiSurface surface, GuiBitmap bitmap, float[] quads, int count) {
+        if (surface == null || !surface.IsValid() || bitmap == null || !bitmap.IsValid() ||
+            quads == null || count <= 0) {
+            return;
+        }
+        if (count > quads.Length / 10) { count = quads.Length / 10; }
+        if (count <= 0) { return; }
+        int first = this.IsGpuActive
+            ? this.batcher.FirstSpriteCandidate(surface, (nint)quads, count, bitmap.Width, bitmap.Height) : 0;
+        if (first == count) { return; }
+        uint tex = this.GetOrUploadTexture(bitmap);
+        if (tex == 0U || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlitPixelsBatch(surface, bitmap, quads, count);
+            return;
+        }
+        this.SubmitSprites(surface, tex, bitmap.Width, bitmap.Height, (nint)quads + (nint)((long)first * 40L), count - first);
+    }
+
+    public bool BlitSurface(
+        GuiSurface dst,
+        GuiSurface src,
+        int dstX,
+        int dstY,
+        int srcX,
+        int srcY,
+        int w,
+        int h
+    ) {
+        if (dst == null || src == null || !dst.IsValid() || !src.IsValid() || w <= 0 || h <= 0) {
+            return false;
+        }
+        if (!this.IsGpuActive || !this.Dev.SupportsBlit() || !this.context.MakeCurrent()) {
+            return false;
+        }
+        int sx = srcX;
+        int sy = srcY;
+        int dx = dstX;
+        int dy = dstY;
+        int cw = w;
+        int ch = h;
+        if (sx < 0) { dx = dx - sx; cw = cw + sx; sx = 0; }
+        if (sy < 0) { dy = dy - sy; ch = ch + sy; sy = 0; }
+        if (sx + cw > src.Width) { cw = src.Width - sx; }
+        if (sy + ch > src.Height) { ch = src.Height - sy; }
+        if (dx < dst.ClipX0) { int cut = dst.ClipX0 - dx; dx = dx + cut; sx = sx + cut; cw = cw - cut; }
+        if (dy < dst.ClipY0) { int cut = dst.ClipY0 - dy; dy = dy + cut; sy = sy + cut; ch = ch - cut; }
+        if (dx + cw > dst.ClipX1) { cw = dst.ClipX1 - dx; }
+        if (dy + ch > dst.ClipY1) { ch = dst.ClipY1 - dy; }
+        if (cw <= 0 || ch <= 0 || (dst == src && dx == sx && dy == sy)) { return true; }
+
+        this.batcher.Flush();
+        GuiGlSurfaceTarget srcT = this.context.EnsureTarget(src);
+        GuiGlSurfaceTarget dstT = dst == src ? srcT : this.context.EnsureTarget(dst);
+        if (srcT == null || dstT == null || srcT.Fbo == 0U || dstT.Fbo == 0U) {
+            return false;
+        }
+        if (srcT.CpuAhead) { this.context.SyncFromCpu(src); }
+        if (dstT.CpuAhead) { this.context.SyncFromCpu(dst); }
+
+        int srcGy0 = srcT.Height - (sy + ch);
+        int dstGy0 = dstT.Height - (dy + ch);
+        if (srcT == dstT) {
+            if (!this.batcher.CopyWithin(srcT.Fbo, sx, srcGy0, dx, dstGy0, cw, ch)) { return false; }
+        } else {
+            this.Dev.Blit(srcT.Fbo, sx, srcGy0, dstT.Fbo, dx, dstGy0, cw, ch);
+            dstT.OpaqueDst = false;
+        }
+        dstT.MarkDirty(dx, dy, dx + cw, dy + ch);
+        dstT.NoteGpuWrite(dx, dy, dx + cw, dy + ch);
+        dstT.GpuAhead = true;
+        dst.Painted = true;
+        return true;
+    }
+
+    public bool BlitSurfaceScaled(
+        GuiSurface dst,
+        GuiSurface src,
+        int dx,
+        int dy,
+        int dw,
+        int dh,
+        int sx,
+        int sy,
+        int sw,
+        int sh
+    ) {
+        if (dst == null || src == null || dst == src || !dst.IsValid() || !src.IsValid()) {
+            return false;
+        }
+        if (!this.IsGpuActive || !this.context.MakeCurrent()) {
+            return false;
+        }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget srcT = this.context.EnsureTarget(src);
+        if (srcT == null || srcT.ColorTex == 0U) {
+            return false;
+        }
+        if (srcT.CpuAhead) {
+            this.context.SyncFromCpu(src);
+        }
+        if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+
+        float fiw = (float)src.Width;
+        float fih = (float)src.Height;
+        float invW = fiw > 0.0f ? (1.0f / fiw) : 0.0f;
+        float invH = fih > 0.0f ? (1.0f / fih) : 0.0f;
+        float fdw = dw > 0 ? (float)dw : fiw;
+        float fdh = dh > 0 ? (float)dh : fih;
+        float fsx = sw > 0 ? (float)sx : 0.0f;
+        float fsw = sw > 0 ? (float)sw : fiw;
+        float fsy = sh > 0 ? (float)sy : 0.0f;
+        float fsh = sh > 0 ? (float)sh : fih;
+
+        // OpenGL FBO color attachment stores screen row 0 at v=1.0 and row H-1 at v=0.0.
+        float u0 = fsx * invW;
+        float u1 = (fsx + fsw) * invW;
+        float v0 = 1.0f - fsy * invH;
+        float v1 = 1.0f - (fsy + fsh) * invH;
+
+        bool scaled = fdw != fsw || fdh != fsh;
+        if (scaled) {
+            this.Dev.SetTextureFilter(srcT.ColorTex, GpuFilter.Linear, GpuFilter.Linear);
+        }
+
+        this.batcher.SetBoundTexture(srcT.ColorTex);
+        this.batcher.PushTexturedQuad(
+            dst, (float)dx, (float)dy, fdw, fdh,
+            u0, v0, u1, v1,
+            0xFFFFFFFFU, false
+        );
+        this.batcher.Flush();
+        this.batcher.SetBoundTexture(0U);
+
+        if (scaled) {
+            this.Dev.SetTextureFilter(srcT.ColorTex, GpuFilter.Nearest, GpuFilter.Nearest);
+        }
+        return true;
+    }
+
+    public void CompositeSurface(
+        GuiSurface dst,
+        GuiSurface src,
+        int x,
+        int y,
+        int w,
+        int h,
+        int scalePm,
+        int degTenths,
+        int opacityPm
+    ) {
+        if (dst == null || src == null || dst == src || !dst.IsValid() || !src.IsValid()) { return; }
+        int cw = w > src.Width ? src.Width : w;
+        int ch = h > src.Height ? src.Height : h;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        if (cw <= 0 || ch <= 0 || scalePm <= 0 || op <= 0) { return; }
+
+        if (!this.IsGpuActive || !this.context.MakeCurrent()) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurface(dst, src, x, y, cw, ch, scalePm, degTenths, op);
+            return;
+        }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget srcT = this.context.EnsureTarget(src);
+        if (srcT == null) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurface(dst, src, x, y, cw, ch, scalePm, degTenths, op);
+            return;
+        }
+        if (srcT.CpuAhead) { this.context.SyncFromCpu(src); }
+        if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurface(dst, src, x, y, cw, ch, scalePm, degTenths, op);
+            return;
+        }
+
+        int deg = degTenths % 3600;
+        if (deg < 0) { deg = deg + 3600; }
+        bool isExact = deg == 0 && scalePm == 1000;
+        float hw = (float)cw * 0.5f;
+        float hh = (float)ch * 0.5f;
+        float dstCx = (float)x + hw;
+        float dstCy = (float)y + hh;
+        float scale = (float)scalePm / 1000.0f;
+        double rad = (double)deg * (3.14159265358979323846 / 1800.0);
+        float c = (float)Math.Cos(rad);
+        float s = (float)Math.Sin(rad);
+        float invScale = scale > 0.0001f ? (1.0f / scale) : 1.0f;
+        float absC = c < 0.0f ? -c : c;
+        float absS = s < 0.0f ? -s : s;
+        float extX = (hw * absC + hh * absS) * scale + 1.0f;
+        float extY = (hw * absS + hh * absC) * scale + 1.0f;
+
+        this.batcher.SetBoundTexture(srcT.ColorTex);
+        this.batcher.PushLayerQuad(
+            dst,
+            dstCx - extX, dstCy - extY, dstCx + extX, dstCy + extY,
+            dstCx, dstCy, hw, hh, cw, ch, srcT.Height,
+            (float)op / 1000.0f, isExact,
+            c * invScale, s * invScale, -s * invScale, c * invScale
+        );
+        this.batcher.Flush();
+        this.batcher.SetBoundTexture(0U);
+    }
+
+    public void CompositeSurfaceMatrix(
+        GuiSurface dst,
+        GuiSurface src,
+        int srcW,
+        int srcH,
+        double dstCx,
+        double dstCy,
+        double outX0,
+        double outY0,
+        double outX1,
+        double outY1,
+        double invA,
+        double invC,
+        double invB,
+        double invD,
+        int opacityPm
+    ) {
+        if (dst == null || src == null || dst == src || !dst.IsValid() || !src.IsValid()) { return; }
+        int cw = srcW > src.Width ? src.Width : srcW;
+        int ch = srcH > src.Height ? src.Height : srcH;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        if (cw <= 0 || ch <= 0 || op <= 0) { return; }
+
+        if (!this.IsGpuActive || !this.context.MakeCurrent()) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurfaceMatrix(dst, src, cw, ch, dstCx, dstCy, outX0, outY0, outX1, outY1, invA, invC, invB, invD, op);
+            return;
+        }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget srcT = this.context.EnsureTarget(src);
+        if (srcT == null) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurfaceMatrix(dst, src, cw, ch, dstCx, dstCy, outX0, outY0, outX1, outY1, invA, invC, invB, invD, op);
+            return;
+        }
+        if (srcT.CpuAhead) { this.context.SyncFromCpu(src); }
+        if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(src);
+            SyncToCpu(dst);
+            this.cpuFallback.CompositeSurfaceMatrix(dst, src, cw, ch, dstCx, dstCy, outX0, outY0, outX1, outY1, invA, invC, invB, invD, op);
+            return;
+        }
+
+        float hw = (float)cw * 0.5f;
+        float hh = (float)ch * 0.5f;
+        this.batcher.SetBoundTexture(srcT.ColorTex);
+        this.batcher.PushLayerQuad(
+            dst,
+            (float)outX0, (float)outY0, (float)outX1, (float)outY1,
+            (float)dstCx, (float)dstCy, hw, hh, cw, ch, srcT.Height,
+            (float)op / 1000.0f, false,
+            (float)invA, (float)invC, (float)invB, (float)invD
+        );
+        this.batcher.Flush();
+        this.batcher.SetBoundTexture(0U);
+    }
+
+    // ---- Vector tiles (exact Source-Over) ----
+
+    private uint tileTex;
+    private int tileTexW;
+    private int tileTexH;
+    private uint[] tileUpload;
+
+    private GuiGlTileAtlas tileAtlas;
+    // 本批已入队图块的 (x, y, w, h, ox, oy)；batcher.FlushCount 变了就作废。
+    private int[] pendTiles = new int[6 * 128];
+    private int pendTileCount;
+    private long pendTileFlush = -1L;
+    private List<GuiSavedRegion> savedPool;
+    // 已还原但还原四边形可能仍在批次里的纹理：批次提交（FlushCount 变化）后才回到池子。
+    private List<GuiSavedRegion> savedRetired;
+    private long savedRetiredFlush = -1L;
+    private uint[] maskUpload;
+
+    // 矢量图块：摆进共享图集（GuiGlTileAtlas），以 KindLayer 精确取texel 的四边形强制走
+    // shader-over 入批——与 CPU 的 BlendOver 同一整数公式，两端逐位一致。连续的图块共用
+    // 一次上传、一次绘制；只有与本批已入队四边形相交时批次才提前提交（目标快照需要新像素）。
+    // 超过图集尺寸的大图块走单独上传的旧路径。
+    public void BlendTile(GuiSurface surface, uint[] pixels, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        int x0 = x > surface.ClipX0 ? x : surface.ClipX0;
+        int y0 = y > surface.ClipY0 ? y : surface.ClipY0;
+        int x1 = x + w < surface.ClipX1 ? x + w : surface.ClipX1;
+        int y1 = y + h < surface.ClipY1 ? y + h : surface.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        if (!this.IsGpuActive || !this.context.MakeCurrent()) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        if (w > GuiGlTileAtlas.Size || h > GuiGlTileAtlas.Size) {
+            this.BlendTileDirect(surface, pixels, x, y, w, h);
+            return;
+        }
+        if (this.tileAtlas == null) { this.tileAtlas = new GuiGlTileAtlas(); }
+        int need = w > h ? w : h;
+        if ((this.tileAtlas.Texture == 0U && !this.tileAtlas.EnsureEdge(this.Dev, need)) ||
+            !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        this.batcher.TileAtlas = this.tileAtlas;
+        this.batcher.SetBoundTexture(this.tileAtlas.Texture);
+        int ox = 0;
+        int oy = 0;
+        if (!this.tileAtlas.TryGetOrPlace(pixels, w, h, out ox, out oy)) {
+            this.batcher.Flush();
+            this.tileAtlas.Reset();
+            if (this.tileAtlas.Edge < GuiGlTileAtlas.Size) {
+                int next = this.tileAtlas.Edge * 2;
+                this.tileAtlas.EnsureEdge(this.Dev, need > next ? need : next);
+            }
+            if (!this.tileAtlas.TryGetOrPlace(pixels, w, h, out ox, out oy)) {
+                this.BlendTileDirect(surface, pixels, x, y, w, h);
+                return;
+            }
+        }
+        if (this.pendTileFlush != this.batcher.FlushCount) {
+            this.pendTileCount = 0;
+            this.pendTileFlush = this.batcher.FlushCount;
+        }
+        // 本批的 shader-over 四边形全是已记录的图块时，逐像素查真实重叠：包围盒相交但落墨
+        // 像素不相交的图块可以留在同一批（各像素仍只被一个图块写，结果与逐个提交相同）。
+        bool skip = this.pendTileCount > 0 && this.pendTileCount < 128 &&
+                    this.batcher.PendingOverCount == this.pendTileCount &&
+                    !this.TileInkOverlapsPending(pixels, x, y, w, h);
+        this.batcher.ForceShaderOver = true;
+        this.batcher.SkipOverOverlapCheck = skip;
+        bool pushed = this.batcher.PushTileQuad(surface, x, y, w, h, ox, oy, this.tileAtlas.Edge);
+        this.batcher.SkipOverOverlapCheck = false;
+        this.batcher.ForceShaderOver = false;
+        if (this.pendTileFlush != this.batcher.FlushCount) {
+            this.pendTileCount = 0;
+            this.pendTileFlush = this.batcher.FlushCount;
+        }
+        if (pushed && this.pendTileCount < 128) {
+            int o = this.pendTileCount * 6;
+            this.pendTiles[o] = x; this.pendTiles[o + 1] = y;
+            this.pendTiles[o + 2] = w; this.pendTiles[o + 3] = h;
+            this.pendTiles[o + 4] = ox; this.pendTiles[o + 5] = oy;
+            this.pendTileCount = this.pendTileCount + 1;
+        }
+    }
+
+    private bool TileInkOverlapsPending(uint[] pixels, int x, int y, int w, int h) {
+        for (int k = 0; k < this.pendTileCount; k = k + 1) {
+            int o = k * 6;
+            int px = this.pendTiles[o]; int py = this.pendTiles[o + 1];
+            int pw = this.pendTiles[o + 2]; int ph = this.pendTiles[o + 3];
+            int ix0 = x > px ? x : px;
+            int iy0 = y > py ? y : py;
+            int ix1 = x + w < px + pw ? x + w : px + pw;
+            int iy1 = y + h < py + ph ? y + h : py + ph;
+            if (ix1 <= ix0 || iy1 <= iy0) { continue; }
+            if ((long)(ix1 - ix0) * (long)(iy1 - iy0) > 4096L) { return true; }
+            int pox = this.pendTiles[o + 4]; int poy = this.pendTiles[o + 5];
+            for (int yy = iy0; yy < iy1; yy = yy + 1) {
+                int row = (yy - y) * w - x;
+                for (int xx = ix0; xx < ix1; xx = xx + 1) {
+                    if ((pixels[row + xx] >> 24) != 0U && this.tileAtlas.AlphaAt(pox, poy, xx - px, yy - py) != 0U) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void BlendTileDirect(GuiSurface surface, uint[] pixels, int x, int y, int w, int h) {
+        this.batcher.Flush();
+        if (!this.UploadTile(pixels, w, h) || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        float hw = (float)w * 0.5f;
+        float hh = (float)h * 0.5f;
+        this.batcher.SetBoundTexture(this.tileTex);
+        this.batcher.ForceShaderOver = true;
+        this.batcher.PushLayerQuad(
+            surface,
+            (float)x, (float)y, (float)(x + w), (float)(y + h),
+            (float)x + hw, (float)y + hh, hw, hh, w, h, this.tileTexH,
+            1.0f, true,
+            1.0f, 0.0f, 0.0f, 1.0f
+        );
+        this.batcher.Flush();
+        this.batcher.ForceShaderOver = false;
+        this.batcher.SetBoundTexture(0U);
+    }
+
+    // 路径裁剪压栈：把目标区域在显存里复制到一张池化纹理的上半部（BlitFramebuffer，不回读）。
+    public GuiSavedRegion SaveRegion(GuiSurface surface, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return null; }
+        bool inside = x >= 0 && y >= 0 && x + w <= surface.Width && y + h <= surface.Height;
+        if (!inside || !this.IsGpuActive || !this.context.MakeCurrent() || !this.Dev.SupportsBlit() ||
+            !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.batcher.Flush();
+            SyncToCpu(surface);
+            return this.cpuFallback.SaveRegion(surface, x, y, w, h);
+        }
+        // 待画四边形碰不到这块区域时不必先提交：复制出的像素与提交后相同，而这些四边形
+        // （尤其需要目标快照的图块）可以继续与后面的绘制合批。
+        if (this.batcher.TargetSurface != surface || this.batcher.PendingIntersects(x, y, x + w, y + h)) {
+            this.batcher.Flush();
+        }
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiSavedRegion r = t != null ? this.AcquireSavedRegion(w, h * 2) : null;
+        if (r == null) {
+            SyncToCpu(surface);
+            return this.cpuFallback.SaveRegion(surface, x, y, w, h);
+        }
+        int gy0 = t.Height - (y + h);
+        this.Dev.Blit(t.Fbo, x, gy0, r.Fbo, 0, 0, w, h);
+        return r;
+    }
+
+    // 路径裁剪出栈：遮罩传到同一纹理的下半部，再以 KindMaskRestore 四边形按遮罩把当前像素与
+    // 保存像素插值（着色器里用无符号整数复现 LerpPremul）。纹理先进退役表，批次提交后才可复用。
+    public void RestoreMasked(GuiSurface surface, GuiSavedRegion saved, byte[] mask, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || saved == null || mask == null) { return; }
+        if (saved.Texture == 0U) {
+            this.batcher.Flush();
+            SyncToCpu(surface);
+            this.cpuFallback.RestoreMasked(surface, saved, mask, x, y, w, h);
+            return;
+        }
+        if (this.IsGpuActive && this.context.MakeCurrent() && BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.UploadMask(saved, mask, w, h);
+            this.batcher.SetBoundTexture(saved.Texture);
+            this.batcher.ForceShaderOver = true;
+            this.batcher.PushMaskRestoreQuad(surface, x, y, w, h);
+            this.batcher.ForceShaderOver = false;
+        }
+        this.RecycleRetired();
+        if (this.savedRetired == null) { this.savedRetired = new List<GuiSavedRegion>(); }
+        this.savedRetired.Add(saved);
+        this.savedRetiredFlush = this.batcher.FlushCount;
+    }
+
+    private void RecycleRetired() {
+        if (this.savedRetired == null || this.savedRetired.Count == 0 ||
+            this.savedRetiredFlush == this.batcher.FlushCount) { return; }
+        if (this.savedPool == null) { this.savedPool = new List<GuiSavedRegion>(); }
+        for (int i = 0; i < this.savedRetired.Count; i = i + 1) { this.savedPool.Add(this.savedRetired[i]); }
+        this.savedRetired.Clear();
+    }
+
+    private GuiSavedRegion AcquireSavedRegion(int w, int h) {
+        this.RecycleRetired();
+        if (this.savedPool != null) {
+            for (int i = this.savedPool.Count - 1; i >= 0; i = i - 1) {
+                GuiSavedRegion c = this.savedPool[i];
+                if (c.TexW >= w && c.TexH >= h) {
+                    this.savedPool.RemoveAt(i);
+                    return c;
+                }
+            }
+        }
+        int tw = (w + 63) & ~63;
+        int th = (h + 63) & ~63;
+        uint tex = this.Dev.CreateTexture(tw, th, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
+        if (tex == 0U) { return null; }
+        uint fbo = this.Dev.CreateTarget(tex);
+        if (fbo == 0U) {
+            this.Dev.DestroyTexture(tex);
+            return null;
+        }
+        GuiSavedRegion r = new GuiSavedRegion();
+        r.Texture = tex;
+        r.Fbo = fbo;
+        r.TexW = tw;
+        r.TexH = th;
+        return r;
+    }
+
+    // 遮罩按行倒序写到纹理第 h..2h-1 行；四个通道同值，GLES/桌面通道顺序都不受影响。
+    private void UploadMask(GuiSavedRegion r, byte[] mask, int w, int h) {
+        if (this.maskUpload == null || this.maskUpload.Length < w * h) { this.maskUpload = new uint[w * h]; }
+        uint[] up = this.maskUpload;
+        for (int row = 0; row < h; row = row + 1) {
+            int src = (h - 1 - row) * w;
+            int dst = row * w;
+            for (int c = 0; c < w; c = c + 1) { up[dst + c] = (uint)mask[src + c] * 0x01010101U; }
+        }
+        this.Dev.UploadTexture(r.Texture, 0, h, w, h, (nint)up, w);
+    }
+
+    private bool UploadTile(uint[] pixels, int w, int h) {
+        if (this.tileTex == 0U || this.tileTexW < w || this.tileTexH < h) {
+            int nw = this.tileTexW > w ? this.tileTexW : w;
+            int nh = this.tileTexH > h ? this.tileTexH : h;
+            nw = (nw + 63) & ~63;
+            nh = (nh + 63) & ~63;
+            this.Dev.DestroyTexture(this.tileTex);
+            this.tileTex = 0U;
+            uint tex = this.Dev.CreateTexture(nw, nh, GpuFormat.Color, GpuFilter.Nearest, GpuFilter.Nearest);
+            if (tex == 0U) { return false; }
+            this.tileTex = tex;
+            this.tileTexW = nw;
+            this.tileTexH = nh;
+        }
+        if (this.tileUpload == null || this.tileUpload.Length < w * h) { this.tileUpload = new uint[w * h]; }
+        uint[] up = this.tileUpload;
+        for (int r = 0; r < h; r = r + 1) {
+            GuiColorOps.CopyPx(pixels, (h - 1 - r) * w, up, r * w, w);
+        }
+        this.Dev.UploadTexture(this.tileTex, 0, this.tileTexH - h, w, h, (nint)up, w);
+        return true;
+    }
+
+    public void SetClip(GuiSurface surface, int x0, int y0, int x1, int y1) {
+        if (surface == null) { return; }
+        surface.SetClip(x0, y0, x1, y1);
+        this.batcher.SetClip(surface.Id, surface.ClipX0, surface.ClipY0, surface.ClipX1, surface.ClipY1);
+    }
+
+    public void Flush(GuiSurface surface) {
+        this.batcher.Flush();
+        if (this.IsGpuActive) {
+            this.Dev.Flush();
+        }
+    }
+
+    // ---- Surface sync, presentation, and lifecycle helpers ----
+
+    public void SyncToCpu(GuiSurface surface) {
+        if (!this.IsGpuActive || surface == null) { return; }
+        this.batcher.Flush();
+        this.context.SyncToCpu(surface);
+    }
+
+    public void SyncFromCpu(GuiSurface surface) {
+        if (!this.IsGpuActive || surface == null) { return; }
+        this.batcher.Flush();
+        this.context.SyncFromCpu(surface);
+    }
+
+    public void ReadPixels(GuiSurface surface) {
+        this.TryAccessCpuPixels(surface, false);
+    }
+
+    public bool TryAccessCpuPixels(GuiSurface surface, bool writable) {
+        if (!this.IsGpuActive || surface == null) { return false; }
+        this.batcher.Flush();
+        return this.context.TryAccessCpuPixels(surface, writable);
+    }
+
+    private bool dxgi;
+    public bool PartialPresentEnabled;
+
+    public bool HasPresentDamage(GuiSurface surface) {
+        if (!this.IsGpuActive || surface == null) { return true; }
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) { return true; }
+        return t.CpuAhead || t.HasPresentDamage();
+    }
+
+    public bool Present(GuiSurface surface, nint nativeWindow) {
+        if (!this.IsGpuActive || surface == null || nativeWindow == (nint)0) { return false; }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) { return false; }
+        if (t.CpuAhead) {
+            this.context.SyncFromCpu(surface);
+            if (t.CpuAhead) { return false; }
+            t.PresentDirtyAll = true;
+        }
+        // DXGI may be presenting an unchanged texture to a new window or swap chain.
+        if (this.PartialPresentEnabled && t.FullPresentCountdown <= 0 && !t.PresentDirtyAll &&
+            (t.PresentDirtyAny || !this.dxgi)) {
+            if (!t.PresentDirtyAny) { return true; }
+            int x0 = t.PresentDirtyX0;
+            int y0 = t.PresentDirtyY0;
+            int x1 = t.PresentDirtyX1;
+            int y1 = t.PresentDirtyY1;
+            if (t.PrevPresentAny) {
+                if (t.PrevPresentX0 < x0) { x0 = t.PrevPresentX0; }
+                if (t.PrevPresentY0 < y0) { y0 = t.PrevPresentY0; }
+                if (t.PrevPresentX1 > x1) { x1 = t.PrevPresentX1; }
+                if (t.PrevPresentY1 > y1) { y1 = t.PrevPresentY1; }
+            }
+            long area = (long)(x1 - x0) * (long)(y1 - y0);
+            long fullArea = (long)t.Width * (long)t.Height;
+            if (area > 0L && area * 5L < fullArea * 3L) {
+                // 表面坐标（左上原点）转为 GL 帧缓冲坐标（左下原点）
+                int glY0 = t.Height - y1;
+                int glY1 = t.Height - y0;
+                bool okPart = this.context.PresentRegion(t.Fbo, nativeWindow, t.Width, t.Height, x0, glY0, x1, glY1);
+                if (okPart) { t.CompletePresentDamage(false); }
+                return okPart;
+            }
+        }
+        bool okFull = this.context.Present(t.Fbo, nativeWindow, t.Width, t.Height);
+        if (okFull) { t.CompletePresentDamage(true); }
+        return okFull;
+    }
+
+    internal void DropCpuBackdropCaches(int surfaceId) {
+#if !ZAN_GUI_NO_CPU
+        this.cpuFallback.DropBackdropCaches(surfaceId);
+#endif
+    }
+
+    public void ResizeSurface(GuiSurface surface) {
+        if (surface == null) { return; }
+        this.batcher.DiscardPendingForSurface(surface);
+        if (this.IsGpuActive) { this.context.MakeCurrent(); }
+        this.context.ResizeSurface(surface);
+        if (this.blurSlots != null) {
+            foreach (GuiGlBlurSlot slot in this.blurSlots.Values) {
+                if (slot.SurfaceId == surface.Id) { this.ReleaseBlurSlot(slot); }
+            }
+        }
+        this.batcher.InvalidateState();
+    }
+
+    public void DropSurface(GuiSurface surface) {
+        if (surface == null) { return; }
+        this.batcher.DiscardPendingForSurface(surface);
+        // 渲染线程交还时已解绑上下文。深度清理回调和随后删除的 FBO / 纹理都需要它。
+        if (this.IsGpuActive) { this.context.MakeCurrent(); }
+        InvokeCleanupHooks(surface.Id);
+        this.context.DropSurface(surface.Id);
+        if (this.blurSlots != null) {
+            foreach (GuiGlBlurSlot slot in this.blurSlots.Values) {
+                if (slot.SurfaceId == surface.Id) { this.ReleaseBlurSlot(slot); }
+            }
+        }
+        this.batcher.InvalidateState();
+    }
+
+    public void DropWindow(nint nativeWindow) {
+        if (nativeWindow == (nint)0) { return; }
+        this.context.DropWindow(nativeWindow);
+    }
+
+    // ---- GPU frame handoff API matching zan_gui_graphics.h ----
+
+    // 只有 GL 设备能把裸 GL 函数表交给嵌入方（CAD / Game 的 GL 桥）。
+    public bool IsGlDevice {
+#if WINDOWS && ZAN_GUI_D3D12_ONLY
+        get { return false; }
+#else
+        get { return this.context != null && this.context.Device is GlGpuDevice; }
+#endif
+    }
+
+    public bool BeginGpuFrame(GuiSurface surface, out GuiGpuFrame frame) {
+        frame = new GuiGpuFrame((nint)0, 0U, 0, 0, 0, 0, 0, 0, 0UL);
+        if (!this.IsGpuActive || surface == null || !surface.IsValid() || !this.IsGlDevice) {
+            return false;
+        }
+        if (!this.context.MakeCurrent()) {
+            return false;
+        }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) { return false; }
+        if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
+
+        this.Dev.BindTarget(t.Fbo, 0, 0, surface.Width, surface.Height);
+        // 嵌入方随后直接改 GL 状态：设备缓存从此不可信。
+        this.Dev.InvalidateState();
+        frame = new GuiGpuFrame(
+            GuiGlBindings.NativeApiTable,
+            t.Fbo,
+            surface.Width,
+            surface.Height,
+            surface.ClipX0,
+            surface.ClipY0,
+            surface.ClipX1 - surface.ClipX0,
+            surface.ClipY1 - surface.ClipY0,
+            this.context.Epoch
+        );
+        return true;
+    }
+
+    public bool SetSurfacePremultipliedAlpha(GuiSurface surface, bool enabled) {
+        if (!this.IsGpuActive || surface == null || !surface.IsValid()) { return false; }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) { return false; }
+        t.PremultipliedAlpha = enabled;
+        return true;
+    }
+
+    public bool GetSurfacePremultipliedAlpha(GuiSurface surface) {
+        if (!this.IsGpuActive || surface == null || !surface.IsValid()) { return false; }
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        return t != null && t.PremultipliedAlpha;
+    }
+
+    public void EndGpuFrame(GuiSurface surface) {
+        this.EndGpuFrame(surface, GuiGpuWrite.Unknown);
+    }
+
+    public void EndGpuFrameOpaque(GuiSurface surface) {
+        this.EndGpuFrame(surface, GuiGpuWrite.Opaque);
+    }
+
+    internal void EndGpuFrame(GuiSurface surface, GuiGpuWrite write) {
+        if (!this.IsGpuActive || surface == null || !surface.IsValid()) { return; }
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) { return; }
+        if (!this.IsGlDevice) { return; }
+        GuiGlBindings.Disable(GuiGlBindings.GlDepthTest);
+        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
+        GuiGlBindings.Enable(GuiGlBindings.GlBlend);
+        if (t.PremultipliedAlpha) {
+            GuiGlBindings.BlendFuncSeparate(
+                GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha,
+                GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha
+            );
+        } else {
+            GuiGlBindings.BlendFuncSeparate(
+                GuiGlBindings.GlSrcAlpha, GuiGlBindings.GlOneMinusSrcAlpha,
+                GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha
+            );
+        }
+        GuiGlBindings.BindVertexArray(0U);
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+        this.Dev.InvalidateState();
+        this.batcher.InvalidateState();
+        // 上传资源仍需恢复 GL 状态，但不产生画布脏区，也不丢弃清屏底色。
+        if (write == GuiGpuWrite.Unchanged) { return; }
+        if (write != GuiGpuWrite.PreserveOpacity) { t.OpaqueDst = write == GuiGpuWrite.Opaque; }
+        t.GpuAhead = true;
+        surface.Painted = true;
+    }
+
+    public bool RegisterCleanup(Action<int> cleanup) {
+        if (cleanup == null) { return false; }
+        for (int i = 0; i < this.cleanupHooks.Count; i = i + 1) {
+            if (this.cleanupHooks[i] == cleanup) { return true; }
+        }
+        if (this.cleanupHooks.Count >= MaxCleanupHooks) { return false; }
+        this.cleanupHooks.Add(cleanup);
+        return true;
+    }
+
+    private void InvokeCleanupHooks(int surfaceId) {
+        for (int i = 0; i < this.cleanupHooks.Count; i = i + 1) {
+            this.cleanupHooks[i](surfaceId);
+        }
+    }
+
+    public uint GetOrCompileProgram(string vertSource, string fragSource) {
+        if (!this.IsGpuActive || !this.IsGlDevice || !this.context.MakeCurrent()) { return 0U; }
+        return GuiGlShaders.GetOrCompileProgram(vertSource, fragSource);
+    }
+
+    public uint GetOrUploadTexture(GuiBitmap bitmap) {
+        if (!this.IsGpuActive) { return 0U; }
+        if (bitmap != null && bitmap.Serial == 0U) { this.batcher.FlushBeforeOverwrite(this.context.TransientTexture); }
+        return this.context.GetOrUploadBitmapTexture(bitmap);
+    }
+
+    public uint GetOrUploadNativeTexture(nint pixelsPtr, int width, int height, int stridePixels, ulong serial) {
+        if (!this.IsGpuActive) { return 0U; }
+        if (serial == 0UL) { this.batcher.FlushBeforeOverwrite(this.context.TransientTexture); }
+        return this.context.GetOrUploadNativeBitmapTexture(pixelsPtr, width, height, stridePixels, serial);
+    }
+
+    // ---- IDisposable ----
+
+    private void ReleaseTileStorage() {
+        this.batcher.SetBoundTexture(0U);
+        this.batcher.TileAtlas = null;
+        if (this.tileAtlas != null) { this.tileAtlas.Dispose(this.Dev); this.tileAtlas = null; }
+        if (this.tileTex != 0U) { this.Dev.DestroyTexture(this.tileTex); }
+        this.tileTex = 0U;
+        this.tileTexW = 0;
+        this.tileTexH = 0;
+        this.tileUpload = null;
+        this.maskUpload = null;
+        this.pendTileCount = 0;
+    }
+
+    // 窗口最小化或后台空闲时主动释放 2D 闲置显存（模糊 FBO/离屏保存池/冷 LRU 纹理/回读暂存数组）。
+    public void TrimIdleMemory() {
+        if (this.disposed || !this.IsGpuActive) { return; }
+        this.batcher.Flush();
+        if (this.context.MakeCurrent()) {
+            this.batcher.ReleaseDestinationSnapshot();
+            this.ReleaseTileStorage();
+            if (this.savedRetired != null) {
+                this.savedRetiredFlush = -1L;
+                this.RecycleRetired();
+            }
+            if (this.savedPool != null) {
+                for (int i = 0; i < this.savedPool.Count; i = i + 1) {
+                    GuiSavedRegion r = this.savedPool[i];
+                    this.Dev.DestroyTarget(r.Fbo);
+                    this.Dev.DestroyTexture(r.Texture);
+                }
+                this.savedPool.Clear();
+            }
+            this.ReleaseBlurSlots();
+            for (int i = 0; i < 2; i = i + 1) {
+                if (this.blurFbo[i] != 0U) { this.Dev.DestroyTarget(this.blurFbo[i]); this.blurFbo[i] = 0U; }
+                if (this.blurTex[i] != 0U) { this.Dev.DestroyTexture(this.blurTex[i]); this.blurTex[i] = 0U; }
+            }
+            this.blurCapW = 0;
+            this.blurCapH = 0;
+        }
+        this.context.TrimIdleMemory();
+#if !ZAN_GUI_NO_CPU
+        if (this.cpuFallback != null) { this.cpuFallback.TrimIdleMemory(); }
+#endif
+    }
+
+    public void Dispose() {
+        if (this.disposed) { return; }
+        if (this.IsGpuActive) {
+            this.context.MakeCurrent();
+        }
+        this.batcher.Flush();
+        InvokeCleanupHooks(-1);
+
+        if (this.IsGpuActive) {
+            this.ReleaseBlurSlots();
+            this.ReleaseTileStorage();
+            if (this.savedRetired != null) {
+                this.savedRetiredFlush = -1L;
+                this.RecycleRetired();
+                this.savedRetired = null;
+            }
+            if (this.savedPool != null) {
+                for (int i = 0; i < this.savedPool.Count; i = i + 1) {
+                    GuiSavedRegion r = this.savedPool[i];
+                    this.Dev.DestroyTarget(r.Fbo);
+                    this.Dev.DestroyTexture(r.Texture);
+                }
+                this.savedPool = null;
+            }
+            for (int i = 0; i < 2; i = i + 1) {
+                this.Dev.DestroyTarget(this.blurFbo[i]);
+                this.Dev.DestroyTexture(this.blurTex[i]);
+                this.blurFbo[i] = 0U;
+                this.blurTex[i] = 0U;
+            }
+        }
+        this.cleanupHooks.Clear();
+        this.batcher.Dispose();
+        this.context.Dispose();
+        this.disposed = true;
+    }
+}
