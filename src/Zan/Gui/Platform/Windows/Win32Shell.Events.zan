@@ -46,11 +46,15 @@ public partial class Win32Shell {
     }
     static void Post(nint hwnd, int kind, int x, int y, int button, int keycode,
                      int mods, int flag, List<string> droppedFiles) {
-        if (Win32Shell.postEvents == null) { Win32Shell.postEvents = new List<Win32QueuedEvent>(); }
+        if (Win32Shell.postEvents == null) {
+            Win32Shell.postEvents = new List<Win32QueuedEvent>();
+            Win32Shell.postEventsHead = 0;
+        }
         WindowLifetime lifetime = Win32Shell.FindWindowLifetime(hwnd);
         int n = Win32Shell.postEvents.Count;
+        int live = n - Win32Shell.postEventsHead;
         // 只合并同一窗口生命周期内相邻的尺寸通知，保留中间输入事件的顺序。
-        if ((kind == 1 || kind == 7) && n > 0) {
+        if ((kind == 1 || kind == 7) && live > 0) {
             Win32QueuedEvent last = Win32Shell.postEvents[n - 1];
             if (last.kind == kind && last.hwnd == hwnd && last.lifetime == lifetime) {
                 last.x = x;
@@ -61,7 +65,7 @@ public partial class Win32Shell {
                 return;
             }
         }
-        if (kind == 13 && n > 0) {
+        if (kind == 13 && live > 0) {
             Win32QueuedEvent last = Win32Shell.postEvents[n - 1];
             if (last.kind == 13 && last.hwnd == hwnd && last.lifetime == lifetime && last.mods == mods) {
                 last.x = x;
@@ -70,7 +74,10 @@ public partial class Win32Shell {
                 return;
             }
         }
-        if (n >= 512) { Win32Shell.postEvents.RemoveAt(0); }
+        if (live >= 512) {
+            Win32Shell.postEventsHead = Win32Shell.postEventsHead + 1;
+            Win32Shell.CompactPostEvents();
+        }
         Win32QueuedEvent queued = new Win32QueuedEvent(hwnd, kind, x, y, button, keycode, mods);
         queued.lifetime = lifetime;
         queued.flag = flag;
@@ -146,15 +153,33 @@ public partial class Win32Shell {
         Win32Shell.LeaveCriticalSection(Win32Shell.injectCs);
         return got;
     }
-    static bool DrainPosted() {
-        if (Win32Shell.postEvents == null || Win32Shell.postEvents.Count == 0) { return false; }
-        while (Win32Shell.postEvents.Count > 0
-        && !Win32Shell.PostedLifetimeCurrent(Win32Shell.postEvents[0])) {
-            Win32Shell.postEvents.RemoveAt(0);
+    static void CompactPostEvents() {
+        if (Win32Shell.postEvents == null) { Win32Shell.postEventsHead = 0; return; }
+        if (Win32Shell.postEventsHead >= Win32Shell.postEvents.Count) {
+            Win32Shell.postEvents.Clear();
+            Win32Shell.postEventsHead = 0;
+        } else if (Win32Shell.postEventsHead >= 64 && Win32Shell.postEventsHead * 2 >= Win32Shell.postEvents.Count) {
+            List<Win32QueuedEvent> compact = new List<Win32QueuedEvent>();
+            for (int i = Win32Shell.postEventsHead; i < Win32Shell.postEvents.Count; i = i + 1) {
+                compact.Add(Win32Shell.postEvents[i]);
+            }
+            Win32Shell.postEvents = compact;
+            Win32Shell.postEventsHead = 0;
         }
-        if (Win32Shell.postEvents.Count == 0) { return false; }
-        Win32QueuedEvent ev = Win32Shell.postEvents[0];
-        Win32Shell.postEvents.RemoveAt(0);
+    }
+    static bool DrainPosted() {
+        if (Win32Shell.postEvents == null || Win32Shell.postEventsHead >= Win32Shell.postEvents.Count) { return false; }
+        while (Win32Shell.postEventsHead < Win32Shell.postEvents.Count
+        && !Win32Shell.PostedLifetimeCurrent(Win32Shell.postEvents[Win32Shell.postEventsHead])) {
+            Win32Shell.postEventsHead = Win32Shell.postEventsHead + 1;
+        }
+        if (Win32Shell.postEventsHead >= Win32Shell.postEvents.Count) {
+            Win32Shell.CompactPostEvents();
+            return false;
+        }
+        Win32QueuedEvent ev = Win32Shell.postEvents[Win32Shell.postEventsHead];
+        Win32Shell.postEventsHead = Win32Shell.postEventsHead + 1;
+        Win32Shell.CompactPostEvents();
         Win32Shell.evKind = ev.kind;
         Win32Shell.evX = ev.x;
         Win32Shell.evY = ev.y;

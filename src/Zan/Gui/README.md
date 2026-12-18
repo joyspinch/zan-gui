@@ -35,7 +35,7 @@ Zan GUI 划分为清晰的四层体系：
 ## 2. 命名空间与目录组织契约
 
 Zan 编译器采用**按路径零配置自动按需引入**（Demand-driven stdlib pull-in）机制：
-GUI 的"标准库"就是本包 `packages/Zan.Gui`——`using X.Y;` 按路径按需拉取源码，
+GUI 的"标准库"就是本包 `.zan-packages/Zan.Gui`——`using X.Y;` 按路径按需拉取源码，
 目录结构直接反映命名空间层级（不存在独立的 `stdlib/Gui/` 目录）：
 
 | 命名空间 / 路径 | 核心定位与职责 | 代表类型与文件 |
@@ -83,9 +83,9 @@ GUI 的"标准库"就是本包 `packages/Zan.Gui`——`using X.Y;` 按路径按
 
 为了保证标准库纯粹、坚固与精简，遵循以下准则：
 1. **凡垂直业务或专有领域套件，绝不侵入标准库**：
-   - 工业组态/仪表控件请引用 `packages/Zan.Industrial`；
-   - 复杂统计图表/高维可视化请引用 `packages/Zan.Gui.Charts`；
-   - 游戏引擎/实时动画请引用 `packages/Zan.Game`（引擎核心），具体游戏类目
+   - 工业组态/仪表控件请引用 `.zan-packages/Zan.Industrial`；
+   - 复杂统计图表/高维可视化请引用 `.zan-packages/Zan.Gui.Charts`；
+   - 游戏引擎/实时动画请引用 `.zan-packages/Zan.Game`（引擎核心），具体游戏类目
      引用对应的 `Zan.Game.<类目>` 独立包（Arpg/Idle/Board/Match3 等）。
 2. **纯算法与专用工具就近放置**：
    - 二维码矩阵编码等仅为特定控件服务的算法，统一收敛在 `Gui.Widget`（如 `QrEncoder.zan`），避免在根目录平铺杂质。

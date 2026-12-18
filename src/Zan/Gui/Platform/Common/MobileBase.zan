@@ -38,6 +38,7 @@ internal struct MobileEventEntry {
 public class MobileBase : IPlatformWindow, IPlatformShell {
     protected string queueLock = "Zan.Gui.Backend.Platform.MobileBase.queue";
     protected List<MobileEventEntry> eventQueue;
+    protected int eventHead = 0;
     protected Queue<MobileEventEntry> injectQueue;
     protected List<string> dropFiles;
     protected Semaphore wakeSem;
@@ -97,6 +98,7 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
 
     public MobileBase() {
         this.eventQueue = new List<MobileEventEntry>();
+        this.eventHead = 0;
         this.injectQueue = new Queue<MobileEventEntry>();
         this.dropFiles = new List<string>();
         this.wakeSem = new Semaphore(0, 1024);
@@ -109,8 +111,9 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
     protected void PushEvent(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd) {
         lock (this.queueLock) {
             int n = this.eventQueue.Count;
+            int live = n - this.eventHead;
             bool sample = kind == 1 || kind == 7;
-            if (sample && n > 0) {
+            if (sample && live > 0) {
                 MobileEventEntry last = this.eventQueue[n - 1];
                 if (last.Kind == kind && last.Hwnd == hwnd && last.Flag == flag && last.Button == button) {
                     this.eventQueue[n - 1] = new MobileEventEntry(kind, x, y, button, keycode, mods, flag, hwnd);
@@ -118,7 +121,7 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
                 }
             }
             // Limit motion backlog without dropping ordered press, release or lifecycle events.
-            if (kind == 1 && n >= 512) { return; }
+            if (kind == 1 && live >= 512) { return; }
             this.eventQueue.Add(new MobileEventEntry(kind, x, y, button, keycode, mods, flag, hwnd));
         }
         this.wakeSem.Release();
@@ -131,9 +134,20 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
                 this.SetCurrentEvent(e);
                 return true;
             }
-            if (this.eventQueue.Count > 0) {
-                MobileEventEntry e = this.eventQueue[0];
-                this.eventQueue.RemoveAt(0);
+            if (this.eventHead < this.eventQueue.Count) {
+                MobileEventEntry e = this.eventQueue[this.eventHead];
+                this.eventHead = this.eventHead + 1;
+                if (this.eventHead >= this.eventQueue.Count) {
+                    this.eventQueue.Clear();
+                    this.eventHead = 0;
+                } else if (this.eventHead >= 64 && this.eventHead * 2 >= this.eventQueue.Count) {
+                    List<MobileEventEntry> compact = new List<MobileEventEntry>();
+                    for (int i = this.eventHead; i < this.eventQueue.Count; i = i + 1) {
+                        compact.Add(this.eventQueue[i]);
+                    }
+                    this.eventQueue = compact;
+                    this.eventHead = 0;
+                }
                 this.SetCurrentEvent(e);
                 return true;
             }
