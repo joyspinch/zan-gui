@@ -55,6 +55,8 @@ internal static class MacCoreText {
     // Non-zero tile ids let the GPU glyph atlases keep each mask resident (Id 0 tiles are
     // re-uploaded and re-packed on every draw).  High bit keeps them apart from GuiHost's ids.
     static uint nextTileId = 0x80000001U;
+    static nint s_pixelScratch = (nint)0;
+    static int s_pixelScratchCap = 0;
 
     static nint Constant(nint library, string name) {
         nint symbol = Interop.Symbol(library, name);
@@ -305,6 +307,7 @@ internal static class MacCoreText {
         List<string> rows = MacCoreText.Lines(text);
         List<nint> lines = new List<nint>();
         nint pixels = (nint)0;
+        bool pooledPixels = false;
         nint context = (nint)0;
         try {
             double width = 0.0;
@@ -320,7 +323,19 @@ internal static class MacCoreText {
             if (w <= 0 || height <= 0 || (long)w * height > 4194304L) { return null; }
             int h = (int)height;
             int bytes = w * h;
-            pixels = Marshal.AllocHGlobal(bytes);
+            pooledPixels = bytes <= 1048576;
+            if (pooledPixels) {
+                if (MacCoreText.s_pixelScratchCap < bytes) {
+                    if (MacCoreText.s_pixelScratch != (nint)0) {
+                        Marshal.FreeHGlobal(MacCoreText.s_pixelScratch);
+                    }
+                    MacCoreText.s_pixelScratch = Marshal.AllocHGlobal(bytes);
+                    MacCoreText.s_pixelScratchCap = bytes;
+                }
+                pixels = MacCoreText.s_pixelScratch;
+            } else {
+                pixels = Marshal.AllocHGlobal(bytes);
+            }
             NativeMemory.Fill(pixels, 0, bytes);
             context = NativeMemory.InvokeWithCC<nint>("c", MacCoreText.bitmap, pixels, (long)w, (long)h,
                 8L, (long)w, MacCoreText.gray, 0U);
@@ -346,7 +361,7 @@ internal static class MacCoreText {
             return tile;
         } finally {
             MacCoreText.Release(context);
-            Marshal.FreeHGlobal(pixels);
+            if (!pooledPixels && pixels != (nint)0) { Marshal.FreeHGlobal(pixels); }
             foreach (nint line in lines) { MacCoreText.Release(line); }
             MacCoreText.ReleaseOwned(font, owned);
         }
