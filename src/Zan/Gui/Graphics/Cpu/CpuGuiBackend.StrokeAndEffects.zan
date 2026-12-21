@@ -615,34 +615,77 @@ public partial class CpuGuiBackend {
         }
     }
 
+    [AlwaysInline]
+    private static ulong ExpandBlur16(uint px) {
+        return ((ulong)(px & 0xFF00FF00U) << 24) | (ulong)(px & 0x00FF00FFU);
+    }
+
+    [AlwaysInline]
+    private static uint PackAvg22Swar(ulong s, int halfWin, int m22) {
+        uint b = (uint)((((int)(s & 0xFFFFUL) + halfWin) * m22) >> 22);
+        uint rr = (uint)((((int)((s >> 16) & 0xFFFFUL) + halfWin) * m22) >> 22);
+        uint g = (uint)((((int)((s >> 32) & 0xFFFFUL) + halfWin) * m22) >> 22);
+        uint a = (uint)((((int)(s >> 48) + halfWin) * m22) >> 22);
+        return (a << 24) | (rr << 16) | (g << 8) | b;
+    }
+
     private static void BoxBlurHorizontalRows(uint[] src, uint[] dst, int rw, int r, int jStart, int jEnd) {
         if (src == null || dst == null || rw <= 0 || jStart < 0 || jEnd <= jStart) { return; }
         if ((long)jEnd * (long)rw > (long)src.Length || (long)jEnd * (long)rw > (long)dst.Length) { return; }
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = GuiColorOps.AverageReciprocal(win);
+        int m22 = (4194304 + win - 1) / win;
+        bool fast3 = rw > 2 * r + 1 && win <= 85;
         nint srcBase = (nint)src;
         nint dstBase = (nint)dst;
         for (int j = jStart; j < jEnd; j = j + 1) {
-            nint srcRow = srcBase + (nint)(j * rw) * 4;
-            nint dstRow = dstBase + (nint)(j * rw) * 4;
-            int sa = 0; int sr = 0; int sg = 0; int sb = 0;
-            for (int k = -r; k <= r; k = k + 1) {
-                int ck = k < 0 ? 0 : (k >= rw ? rw - 1 : k);
-                uint px = unchecked((uint)Marshal.ReadInt32(srcRow, ck * 4));
-                sa = sa + (int)((px >> 24) & 255U); sr = sr + (int)((px >> 16) & 255U);
-                sg = sg + (int)((px >> 8) & 255U);  sb = sb + (int)(px & 255U);
-            }
-            for (int i = 0; i < rw; i = i + 1) {
-                Marshal.WriteInt32(dstRow, i * 4, unchecked((int)GuiColorOps.PackAverage(sa, sr, sg, sb, halfWin, m)));
-                int addIdx = i + r + 1 < rw ? i + r + 1 : rw - 1;
-                int subIdx = i - r > 0 ? i - r : 0;
-                uint pa = unchecked((uint)Marshal.ReadInt32(srcRow, addIdx * 4));
-                uint ps = unchecked((uint)Marshal.ReadInt32(srcRow, subIdx * 4));
-                sa = sa + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U);
-                sr = sr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
-                sg = sg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U);
-                sb = sb + (int)(pa & 255U)         - (int)(ps & 255U);
+            nint srcRow = srcBase + (nint)((long)j * (long)rw * 4L);
+            nint dstRow = dstBase + (nint)((long)j * (long)rw * 4L);
+            if (fast3) {
+                ulong f16 = ExpandBlur16(NativeMemory.At<uint>(srcRow, 0L));
+                ulong sum = f16 * (ulong)(r + 1);
+                for (int k = 1; k <= r; k = k + 1) {
+                    sum = sum + ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)k));
+                }
+                int i = 0;
+                for (; i <= r; i = i + 1) {
+                    NativeMemory.At<uint>(dstRow, (long)i) = PackAvg22Swar(sum, halfWin, m22);
+                    sum = (sum + ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)(i + r + 1)))) - f16;
+                }
+                int midEnd = rw - r - 1;
+                for (; i < midEnd; i = i + 1) {
+                    NativeMemory.At<uint>(dstRow, (long)i) = PackAvg22Swar(sum, halfWin, m22);
+                    ulong pa = ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)(i + r + 1)));
+                    ulong ps = ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)(i - r)));
+                    sum = (sum + pa) - ps;
+                }
+                ulong l16 = ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)(rw - 1)));
+                int lastMinus1 = rw - 1;
+                for (; i < lastMinus1; i = i + 1) {
+                    NativeMemory.At<uint>(dstRow, (long)i) = PackAvg22Swar(sum, halfWin, m22);
+                    sum = (sum + l16) - ExpandBlur16(NativeMemory.At<uint>(srcRow, (long)(i - r)));
+                }
+                NativeMemory.At<uint>(dstRow, (long)lastMinus1) = PackAvg22Swar(sum, halfWin, m22);
+            } else {
+                int sa = 0; int sr = 0; int sg = 0; int sb = 0;
+                for (int k = -r; k <= r; k = k + 1) {
+                    int ck = k < 0 ? 0 : (k >= rw ? rw - 1 : k);
+                    uint px = NativeMemory.At<uint>(srcRow, (long)ck);
+                    sa = sa + (int)((px >> 24) & 255U); sr = sr + (int)((px >> 16) & 255U);
+                    sg = sg + (int)((px >> 8) & 255U); sb = sb + (int)(px & 255U);
+                }
+                for (int i = 0; i < rw; i = i + 1) {
+                    NativeMemory.At<uint>(dstRow, (long)i) = GuiColorOps.PackAverage(sa, sr, sg, sb, halfWin, m);
+                    int addIdx = i + r + 1 < rw ? i + r + 1 : rw - 1;
+                    int subIdx = i - r > 0 ? i - r : 0;
+                    uint pa = NativeMemory.At<uint>(srcRow, (long)addIdx);
+                    uint ps = NativeMemory.At<uint>(srcRow, (long)subIdx);
+                    sa = sa + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U);
+                    sr = sr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
+                    sg = sg + (int)((pa >> 8) & 255U) - (int)((ps >> 8) & 255U);
+                    sb = sb + (int)(pa & 255U) - (int)(ps & 255U);
+                }
             }
         }
     }
@@ -666,8 +709,6 @@ public partial class CpuGuiBackend {
     private static void BoxBlurVertical(
         uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB
     ) {
-        // 列带边界上取整到 64 列（256 字节，整 cache line）：ForRange 给的相邻块仍首尾相接、
-        // 取整后依旧是 [0, rw) 的划分（块可能变空），带间不共享累加器/输出的 cache line，免伪共享。
         if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rw > 64) {
             Parallel.ForRange(0, rw, (int c0, int c1) => {
                 int i0 = (c0 + 63) & ~63;
@@ -693,49 +734,105 @@ public partial class CpuGuiBackend {
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = GuiColorOps.AverageReciprocal(win);
+        int m22 = (4194304 + win - 1) / win;
         int mult0 = r + 1;
         nint srcBase = (nint)src;
         nint dstBase = (nint)dst;
         nint caPtr = (nint)colA;
         nint crPtr = (nint)colR;
+        if (win <= 85) {
+            ulong uMult0 = (ulong)mult0;
+            for (int i = iStart; i < iEnd; i = i + 1) {
+                ulong s = ExpandBlur16(NativeMemory.At<uint>(srcBase, (long)i)) * uMult0;
+                NativeMemory.At<uint>(caPtr, (long)i) = (uint)s;
+                NativeMemory.At<uint>(crPtr, (long)i) = (uint)(s >> 32);
+            }
+            for (int k = 1; k <= r; k = k + 1) {
+                nint rowPtr = srcBase + (nint)((long)(k < rh ? k : rh - 1) * (long)rw * 4L);
+                for (int i = iStart; i < iEnd; i = i + 1) {
+                    ulong s = ((ulong)NativeMemory.At<uint>(crPtr, (long)i) << 32) | (ulong)NativeMemory.At<uint>(caPtr, (long)i);
+                    s = s + ExpandBlur16(NativeMemory.At<uint>(rowPtr, (long)i));
+                    NativeMemory.At<uint>(caPtr, (long)i) = (uint)s;
+                    NativeMemory.At<uint>(crPtr, (long)i) = (uint)(s >> 32);
+                }
+            }
+            int lastRow = rh - 1;
+            for (int j = 0; j < rh; j = j + 1) {
+                nint dstPtr = dstBase + (nint)((long)j * (long)rw * 4L);
+                if (j == lastRow) {
+                    for (int i = iStart; i < iEnd; i = i + 1) {
+                        ulong s = ((ulong)NativeMemory.At<uint>(crPtr, (long)i) << 32) | (ulong)NativeMemory.At<uint>(caPtr, (long)i);
+                        NativeMemory.At<uint>(dstPtr, (long)i) = PackAvg22Swar(s, halfWin, m22);
+                    }
+                } else {
+                    nint addPtr = srcBase + (nint)((long)(j + r + 1 < rh ? j + r + 1 : lastRow) * (long)rw * 4L);
+                    nint subPtr = srcBase + (nint)((long)(j - r > 0 ? j - r : 0) * (long)rw * 4L);
+                    int lim2 = iEnd - 1;
+                    int i = iStart;
+                    for (; i < lim2; i = i + 2) {
+                        long li = (long)i;
+                        ulong loPair = NativeMemory.Read<ulong>(caPtr + (nint)(i * 4));
+                        ulong hiPair = NativeMemory.Read<ulong>(crPtr + (nint)(i * 4));
+                        ulong s0 = ((hiPair & 0xFFFFFFFFUL) << 32) | (loPair & 0xFFFFFFFFUL);
+                        ulong s1 = (hiPair & 0xFFFFFFFF00000000UL) | (loPair >> 32);
+                        uint o0 = PackAvg22Swar(s0, halfWin, m22);
+                        uint o1 = PackAvg22Swar(s1, halfWin, m22);
+                        NativeMemory.Write<ulong>(dstPtr + (nint)(i * 4), (ulong)o0 | ((ulong)o1 << 32));
+                        ulong paPair = NativeMemory.Read<ulong>(addPtr + (nint)(i * 4));
+                        ulong psPair = NativeMemory.Read<ulong>(subPtr + (nint)(i * 4));
+                        s0 = (s0 + ExpandBlur16((uint)paPair)) - ExpandBlur16((uint)psPair);
+                        s1 = (s1 + ExpandBlur16((uint)(paPair >> 32))) - ExpandBlur16((uint)(psPair >> 32));
+                        NativeMemory.Write<ulong>(caPtr + (nint)(i * 4), (ulong)(uint)s0 | ((ulong)(uint)s1 << 32));
+                        NativeMemory.Write<ulong>(crPtr + (nint)(i * 4), (s0 >> 32) | (s1 & 0xFFFFFFFF00000000UL));
+                    }
+                    for (; i < iEnd; i = i + 1) {
+                        long li = (long)i;
+                        ulong s = ((ulong)NativeMemory.At<uint>(crPtr, li) << 32) | (ulong)NativeMemory.At<uint>(caPtr, li);
+                        NativeMemory.At<uint>(dstPtr, li) = PackAvg22Swar(s, halfWin, m22);
+                        s = (s + ExpandBlur16(NativeMemory.At<uint>(addPtr, li))) - ExpandBlur16(NativeMemory.At<uint>(subPtr, li));
+                        NativeMemory.At<uint>(caPtr, li) = (uint)s;
+                        NativeMemory.At<uint>(crPtr, li) = (uint)(s >> 32);
+                    }
+                }
+            }
+            return;
+        }
         nint cgPtr = (nint)colG;
         nint cbPtr = (nint)colB;
         for (int i = iStart; i < iEnd; i = i + 1) {
-            uint px = unchecked((uint)Marshal.ReadInt32(srcBase, i * 4));
-            int io = i * 4;
-            Marshal.WriteInt32(caPtr, io, (int)((px >> 24) & 255U) * mult0);
-            Marshal.WriteInt32(crPtr, io, (int)((px >> 16) & 255U) * mult0);
-            Marshal.WriteInt32(cgPtr, io, (int)((px >> 8) & 255U) * mult0);
-            Marshal.WriteInt32(cbPtr, io, (int)(px & 255U) * mult0);
+            uint px = NativeMemory.At<uint>(srcBase, (long)i);
+            NativeMemory.At<int>(caPtr, (long)i) = (int)(px >> 24) * mult0;
+            NativeMemory.At<int>(crPtr, (long)i) = (int)((px >> 16) & 255U) * mult0;
+            NativeMemory.At<int>(cgPtr, (long)i) = (int)((px >> 8) & 255U) * mult0;
+            NativeMemory.At<int>(cbPtr, (long)i) = (int)(px & 255U) * mult0;
         }
         for (int k = 1; k <= r; k = k + 1) {
-            nint rowPtr = srcBase + (nint)((k < rh ? k : rh - 1) * rw) * 4;
+            nint rowPtr = srcBase + (nint)((long)(k < rh ? k : rh - 1) * (long)rw * 4L);
             for (int i = iStart; i < iEnd; i = i + 1) {
-                uint px = unchecked((uint)Marshal.ReadInt32(rowPtr, i * 4));
-                int io = i * 4;
-                Marshal.WriteInt32(caPtr, io, Marshal.ReadInt32(caPtr, io) + (int)((px >> 24) & 255U));
-                Marshal.WriteInt32(crPtr, io, Marshal.ReadInt32(crPtr, io) + (int)((px >> 16) & 255U));
-                Marshal.WriteInt32(cgPtr, io, Marshal.ReadInt32(cgPtr, io) + (int)((px >> 8) & 255U));
-                Marshal.WriteInt32(cbPtr, io, Marshal.ReadInt32(cbPtr, io) + (int)(px & 255U));
+                uint px = NativeMemory.At<uint>(rowPtr, (long)i);
+                NativeMemory.At<int>(caPtr, (long)i) = NativeMemory.At<int>(caPtr, (long)i) + (int)(px >> 24);
+                NativeMemory.At<int>(crPtr, (long)i) = NativeMemory.At<int>(crPtr, (long)i) + (int)((px >> 16) & 255U);
+                NativeMemory.At<int>(cgPtr, (long)i) = NativeMemory.At<int>(cgPtr, (long)i) + (int)((px >> 8) & 255U);
+                NativeMemory.At<int>(cbPtr, (long)i) = NativeMemory.At<int>(cbPtr, (long)i) + (int)(px & 255U);
             }
         }
         for (int j = 0; j < rh; j = j + 1) {
-            nint dstPtr = dstBase + (nint)(j * rw) * 4;
-            nint addPtr = srcBase + (nint)((j + r + 1 < rh ? j + r + 1 : rh - 1) * rw) * 4;
-            nint subPtr = srcBase + (nint)((j - r > 0 ? j - r : 0) * rw) * 4;
+            nint dstPtr = dstBase + (nint)((long)j * (long)rw * 4L);
+            nint addPtr = srcBase + (nint)((long)(j + r + 1 < rh ? j + r + 1 : rh - 1) * (long)rw * 4L);
+            nint subPtr = srcBase + (nint)((long)(j - r > 0 ? j - r : 0) * (long)rw * 4L);
             for (int i = iStart; i < iEnd; i = i + 1) {
-                int io = i * 4;
-                int ca = Marshal.ReadInt32(caPtr, io);
-                int cr = Marshal.ReadInt32(crPtr, io);
-                int cg = Marshal.ReadInt32(cgPtr, io);
-                int cb = Marshal.ReadInt32(cbPtr, io);
-                Marshal.WriteInt32(dstPtr, io, unchecked((int)GuiColorOps.PackAverage(ca, cr, cg, cb, halfWin, m)));
-                uint pa = unchecked((uint)Marshal.ReadInt32(addPtr, io));
-                uint ps = unchecked((uint)Marshal.ReadInt32(subPtr, io));
-                Marshal.WriteInt32(caPtr, io, ca + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U));
-                Marshal.WriteInt32(crPtr, io, cr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U));
-                Marshal.WriteInt32(cgPtr, io, cg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U));
-                Marshal.WriteInt32(cbPtr, io, cb + (int)(pa & 255U)         - (int)(ps & 255U));
+                long li = (long)i;
+                int ca = NativeMemory.At<int>(caPtr, li);
+                int cr = NativeMemory.At<int>(crPtr, li);
+                int cg = NativeMemory.At<int>(cgPtr, li);
+                int cb = NativeMemory.At<int>(cbPtr, li);
+                NativeMemory.At<uint>(dstPtr, li) = GuiColorOps.PackAverage(ca, cr, cg, cb, halfWin, m);
+                uint pa = NativeMemory.At<uint>(addPtr, li);
+                uint ps = NativeMemory.At<uint>(subPtr, li);
+                NativeMemory.At<int>(caPtr, li) = ca + (int)(pa >> 24) - (int)(ps >> 24);
+                NativeMemory.At<int>(crPtr, li) = cr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
+                NativeMemory.At<int>(cgPtr, li) = cg + (int)((pa >> 8) & 255U) - (int)((ps >> 8) & 255U);
+                NativeMemory.At<int>(cbPtr, li) = cb + (int)(pa & 255U) - (int)(ps & 255U);
             }
         }
     }
@@ -816,42 +913,68 @@ public partial class CpuGuiBackend {
         int shift = f == 8 ? 6 : (f == 4 ? 4 : 2);
         uint fullCnt = (uint)(f * f);
         uint roundFull = (fullCnt >> 1) * 0x00010001U;
+        nint bufPtr = (nint)buf;
+        nint saPtr = (nint)sa;
+        int fullCols = rw / f;
         for (int j = jStart; j < jEnd; j = j + 1) {
             int yy0 = j * f;
             int yy1 = yy0 + f < rh ? yy0 + f : rh;
+            nint dstRow = saPtr + (nint)((long)j * (long)sw * 4L);
+            if (f == 2 && yy1 - yy0 == 2) {
+                nint r0 = bufPtr + (nint)((long)(srcOff + yy0 * srcStride) * 4L);
+                nint r1 = r0 + (nint)((long)srcStride * 4L);
+                for (int i = 0; i < fullCols; i = i + 1) {
+                    ulong p01 = NativeMemory.Read<ulong>(r0 + (nint)(i * 8));
+                    ulong p23 = NativeMemory.Read<ulong>(r1 + (nint)(i * 8));
+                    uint p0 = (uint)p01; uint p1 = (uint)(p01 >> 32);
+                    uint p2 = (uint)p23; uint p3 = (uint)(p23 >> 32);
+                    uint sumAg = ((p0 >> 8) & 0x00FF00FFU) + ((p1 >> 8) & 0x00FF00FFU) + ((p2 >> 8) & 0x00FF00FFU) + ((p3 >> 8) & 0x00FF00FFU);
+                    uint sumRb = (p0 & 0x00FF00FFU) + (p1 & 0x00FF00FFU) + (p2 & 0x00FF00FFU) + (p3 & 0x00FF00FFU);
+                    NativeMemory.At<uint>(dstRow, (long)i) = ((((sumAg + 0x00020002U) >> 2) & 0x00FF00FFU) << 8) | (((sumRb + 0x00020002U) >> 2) & 0x00FF00FFU);
+                }
+                if (fullCols < sw) {
+                    uint p0 = NativeMemory.At<uint>(r0, (long)(fullCols * 2));
+                    uint p2 = NativeMemory.At<uint>(r1, (long)(fullCols * 2));
+                    uint sumAg = ((p0 >> 8) & 0x00FF00FFU) + ((p2 >> 8) & 0x00FF00FFU);
+                    uint sumRb = (p0 & 0x00FF00FFU) + (p2 & 0x00FF00FFU);
+                    NativeMemory.At<uint>(dstRow, (long)fullCols) = ((((sumAg + 0x00010001U) >> 1) & 0x00FF00FFU) << 8) | (((sumRb + 0x00010001U) >> 1) & 0x00FF00FFU);
+                }
+                continue;
+            }
             for (int i = 0; i < sw; i = i + 1) {
                 int xx0 = i * f;
                 int xx1 = xx0 + f < rw ? xx0 + f : rw;
                 uint sumAg = 0U; uint sumRb = 0U;
                 for (int yy = yy0; yy < yy1; yy = yy + 1) {
-                    int row = srcOff + yy * srcStride;
+                    nint rPtr = bufPtr + (nint)((long)(srcOff + yy * srcStride) * 4L);
                     for (int xx = xx0; xx < xx1; xx = xx + 1) {
-                        uint px = buf[row + xx];
+                        uint px = NativeMemory.At<uint>(rPtr, (long)xx);
                         sumAg = sumAg + ((px >> 8) & 0x00FF00FFU);
                         sumRb = sumRb + (px & 0x00FF00FFU);
                     }
                 }
                 uint cnt = (uint)((yy1 - yy0) * (xx1 - xx0));
                 if (cnt == fullCnt) {
-                    sa[j * sw + i] = ((((sumAg + roundFull) >> shift) & 0x00FF00FFU) << 8) | (((sumRb + roundFull) >> shift) & 0x00FF00FFU);
+                    NativeMemory.At<uint>(dstRow, (long)i) = ((((sumAg + roundFull) >> shift) & 0x00FF00FFU) << 8) | (((sumRb + roundFull) >> shift) & 0x00FF00FFU);
                 } else {
                     uint hc = cnt >> 1;
                     uint ta = ((sumAg >> 16) + hc) / cnt; uint tg = ((sumAg & 0xFFFFU) + hc) / cnt;
                     uint tr = ((sumRb >> 16) + hc) / cnt; uint tb = ((sumRb & 0xFFFFU) + hc) / cnt;
-                    sa[j * sw + i] = (ta << 24) | (tr << 16) | (tg << 8) | tb;
+                    NativeMemory.At<uint>(dstRow, (long)i) = (ta << 24) | (tr << 16) | (tg << 8) | tb;
                 }
             }
         }
     }
 
-    // 放大按小图像素对成段输出（f 为 2 的幂）：输出 x = i·f + f/2 + k 恰落在小图 i 与 i+1 之间、
-    // 权重 (2k+1)·128/f；x < f/2 取首格、x ≥ (sw−1)·f + f/2 取末格（权重 0 的插值即原值）。
-    // 与逐像素查表的 (i0, fx) 逐位一致，省掉三张索引表的读与每像素的拆车道。
+    // 放大按小图像素对成段输出（f 为 2 的幂）。
     private static void UpsampleRowsSlice(uint[] sa, int sw, int sh, uint[] buf, int rw, int f,
                                           uint[] vrow, int vOff, int yStart, int yEnd) {
         int twoF = 2 * f;
         int halfF = f >> 1;
         int lastKey = -1;
+        nint saPtr = (nint)sa;
+        nint bufPtr = (nint)buf;
+        nint vrPtr = (nint)vrow + (nint)((long)vOff * 4L);
         for (int y = yStart; y < yEnd; y = y + 1) {
             int pyq = ((2 * y + 1 - f) * 256) / twoF;
             if (pyq < 0) { pyq = 0; }
@@ -862,40 +985,78 @@ public partial class CpuGuiBackend {
             if (key != lastKey) {
                 lastKey = key;
                 int j1 = j0 + 1 < sh ? j0 + 1 : j0;
-                int r0 = j0 * sw;
-                int r1 = j1 * sw;
-                uint wy1 = (uint)fy;
-                uint wy0 = 256U - wy1;
-                for (int i = 0; i < sw; i = i + 1) {
-                    uint c0 = sa[r0 + i]; uint c1 = sa[r1 + i];
-                    uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wy0 + ((c1 >> 8) & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
-                    uint rb = (((c0 & 0x00FF00FFU) * wy0 + (c1 & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
-                    vrow[vOff + i] = (ag << 8) | rb;
+                nint r0Ptr = saPtr + (nint)((long)j0 * (long)sw * 4L);
+                nint r1Ptr = saPtr + (nint)((long)j1 * (long)sw * 4L);
+                if (fy == 0 || j0 == j1) {
+                    NativeMemory.Copy(vrPtr, r0Ptr, (long)sw * 4L);
+                } else {
+                    uint wy1 = (uint)fy;
+                    uint wy0 = 256U - wy1;
+                    for (int i = 0; i < sw; i = i + 1) {
+                        uint c0 = NativeMemory.At<uint>(r0Ptr, (long)i);
+                        uint c1 = NativeMemory.At<uint>(r1Ptr, (long)i);
+                        uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wy0 + ((c1 >> 8) & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                        uint rb = (((c0 & 0x00FF00FFU) * wy0 + (c1 & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                        NativeMemory.At<uint>(vrPtr, (long)i) = (ag << 8) | rb;
+                    }
                 }
             }
-            int outRow = y * rw;
-            int x = 0;
-            uint head = vrow[vOff];
+            nint outPtr = bufPtr + (nint)((long)y * (long)rw * 4L);
+            if (f == 2 && rw >= 2 && sw >= 1) {
+                uint cPrev = NativeMemory.At<uint>(vrPtr, 0L);
+                NativeMemory.At<uint>(outPtr, 0L) = cPrev;
+                int x = 1;
+                int fullPairs = sw - 1;
+                if (1 + fullPairs * 2 > rw) { fullPairs = (rw - 1) >> 1; }
+                for (int i = 0; i < fullPairs; i = i + 1) {
+                    uint cNext = NativeMemory.At<uint>(vrPtr, (long)(i + 1));
+                    if (cPrev == cNext) {
+                        NativeMemory.Write<ulong>(outPtr + (nint)(x * 4), (ulong)cPrev | ((ulong)cPrev << 32));
+                    } else {
+                        uint ag0 = (cPrev >> 8) & 0x00FF00FFU; uint rb0 = cPrev & 0x00FF00FFU;
+                        uint ag1 = (cNext >> 8) & 0x00FF00FFU; uint rb1 = cNext & 0x00FF00FFU;
+                        uint p0 = ((((ag0 * 192U + ag1 * 64U + 0x00800080U) >> 8) & 0x00FF00FFU) << 8) | (((rb0 * 192U + rb1 * 64U + 0x00800080U) >> 8) & 0x00FF00FFU);
+                        uint p1 = ((((ag0 * 64U + ag1 * 192U + 0x00800080U) >> 8) & 0x00FF00FFU) << 8) | (((rb0 * 64U + rb1 * 192U + 0x00800080U) >> 8) & 0x00FF00FFU);
+                        NativeMemory.Write<ulong>(outPtr + (nint)(x * 4), (ulong)p0 | ((ulong)p1 << 32));
+                        cPrev = cNext;
+                    }
+                    x = x + 2;
+                }
+                for (int i = fullPairs; i < sw - 1 && x < rw; i = i + 1) {
+                    uint cNext = NativeMemory.At<uint>(vrPtr, (long)(i + 1));
+                    uint ag0 = (cPrev >> 8) & 0x00FF00FFU; uint rb0 = cPrev & 0x00FF00FFU;
+                    uint ag1 = (cNext >> 8) & 0x00FF00FFU; uint rb1 = cNext & 0x00FF00FFU;
+                    NativeMemory.At<uint>(outPtr, (long)x) = ((((ag0 * 192U + ag1 * 64U + 0x00800080U) >> 8) & 0x00FF00FFU) << 8) | (((rb0 * 192U + rb1 * 64U + 0x00800080U) >> 8) & 0x00FF00FFU);
+                    x = x + 1;
+                    cPrev = cNext;
+                }
+                uint tail2 = NativeMemory.At<uint>(vrPtr, (long)(sw - 1));
+                while (x < rw) { NativeMemory.At<uint>(outPtr, (long)x) = tail2; x = x + 1; }
+                continue;
+            }
+            int xx = 0;
+            uint head = NativeMemory.At<uint>(vrPtr, 0L);
             int headEnd = halfF < rw ? halfF : rw;
-            while (x < headEnd) { buf[outRow + x] = head; x = x + 1; }
-            for (int i = 0; i < sw - 1 && x < rw; i = i + 1) {
-                uint c0 = vrow[vOff + i]; uint c1 = vrow[vOff + i + 1];
+            while (xx < headEnd) { NativeMemory.At<uint>(outPtr, (long)xx) = head; xx = xx + 1; }
+            for (int i = 0; i < sw - 1 && xx < rw; i = i + 1) {
+                uint c0 = NativeMemory.At<uint>(vrPtr, (long)i);
+                uint c1 = NativeMemory.At<uint>(vrPtr, (long)(i + 1));
                 uint ag0 = (c0 >> 8) & 0x00FF00FFU; uint rb0 = c0 & 0x00FF00FFU;
                 uint ag1 = (c1 >> 8) & 0x00FF00FFU; uint rb1 = c1 & 0x00FF00FFU;
-                int segEnd = x + f < rw ? x + f : rw;
+                int segEnd = xx + f < rw ? xx + f : rw;
                 uint wx1 = (uint)(128 / f);
                 uint step = (uint)(256 / f);
-                while (x < segEnd) {
+                while (xx < segEnd) {
                     uint wx0 = 256U - wx1;
                     uint ag = ((ag0 * wx0 + ag1 * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
                     uint rb = ((rb0 * wx0 + rb1 * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
-                    buf[outRow + x] = (ag << 8) | rb;
+                    NativeMemory.At<uint>(outPtr, (long)xx) = (ag << 8) | rb;
                     wx1 = wx1 + step;
-                    x = x + 1;
+                    xx = xx + 1;
                 }
             }
-            uint tail = vrow[vOff + sw - 1];
-            while (x < rw) { buf[outRow + x] = tail; x = x + 1; }
+            uint tail = NativeMemory.At<uint>(vrPtr, (long)(sw - 1));
+            while (xx < rw) { NativeMemory.At<uint>(outPtr, (long)xx) = tail; xx = xx + 1; }
         }
     }
 
