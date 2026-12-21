@@ -728,50 +728,77 @@ internal static class CpuGuiBlitOps {
             nint sp = sBase + (nint)(((py - y) * w + sx0) * 4);
             nint dp = dBase + (nint)((py * stride + x0) * 4);
             int i = 0;
-            while (i + 1 < count) {
-                ulong s01 = NativeMemory.Read<ulong>(sp + (nint)(i * 4));
-                ulong aMask = s01 & 0xFF000000FF000000UL;
-                if (aMask == 0UL) {
+            while (i < count) {
+                int end = count;
+                if (count - i >= 16) {
+                    nint at = sp + (nint)(i * 4);
+                    Vector128 va = Vector128.Load(at);
+                    Vector128 vb = Vector128.Load(at + (nint)16);
+                    Vector128 vc = Vector128.Load(at + (nint)32);
+                    Vector128 vd = Vector128.Load(at + (nint)48);
+                    Vector128 any = Vector128.Or(Vector128.Or(va, vb), Vector128.Or(vc, vd));
+                    if ((((any.Low | any.High) >>> 24) & 0xFF000000FFL) == 0L) {
+                        i = i + 16;
+                        continue;
+                    }
+                    Vector128 both = Vector128.And(Vector128.And(va, vb), Vector128.And(vc, vd));
+                    if ((((both.Low & both.High) >>> 24) & 0xFF000000FFL) == 0xFF000000FFL) {
+                        nint outPtr = dp + (nint)(i * 4);
+                        Vector128.Store(outPtr, va);
+                        Vector128.Store(outPtr + (nint)16, vb);
+                        Vector128.Store(outPtr + (nint)32, vc);
+                        Vector128.Store(outPtr + (nint)48, vd);
+                        i = i + 16;
+                        continue;
+                    }
+                    end = i + 16;
+                }
+                while (i + 1 < end) {
+                    ulong s01 = NativeMemory.Read<ulong>(sp + (nint)(i * 4));
+                    ulong aMask = s01 & 0xFF000000FF000000UL;
+                    if (aMask == 0UL) {
+                        i = i + 2;
+                        continue;
+                    }
+                    if (aMask == 0xFF000000FF000000UL) {
+                        NativeMemory.Write<ulong>(dp + (nint)(i * 4), s01);
+                        i = i + 2;
+                        continue;
+                    }
+                    uint p0 = (uint)s01;
+                    uint a0 = p0 >>> 24;
+                    if (a0 == 255U) {
+                        NativeMemory.At<uint>(dp, (long)i) = p0;
+                    } else if (a0 != 0U) {
+                        uint d0 = NativeMemory.At<uint>(dp, (long)i);
+                        NativeMemory.At<uint>(dp, (long)i) = (d0 >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(d0, p0 & 0x00FF00FFU, (p0 >>> 8) & 255U, a0)
+                            : GuiColorOps.BlendOver(d0, p0);
+                    }
+                    uint p1 = (uint)(s01 >>> 32);
+                    uint a1 = p1 >>> 24;
+                    if (a1 == 255U) {
+                        NativeMemory.At<uint>(dp, (long)(i + 1)) = p1;
+                    } else if (a1 != 0U) {
+                        uint d1 = NativeMemory.At<uint>(dp, (long)(i + 1));
+                        NativeMemory.At<uint>(dp, (long)(i + 1)) = (d1 >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(d1, p1 & 0x00FF00FFU, (p1 >>> 8) & 255U, a1)
+                            : GuiColorOps.BlendOver(d1, p1);
+                    }
                     i = i + 2;
-                    continue;
                 }
-                if (aMask == 0xFF000000FF000000UL) {
-                    NativeMemory.Write<ulong>(dp + (nint)(i * 4), s01);
-                    i = i + 2;
-                    continue;
-                }
-                uint p0 = (uint)s01;
-                uint a0 = p0 >>> 24;
-                if (a0 == 255U) {
-                    NativeMemory.At<uint>(dp, (long)i) = p0;
-                } else if (a0 != 0U) {
-                    uint d0 = NativeMemory.At<uint>(dp, (long)i);
-                    NativeMemory.At<uint>(dp, (long)i) = (d0 >>> 24) == 255U
-                        ? GuiColorOps.BlendOverOpaqueRbG(d0, p0 & 0x00FF00FFU, (p0 >>> 8) & 255U, a0)
-                        : GuiColorOps.BlendOver(d0, p0);
-                }
-                uint p1 = (uint)(s01 >>> 32);
-                uint a1 = p1 >>> 24;
-                if (a1 == 255U) {
-                    NativeMemory.At<uint>(dp, (long)(i + 1)) = p1;
-                } else if (a1 != 0U) {
-                    uint d1 = NativeMemory.At<uint>(dp, (long)(i + 1));
-                    NativeMemory.At<uint>(dp, (long)(i + 1)) = (d1 >>> 24) == 255U
-                        ? GuiColorOps.BlendOverOpaqueRbG(d1, p1 & 0x00FF00FFU, (p1 >>> 8) & 255U, a1)
-                        : GuiColorOps.BlendOver(d1, p1);
-                }
-                i = i + 2;
-            }
-            if (i < count) {
-                uint p = NativeMemory.At<uint>(sp, (long)i);
-                uint a = p >>> 24;
-                if (a == 255U) {
-                    NativeMemory.At<uint>(dp, (long)i) = p;
-                } else if (a != 0U) {
-                    uint d = NativeMemory.At<uint>(dp, (long)i);
-                    NativeMemory.At<uint>(dp, (long)i) = (d >>> 24) == 255U
-                        ? GuiColorOps.BlendOverOpaqueRbG(d, p & 0x00FF00FFU, (p >>> 8) & 255U, a)
-                        : GuiColorOps.BlendOver(d, p);
+                while (i < end) {
+                    uint p = NativeMemory.At<uint>(sp, (long)i);
+                    uint a = p >>> 24;
+                    if (a == 255U) {
+                        NativeMemory.At<uint>(dp, (long)i) = p;
+                    } else if (a != 0U) {
+                        uint d = NativeMemory.At<uint>(dp, (long)i);
+                        NativeMemory.At<uint>(dp, (long)i) = (d >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(d, p & 0x00FF00FFU, (p >>> 8) & 255U, a)
+                            : GuiColorOps.BlendOver(d, p);
+                    }
+                    i = i + 1;
                 }
             }
         }

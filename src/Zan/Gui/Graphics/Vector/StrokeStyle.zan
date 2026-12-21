@@ -63,29 +63,49 @@ internal class VectorStroker {
     private double miterLimit;
     private double tol;
     private VectorContours outC;
+    private List<double> polyXs;
+    private List<double> polyYs;
+    private List<double> dashCx;
+    private List<double> dashCy;
+    private double[] dashScratch;
+    private int circleCachedN;
+    private double[] circleCos;
+    private double[] circleSin;
+
+    internal VectorStroker() {
+        this.polyXs = new List<double>(64);
+        this.polyYs = new List<double>(64);
+        this.dashCx = new List<double>(32);
+        this.dashCy = new List<double>(32);
+        this.circleCachedN = 0;
+    }
 
     // contours：用户空间折线；tolUser：用户空间里的圆弧逼近误差。返回用户空间凸块集合。
     internal static VectorContours Stroke(VectorContours contours, StrokeStyle style, double tolUser) {
         VectorStroker st = new VectorStroker();
-        st.hw = style.Width * 0.5;
-        st.cap = style.Cap;
-        st.join = style.Join;
-        st.miterLimit = style.MiterLimit >= 1.0 ? style.MiterLimit : 1.0;
-        st.tol = tolUser > 0.0 ? tolUser : 0.2;
-        st.outC = new VectorContours();
-        if (!(st.hw > 0.0)) { return st.outC; }
+        VectorContours res = new VectorContours();
+        st.StrokeInto(contours, style, tolUser, res);
+        return res;
+    }
+
+    internal void StrokeInto(VectorContours contours, StrokeStyle style, double tolUser, VectorContours target) {
+        target.Clear();
+        this.hw = style.Width * 0.5;
+        this.cap = style.Cap;
+        this.join = style.Join;
+        this.miterLimit = style.MiterLimit >= 1.0 ? style.MiterLimit : 1.0;
+        this.tol = tolUser > 0.0 ? tolUser : 0.2;
+        this.outC = target;
+        if (!(this.hw > 0.0) || contours == null) { return; }
         bool dashed = VectorStroker.ValidDash(style.Dash);
-        for (int i = 0; i < contours.Count; i = i + 1) {
+        int cnt = contours.Count;
+        for (int i = 0; i < cnt; i = i + 1) {
             int s = contours.StartOf(i);
             int e = contours.EndOf(i);
-            List<double> xs = new List<double>();
-            List<double> ys = new List<double>();
-            for (int k = s; k < e; k = k + 1) { xs.Add(contours.Xs[k]); ys.Add(contours.Ys[k]); }
             bool closed = contours.Closed[i];
-            if (dashed) { st.StrokeDashed(xs, ys, closed, style.Dash, style.DashOffset); }
-            else { st.StrokePolyline(xs, ys, closed); }
+            if (dashed) { this.StrokeDashedRange(contours.Xs, contours.Ys, s, e, closed, style.Dash, style.DashOffset); }
+            else { this.StrokePolylineRange(contours.Xs, contours.Ys, s, e, closed); }
         }
-        return st.outC;
     }
 
     private static bool ValidDash(double[] dash) {
@@ -100,14 +120,16 @@ internal class VectorStroker {
 
     // 虚线：沿折线累计弧长，按 dash 数组（奇数长度时重复一遍，同 Canvas2D）切出"实"段，
     // 每段按开放折线描边（两端带端帽，段内拐点照常连接）。
-    private void StrokeDashed(List<double> xs, List<double> ys, bool closed, double[] dashIn, double offset) {
+    private void StrokeDashedRange(List<double> srcXs, List<double> srcYs, int start, int end, bool closed, double[] dashIn, double offset) {
+        int n = end - start;
+        if (n <= 1) { return; }
         int dn = dashIn.Length % 2 == 1 ? dashIn.Length * 2 : dashIn.Length;
-        double[] dash = new double[dn];
+        if (this.dashScratch == null || this.dashScratch.Length < dn) {
+            this.dashScratch = new double[dn < 8 ? 8 : dn];
+        }
+        double[] dash = this.dashScratch;
         double total = 0.0;
         for (int i = 0; i < dn; i = i + 1) { dash[i] = dashIn[i % dashIn.Length]; total = total + dash[i]; }
-        int n = xs.Count;
-        if (n == 0) { return; }
-        if (n == 1) { return; }
         // 相位：offset 对总长取模后定位到 dash 下标与剩余长度。
         double phase = offset % total;
         if (phase < 0.0) { phase = phase + total; }
@@ -115,13 +137,17 @@ internal class VectorStroker {
         while (phase >= dash[di]) { phase = phase - dash[di]; di = (di + 1) % dn; }
         double remain = dash[di] - phase;
         bool on = di % 2 == 0;
-        List<double> cx = new List<double>();
-        List<double> cy = new List<double>();
-        if (on) { cx.Add(xs[0]); cy.Add(ys[0]); }
+        List<double> cx = this.dashCx;
+        List<double> cy = this.dashCy;
+        cx.Clear();
+        cy.Clear();
+        if (on) { cx.Add(srcXs[start]); cy.Add(srcYs[start]); }
         int segs = closed ? n : n - 1;
         for (int i = 0; i < segs; i = i + 1) {
-            double ax = xs[i]; double ay = ys[i];
-            double bx = xs[(i + 1) % n]; double by = ys[(i + 1) % n];
+            int i0 = start + i;
+            int i1 = start + ((i + 1) % n);
+            double ax = srcXs[i0]; double ay = srcYs[i0];
+            double bx = srcXs[i1]; double by = srcYs[i1];
             double len = Math.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
             double pos = 0.0;
             while (len - pos > remain) {
@@ -131,8 +157,8 @@ internal class VectorStroker {
                 double py = ay + (by - ay) * t;
                 if (on) {
                     cx.Add(px); cy.Add(py);
-                    this.StrokePolyline(cx, cy, false);
-                    cx = new List<double>(); cy = new List<double>();
+                    this.StrokePolylineRange(cx, cy, 0, cx.Count, false);
+                    cx.Clear(); cy.Clear();
                 } else {
                     cx.Add(px); cy.Add(py);
                 }
@@ -143,17 +169,21 @@ internal class VectorStroker {
             remain = remain - (len - pos);
             if (on) { cx.Add(bx); cy.Add(by); }
         }
-        if (on && cx.Count >= 1) { this.StrokePolyline(cx, cy, false); }
+        if (on && cx.Count >= 1) { this.StrokePolylineRange(cx, cy, 0, cx.Count, false); }
     }
 
-    private void StrokePolyline(List<double> xsIn, List<double> ysIn, bool closed) {
+    private void StrokePolylineRange(List<double> xsIn, List<double> ysIn, int start, int end, bool closed) {
         // 去掉连续重合点（零长段没有方向）。
-        List<double> xs = new List<double>();
-        List<double> ys = new List<double>();
-        for (int i = 0; i < xsIn.Count; i = i + 1) {
+        List<double> xs = this.polyXs;
+        List<double> ys = this.polyYs;
+        xs.Clear();
+        ys.Clear();
+        for (int i = start; i < end; i = i + 1) {
             int m = xs.Count;
-            if (m > 0 && Math.Abs(xs[m - 1] - xsIn[i]) < 1e-12 && Math.Abs(ys[m - 1] - ysIn[i]) < 1e-12) { continue; }
-            xs.Add(xsIn[i]); ys.Add(ysIn[i]);
+            double xi = xsIn[i];
+            double yi = ysIn[i];
+            if (m > 0 && Math.Abs(xs[m - 1] - xi) < 1e-12 && Math.Abs(ys[m - 1] - yi) < 1e-12) { continue; }
+            xs.Add(xi); ys.Add(yi);
         }
         int n = xs.Count;
         if (closed && n >= 2 && Math.Abs(xs[n - 1] - xs[0]) < 1e-12 && Math.Abs(ys[n - 1] - ys[0]) < 1e-12) {
@@ -238,6 +268,23 @@ internal class VectorStroker {
         this.EmitTriangle(vx, vy, p0x, p0y, p1x, p1y);
     }
 
+    private void EnsureUnitCircle(int n) {
+        if (this.circleCachedN == n && this.circleCos != null) { return; }
+        if (this.circleCos == null || this.circleCos.Length < n) {
+            int cap = n < 32 ? 32 : n;
+            this.circleCos = new double[cap];
+            this.circleSin = new double[cap];
+        }
+        double[] cCos = this.circleCos;
+        double[] cSin = this.circleSin;
+        for (int i = 1; i < n; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / (double)n;
+            cCos[i] = Math.Cos(a);
+            cSin[i] = Math.Sin(a);
+        }
+        this.circleCachedN = n;
+    }
+
     private void EmitCircle(double cx, double cy) {
         double r = this.hw;
         double x = 1.0 - this.tol / r;
@@ -250,10 +297,12 @@ internal class VectorStroker {
         if (x >= 1.0) { n = 512; }
         if (n < 8) { n = 8; }
         if (n > 512) { n = 512; }
+        this.EnsureUnitCircle(n);
+        double[] cCos = this.circleCos;
+        double[] cSin = this.circleSin;
         this.outC.BeginContour(cx + r, cy);
         for (int i = 1; i < n; i = i + 1) {
-            double a = 2.0 * Math.PI * (double)i / (double)n;
-            this.outC.AddPoint(cx + r * Math.Cos(a), cy + r * Math.Sin(a));
+            this.outC.AddPoint(cx + r * cCos[i], cy + r * cSin[i]);
         }
         this.outC.EndContour(true);
         this.Orient();

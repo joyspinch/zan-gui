@@ -1,9 +1,5 @@
-// VectorRenderer.zan: 覆盖率遮罩 × 着色 → 直通 alpha 图块 → 后端精确叠加。
-//
-// 光栅化、着色、乘覆盖率都在这里用整数完成，后端只做 Source-Over（IGuiBackend.BlendTile），
-// 所以 CPU 与 GL 两端对同一次矢量绘制产出逐位相同的像素。
-
 using System;
+using System.Threading;
 using Zan.Gui.Graphics;
 using Zan.Gui.Engine.Core;
 
@@ -11,6 +7,7 @@ namespace Zan.Gui.Graphics.Vector;
 
 internal static class VectorRenderer {
     private static uint[] sTileScratch;
+    private static uint[] sPackScratch;
 
     private static uint[] AcquireTile(int need) {
         if (sTileScratch == null || sTileScratch.Length < need) {
@@ -19,6 +16,15 @@ internal static class VectorRenderer {
             sTileScratch = new uint[cap];
         }
         return sTileScratch;
+    }
+
+    private static uint[] AcquirePackTile(int need) {
+        if (sPackScratch == null || sPackScratch.Length < need) {
+            int cap = sPackScratch != null && sPackScratch.Length > 0 ? sPackScratch.Length : 4096;
+            while (cap < need) { cap = cap * 2; }
+            sPackScratch = new uint[cap];
+        }
+        return sPackScratch;
     }
 
     // dev：设备坐标折线；inv：设备 → 用户空间（渐变/图像着色用，可为 null）；[bx0, bx1) × [by0, by1)：光栅范围。
@@ -30,6 +36,38 @@ internal static class VectorRenderer {
         VectorRenderer.Composite(surfaceId, m, paint, inv, opacityPm);
     }
 
+    private static void PackAndBlendStrip(int surfaceId, CoverageMask m, uint[] tile, int w,
+                                          int sy0, int sy1, int sx0, int sx1) {
+        int tw = sx1 - sx0 + 1;
+        int th = sy1 - sy0 + 1;
+        uint[] pack = VectorRenderer.AcquirePackTile(tw * th);
+        nint tileBase = (nint)tile;
+        nint packBase = (nint)pack;
+        int[] rMins = m.RowMin;
+        int[] rMaxs = m.RowMax;
+        for (int jj = 0; jj < th; jj = jj + 1) {
+            int srcJ = sy0 + jj;
+            nint dstRow = packBase + (nint)(jj * tw * 4);
+            int hMax = rMaxs[srcJ];
+            if (hMax < 0) {
+                NativeMemory.Fill(dstRow, 0, (nint)(tw * 4));
+                continue;
+            }
+            int hMin = rMins[srcJ];
+            int leftZero = hMin - sx0;
+            int spanLen = hMax - hMin + 1;
+            int rightZero = sx1 - hMax;
+            if (leftZero > 0) {
+                NativeMemory.Fill(dstRow, 0, (nint)(leftZero * 4));
+            }
+            NativeMemory.Copy(dstRow + (nint)(leftZero * 4), tileBase + (nint)(((srcJ * w) + hMin) * 4), (nint)(spanLen * 4));
+            if (rightZero > 0) {
+                NativeMemory.Fill(dstRow + (nint)((leftZero + spanLen) * 4), 0, (nint)(rightZero * 4));
+            }
+        }
+        GuiRuntime.BlendTile(surfaceId, pack, m.X + sx0, m.Y + sy0, tw, th);
+    }
+
     internal static void Composite(int surfaceId, CoverageMask m, Paint2D paint, Matrix2D inv, int opacityPm) {
         int w = m.W; int h = m.H;
         if (w <= 0 || h <= 0) { return; }
@@ -37,9 +75,138 @@ internal static class VectorRenderer {
         byte[] covArr = m.Cov;
         bool solid = paint.SingleColor();
         int op = opacityPm > 1000 ? 1000 : opacityPm;
-        // 实际落墨（a > 0）的包围盒：图块按它裁紧再交给后端（零像素本就不写，结果不变），
-        // 上传更小、与相邻图块的假重叠更少（GL 批次因重叠而提前提交的次数随之减少）。
-        int ix0 = w; int iy0 = h; int ix1 = -1; int iy1 = -1;
+
+        if (m.HasRowSpans) {
+            int yStart = m.ActY0;
+            int yEnd = m.ActY1;
+            if (yEnd < yStart) { return; }
+            int[] rMins = m.RowMin;
+            int[] rMaxs = m.RowMax;
+            int ix0 = w; int iy0 = h; int ix1 = -1; int iy1 = -1;
+            long sumSpans = 0L;
+            if (solid) {
+                uint solidColor = paint.SolidColor();
+                uint ca = solidColor >> 24;
+                if (op < 1000) { ca = (ca * (uint)op) / 1000U; }
+                if (ca == 0U) { return; }
+                uint rgb = solidColor & 0x00FFFFFFU;
+                uint fullPixel = (ca << 24) | rgb;
+                for (int j = yStart; j <= yEnd; j = j + 1) {
+                    int rMax = rMaxs[j];
+                    if (rMax < 0) { continue; }
+                    int rMin = rMins[j];
+                    int row = j * w;
+                    int hitMin = w;
+                    int hitMax = -1;
+                    for (int i = rMin; i <= rMax; i = i + 1) {
+                        uint cov = (uint)covArr[row + i];
+                        if (cov == 0U) {
+                            tile[row + i] = 0U;
+                            continue;
+                        }
+                        if (cov == 255U) {
+                            tile[row + i] = fullPixel;
+                            if (i < hitMin) { hitMin = i; }
+                            hitMax = i;
+                            continue;
+                        }
+                        uint x = ca * cov;
+                        uint a = (x + 1U + (x >>> 8)) >>> 8;
+                        if (a == 0U) {
+                            tile[row + i] = 0U;
+                            continue;
+                        }
+                        tile[row + i] = (a << 24) | rgb;
+                        if (i < hitMin) { hitMin = i; }
+                        hitMax = i;
+                    }
+                    rMins[j] = hitMin;
+                    rMaxs[j] = hitMax;
+                    if (hitMax >= 0) {
+                        sumSpans = sumSpans + (long)(hitMax - hitMin + 1);
+                        if (hitMin < ix0) { ix0 = hitMin; }
+                        if (hitMax > ix1) { ix1 = hitMax; }
+                        if (j < iy0) { iy0 = j; }
+                        iy1 = j;
+                    }
+                }
+            } else {
+                for (int j = yStart; j <= yEnd; j = j + 1) {
+                    int rMax = rMaxs[j];
+                    if (rMax < 0) { continue; }
+                    int rMin = rMins[j];
+                    int py = m.Y + j;
+                    int row = j * w;
+                    int hitMin = w;
+                    int hitMax = -1;
+                    for (int i = rMin; i <= rMax; i = i + 1) {
+                        uint cov = (uint)covArr[row + i];
+                        if (cov == 0U) {
+                            tile[row + i] = 0U;
+                            continue;
+                        }
+                        int px = m.X + i;
+                        uint c = paint.ColorAt((double)px + 0.5, (double)py + 0.5, inv);
+                        uint ca = c >> 24;
+                        if (op < 1000) { ca = (ca * (uint)op) / 1000U; }
+                        uint x = ca * cov;
+                        uint a = (x + 1U + (x >>> 8)) >>> 8;
+                        if (a == 0U) {
+                            tile[row + i] = 0U;
+                            continue;
+                        }
+                        tile[row + i] = (a << 24) | (c & 0x00FFFFFFU);
+                        if (i < hitMin) { hitMin = i; }
+                        hitMax = i;
+                    }
+                    rMins[j] = hitMin;
+                    rMaxs[j] = hitMax;
+                    if (hitMax >= 0) {
+                        sumSpans = sumSpans + (long)(hitMax - hitMin + 1);
+                        if (hitMin < ix0) { ix0 = hitMin; }
+                        if (hitMax > ix1) { ix1 = hitMax; }
+                        if (j < iy0) { iy0 = j; }
+                        iy1 = j;
+                    }
+                }
+            }
+            if (ix1 < 0) { return; }
+            int tw = ix1 - ix0 + 1;
+            int th = iy1 - iy0 + 1;
+            // 长斜线/大跨度贝塞尔曲线包围盒极度稀疏：按 8 行不相交条带紧缩横向包围盒提交，
+            // 省去 90%+ 透明空白像素填充与后端扫描带宽，且 Y 行严格不重叠、两端像素逐位一致。
+            if (th >= 16 && tw >= 24 && sumSpans * 2L < (long)tw * (long)th) {
+                int bandY = iy0;
+                while (bandY <= iy1) {
+                    int bandEnd = bandY + 7;
+                    if (bandEnd > iy1) { bandEnd = iy1; }
+                    int bxMin = w;
+                    int bxMax = -1;
+                    int byMin = bandEnd + 1;
+                    int byMax = -1;
+                    for (int r = bandY; r <= bandEnd; r = r + 1) {
+                        int hm = rMaxs[r];
+                        if (hm >= 0) {
+                            int hl = rMins[r];
+                            if (hl < bxMin) { bxMin = hl; }
+                            if (hm > bxMax) { bxMax = hm; }
+                            if (r < byMin) { byMin = r; }
+                            byMax = r;
+                        }
+                    }
+                    if (bxMax >= 0) {
+                        VectorRenderer.PackAndBlendStrip(surfaceId, m, tile, w, byMin, byMax, bxMin, bxMax);
+                    }
+                    bandY = bandEnd + 1;
+                }
+                return;
+            }
+            VectorRenderer.PackAndBlendStrip(surfaceId, m, tile, w, iy0, iy1, ix0, ix1);
+            return;
+        }
+
+        // 实际落墨（a > 0）的包围盒：图块按它裁紧再交给后端（零像素本就不写，结果不变）。
+        int dx0 = w; int dy0 = h; int dx1 = -1; int dy1 = -1;
         if (solid) {
             uint solidColor = paint.SolidColor();
             uint ca = solidColor >> 24;
@@ -74,10 +241,10 @@ internal static class VectorRenderer {
                     rowMax = i;
                 }
                 if (rowMax >= 0) {
-                    if (rowMin < ix0) { ix0 = rowMin; }
-                    if (rowMax > ix1) { ix1 = rowMax; }
-                    if (j < iy0) { iy0 = j; }
-                    iy1 = j;
+                    if (rowMin < dx0) { dx0 = rowMin; }
+                    if (rowMax > dx1) { dx1 = rowMax; }
+                    if (j < dy0) { dy0 = j; }
+                    dy1 = j;
                 }
             }
         } else {
@@ -101,36 +268,41 @@ internal static class VectorRenderer {
                         continue;
                     }
                     tile[row + i] = (a << 24) | (c & 0x00FFFFFFU);
-                    if (i < ix0) { ix0 = i; }
-                    if (i > ix1) { ix1 = i; }
-                    if (j < iy0) { iy0 = j; }
-                    iy1 = j;
+                    if (i < dx0) { dx0 = i; }
+                    if (i > dx1) { dx1 = i; }
+                    if (j < dy0) { dy0 = j; }
+                    dy1 = j;
                 }
             }
         }
-        if (ix1 < 0) { return; }
-        int tw = ix1 - ix0 + 1;
-        int th = iy1 - iy0 + 1;
-        if (tw == w && th == h) {
+        if (dx1 < 0) { return; }
+        int ftw = dx1 - dx0 + 1;
+        int fth = dy1 - dy0 + 1;
+        if (ftw == w && fth == h) {
             GuiRuntime.BlendTile(surfaceId, tile, m.X, m.Y, w, h);
             return;
         }
-        // 从上往下压紧，目标行总在源行之前或与其重合。Copy 允许同行重叠。
         nint data = (nint)tile;
-        if (tw == w) {
-            if (iy0 > 0) { NativeMemory.Copy(data, data + (nint)(iy0 * w * 4), tw * th * 4); }
+        if (ftw == w) {
+            if (dy0 > 0) { NativeMemory.Copy(data, data + (nint)(dy0 * w * 4), ftw * fth * 4); }
         } else {
-            for (int j = 0; j < th; j++) {
-                NativeMemory.Copy(data + (nint)(j * tw * 4), data + (nint)(((iy0 + j) * w + ix0) * 4), tw * 4);
+            for (int j = 0; j < fth; j++) {
+                NativeMemory.Copy(data + (nint)(j * ftw * 4), data + (nint)(((dy0 + j) * w + dx0) * 4), ftw * 4);
             }
         }
-        GuiRuntime.BlendTile(surfaceId, tile, m.X + ix0, m.Y + iy0, tw, th);
+        GuiRuntime.BlendTile(surfaceId, tile, m.X + dx0, m.Y + dy0, ftw, fth);
     }
 }
 
 // Canvas（命名空间 Gui）调用矢量引擎的公开入口；光栅化、描边、遮罩等内部类型不外露。
 public static class VectorDraw {
     private static VectorContours sFillContours;
+    private static int sStrokeLock;
+    private static Matrix2D sIdentityMatrix;
+    private static VectorContours sStrokeUser;
+    private static VectorContours sStrokeOutline;
+    private static VectorContours sStrokeDev;
+    private static VectorStroker sStroker;
 
     // transform：用户 → 设备（null = 恒等）；[bx0, bx1) × [by0, by1)：光栅范围（通常为表面 ∩ 矩形裁剪）。
     public static void Fill(int surfaceId, Path2D path, Paint2D paint, int fillRule, Matrix2D transform,
@@ -144,14 +316,37 @@ public static class VectorDraw {
     public static void Stroke(int surfaceId, Path2D path, StrokeStyle style, Paint2D paint, Matrix2D transform,
                               int opacityPm, int bx0, int by0, int bx1, int by1) {
         if (path == null || path.IsEmpty || style == null || paint == null || !(style.Width > 0.0)) { return; }
-        Matrix2D m = transform != null ? transform : new Matrix2D();
-        // A stretch on one axis can cancel a squeeze on the other in the determinant.
-        // Bound the device-space error on the most stretched axis, including round joins.
-        double tolUser = Path2D.FlattenTolerance / Math.Max(1e-9, m.MaxScale());
+        if (sIdentityMatrix == null) { sIdentityMatrix = new Matrix2D(); }
+        Matrix2D m = transform != null ? transform : sIdentityMatrix;
+        double maxScale = (m.A == 1.0 && m.B == 0.0 && m.C == 0.0 && m.D == 1.0) ? 1.0 : m.MaxScale();
+        double tolUser = Path2D.FlattenTolerance / Math.Max(1e-9, maxScale);
+        if (Atomic.CompareExchangeBool(ref VectorDraw.sStrokeLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            try {
+                if (sStrokeUser == null) {
+                    sStrokeUser = new VectorContours();
+                    sStrokeOutline = new VectorContours();
+                    sStrokeDev = new VectorContours();
+                    sStroker = new VectorStroker();
+                }
+                path.FlattenInto(sStrokeUser, null, tolUser);
+                sStroker.StrokeInto(sStrokeUser, style, tolUser, sStrokeOutline);
+                VectorContours dev;
+                if (transform != null) {
+                    sStrokeOutline.TransformInto(transform, sStrokeDev);
+                    dev = sStrokeDev;
+                } else {
+                    dev = sStrokeOutline;
+                }
+                VectorDraw.FillDevice(surfaceId, dev, FillRule.NonZero, paint, transform, opacityPm, bx0, by0, bx1, by1);
+            } finally {
+                Atomic.Store(ref VectorDraw.sStrokeLock, 0, MemoryOrder.Release);
+            }
+            return;
+        }
         VectorContours user = path.Flatten(null, tolUser);
         VectorContours outline = VectorStroker.Stroke(user, style, tolUser);
-        VectorContours dev = transform != null ? outline.Transformed(transform) : outline;
-        VectorDraw.FillDevice(surfaceId, dev, FillRule.NonZero, paint, transform, opacityPm, bx0, by0, bx1, by1);
+        VectorContours devFallback = transform != null ? outline.Transformed(transform) : outline;
+        VectorDraw.FillDevice(surfaceId, devFallback, FillRule.NonZero, paint, transform, opacityPm, bx0, by0, bx1, by1);
     }
 
     private static void FillDevice(int surfaceId, VectorContours dev, int fillRule, Paint2D paint, Matrix2D transform,

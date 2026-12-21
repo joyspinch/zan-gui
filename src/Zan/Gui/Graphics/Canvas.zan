@@ -808,6 +808,20 @@ public partial class Canvas {
     // ---- 变换 ----
 
     private Matrix2D xfOwnedTransform;
+    private double[] xfSaveBuf;
+    private int xfSaveDepth;
+    private Paint2D xfSolidPaint;
+
+    private Paint2D ReuseSolidPaint(int color) {
+        Paint2D p = this.xfSolidPaint;
+        if (p == null) {
+            p = Paint2D.Solid(unchecked((uint)color));
+            this.xfSolidPaint = p;
+            return p;
+        }
+        p.Color = unchecked((uint)color);
+        return p;
+    }
 
     internal bool PreservesPixelGrid() { return xfKind != 2; }
 
@@ -866,27 +880,46 @@ public partial class Canvas {
     }
 
     public void SaveTransform() {
-        if (this.vecTransformStack == null) { this.vecTransformStack = new List<Matrix2D>(); }
-        this.vecTransformStack.Add(this.vecTransform != null ? this.vecTransform.Clone() : null);
+        int need = (this.xfSaveDepth + 1) * 7;
+        if (this.xfSaveBuf == null || this.xfSaveBuf.Length < need) {
+            int cap = this.xfSaveBuf != null && this.xfSaveBuf.Length > 0 ? this.xfSaveBuf.Length * 2 : 56;
+            while (cap < need) { cap = cap * 2; }
+            double[] nb = new double[cap];
+            if (this.xfSaveBuf != null) {
+                for (int i = 0; i < this.xfSaveDepth * 7; i = i + 1) { nb[i] = this.xfSaveBuf[i]; }
+            }
+            this.xfSaveBuf = nb;
+        }
+        int o = this.xfSaveDepth * 7;
+        Matrix2D m = this.vecTransform;
+        if (m == null) {
+            this.xfSaveBuf[o] = 0.0;
+        } else {
+            this.xfSaveBuf[o] = 1.0;
+            this.xfSaveBuf[o + 1] = m.A; this.xfSaveBuf[o + 2] = m.B;
+            this.xfSaveBuf[o + 3] = m.C; this.xfSaveBuf[o + 4] = m.D;
+            this.xfSaveBuf[o + 5] = m.E; this.xfSaveBuf[o + 6] = m.F;
+        }
+        this.xfSaveDepth = this.xfSaveDepth + 1;
     }
 
     public void RestoreTransform() {
-        if (this.vecTransformStack == null || this.vecTransformStack.Count == 0) { return; }
-        int last = this.vecTransformStack.Count - 1;
-        Matrix2D saved = this.vecTransformStack[last];
-        this.vecTransformStack.RemoveAt(last);
-        if (saved == null) {
+        if (this.xfSaveDepth <= 0 || this.xfSaveBuf == null) { return; }
+        this.xfSaveDepth = this.xfSaveDepth - 1;
+        int o = this.xfSaveDepth * 7;
+        if (this.xfSaveBuf[o] == 0.0) {
             this.vecTransform = null;
             this.XfSync();
         } else {
-            this.ApplyTransformRaw(saved.A, saved.B, saved.C, saved.D, saved.E, saved.F);
+            this.ApplyTransformRaw(this.xfSaveBuf[o + 1], this.xfSaveBuf[o + 2], this.xfSaveBuf[o + 3],
+                this.xfSaveBuf[o + 4], this.xfSaveBuf[o + 5], this.xfSaveBuf[o + 6]);
         }
     }
 
     // ---- 路径填充 / 描边 ----
 
-    public void FillPath(Path2D path, int color) { this.FillPath(path, Paint2D.Solid(unchecked((uint)color)), FillRule.NonZero); }
-    public void FillPath(Path2D path, int color, int fillRule) { this.FillPath(path, Paint2D.Solid(unchecked((uint)color)), fillRule); }
+    public void FillPath(Path2D path, int color) { this.FillPath(path, this.ReuseSolidPaint(color), FillRule.NonZero); }
+    public void FillPath(Path2D path, int color, int fillRule) { this.FillPath(path, this.ReuseSolidPaint(color), fillRule); }
     public void FillPath(Path2D path, Paint2D paint) { this.FillPath(path, paint, FillRule.NonZero); }
 
     public void FillPath(Path2D path, Paint2D paint, int fillRule) {
@@ -896,7 +929,7 @@ public partial class Canvas {
     }
 
     public void StrokePath(Path2D path, StrokeStyle style, int color) {
-        this.StrokePath(path, style, Paint2D.Solid(unchecked((uint)color)));
+        this.StrokePath(path, style, this.ReuseSolidPaint(color));
     }
 
     public void StrokePath(Path2D path, StrokeStyle style, Paint2D paint) {
