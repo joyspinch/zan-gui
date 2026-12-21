@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Interop;
 using System.Runtime.Intrinsics;
+using System.Threading;
 using Zan.Gui.Engine.Core;
 
 namespace Zan.Gui.Graphics.Cpu;
@@ -20,6 +21,26 @@ internal static class CpuGuiBlitOps {
     private static List<WeakReference<GuiBitmap>> scaledOwners;
     private static int[] nativeScaleXMap;
     private static uint[] scaledTmpScratch;
+
+    // 零闭包并行分发槽（无竞争单主线程绘制时 0B 堆分配，并发重入时自动回落局部闭包）
+    private static int parSlotLock;
+    private static Action<int, int> parNativeBlitAction;
+    private static Action<int, int> parComp1to1Action;
+    private static uint[] pDst;
+    private static nint pDBase;
+    private static int pDstStride;
+    private static nint pPixelsPtr;
+    private static int pStridePx;
+    private static long pLeft;
+    private static long pTop;
+    private static int pX0;
+    private static int pCount;
+    private static nint pSrcBase;
+    private static int pSrcStride;
+    private static int pSx0;
+    private static int pSy0;
+    private static int pDy0;
+    private static int pOp;
 
     private static bool BlitNativePixelsScaled(
         GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
@@ -124,9 +145,35 @@ internal static class CpuGuiBlitOps {
         int count = x1 - x0;
         int rows = y1 - y0;
         if ((long)count * (long)rows >= CpuGuiBlitOps.BlitParallelMinPx && rows >= CpuGuiBlitOps.BlitParallelMinRows) {
-            Parallel.ForRange(y0, y1, (int ya, int yb) => {
-                CpuGuiBlitOps.BlitNativePixelsRows(dst, dBase, dstStride, pixelsPtr, stridePx, left, top, x0, count, ya, yb);
-            });
+            if (Atomic.CompareExchangeBool(ref CpuGuiBlitOps.parSlotLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                try {
+                    if (CpuGuiBlitOps.parNativeBlitAction == null) {
+                        CpuGuiBlitOps.parNativeBlitAction = (int ya, int yb) => {
+                            CpuGuiBlitOps.BlitNativePixelsRows(
+                                CpuGuiBlitOps.pDst, CpuGuiBlitOps.pDBase, CpuGuiBlitOps.pDstStride,
+                                CpuGuiBlitOps.pPixelsPtr, CpuGuiBlitOps.pStridePx,
+                                CpuGuiBlitOps.pLeft, CpuGuiBlitOps.pTop, CpuGuiBlitOps.pX0, CpuGuiBlitOps.pCount, ya, yb);
+                        };
+                    }
+                    CpuGuiBlitOps.pDst = dst;
+                    CpuGuiBlitOps.pDBase = dBase;
+                    CpuGuiBlitOps.pDstStride = dstStride;
+                    CpuGuiBlitOps.pPixelsPtr = pixelsPtr;
+                    CpuGuiBlitOps.pStridePx = stridePx;
+                    CpuGuiBlitOps.pLeft = left;
+                    CpuGuiBlitOps.pTop = top;
+                    CpuGuiBlitOps.pX0 = x0;
+                    CpuGuiBlitOps.pCount = count;
+                    Parallel.ForRange(y0, y1, CpuGuiBlitOps.parNativeBlitAction);
+                    CpuGuiBlitOps.pDst = null;
+                } finally {
+                    Atomic.Store(ref CpuGuiBlitOps.parSlotLock, 0, MemoryOrder.Release);
+                }
+            } else {
+                Parallel.ForRange(y0, y1, (int ya, int yb) => {
+                    CpuGuiBlitOps.BlitNativePixelsRows(dst, dBase, dstStride, pixelsPtr, stridePx, left, top, x0, count, ya, yb);
+                });
+            }
         } else {
             CpuGuiBlitOps.BlitNativePixelsRows(dst, dBase, dstStride, pixelsPtr, stridePx, left, top, x0, count, y0, y1);
         }
@@ -139,8 +186,7 @@ internal static class CpuGuiBlitOps {
         for (int py = ya; py < yb; py = py + 1) {
             long off = ((long)py - top) * (long)stridePx + ((long)x0 - left);
             nint row = pixelsPtr + (nint)(off * 4L);
-            Span<uint> src = new Span<uint>(row, count);
-            int dRow = py * dstStride + x0;
+            nint dstRowPtr = dBase + (nint)((long)(py * dstStride + x0) * 4L);
             int x = 0;
             while (x < count) {
                 int end = count;
@@ -152,7 +198,7 @@ internal static class CpuGuiBlitOps {
                     Vector128 d = Vector128.Load(at + (nint)48);
                     Vector128 both = Vector128.And(Vector128.And(a, b), Vector128.And(c, d));
                     if ((((both.Low & both.High) >>> 24) & 0xFF000000FFL) == 0xFF000000FFL) {
-                        nint outPtr = dBase + (nint)((long)(dRow + x) * 4L);
+                        nint outPtr = dstRowPtr + (nint)(x * 4);
                         Vector128.Store(outPtr, a);
                         Vector128.Store(outPtr + (nint)16, b);
                         Vector128.Store(outPtr + (nint)32, c);
@@ -160,13 +206,57 @@ internal static class CpuGuiBlitOps {
                         x = x + 16;
                         continue;
                     }
+                    Vector128 any = Vector128.Or(Vector128.Or(a, b), Vector128.Or(c, d));
+                    if ((((any.Low | any.High) >>> 24) & 0xFF000000FFL) == 0L) {
+                        x = x + 16;
+                        continue;
+                    }
                     end = x + 16;
                 }
+                while (x + 1 < end) {
+                    ulong s01 = NativeMemory.Read<ulong>(row + (nint)(x * 4));
+                    ulong aMask = s01 & 0xFF000000FF000000UL;
+                    if (aMask == 0UL) {
+                        x = x + 2;
+                        continue;
+                    }
+                    if (aMask == 0xFF000000FF000000UL) {
+                        NativeMemory.Write<ulong>(dstRowPtr + (nint)(x * 4), s01);
+                        x = x + 2;
+                        continue;
+                    }
+                    uint sp0 = (uint)s01;
+                    uint sa0 = sp0 >>> 24;
+                    if (sa0 == 255U) {
+                        NativeMemory.At<uint>(dstRowPtr, (long)x) = sp0;
+                    } else if (sa0 != 0U) {
+                        uint dp0 = NativeMemory.At<uint>(dstRowPtr, (long)x);
+                        NativeMemory.At<uint>(dstRowPtr, (long)x) = (dp0 >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(dp0, sp0 & 0x00FF00FFU, (sp0 >>> 8) & 255U, sa0)
+                            : GuiColorOps.BlendOver(dp0, sp0);
+                    }
+                    uint sp1 = (uint)(s01 >>> 32);
+                    uint sa1 = sp1 >>> 24;
+                    if (sa1 == 255U) {
+                        NativeMemory.At<uint>(dstRowPtr, (long)(x + 1)) = sp1;
+                    } else if (sa1 != 0U) {
+                        uint dp1 = NativeMemory.At<uint>(dstRowPtr, (long)(x + 1));
+                        NativeMemory.At<uint>(dstRowPtr, (long)(x + 1)) = (dp1 >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(dp1, sp1 & 0x00FF00FFU, (sp1 >>> 8) & 255U, sa1)
+                            : GuiColorOps.BlendOver(dp1, sp1);
+                    }
+                    x = x + 2;
+                }
                 while (x < end) {
-                    uint sp = src[x];
-                    uint sa = sp >> 24;
-                    if (sa == 255U) { dst[dRow + x] = sp; }
-                    else if (sa != 0U) { dst[dRow + x] = GuiColorOps.BlendOver(dst[dRow + x], sp); }
+                    uint sp = NativeMemory.At<uint>(row, (long)x);
+                    uint sa = sp >>> 24;
+                    if (sa == 255U) { NativeMemory.At<uint>(dstRowPtr, (long)x) = sp; }
+                    else if (sa != 0U) {
+                        uint dp = NativeMemory.At<uint>(dstRowPtr, (long)x);
+                        NativeMemory.At<uint>(dstRowPtr, (long)x) = (dp >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(dp, sp & 0x00FF00FFU, (sp >>> 8) & 255U, sa)
+                            : GuiColorOps.BlendOver(dp, sp);
+                    }
                     x = x + 1;
                 }
             }
@@ -616,7 +706,12 @@ internal static class CpuGuiBlitOps {
     }
 
     public static void BlendTile(GuiSurface s, uint[] pixels, int x, int y, int w, int h) {
-        if (s == null || !s.PrepareCpuPixels() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        if (pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        CpuGuiBlitOps.BlendTileNative(s, (nint)pixels, x, y, w, h);
+    }
+
+    public static void BlendTileNative(GuiSurface s, nint sBase, int x, int y, int w, int h) {
+        if (s == null || !s.PrepareCpuPixels() || sBase == (nint)0 || w <= 0 || h <= 0) { return; }
         int x0 = x > s.ClipX0 ? x : s.ClipX0;
         int y0 = y > s.ClipY0 ? y : s.ClipY0;
         int x1 = x + w < s.ClipX1 ? x + w : s.ClipX1;
@@ -624,19 +719,60 @@ internal static class CpuGuiBlitOps {
         if (x1 <= x0 || y1 <= y0) { return; }
         s.MarkDirty(x0, y0, x1, y1);
         uint[] dst = s.CpuPixels;
+        int stride = s.Stride;
+        if (dst == null || x0 < 0 || y0 < 0 || (long)(y1 - 1) * (long)stride + (long)x1 > (long)dst.Length) { return; }
+        nint dBase = (nint)dst;
+        int count = x1 - x0;
+        int sx0 = x0 - x;
         for (int py = y0; py < y1; py = py + 1) {
-            int sRow = (py - y) * w - x;
-            int dRow = py * s.Stride;
-            for (int px = x0; px < x1; px = px + 1) {
-                uint sp = pixels[sRow + px];
-                uint sa = sp >> 24;
-                if (sa == 0U) { continue; }
-                int di = dRow + px;
-                if (sa == 255U) { dst[di] = sp; continue; }
-                uint d = dst[di];
-                dst[di] = (d >> 24) == 255U
-                    ? GuiColorOps.BlendOverOpaqueFast(d, (sp >> 16) & 255U, (sp >> 8) & 255U, sp & 255U, sa)
-                    : GuiColorOps.BlendOver(d, sp);
+            nint sp = sBase + (nint)(((py - y) * w + sx0) * 4);
+            nint dp = dBase + (nint)((py * stride + x0) * 4);
+            int i = 0;
+            while (i + 1 < count) {
+                ulong s01 = NativeMemory.Read<ulong>(sp + (nint)(i * 4));
+                ulong aMask = s01 & 0xFF000000FF000000UL;
+                if (aMask == 0UL) {
+                    i = i + 2;
+                    continue;
+                }
+                if (aMask == 0xFF000000FF000000UL) {
+                    NativeMemory.Write<ulong>(dp + (nint)(i * 4), s01);
+                    i = i + 2;
+                    continue;
+                }
+                uint p0 = (uint)s01;
+                uint a0 = p0 >>> 24;
+                if (a0 == 255U) {
+                    NativeMemory.At<uint>(dp, (long)i) = p0;
+                } else if (a0 != 0U) {
+                    uint d0 = NativeMemory.At<uint>(dp, (long)i);
+                    NativeMemory.At<uint>(dp, (long)i) = (d0 >>> 24) == 255U
+                        ? GuiColorOps.BlendOverOpaqueRbG(d0, p0 & 0x00FF00FFU, (p0 >>> 8) & 255U, a0)
+                        : GuiColorOps.BlendOver(d0, p0);
+                }
+                uint p1 = (uint)(s01 >>> 32);
+                uint a1 = p1 >>> 24;
+                if (a1 == 255U) {
+                    NativeMemory.At<uint>(dp, (long)(i + 1)) = p1;
+                } else if (a1 != 0U) {
+                    uint d1 = NativeMemory.At<uint>(dp, (long)(i + 1));
+                    NativeMemory.At<uint>(dp, (long)(i + 1)) = (d1 >>> 24) == 255U
+                        ? GuiColorOps.BlendOverOpaqueRbG(d1, p1 & 0x00FF00FFU, (p1 >>> 8) & 255U, a1)
+                        : GuiColorOps.BlendOver(d1, p1);
+                }
+                i = i + 2;
+            }
+            if (i < count) {
+                uint p = NativeMemory.At<uint>(sp, (long)i);
+                uint a = p >>> 24;
+                if (a == 255U) {
+                    NativeMemory.At<uint>(dp, (long)i) = p;
+                } else if (a != 0U) {
+                    uint d = NativeMemory.At<uint>(dp, (long)i);
+                    NativeMemory.At<uint>(dp, (long)i) = (d >>> 24) == 255U
+                        ? GuiColorOps.BlendOverOpaqueRbG(d, p & 0x00FF00FFU, (p >>> 8) & 255U, a)
+                        : GuiColorOps.BlendOver(d, p);
+                }
             }
         }
     }
@@ -716,6 +852,77 @@ internal static class CpuGuiBlitOps {
         sums[3] = sums[3] + (p & 255U) * wa;
     }
 
+    private static void Composite1To1Rows(
+        nint srcBase, int srcStride, int sx0, int sy0,
+        nint dstBase, int dstStride, int dx0, int dy0,
+        int cw, int op, int r0, int r1
+    ) {
+        uint opU = (uint)op;
+        for (int row = r0; row < r1; row = row + 1) {
+            nint sp = srcBase + ((nint)(sy0 + row) * (nint)srcStride + (nint)sx0) * 4;
+            nint dp = dstBase + ((nint)(dy0 + row) * (nint)dstStride + (nint)dx0) * 4;
+            int i = 0;
+            while (i + 1 < cw) {
+                ulong s01 = NativeMemory.Read<ulong>(sp + (nint)(i * 4));
+                if ((s01 & 0xFF000000FF000000UL) == 0UL) {
+                    i = i + 2;
+                    continue;
+                }
+                uint sPx0 = (uint)s01;
+                uint sa0 = sPx0 >>> 24;
+                if (sa0 != 0U) {
+                    if (op < 1000) { sa0 = (uint)(((ulong)(sa0 * opU + 500U) * 4294968UL) >>> 32); }
+                    if (sa0 != 0U) {
+                        uint outCol0 = (sa0 << 24) | (sPx0 & 0x00FFFFFFU);
+                        if (sa0 == 255U) {
+                            NativeMemory.At<uint>(dp, (long)i) = outCol0;
+                        } else {
+                            uint dPx0 = NativeMemory.At<uint>(dp, (long)i);
+                            NativeMemory.At<uint>(dp, (long)i) = (dPx0 >>> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueRbG(dPx0, sPx0 & 0x00FF00FFU, (sPx0 >>> 8) & 255U, sa0)
+                                : GuiColorOps.BlendOver(dPx0, outCol0);
+                        }
+                    }
+                }
+                uint sPx1 = (uint)(s01 >>> 32);
+                uint sa1 = sPx1 >>> 24;
+                if (sa1 != 0U) {
+                    if (op < 1000) { sa1 = (uint)(((ulong)(sa1 * opU + 500U) * 4294968UL) >>> 32); }
+                    if (sa1 != 0U) {
+                        uint outCol1 = (sa1 << 24) | (sPx1 & 0x00FFFFFFU);
+                        if (sa1 == 255U) {
+                            NativeMemory.At<uint>(dp, (long)(i + 1)) = outCol1;
+                        } else {
+                            uint dPx1 = NativeMemory.At<uint>(dp, (long)(i + 1));
+                            NativeMemory.At<uint>(dp, (long)(i + 1)) = (dPx1 >>> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueRbG(dPx1, sPx1 & 0x00FF00FFU, (sPx1 >>> 8) & 255U, sa1)
+                                : GuiColorOps.BlendOver(dPx1, outCol1);
+                        }
+                    }
+                }
+                i = i + 2;
+            }
+            if (i < cw) {
+                uint sPx = NativeMemory.At<uint>(sp, (long)i);
+                uint sa = sPx >>> 24;
+                if (sa != 0U) {
+                    if (op < 1000) { sa = (uint)(((ulong)(sa * opU + 500U) * 4294968UL) >>> 32); }
+                    if (sa != 0U) {
+                        uint outCol = (sa << 24) | (sPx & 0x00FFFFFFU);
+                        if (sa == 255U) {
+                            NativeMemory.At<uint>(dp, (long)i) = outCol;
+                        } else {
+                            uint dPx = NativeMemory.At<uint>(dp, (long)i);
+                            NativeMemory.At<uint>(dp, (long)i) = (dPx >>> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueRbG(dPx, sPx & 0x00FF00FFU, (sPx >>> 8) & 255U, sa)
+                                : GuiColorOps.BlendOver(dPx, outCol);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public static void CompositeSurface(
         GuiSurface dst, GuiSurface src, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm, uint[] sums
     ) {
@@ -728,6 +935,10 @@ internal static class CpuGuiBlitOps {
         if (deg < 0) { deg = deg + 3600; }
 
         if (deg == 0 && scalePm == 1000) {
+            if (op == 1000 && src.CpuPixels != null) {
+                CpuGuiBlitOps.BlitNativePixels(dst, (nint)src.CpuPixels, rw, rh, src.Stride, x, y, rw, rh, 0, 0, rw, rh);
+                return;
+            }
             int sx0 = 0; int sy0 = 0; int dx0 = x; int dy0 = y; int cw = rw; int ch = rh;
             if (dx0 < dst.ClipX0) { int cut = dst.ClipX0 - dx0; dx0 = dx0 + cut; sx0 = sx0 + cut; cw = cw - cut; }
             if (dy0 < dst.ClipY0) { int cut = dst.ClipY0 - dy0; dy0 = dy0 + cut; sy0 = sy0 + cut; ch = ch - cut; }
@@ -740,28 +951,40 @@ internal static class CpuGuiBlitOps {
                 && (long)(dy0 + ch - 1) * (long)dst.Stride + (long)(dx0 + cw) <= (long)dst.CpuPixels.Length) {
                 nint srcBase = (nint)src.CpuPixels;
                 nint dstBase = (nint)dst.CpuPixels;
-                for (int row = 0; row < ch; row = row + 1) {
-                    nint sp = srcBase + ((nint)(sy0 + row) * (nint)src.Stride + (nint)sx0) * 4;
-                    nint dp = dstBase + ((nint)(dy0 + row) * (nint)dst.Stride + (nint)dx0) * 4;
-                    nint end = sp + (nint)cw * 4;
-                    while (sp < end) {
-                        uint sPx = unchecked((uint)Marshal.ReadInt32(sp));
-                        uint sa = (sPx >> 24) & 255U;
-                        if (sa != 0U) {
-                            if (op < 1000) { sa = (sa * (uint)op + 500U) / 1000U; }
-                            if (sa != 0U) {
-                                uint outCol = (sa << 24) | (sPx & 0x00FFFFFFU);
-                                if (sa == 255U) {
-                                    Marshal.WriteInt32(dp, unchecked((int)outCol));
-                                } else {
-                                    uint dPx = unchecked((uint)Marshal.ReadInt32(dp));
-                                    Marshal.WriteInt32(dp, unchecked((int)GuiColorOps.BlendOver(dPx, outCol)));
-                                }
+                if ((long)cw * (long)ch >= CpuGuiBlitOps.BlitParallelMinPx && ch >= CpuGuiBlitOps.BlitParallelMinRows) {
+                    if (Atomic.CompareExchangeBool(ref CpuGuiBlitOps.parSlotLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                        try {
+                            if (CpuGuiBlitOps.parComp1to1Action == null) {
+                                CpuGuiBlitOps.parComp1to1Action = (int r0, int r1) => {
+                                    CpuGuiBlitOps.Composite1To1Rows(
+                                        CpuGuiBlitOps.pSrcBase, CpuGuiBlitOps.pSrcStride, CpuGuiBlitOps.pSx0, CpuGuiBlitOps.pSy0,
+                                        CpuGuiBlitOps.pDBase, CpuGuiBlitOps.pDstStride, CpuGuiBlitOps.pX0, CpuGuiBlitOps.pDy0,
+                                        CpuGuiBlitOps.pCount, CpuGuiBlitOps.pOp, r0, r1);
+                                };
                             }
+                            CpuGuiBlitOps.pSrcBase = srcBase;
+                            CpuGuiBlitOps.pSrcStride = src.Stride;
+                            CpuGuiBlitOps.pSx0 = sx0;
+                            CpuGuiBlitOps.pSy0 = sy0;
+                            CpuGuiBlitOps.pDBase = dstBase;
+                            CpuGuiBlitOps.pDstStride = dst.Stride;
+                            CpuGuiBlitOps.pX0 = dx0;
+                            CpuGuiBlitOps.pDy0 = dy0;
+                            CpuGuiBlitOps.pCount = cw;
+                            CpuGuiBlitOps.pOp = op;
+                            Parallel.ForRange(0, ch, CpuGuiBlitOps.parComp1to1Action);
+                        } finally {
+                            Atomic.Store(ref CpuGuiBlitOps.parSlotLock, 0, MemoryOrder.Release);
                         }
-                        sp = sp + 4;
-                        dp = dp + 4;
+                    } else {
+                        int sStride = src.Stride;
+                        int dStride = dst.Stride;
+                        Parallel.ForRange(0, ch, (int r0, int r1) => {
+                            CpuGuiBlitOps.Composite1To1Rows(srcBase, sStride, sx0, sy0, dstBase, dStride, dx0, dy0, cw, op, r0, r1);
+                        });
                     }
+                } else {
+                    CpuGuiBlitOps.Composite1To1Rows(srcBase, src.Stride, sx0, sy0, dstBase, dst.Stride, dx0, dy0, cw, op, 0, ch);
                 }
             }
             return;

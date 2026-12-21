@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Interop;
 using System.Runtime.Intrinsics;
+using System.Threading;
 using Zan.Gui.Engine.Core;
 using Zan.Gui.Graphics.Font;
 
@@ -138,6 +139,53 @@ public partial class CpuGuiBackend : IGuiBackend {
     private int[] colEdgeYScratch;
     private byte[] colEdgeAlphaScratch;
 
+    // 零闭包、零全局弱表锁的并行派发槽（单活跃后端 0B 堆分配且工作线程零锁读取，多实例重入自动回落局部闭包）
+    internal const int ParOpFillConst = 0;
+    internal const int ParOpBlendConst = 1;
+    internal const int ParOpFillCols = 2;
+    internal const int ParOpVGrad = 3;
+    internal const int ParOpPolyBand = 4;
+    internal const int ParOpBlurCopy = 5;
+    internal const int ParOpBlurH = 6;
+    internal const int ParOpBlurV = 7;
+    internal const int ParOpBlurWrite = 8;
+    internal const int ParOpBlurDown = 9;
+    internal const int ParOpBlurUp = 10;
+
+    private static int parActiveLock;
+    private static CpuGuiBackend parActive;
+    private static int parActiveOp;
+    private static Action<int, int> parStaticAction;
+
+    private GuiSurface parSurf;
+    private uint[] parPxA;
+    private uint[] parPxB;
+    private int parInt0;
+    private int parInt1;
+    private int parInt2;
+    private int parInt3;
+    private int parInt4;
+    private int parInt5;
+    private int parInt6;
+    private int parInt7;
+    private int parInt8;
+    private uint parU0;
+    private uint parU1;
+    private uint parU2;
+    private uint parU3;
+    private uint parU4;
+    private uint parU5;
+    private uint parU6;
+    private uint parU7;
+    private double parD0;
+    private double parD1;
+    private double parD2;
+    private nint parPtr0;
+    private nint parPtr1;
+    private nint parPtr2;
+    private nint parPtr3;
+    private nint parPtr4;
+
     private static long[] statCalls = null;
     private static long[] statPx = null;
 
@@ -226,6 +274,76 @@ public partial class CpuGuiBackend : IGuiBackend {
         this.colEdgeAlphaScratch = new byte[0];
     }
 
+    internal void DispatchPar(int start, int end, int opKind) {
+        if (Atomic.CompareExchangeBool(ref CpuGuiBackend.parActiveLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            try {
+                if (CpuGuiBackend.parStaticAction == null) {
+                    CpuGuiBackend.parStaticAction = (int a, int b) => {
+                        CpuGuiBackend self = CpuGuiBackend.parActive;
+                        if (self != null) { self.RunParOp(CpuGuiBackend.parActiveOp, a, b); }
+                    };
+                }
+                CpuGuiBackend.parActive = this;
+                CpuGuiBackend.parActiveOp = opKind;
+                Parallel.ForRange(start, end, CpuGuiBackend.parStaticAction);
+            } finally {
+                CpuGuiBackend.parActive = null;
+                Atomic.Store(ref CpuGuiBackend.parActiveLock, 0, MemoryOrder.Release);
+            }
+        } else {
+            int op = opKind;
+            Parallel.ForRange(start, end, (int a, int b) => { this.RunParOp(op, a, b); });
+        }
+    }
+
+    private void RunParOp(int op, int a, int b) {
+        if (op == CpuGuiBackend.ParOpFillConst) { this.RunParFillConst(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlendConst) { this.RunParBlendConst(a, b); }
+        else if (op == CpuGuiBackend.ParOpFillCols) { this.RunParFillCols(a, b); }
+        else if (op == CpuGuiBackend.ParOpVGrad) { this.RunParVGrad(a, b); }
+        else if (op == CpuGuiBackend.ParOpPolyBand) { this.RunParPolyBand(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlurCopy) { this.RunParBlurCopy(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlurH) { this.RunParBlurH(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlurV) { this.RunParBlurV(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlurWrite) { this.RunParBlurWrite(a, b); }
+        else if (op == CpuGuiBackend.ParOpBlurDown) { this.RunParBlurDown(a, b); }
+        else { this.RunParBlurUp(a, b); }
+    }
+
+    private void RunParFillConst(int ya, int yb) {
+        uint[] px = this.parPxA;
+        int stride = this.parInt0;
+        int x0 = this.parInt1;
+        int rw = this.parInt2;
+        uint col = this.parU0;
+        for (int py = ya; py < yb; py = py + 1) {
+            CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, col);
+        }
+    }
+
+    private void RunParBlendConst(int ya, int yb) {
+        uint[] px = this.parPxA;
+        int stride = this.parInt0;
+        int x0 = this.parInt1;
+        int rw = this.parInt2;
+        uint col = this.parU0;
+        for (int py = ya; py < yb; py = py + 1) {
+            CpuGuiBackend.BlendRunConst(px, py * stride + x0, rw, col);
+        }
+    }
+
+    private void RunParFillCols(int saScaled, int sbScaled) {
+        int saIdx = (saScaled + 63) >> 6;
+        int sbIdx = (sbScaled + 63) >> 6;
+        if (saIdx >= sbIdx) { return; }
+        CpuGuiBackend.FillColumnsSlabs(
+            this.parPxA, this.parPtr0, this.parInt0, this.parInt1, this.parInt2, this.parInt3,
+            this.parInt4, this.parInt5, this.parInt6,
+            this.parPtr1, this.parPtr2, this.parPtr3, this.parPtr4,
+            this.parInt7, this.parU0, this.parU1, this.parU2, this.parU3, this.parU4, this.parU5, this.parU6, this.parU7,
+            saIdx, sbIdx);
+    }
+
     private uint[] EnsureGradLutScratch(int needed) {
         if (this.gradLutScratch.Length < needed) {
             int cap = this.gradLutScratch.Length > 0 ? this.gradLutScratch.Length : 256;
@@ -278,12 +396,19 @@ public partial class CpuGuiBackend : IGuiBackend {
     private static void BlendRunConstPtr(nint cur, int count, uint src, uint sr, uint sg, uint sb, uint sa) {
         if (count <= 0) { return; }
         nint end = cur + (nint)count * 4;
-        uint lastD = unchecked((uint)Marshal.ReadInt32(cur));
-        int lastOut = unchecked((int)((lastD >> 24) == 255U
-            ? GuiColorOps.BlendOverOpaqueFast(lastD, sr, sg, sb, sa)
+        uint inv = 255U - sa;
+        uint srcRb = (sr << 16) | sb;
+        uint srcRbSa = srcRb * sa;
+        uint sgSa = sg * sa;
+        ulong srcRbSa64 = (ulong)srcRbSa | ((ulong)srcRbSa << 32);
+        ulong sgSa64 = (ulong)sgSa | ((ulong)sgSa << 32);
+
+        uint lastD = NativeMemory.Read<uint>(cur);
+        int lastOut = unchecked((int)((lastD >>> 24) == 255U
+            ? GuiColorOps.BlendOverOpaqueRbG(lastD, srcRb, sg, sa)
             : GuiColorOps.BlendOver(lastD, src)));
+        long pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
         if (count >= 4) {
-            long pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
             Vector128 vOut = Vector128.Create(lastOut);
             nint end8 = end - (nint)32;
             while (cur <= end8) {
@@ -295,19 +420,56 @@ public partial class CpuGuiBackend : IGuiBackend {
                     cur = cur + (nint)32;
                     continue;
                 }
-                for (int k = 0; k < 8; k = k + 1) {
-                    uint d = unchecked((uint)Marshal.ReadInt32(cur));
-                    if (d != lastD) {
-                        lastD = d;
-                        lastOut = unchecked((int)((d >> 24) == 255U
-                            ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
-                            : GuiColorOps.BlendOver(d, src)));
+                for (int k = 0; k < 4; k = k + 1) {
+                    ulong d01 = k == 0 ? unchecked((ulong)v0.Low)
+                              : (k == 1 ? unchecked((ulong)v0.High)
+                              : (k == 2 ? unchecked((ulong)v1.Low) : unchecked((ulong)v1.High)));
+                    if (unchecked((long)d01) == pairD) {
+                        NativeMemory.Write<long>(cur, unchecked((long)vOut.Low));
+                        cur = cur + (nint)8;
+                        continue;
                     }
-                    Marshal.WriteInt32(cur, lastOut);
-                    cur = cur + (nint)4;
+                    uint d0 = (uint)d01;
+                    uint d1 = (uint)(d01 >>> 32);
+                    if (d0 == d1) {
+                        lastD = d0;
+                        lastOut = unchecked((int)((d0 >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(d0, srcRb, sg, sa)
+                            : GuiColorOps.BlendOver(d0, src)));
+                        pairD = unchecked((long)d01);
+                        vOut = Vector128.Create(lastOut);
+                        NativeMemory.Write<long>(cur, unchecked((long)vOut.Low));
+                    } else if ((d01 & 0xFF000000FF000000UL) == 0xFF000000FF000000UL) {
+                        ulong rb = srcRbSa64 + (d01 & 0x00FF00FF00FF00FFUL) * inv;
+                        rb = ((rb + 0x0001000100010001UL + ((rb >>> 8) & 0x00FF00FF00FF00FFUL)) >>> 8) & 0x00FF00FF00FF00FFUL;
+                        ulong xg = sgSa64 + ((d01 >>> 8) & 0x000000FF000000FFUL) * inv;
+                        xg = (xg + 0x0000000100000001UL + ((xg >>> 8) & 0x000000FF000000FFUL)) & 0x0000FF000000FF00UL;
+                        ulong out01 = 0xFF000000FF000000UL | rb | xg;
+                        NativeMemory.Write<ulong>(cur, out01);
+                        lastD = d1;
+                        lastOut = unchecked((int)(uint)(out01 >>> 32));
+                        pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
+                        vOut = Vector128.Create(lastOut);
+                    } else {
+                        if (d0 != lastD) {
+                            lastD = d0;
+                            lastOut = unchecked((int)((d0 >>> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueRbG(d0, srcRb, sg, sa)
+                                : GuiColorOps.BlendOver(d0, src)));
+                        }
+                        uint out0 = (uint)lastOut;
+                        if (d1 != lastD) {
+                            lastD = d1;
+                            lastOut = unchecked((int)((d1 >>> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueRbG(d1, srcRb, sg, sa)
+                                : GuiColorOps.BlendOver(d1, src)));
+                        }
+                        NativeMemory.Write<ulong>(cur, (ulong)out0 | ((ulong)(uint)lastOut << 32));
+                        pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
+                        vOut = Vector128.Create(lastOut);
+                    }
+                    cur = cur + (nint)8;
                 }
-                pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
-                vOut = Vector128.Create(lastOut);
             }
             if (cur + (nint)16 <= end) {
                 Vector128 v0 = Vector128.Load(cur);
@@ -317,15 +479,37 @@ public partial class CpuGuiBackend : IGuiBackend {
                 }
             }
         }
+        while (cur + (nint)8 <= end) {
+            ulong d01 = NativeMemory.Read<ulong>(cur);
+            if (unchecked((long)d01) == pairD) {
+                NativeMemory.Write<ulong>(cur, (ulong)(uint)lastOut | ((ulong)(uint)lastOut << 32));
+                cur = cur + (nint)8;
+                continue;
+            }
+            if ((d01 & 0xFF000000FF000000UL) == 0xFF000000FF000000UL) {
+                ulong rb = srcRbSa64 + (d01 & 0x00FF00FF00FF00FFUL) * inv;
+                rb = ((rb + 0x0001000100010001UL + ((rb >>> 8) & 0x00FF00FF00FF00FFUL)) >>> 8) & 0x00FF00FF00FF00FFUL;
+                ulong xg = sgSa64 + ((d01 >>> 8) & 0x000000FF000000FFUL) * inv;
+                xg = (xg + 0x0000000100000001UL + ((xg >>> 8) & 0x000000FF000000FFUL)) & 0x0000FF000000FF00UL;
+                ulong out01 = 0xFF000000FF000000UL | rb | xg;
+                NativeMemory.Write<ulong>(cur, out01);
+                lastD = (uint)(d01 >>> 32);
+                lastOut = unchecked((int)(uint)(out01 >>> 32));
+                pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
+                cur = cur + (nint)8;
+                continue;
+            }
+            break;
+        }
         while (cur < end) {
-            uint d = unchecked((uint)Marshal.ReadInt32(cur));
+            uint d = NativeMemory.Read<uint>(cur);
             if (d != lastD) {
                 lastD = d;
-                lastOut = unchecked((int)((d >> 24) == 255U
-                    ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
+                lastOut = unchecked((int)((d >>> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sa)
                     : GuiColorOps.BlendOver(d, src)));
             }
-            Marshal.WriteInt32(cur, lastOut);
+            NativeMemory.Write<int>(cur, lastOut);
             cur = cur + (nint)4;
         }
     }
@@ -472,11 +656,13 @@ public partial class CpuGuiBackend : IGuiBackend {
         uint[] px = surface.CpuPixels;
         int stride = surface.Stride;
         if ((long)rw * (long)rh >= CpuGuiBackend.RasterParallelMinPx && rh >= CpuGuiBackend.RasterParallelMinRows) {
-            Parallel.ForRange(y0, y1, (int ya, int yb) => {
-                for (int py = ya; py < yb; py = py + 1) {
-                    CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color);
-                }
-            });
+            this.parPxA = px;
+            this.parInt0 = stride;
+            this.parInt1 = x0;
+            this.parInt2 = rw;
+            this.parU0 = color;
+            this.DispatchPar(y0, y1, CpuGuiBackend.ParOpFillConst);
+            this.parPxA = null;
         } else {
             for (int py = y0; py < y1; py = py + 1) {
                 CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color);
@@ -502,17 +688,25 @@ public partial class CpuGuiBackend : IGuiBackend {
             CpuGuiBackend.FillColumn(surface, x0, y0, y1, color);
         } else if (sa == 255U) {
             if (totalPx >= CpuGuiBackend.RasterParallelMinPx && rh >= CpuGuiBackend.RasterParallelMinRows) {
-                Parallel.ForRange(y0, y1, (int ya, int yb) => {
-                    for (int py = ya; py < yb; py = py + 1) { CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color); }
-                });
+                this.parPxA = px;
+                this.parInt0 = stride;
+                this.parInt1 = x0;
+                this.parInt2 = rw;
+                this.parU0 = color;
+                this.DispatchPar(y0, y1, CpuGuiBackend.ParOpFillConst);
+                this.parPxA = null;
             } else {
                 for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color); }
             }
         } else {
             if (totalPx >= CpuGuiBackend.RasterParallelMinPx && rh >= CpuGuiBackend.RasterParallelMinRows) {
-                Parallel.ForRange(y0, y1, (int ya, int yb) => {
-                    for (int py = ya; py < yb; py = py + 1) { CpuGuiBackend.BlendRunConst(px, py * stride + x0, rw, color); }
-                });
+                this.parPxA = px;
+                this.parInt0 = stride;
+                this.parInt1 = x0;
+                this.parInt2 = rw;
+                this.parU0 = color;
+                this.DispatchPar(y0, y1, CpuGuiBackend.ParOpBlendConst);
+                this.parPxA = null;
             } else {
                 for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.BlendRunConst(px, py * stride + x0, rw, color); }
             }
@@ -888,12 +1082,30 @@ public partial class CpuGuiBackend : IGuiBackend {
         int dirtySpan = dirtyI1 - dirtyI0;
         int slabCount = (dirtySpan + 15) >> 4;
         if (slabCount >= 16 && (opaquePx + blendPx) >= CpuGuiBackend.RasterParallelMinPx) {
-            Parallel.ForRange(0, slabCount, (int saIdx, int sbIdx) => {
-                CpuGuiBackend.FillColumnsSlabs(
-                    dst, dstBase, stride, cx0, dirtyI0, dirtyI1, clipY0, clipY1, bY,
-                    sy0Ptr, sy1Ptr, eyPtr, eaPtr, sA, sAu, solidCol, fullOpaque, rgb, sr, sg, sb, srcRb,
-                    saIdx, sbIdx);
-            });
+            this.parPxA = dst;
+            this.parPtr0 = dstBase;
+            this.parInt0 = stride;
+            this.parInt1 = cx0;
+            this.parInt2 = dirtyI0;
+            this.parInt3 = dirtyI1;
+            this.parInt4 = clipY0;
+            this.parInt5 = clipY1;
+            this.parInt6 = bY;
+            this.parPtr1 = sy0Ptr;
+            this.parPtr2 = sy1Ptr;
+            this.parPtr3 = eyPtr;
+            this.parPtr4 = eaPtr;
+            this.parInt7 = sA;
+            this.parU0 = sAu;
+            this.parU1 = solidCol;
+            this.parU2 = fullOpaque;
+            this.parU3 = rgb;
+            this.parU4 = sr;
+            this.parU5 = sg;
+            this.parU6 = sb;
+            this.parU7 = srcRb;
+            this.DispatchPar(0, slabCount << 6, CpuGuiBackend.ParOpFillCols);
+            this.parPxA = null;
         } else {
             CpuGuiBackend.FillColumnsSlabs(
                 dst, dstBase, stride, cx0, dirtyI0, dirtyI1, clipY0, clipY1, bY,
@@ -1028,6 +1240,10 @@ public partial class CpuGuiBackend : IGuiBackend {
 
     public void BlendTile(GuiSurface s, uint[] pixels, int x, int y, int w, int h) {
         CpuGuiBlitOps.BlendTile(s, pixels, x, y, w, h);
+    }
+
+    public void BlendTileNative(GuiSurface s, nint pixelsPtr, int x, int y, int w, int h) {
+        CpuGuiBlitOps.BlendTileNative(s, pixelsPtr, x, y, w, h);
     }
 
     public GuiSavedRegion SaveRegion(GuiSurface s, int x, int y, int w, int h) {

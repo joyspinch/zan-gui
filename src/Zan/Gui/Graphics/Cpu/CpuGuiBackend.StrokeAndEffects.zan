@@ -252,6 +252,16 @@ public partial class CpuGuiBackend {
         }
     }
 
+    private void RunParPolyBand(int ya, int yb) {
+        CpuGuiBackend.RasterizePolyBand(
+            this.parPxA, this.polyCov, this.parInt0, this.parInt1, this.parInt2,
+            this.parU0, this.parU1, this.parU2, this.parD0, this.parD1, this.parD2,
+            this.polySegX0, this.polySegY0, this.polySegX1, this.polySegY1,
+            this.polySegInvLen2, this.polySegLen, this.polySegNx, this.polySegNy,
+            this.polySegMinX, this.polySegMaxX, this.polySegMinY, this.polySegMaxY, this.polySegFlags,
+            this.parInt3, this.polyRowLo, this.polyRowHi, ya, yb);
+    }
+
     private void GrowPolyDirty() {
         int[] next = new int[this.polyDirty.Length * 2];
         for (int k = 0; k < this.polyDirtyCount; k++) { next[k] = this.polyDirty[k]; }
@@ -271,8 +281,29 @@ public partial class CpuGuiBackend {
     }
 
     private void PolylineRange(GuiSurface s, int[] pts, int ptOffset, int count, uint color, int thickness, int fx) {
-        if (s == null || !s.PrepareCpuPixels() || pts == null || count < 2) { return; }
-        if (ptOffset < 0 || ptOffset + count * 2 > pts.Length) { return; }
+        if (pts == null || count < 2 || ptOffset < 0 || ptOffset + count * 2 > pts.Length) { return; }
+        this.PolylinePtrCore(s, (nint)pts + (nint)(ptOffset * 4), count, color, thickness, fx);
+    }
+
+    public void PolylineNative(GuiSurface s, nint ptsPtr, int count, uint color, int thickness, int fx) {
+        this.PolylinePtrCore(s, ptsPtr, count, color, thickness, fx);
+    }
+
+    public void PolybatchNative(GuiSurface s, nint ptsPtr, nint countsPtr, int pathCount, int maxInts, uint color, int thickness, int fx) {
+        if (s == null || ptsPtr == (nint)0 || countsPtr == (nint)0 || pathCount <= 0 || maxInts < 4) { return; }
+        int off = 0;
+        for (int p = 0; p < pathCount; p = p + 1) {
+            int n = NativeMemory.At<int>(countsPtr, (long)p);
+            if (n < 0 || off + n * 2 > maxInts) { break; }
+            if (n >= 2) { this.PolylinePtrCore(s, ptsPtr + (nint)(off * 4), n, color, thickness, fx); }
+            if (n > 0) { off = off + n * 2; }
+        }
+    }
+
+    private void PolylinePtrCore(GuiSurface s, nint ptsPtr, int count, uint color, int thickness, int fx) {
+        if (s == null || !s.PrepareCpuPixels() || ptsPtr == (nint)0 || count < 2) { return; }
+        Span<int> pts = new Span<int>(ptsPtr, count * 2);
+        int ptOffset = 0;
         uint sa = (color >> 24) & 255U;
         if (sa == 0U) { return; }
         int cx0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
@@ -359,12 +390,19 @@ public partial class CpuGuiBackend {
             int[] rHi = this.polyRowHi;
             int bandRows = allMaxY - allMinY + 1;
             if (segCount >= 48 && bandRows >= 32) {
-                Parallel.ForRange(allMinY, allMaxY + 1, (int ya, int yb) => {
-                    CpuGuiBackend.RasterizePolyBand(
-                        dstPx, covBuf, stride, cx0, cx1, color, sa, rgb, rr, rr2, inR2,
-                        sX0, sY0, sX1, sY1, sInvLen2, sLen, sNx, sNy,
-                        sMinX, sMaxX, sMinY, sMaxY, sFlags, segCount, rLo, rHi, ya, yb);
-                });
+                this.parPxA = dstPx;
+                this.parInt0 = stride;
+                this.parInt1 = cx0;
+                this.parInt2 = cx1;
+                this.parInt3 = segCount;
+                this.parU0 = color;
+                this.parU1 = sa;
+                this.parU2 = rgb;
+                this.parD0 = rr;
+                this.parD1 = rr2;
+                this.parD2 = inR2;
+                this.DispatchPar(allMinY, allMaxY + 1, CpuGuiBackend.ParOpPolyBand);
+                this.parPxA = null;
             } else {
                 CpuGuiBackend.RasterizePolyBand(
                     dstPx, covBuf, stride, cx0, cx1, color, sa, rgb, rr, rr2, inR2,
@@ -496,6 +534,76 @@ public partial class CpuGuiBackend {
     // 带与带之间无共享可写状态（竖向列累加器按列下标切片），结果与串行逐位一致。
     // 小区域（< BlurParallelMinPx）串行，免线程派发开销。
     private const int BlurParallelMinPx = 65536;
+    private const int BlurUpBandShift = 2;
+    private const int BlurUpBandH = 4;
+
+    private void RunParBlurCopy(int ja, int jb) {
+        CpuGuiBackend.CopyRows(
+            this.parPxA, (this.parInt1 + ja) * this.parInt2 + this.parInt0, this.parInt2,
+            this.parPxB, ja * this.parInt3, this.parInt3, this.parInt3, jb - ja);
+    }
+
+    private void RunParBlurH(int j0, int j1) {
+        CpuGuiBackend.BoxBlurHorizontalRows(this.parPxA, this.parPxB, this.parInt0, this.parInt1, j0, j1);
+    }
+
+    private void RunParBlurV(int c0, int c1) {
+        int rw = this.parInt0;
+        int i0 = (c0 + 63) & ~63;
+        int i1 = c1 >= rw ? rw : ((c1 + 63) & ~63);
+        if (i1 > rw) { i1 = rw; }
+        if (i1 > i0) {
+            CpuGuiBackend.BoxBlurVerticalCols(
+                this.parPxA, this.parPxB, rw, this.parInt1, this.parInt2,
+                this.blurColAScratch, this.blurColRScratch, this.blurColGScratch, this.blurColBScratch, i0, i1);
+        }
+    }
+
+    private void RunParBlurWrite(int ja, int jb) {
+        CpuGuiBackend.WriteBlurredRows(
+            this.parSurf, this.parPxA, this.parInt0, this.parInt1, this.parInt2, this.parInt3,
+            this.parInt4, this.parInt5, this.parInt6, this.parInt7, ja, jb);
+    }
+
+    private void RunParBlurDown(int s0, int s1) {
+        int j0 = (s0 + 63) >> 6;
+        int j1 = (s1 + 63) >> 6;
+        if (j0 >= j1) { return; }
+        CpuGuiBackend.DownsampleRows(
+            this.parPxA, this.parInt0, this.parInt1, this.parInt2, this.parInt3,
+            this.parPxB, this.parInt4, this.parInt5, j0, j1);
+    }
+
+    private void RunParBlurUp(int s0, int s1) {
+        int b0 = (s0 + 63) >> 6;
+        int b1 = (s1 + 63) >> 6;
+        if (b0 >= b1) { return; }
+        int sw = this.parInt0;
+        int sh = this.parInt1;
+        int rw = this.parInt2;
+        int rh = this.parInt3;
+        int f = this.parInt4;
+        int y0 = b0 << CpuGuiBackend.BlurUpBandShift;
+        int y1 = b1 << CpuGuiBackend.BlurUpBandShift;
+        if (y1 > rh) { y1 = rh; }
+        if (y1 > y0) {
+            CpuGuiBackend.UpsampleRowsSlice(this.parPxA, sw, sh, this.parPxB, rw, f, this.blurUpRow, b0 * sw, y0, y1);
+        }
+    }
+
+    private void BoxBlurHorizontalFast(uint[] src, uint[] dst, int rw, int rh, int r) {
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rh > 1) {
+            this.parPxA = src;
+            this.parPxB = dst;
+            this.parInt0 = rw;
+            this.parInt1 = r;
+            this.DispatchPar(0, rh, CpuGuiBackend.ParOpBlurH);
+            this.parPxA = null;
+            this.parPxB = null;
+        } else {
+            CpuGuiBackend.BoxBlurHorizontalRows(src, dst, rw, r, 0, rh);
+        }
+    }
 
     private static void BoxBlurHorizontal(uint[] src, uint[] dst, int rw, int rh, int r) {
         if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rh > 1) {
@@ -536,6 +644,22 @@ public partial class CpuGuiBackend {
                 sg = sg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U);
                 sb = sb + (int)(pa & 255U)         - (int)(ps & 255U);
             }
+        }
+    }
+
+    private void BoxBlurVerticalFast(uint[] src, uint[] dst, int rw, int rh, int r) {
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rw > 64) {
+            this.parPxA = src;
+            this.parPxB = dst;
+            this.parInt0 = rw;
+            this.parInt1 = rh;
+            this.parInt2 = r;
+            this.DispatchPar(0, rw, CpuGuiBackend.ParOpBlurV);
+            this.parPxA = null;
+            this.parPxB = null;
+        } else {
+            CpuGuiBackend.BoxBlurVerticalCols(src, dst, rw, rh, r,
+                this.blurColAScratch, this.blurColRScratch, this.blurColGScratch, this.blurColBScratch, 0, rw);
         }
     }
 
@@ -616,16 +740,26 @@ public partial class CpuGuiBackend {
         }
     }
 
-    private static void WriteBlurredRegion(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh, int cornerRadius, int cornerMask) {
+    private void WriteBlurredRegionFast(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh, int cornerRadius, int cornerMask) {
         int ci0 = GuiColorOps.ClampInt(s.ClipX0 - x0, 0, rw);
         int ci1 = GuiColorOps.ClampInt(s.ClipX1 - x0, 0, rw);
         int cj0 = GuiColorOps.ClampInt(s.ClipY0 - y0, 0, rh);
         int cj1 = GuiColorOps.ClampInt(s.ClipY1 - y0, 0, rh);
         int effCr = (cornerMask & 15) == 0 ? 0 : GuiColorOps.ClampInt(cornerRadius, 0, (rw < rh ? rw : rh) / 2);
         if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && cj1 - cj0 > 1) {
-            Parallel.ForRange(cj0, cj1, (int ja, int jb) => {
-                CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, ja, jb);
-            });
+            this.parSurf = s;
+            this.parPxA = blurred;
+            this.parInt0 = x0;
+            this.parInt1 = y0;
+            this.parInt2 = rw;
+            this.parInt3 = rh;
+            this.parInt4 = ci0;
+            this.parInt5 = ci1;
+            this.parInt6 = effCr;
+            this.parInt7 = cornerMask;
+            this.DispatchPar(cj0, cj1, CpuGuiBackend.ParOpBlurWrite);
+            this.parSurf = null;
+            this.parPxA = null;
         } else {
             CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, cj0, cj1);
         }
@@ -633,23 +767,32 @@ public partial class CpuGuiBackend {
 
     private static void WriteBlurredRows(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh,
                                          int ci0, int ci1, int effCr, int cornerMask, int jStart, int jEnd) {
+        if (ci1 <= ci0) { return; }
         for (int j = jStart; j < jEnd; j = j + 1) {
             int srcOff = j * rw;
             int dstOff = (y0 + j) * s.Stride + x0;
             bool cornerRow = effCr > 0 && (j < effCr || j >= rh - effCr);
             if (!cornerRow) {
-                if (ci1 > ci0) { GuiColorOps.CopyPx(blurred, srcOff + ci0, s.CpuPixels, dstOff + ci0, ci1 - ci0); }
+                GuiColorOps.CopyPx(blurred, srcOff + ci0, s.CpuPixels, dstOff + ci0, ci1 - ci0);
                 continue;
             }
-            for (int i = ci0; i < ci1; i = i + 1) {
+            int lEnd = effCr < ci1 ? (effCr > ci0 ? effCr : ci0) : ci1;
+            int rBeg = rw - effCr > ci0 ? (rw - effCr < ci1 ? rw - effCr : ci1) : ci0;
+            if (rBeg < lEnd) { rBeg = lEnd; }
+            for (int i = ci0; i < lEnd; i = i + 1) {
                 uint outPx = blurred[srcOff + i];
-                if (cornerRow && (i < effCr || i >= rw - effCr)) {
-                    int cov = GuiColorOps.RoundRectCoverage(i, j, rw, rh, effCr, cornerMask);
-                    if (cov >= 255) { s.CpuPixels[dstOff + i] = outPx; }
-                    else if (cov > 0) { CpuGuiBackend.SetPixelAa(s, x0 + i, y0 + j, outPx, cov); }
-                } else {
-                    s.CpuPixels[dstOff + i] = outPx;
-                }
+                int cov = GuiColorOps.RoundRectCoverage(i, j, rw, rh, effCr, cornerMask);
+                if (cov >= 255) { s.CpuPixels[dstOff + i] = outPx; }
+                else if (cov > 0) { CpuGuiBackend.SetPixelAa(s, x0 + i, y0 + j, outPx, cov); }
+            }
+            if (rBeg > lEnd) {
+                GuiColorOps.CopyPx(blurred, srcOff + lEnd, s.CpuPixels, dstOff + lEnd, rBeg - lEnd);
+            }
+            for (int i = rBeg; i < ci1; i = i + 1) {
+                uint outPx = blurred[srcOff + i];
+                int cov = GuiColorOps.RoundRectCoverage(i, j, rw, rh, effCr, cornerMask);
+                if (cov >= 255) { s.CpuPixels[dstOff + i] = outPx; }
+                else if (cov > 0) { CpuGuiBackend.SetPixelAa(s, x0 + i, y0 + j, outPx, cov); }
             }
         }
     }
@@ -704,8 +847,8 @@ public partial class CpuGuiBackend {
     // 放大按小图像素对成段输出（f 为 2 的幂）：输出 x = i·f + f/2 + k 恰落在小图 i 与 i+1 之间、
     // 权重 (2k+1)·128/f；x < f/2 取首格、x ≥ (sw−1)·f + f/2 取末格（权重 0 的插值即原值）。
     // 与逐像素查表的 (i0, fx) 逐位一致，省掉三张索引表的读与每像素的拆车道。
-    private static void UpsampleRows(uint[] sa, int sw, int sh, uint[] buf, int rw, int f,
-                                     uint[] vrow, int yStart, int yEnd) {
+    private static void UpsampleRowsSlice(uint[] sa, int sw, int sh, uint[] buf, int rw, int f,
+                                          uint[] vrow, int vOff, int yStart, int yEnd) {
         int twoF = 2 * f;
         int halfF = f >> 1;
         int lastKey = -1;
@@ -727,16 +870,16 @@ public partial class CpuGuiBackend {
                     uint c0 = sa[r0 + i]; uint c1 = sa[r1 + i];
                     uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wy0 + ((c1 >> 8) & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
                     uint rb = (((c0 & 0x00FF00FFU) * wy0 + (c1 & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
-                    vrow[i] = (ag << 8) | rb;
+                    vrow[vOff + i] = (ag << 8) | rb;
                 }
             }
             int outRow = y * rw;
             int x = 0;
-            uint head = vrow[0];
+            uint head = vrow[vOff];
             int headEnd = halfF < rw ? halfF : rw;
             while (x < headEnd) { buf[outRow + x] = head; x = x + 1; }
             for (int i = 0; i < sw - 1 && x < rw; i = i + 1) {
-                uint c0 = vrow[i]; uint c1 = vrow[i + 1];
+                uint c0 = vrow[vOff + i]; uint c1 = vrow[vOff + i + 1];
                 uint ag0 = (c0 >> 8) & 0x00FF00FFU; uint rb0 = c0 & 0x00FF00FFU;
                 uint ag1 = (c1 >> 8) & 0x00FF00FFU; uint rb1 = c1 & 0x00FF00FFU;
                 int segEnd = x + f < rw ? x + f : rw;
@@ -751,7 +894,7 @@ public partial class CpuGuiBackend {
                     x = x + 1;
                 }
             }
-            uint tail = vrow[sw - 1];
+            uint tail = vrow[vOff + sw - 1];
             while (x < rw) { buf[outRow + x] = tail; x = x + 1; }
         }
     }
@@ -767,9 +910,17 @@ public partial class CpuGuiBackend {
         uint[] sb = this.blurSmallB;
         // 缩小：两通道一字打包求和（AG、RB 各占 16 位车道，f² ≤ 64 时 255·64 不溢出）。
         if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
-            Parallel.ForRange(0, sh, (int j0, int j1) => {
-                CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, j0, j1);
-            });
+            this.parPxA = src;
+            this.parPxB = sa;
+            this.parInt0 = srcOff;
+            this.parInt1 = srcStride;
+            this.parInt2 = rw;
+            this.parInt3 = rh;
+            this.parInt4 = sw;
+            this.parInt5 = f;
+            this.DispatchPar(0, sh << 6, CpuGuiBackend.ParOpBlurDown);
+            this.parPxA = null;
+            this.parPxB = null;
         } else {
             CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, 0, sh);
         }
@@ -778,19 +929,31 @@ public partial class CpuGuiBackend {
             this.blurColGScratch = new int[sw]; this.blurColBScratch = new int[sw];
         }
         for (int pass = 0; pass < 3; pass = pass + 1) {
-            CpuGuiBackend.BoxBlurHorizontal(sa, sb, sw, sh, rs);
-            CpuGuiBackend.BoxBlurVertical(sb, sa, sw, sh, rs, this.blurColAScratch, this.blurColRScratch,
-                                          this.blurColGScratch, this.blurColBScratch);
+            this.BoxBlurHorizontalFast(sa, sb, sw, sh, rs);
+            this.BoxBlurVerticalFast(sb, sa, sw, sh, rs);
         }
-        // 放大（可分离双线性，打包车道）：小图像素 i 的中心在原图 (i + 0.5)·f − 0.5，8 位权重。
-        // 每个输出行先在小图分辨率上竖直插值成一行（同一 (j0, fy) 复用），再按像素对成段水平插值。
-        if (this.blurUpRow.Length < sw) { this.blurUpRow = new uint[sw]; }
-        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
-            Parallel.ForRange(0, rh, (int y0, int y1) => {
-                CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, new uint[sw], y0, y1);
-            });
+        // 放大（可分离双线性，打包车道，按 32 行带独占 blurUpRow 切片消除每块 new uint[sw] 堆分配）。
+        bool useParUp = rw * rh >= CpuGuiBackend.BlurParallelMinPx;
+        int numUpBands = useParUp ? ((rh + CpuGuiBackend.BlurUpBandH - 1) >> CpuGuiBackend.BlurUpBandShift) : 1;
+        int needUpLen = numUpBands * sw;
+        if (this.blurUpRow.Length < needUpLen) {
+            int cap = this.blurUpRow.Length > 256 ? this.blurUpRow.Length : 256;
+            while (cap < needUpLen) { cap = cap * 2; }
+            this.blurUpRow = new uint[cap];
+        }
+        if (useParUp) {
+            this.parPxA = sa;
+            this.parPxB = buf;
+            this.parInt0 = sw;
+            this.parInt1 = sh;
+            this.parInt2 = rw;
+            this.parInt3 = rh;
+            this.parInt4 = f;
+            this.DispatchPar(0, numUpBands << 6, CpuGuiBackend.ParOpBlurUp);
+            this.parPxA = null;
+            this.parPxB = null;
         } else {
-            CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, this.blurUpRow, 0, rh);
+            CpuGuiBackend.UpsampleRowsSlice(sa, sw, sh, buf, rw, f, this.blurUpRow, 0, 0, rh);
         }
     }
 
@@ -834,7 +997,7 @@ public partial class CpuGuiBackend {
             if (geomOk && (dirty == 0 || (covers && srcHash == cacheEntry.SourceHash))) {
                 cacheEntry.LastUse = ++this.backdropCacheTick;
                 CpuGuiBackend.RecordStat(6, (long)rw * (long)rh);
-                CpuGuiBackend.WriteBlurredRegion(surface, cacheEntry.Pixels, x0, y0, rw, rh, cornerRadius, cornerMask);
+                this.WriteBlurredRegionFast(surface, cacheEntry.Pixels, x0, y0, rw, rh, cornerRadius, cornerMask);
                 return;
             }
             if (dirty == 0 || !geomOk) { srcHash = CpuGuiBackend.HashBlurSource(surface, x0, y0, rw, rh); }
@@ -864,26 +1027,27 @@ public partial class CpuGuiBackend {
         if (factor > 1) {
             this.BlurDownsampled(surface.CpuPixels, y0 * surface.Stride + x0, surface.Stride, bufA, rw, rh, r, factor);
         } else if (neededPx >= CpuGuiBackend.BlurParallelMinPx) {
-            uint[] srcPx = surface.CpuPixels;
-            int stride = surface.Stride;
-            uint[] dstA = bufA;
-            Parallel.ForRange(0, rh, (int ja, int jb) => {
-                CpuGuiBackend.CopyRows(srcPx, (y0 + ja) * stride + x0, stride, dstA, ja * rw, rw, rw, jb - ja);
-            });
+            this.parPxA = surface.CpuPixels;
+            this.parPxB = bufA;
+            this.parInt0 = x0;
+            this.parInt1 = y0;
+            this.parInt2 = surface.Stride;
+            this.parInt3 = rw;
+            this.DispatchPar(0, rh, CpuGuiBackend.ParOpBlurCopy);
+            this.parPxA = null;
+            this.parPxB = null;
         } else {
             CpuGuiBackend.CopyRows(surface.CpuPixels, y0 * surface.Stride + x0, surface.Stride, bufA, 0, rw, rw, rh);
         }
 
         if (factor == 1) {
-            int[] colA = this.blurColAScratch; int[] colR = this.blurColRScratch;
-            int[] colG = this.blurColGScratch; int[] colB = this.blurColBScratch;
             for (int pass = 0; pass < 3; pass = pass + 1) {
-                CpuGuiBackend.BoxBlurHorizontal(bufA, bufB, rw, rh, r);
-                CpuGuiBackend.BoxBlurVertical(bufB, bufA, rw, rh, r, colA, colR, colG, colB);
+                this.BoxBlurHorizontalFast(bufA, bufB, rw, rh, r);
+                this.BoxBlurVerticalFast(bufB, bufA, rw, rh, r);
             }
         }
 
-        CpuGuiBackend.WriteBlurredRegion(surface, bufA, x0, y0, rw, rh, cornerRadius, cornerMask);
+        this.WriteBlurredRegionFast(surface, bufA, x0, y0, rw, rh, cornerRadius, cornerMask);
         if (useCache && cacheEntry != null) {
             cacheEntry.Pixels = bufA; cacheEntry.SurfaceId = surface.Id;
             cacheEntry.X0 = x0; cacheEntry.Y0 = y0; cacheEntry.Width = rw; cacheEntry.Height = rh;
@@ -1169,11 +1333,11 @@ public partial class CpuGuiBackend {
             int oy;
             GuiGlyphTile tile = run.TileAt(i, out ox, out oy);
             if (ox >= surface.ClipX1 || oy >= surface.ClipY1 || tile == null ||
-                (long)ox + tile.Width <= surface.ClipX0 || (long)oy + tile.Height <= surface.ClipY0 || !tile.IsValid()) { continue; }
-            int py0 = surface.ClipY0 - oy; if (py0 < 0) { py0 = 0; }
-            int py1 = surface.ClipY1 - oy; if (py1 > tile.Height) { py1 = tile.Height; }
-            int px0 = surface.ClipX0 - ox; if (px0 < 0) { px0 = 0; }
-            int px1 = surface.ClipX1 - ox; if (px1 > tile.Width) { px1 = tile.Width; }
+                (long)ox + tile.InkX1 <= surface.ClipX0 || (long)oy + tile.InkY1 <= surface.ClipY0 || !tile.IsValid()) { continue; }
+            int py0 = surface.ClipY0 - oy; if (py0 < tile.InkY0) { py0 = tile.InkY0; }
+            int py1 = surface.ClipY1 - oy; if (py1 > tile.InkY1) { py1 = tile.InkY1; }
+            int px0 = surface.ClipX0 - ox; if (px0 < tile.InkX0) { px0 = tile.InkX0; }
+            int px1 = surface.ClipX1 - ox; if (px1 > tile.InkX1) { px1 = tile.InkX1; }
             if (px1 <= px0 || py1 <= py0) { continue; }
             surface.MarkDirty(ox + px0, oy + py0, ox + px1, oy + py1);
 
@@ -1188,7 +1352,7 @@ public partial class CpuGuiBackend {
                 continue;
             }
             if (tile.Bpp == 1) {
-                // 热路径：提前做完边界校验后用原生指针遍历（省去每像素 3 次数组边界检查），
+                // 热路径：裁剪至紧凑墨迹包围盒 [InkX0..InkX1)×[InkY0..InkY1)，再用 64 位寄存器移位消费非空 8 像素块；
                 // 目标不透明时走精确 /255 快速混合；结果与 SetPixelAa→BlendOver 逐位一致。
                 uint[] dstPx = surface.CpuPixels;
                 byte[] covBuf = tile.Coverage;
@@ -1205,33 +1369,69 @@ public partial class CpuGuiBackend {
                     nint covBase = (nint)covBuf;
                     nint lutPtr = (nint)gammaLut;
                     uint fullOpaque = 0xFF000000U | rgb;
+                    uint srcRb = (cr << 16) | cb;
+                    bool caOpaque = (ca == 255U);
                     for (int py = py0; py < py1; py = py + 1) {
                         nint cp = covBase + (nint)(py * tw + px0);
                         nint cEnd = cp + (nint)spanW;
+                        nint cEnd8 = cEnd - (nint)8;
                         nint dp = dstBase + ((nint)(oy + py) * (nint)stride + (nint)(ox + px0)) * 4;
-                        while (cp < cEnd) {
-                            byte rawCov = Marshal.ReadByte(cp);
-                            if (rawCov != 0) {
-                                uint cov = (uint)Marshal.ReadByte(lutPtr, (int)rawCov);
-                                if (cov != 0U) {
-                                    uint pa = ca * cov;
-                                    pa = (pa + 1U + (pa >>> 8)) >>> 8;
-                                    if (pa != 0U) {
-                                        if (pa == 255U) {
-                                            Marshal.WriteInt32(dp, unchecked((int)fullOpaque));
-                                        } else {
-                                            uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                                            if ((d >>> 24) == 255U) {
-                                                Marshal.WriteInt32(dp, unchecked((int)GuiColorOps.BlendOverOpaqueFast(d, cr, cg, cb, pa)));
+                        while (cp <= cEnd8) {
+                            ulong pack = NativeMemory.Read<ulong>(cp);
+                            if (pack == 0UL) {
+                                cp = cp + (nint)8;
+                                dp = dp + (nint)32;
+                                continue;
+                            }
+                            nint dpRun = dp;
+                            if ((pack & 0xFFFFFFFFUL) == 0UL) {
+                                pack = pack >> 32;
+                                dpRun = dpRun + (nint)16;
+                            }
+                            while (pack != 0UL) {
+                                uint rawCov = (uint)(pack & 255UL);
+                                if (rawCov != 0U) {
+                                    uint cov = (uint)NativeMemory.At<byte>(lutPtr, (long)rawCov);
+                                    if (cov != 0U) {
+                                        uint pa = caOpaque ? cov : (((ca * cov) + 1U + ((ca * cov) >>> 8)) >>> 8);
+                                        if (pa != 0U) {
+                                            if (pa == 255U) {
+                                                NativeMemory.Write<uint>(dpRun, fullOpaque);
                                             } else {
-                                                Marshal.WriteInt32(dp, unchecked((int)GuiColorOps.BlendOver(d, (pa << 24) | rgb)));
+                                                uint d = NativeMemory.Read<uint>(dpRun);
+                                                NativeMemory.Write<uint>(dpRun, (d >>> 24) == 255U
+                                                    ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, cg, pa)
+                                                    : GuiColorOps.BlendOver(d, (pa << 24) | rgb));
                                             }
                                         }
                                     }
                                 }
+                                pack = pack >> 8;
+                                dpRun = dpRun + (nint)4;
                             }
-                            cp = cp + 1;
-                            dp = dp + 4;
+                            cp = cp + (nint)8;
+                            dp = dp + (nint)32;
+                        }
+                        while (cp < cEnd) {
+                            byte rawCov = NativeMemory.Read<byte>(cp);
+                            if (rawCov != 0) {
+                                uint cov = (uint)NativeMemory.At<byte>(lutPtr, (long)rawCov);
+                                if (cov != 0U) {
+                                    uint pa = caOpaque ? cov : (((ca * cov) + 1U + ((ca * cov) >>> 8)) >>> 8);
+                                    if (pa != 0U) {
+                                        if (pa == 255U) {
+                                            NativeMemory.Write<uint>(dp, fullOpaque);
+                                        } else {
+                                            uint d = NativeMemory.Read<uint>(dp);
+                                            NativeMemory.Write<uint>(dp, (d >>> 24) == 255U
+                                                ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, cg, pa)
+                                                : GuiColorOps.BlendOver(d, (pa << 24) | rgb));
+                                        }
+                                    }
+                                }
+                            }
+                            cp = cp + (nint)1;
+                            dp = dp + (nint)4;
                         }
                     }
                 }

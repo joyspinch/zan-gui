@@ -158,20 +158,40 @@ public partial class Control {
     protected virtual void OnPropertyChanged(PropSpec spec) {
     }
 
+    private static bool PropEquals(PropSpec p, Control owner, string val) {
+        PropValueKind vk = p.ValueKind();
+        if (vk == PropValueKind.Bool) {
+            return p.ReadFrom(owner) == PropSpec.Flag(PropSpec.IsOn(val));
+        }
+        return p.ReadFrom(owner) == val;
+    }
+
     public override void SetProp(string key, string val) {
         if (key == null || key == "") { return; }
         if (val == null) { val = ""; }
-        this.NoteLayoutChange(key != "text");
-        if (key == "class") { Class = val; this.Invalidate(); return; }
+        if (key == "class") {
+            if (Class == val) { return; }
+            Class = val;
+            computedStyle = null;
+            Style.InvalidateChainCache();
+            this.NoteLayoutChange(true);
+            this.Invalidate();
+            return;
+        }
         if (key == "visible") {
             PropSpec vp = this.ResolveProperty(key);
             if (vp != null && vp.IsBound()) {
+                if (Control.PropEquals(vp, this, val)) { return; }
+                int ep0 = GuiHostState.AttributedLayoutEpoch();
                 vp.WriteTo(this, val);
+                if (GuiHostState.AttributedLayoutEpoch() == ep0) { this.NoteLayoutChange(true); }
                 this.Invalidate();
                 this.OnPropertyChanged(vp);
                 return;
             }
-            this.Visible = PropSpec.IsOn(val);
+            bool nextVis = PropSpec.IsOn(val);
+            if (this.Visible == nextVis) { return; }
+            this.Visible = nextVis;
             this.Invalidate();
             return;
         }
@@ -179,43 +199,69 @@ public partial class Control {
             if (val != "" && !val.Contains(":")) {
                 PropSpec sp = this.ResolveProperty(key);
                 if (sp != null && sp.IsBound()) {
+                    if (Control.PropEquals(sp, this, val)) { return; }
+                    int ep0 = GuiHostState.AttributedLayoutEpoch();
                     sp.WriteTo(this, val);
+                    if (GuiHostState.AttributedLayoutEpoch() == ep0) { this.NoteLayoutChange(true); }
                     this.Invalidate();
                     this.OnPropertyChanged(sp);
                     return;
                 }
             }
-            StyleSheet.ApplyInline(this, val);
+            string trimmed = StyleSheet.Trim(val);
+            if (trimmed == this.inlineStyleCss && (trimmed == "" || this.InlineStyleBlock() != null)) {
+                return;
+            }
+            bool subtreeDirty = StyleSheet.ApplyInlineDiff(this, trimmed);
             computedStyle = null;
+            this.NoteLayoutChange(subtreeDirty);
             this.Invalidate();
             return;
         }
         if (key == "name") {
             PropSpec np = this.PropOf(key);
             if (np != null && np.IsBound()) {
+                if (Control.PropEquals(np, this, val)) { return; }
+                int ep0 = GuiHostState.AttributedLayoutEpoch();
                 np.WriteTo(this, val);
+                if (GuiHostState.AttributedLayoutEpoch() == ep0) { this.NoteLayoutChange(true); }
                 this.Invalidate();
                 this.OnPropertyChanged(np);
                 return;
             }
+            if (name == val) { return; }
             name = val;
+            computedStyle = null;
+            Style.InvalidateChainCache();
+            this.NoteLayoutChange(true);
             this.Invalidate();
             return;
         }
         PropSpec p = this.ResolveProperty(key);
         if (p != null && p.IsBound()) {
+            if (Control.PropEquals(p, this, val)) { return; }
+            int ep0 = GuiHostState.AttributedLayoutEpoch();
             p.WriteTo(this, val);
+            if (GuiHostState.AttributedLayoutEpoch() == ep0) {
+                this.NoteLayoutChange(key != "text");
+            }
             this.Invalidate();
             this.OnPropertyChanged(p);
             return;
         }
         if (p != null) {
+            if (Control.PropEquals(p, this, val)) { return; }
+            this.NoteLayoutChange(key != "text");
             p.WriteTo(this, val);
             this.Invalidate();
             return;
         }
         if (key == "disabled") {
-            this.Disabled.Set(PropSpec.IsOn(val));
+            bool nextDis = PropSpec.IsOn(val);
+            if (this.Disabled.Get() == nextDis) { return; }
+            this.Disabled.Set(nextDis);
+            computedStyle = null;
+            this.NoteLayoutChange(true);
             this.Invalidate();
             return;
         }

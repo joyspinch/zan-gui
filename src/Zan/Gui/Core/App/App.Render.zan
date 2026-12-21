@@ -1,5 +1,6 @@
 using System;
 using Zan.Gui.Backend;
+using Zan.Gui.Graphics;
 namespace Zan.Gui;
 public partial class App {
     void RenderFrameOverlays() {
@@ -46,9 +47,15 @@ public partial class App {
             return;
         }
         this.TraceFullPresent(26, true);
-        int blurMiss = Canvas.TakeBlurPartialMiss();
         if (Damage.partialFrame) {
             canvas.PopClip();
+            if (Damage.multiClipActive) {
+                Damage.multiClipActive = false;
+                GuiRuntime.EndMultiClipCapture();
+            }
+        }
+        int blurMiss = Canvas.TakeBlurPartialMiss();
+        if (Damage.partialFrame) {
             if (blurMiss > 0) {
                 Damage.blurMissStreak = Damage.blurMissStreak + 1;
                 if (!this.Damage.WidenDamageToGlass() || Damage.blurMissStreak >= 2) {
@@ -60,9 +67,25 @@ public partial class App {
             } else {
                 Damage.blurMissStreak = 0;
             }
-            window.PresentDirty(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH);
-            if (frameDiagnostics != null) {
-                frameDiagnostics.Partial(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH, blurMiss);
+            if (Damage.presentRectCount > 1) {
+                int totalPx = 0;
+                for (int i = 0; i < Damage.presentRectCount; i = i + 1) {
+                    int b = i * 4;
+                    int rx = Damage.presentRects[b];
+                    int ry = Damage.presentRects[b + 1];
+                    int rw = Damage.presentRects[b + 2];
+                    int rh = Damage.presentRects[b + 3];
+                    window.PresentDirty(rx, ry, rw, rh);
+                    totalPx = totalPx + rw * rh;
+                }
+                if (frameDiagnostics != null) {
+                    frameDiagnostics.Partial(Damage.presentX, Damage.presentY, totalPx, 1, blurMiss);
+                }
+            } else {
+                window.PresentDirty(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH);
+                if (frameDiagnostics != null) {
+                    frameDiagnostics.Partial(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH, blurMiss);
+                }
             }
         } else {
             window.PresentFull();
@@ -106,9 +129,21 @@ public partial class App {
         if (frameUpdate != null) { frameUpdate(); }
         this.BeginFrameAt(now);
     }
+    void ClearPartialDamage(int clearColor) {
+        if (Damage.multiClipActive && Damage.presentRectCount > 1) {
+            for (int i = 0; i < Damage.presentRectCount; i = i + 1) {
+                int b = i * 4;
+                canvas.ClearRect(Damage.presentRects[b], Damage.presentRects[b + 1],
+                                 Damage.presentRects[b + 2], Damage.presentRects[b + 3], clearColor);
+            }
+        } else {
+            canvas.ClearRect(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH, clearColor);
+        }
+    }
     void BeginFrameAt(long frameNowUs) {
         this.DiagFrameBegin();
         this.CheckPreparationFrameEntry();
+        Damage.CancelMultiClip();
         displayAnimationPending = false;
         if (window.GetHandle() == 0) { this.BeginOffscreenFrame(); return; }
         frameCadence.SetRate(window.RefreshRate());
@@ -159,7 +194,8 @@ public partial class App {
         Damage.partialFrame = false;
         Damage.partialBlocked = false;
         Damage.glassDeferred = false;
-        if (inputNeedsFrame) { Damage.partialPending = false; }
+        Damage.presentRectCount = 0;
+        if (inputNeedsFrame) { Damage.partialPending = false; Damage.pendingRectCount = 0; }
         if (Damage.partialPending && Damage.dmgW > 0 && Damage.dmgH > 0) {
             Damage.partialFrame = true;
         }
@@ -170,15 +206,50 @@ public partial class App {
         }
         inputNeedsFrame = false;
         wheelScrollInput = false;
-        if (!Damage.partialFrame) { Anim.animPrevValid = false; }
         if (Damage.partialFrame) {
-            // 下方内容照常绘制；裁剪将其限制在
-            // 损坏条带内，上一帧未触及的像素得以保留。
-            canvas.PushClip(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH);
             Damage.presentX = Damage.dmgX;
             Damage.presentY = Damage.dmgY;
             Damage.presentW = Damage.dmgW;
             Damage.presentH = Damage.dmgH;
+            int rc = Damage.pendingRectCount;
+            if (rc > 1) {
+                int n = rc * 4;
+                for (int i = 0; i < n; i = i + 1) {
+                    Damage.presentRects[i] = Damage.pendingRects[i];
+                }
+                Damage.presentRectCount = rc;
+            } else {
+                Damage.presentRects[0] = Damage.dmgX;
+                Damage.presentRects[1] = Damage.dmgY;
+                Damage.presentRects[2] = Damage.dmgW;
+                Damage.presentRects[3] = Damage.dmgH;
+                Damage.presentRectCount = 1;
+            }
+            Damage.pendingRectCount = 0;
+            bool multiClip = Damage.presentRectCount > 1
+                && shapeMode == 0 && !isTransparent && !glassNative && theme.glass == 0
+                && !GuiRuntime.IsRenderThreadActive()
+                && GuiRuntime.BeginMultiClipCapture(canvas.surfaceId, Damage.presentRects, Damage.presentRectCount);
+            Damage.multiClipActive = multiClip;
+            if (!multiClip && Damage.presentRectCount > 1) {
+                long totalArea = (long)canvas.Width() * (long)canvas.Height();
+                if (totalArea > 0L && (long)Damage.presentW * (long)Damage.presentH * 10L > totalArea * 6L) {
+                    Damage.partialFrame = false;
+                    Damage.presentRectCount = 0;
+                } else {
+                    Damage.presentRects[0] = Damage.presentX;
+                    Damage.presentRects[1] = Damage.presentY;
+                    Damage.presentRects[2] = Damage.presentW;
+                    Damage.presentRects[3] = Damage.presentH;
+                    Damage.presentRectCount = 1;
+                }
+            }
+        } else {
+            Damage.pendingRectCount = 0;
+        }
+        if (!Damage.partialFrame) { Anim.animPrevValid = false; }
+        if (Damage.partialFrame) {
+            canvas.PushClip(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH);
         }
         if (shapeMode != 0 || isTransparent) {
             int resizeBg = 0;
@@ -186,11 +257,8 @@ public partial class App {
                 lastResizeBg = resizeBg;
                 BackendWindow.SetResizeBackground(resizeBg);
             }
-            // 异形窗口：将整个表面清为完全透明，
-            // 轮廓仅由树绘制的像素定义（系统以逐像素 alpha
-            // 和抗锯齿边缘合成它）。
             if (Damage.partialFrame) {
-                canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH, 0);
+                this.ClearPartialDamage(0);
             } else {
                 canvas.Clear(0);
             }
@@ -203,20 +271,14 @@ public partial class App {
             }
             if (glassNative) {
                 StyleBox glassStyle = this.CachedWindowGlassStyle();
-                // 磨砂表面：将整个窗口清为*半透明*色调
-                // （而非完全透明），使系统背景均匀透出
-                // 模糊，同时窗口保持为实心带边框的玻璃面板。
-                // 完全透明的清除会让窗口在浅色背景上
-                // 显得通透/发白（且无边框）。
                 if (Damage.partialFrame) {
-                    canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH,
-                                     glassStyle.BgOr(0));
+                    this.ClearPartialDamage(glassStyle.BgOr(0));
                 } else {
                     canvas.Clear(glassStyle.BgOr(0));
                 }
             } else {
                 if (Damage.partialFrame) {
-                    canvas.ClearRect(Damage.dmgX, Damage.dmgY, Damage.dmgW, Damage.dmgH, bgStyle.BgOr(0));
+                    this.ClearPartialDamage(bgStyle.BgOr(0));
                 } else {
                     canvas.Clear(bgStyle.BgOr(0));
                 }

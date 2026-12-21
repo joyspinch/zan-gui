@@ -13,11 +13,15 @@ namespace Zan.Gui.Graphics.Cpu;
 
 public class GuiGlyphTileCache {
     public const int DefaultCapacity = 4096;
+    private const int L1Size = 512;
+    private const int L1Mask = 511;
 
     private int capacity;
     private int count;
     private long evictions;
     private Dictionary<long, int> indexByKey;
+    private long[] l1Keys;
+    private int[] l1Slots;
     private long[] keys;
     private GuiGlyphTile[] tiles;
     private int[] lefts;
@@ -35,6 +39,8 @@ public class GuiGlyphTileCache {
     private void Init(int cap) {
         this.capacity = cap > 0 ? cap : 1;
         this.indexByKey = new Dictionary<long, int>();
+        this.l1Keys = new long[GuiGlyphTileCache.L1Size];
+        this.l1Slots = new int[GuiGlyphTileCache.L1Size];
         this.keys = new long[this.capacity];
         this.tiles = new GuiGlyphTile[this.capacity];
         this.lefts = new int[this.capacity];
@@ -52,6 +58,10 @@ public class GuiGlyphTileCache {
 
     public void Clear() {
         this.indexByKey.Clear();
+        for (int i = 0; i < GuiGlyphTileCache.L1Size; i = i + 1) {
+            this.l1Keys[i] = 0L;
+            this.l1Slots[i] = -1;
+        }
         for (int i = 0; i < this.capacity; i = i + 1) {
             this.keys[i] = 0L;
             this.tiles[i] = null;
@@ -67,11 +77,17 @@ public class GuiGlyphTileCache {
 
     // 命中返回 tile 并把它移到表头；left/top 为字形位图相对笔位的偏移。
     public GuiGlyphTile TryGet(long key, out int left, out int top) {
-        int slot = -1;
-        if (!this.indexByKey.TryGetValue(key, out slot)) {
-            left = 0;
-            top = 0;
-            return null;
+        int h = (int)(((ulong)key ^ ((ulong)key >> 23) ^ ((ulong)key >> 41)) & (ulong)GuiGlyphTileCache.L1Mask);
+        int slot = this.l1Slots[h];
+        if (slot < 0 || this.l1Keys[h] != key) {
+            slot = -1;
+            if (!this.indexByKey.TryGetValue(key, out slot)) {
+                left = 0;
+                top = 0;
+                return null;
+            }
+            this.l1Keys[h] = key;
+            this.l1Slots[h] = slot;
         }
         if (slot != this.head) {
             this.Unlink(slot);
@@ -84,11 +100,14 @@ public class GuiGlyphTileCache {
 
     public void Put(long key, GuiGlyphTile tile, int left, int top) {
         if (tile == null) { return; }
+        int h = (int)(((ulong)key ^ ((ulong)key >> 23) ^ ((ulong)key >> 41)) & (ulong)GuiGlyphTileCache.L1Mask);
         int slot = -1;
         if (this.indexByKey.TryGetValue(key, out slot)) {
             this.tiles[slot] = tile;
             this.lefts[slot] = left;
             this.tops[slot] = top;
+            this.l1Keys[h] = key;
+            this.l1Slots[h] = slot;
             if (slot != this.head) {
                 this.Unlink(slot);
                 this.LinkToHead(slot);
@@ -104,6 +123,8 @@ public class GuiGlyphTileCache {
         this.lefts[slot] = left;
         this.tops[slot] = top;
         this.indexByKey[key] = slot;
+        this.l1Keys[h] = key;
+        this.l1Slots[h] = slot;
         this.LinkToHead(slot);
         this.count = this.count + 1;
     }
@@ -112,7 +133,13 @@ public class GuiGlyphTileCache {
         int slot = this.tail;
         if (slot < 0) { return; }
         this.Unlink(slot);
-        this.indexByKey.Remove(this.keys[slot]);
+        long oldKey = this.keys[slot];
+        int h = (int)(((ulong)oldKey ^ ((ulong)oldKey >> 23) ^ ((ulong)oldKey >> 41)) & (ulong)GuiGlyphTileCache.L1Mask);
+        if (this.l1Slots[h] == slot) {
+            this.l1Slots[h] = -1;
+            this.l1Keys[h] = 0L;
+        }
+        this.indexByKey.Remove(oldKey);
         this.keys[slot] = 0L;
         this.tiles[slot] = null;
         this.freeSlots[this.freeTop] = slot;

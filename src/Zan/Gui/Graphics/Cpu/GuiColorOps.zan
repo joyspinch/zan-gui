@@ -4,6 +4,7 @@
 using System;
 using System.Interop;
 using System.Runtime.Intrinsics;
+using System.Threading;
 
 namespace Zan.Gui.Engine.Core;
 
@@ -395,19 +396,24 @@ public static class GuiColorOps {
 
     private const int MaxCachedCornerRadius = 64;
     private static byte[][] canonicalCornerMasks = new byte[(GuiColorOps.MaxCachedCornerRadius + 1) * 8][];
+    private static int[] canonicalCornerReady = new int[(GuiColorOps.MaxCachedCornerRadius + 1) * 8];
 
-    // 预计算并缓存完整 r×r 圆角象限覆盖率遮罩（ci: 0=左上, 1=右上, 2=右下, 3=左下），消除每帧重复分配与开方运算。
+    // 预计算并缓存完整 r×r 圆角象限覆盖率遮罩（ci: 0=左上, 1=右上, 2=右下, 3=左下），消除每帧重复分配、锁竞争与开方运算。
     public static byte[] CanonicalCornerMask(int r, int ci, bool inverse) {
         if (r <= 0 || r > GuiColorOps.MaxCachedCornerRadius || ci < 0 || ci > 3) {
             return null;
         }
         int slot = (r << 3) | (ci << 1) | (inverse ? 1 : 0);
-        // 录制和回放都可能首次请求同一象限。锁内发布完整遮罩，之后只读。
+        if (Atomic.Load(ref GuiColorOps.canonicalCornerReady[slot], MemoryOrder.Acquire) != 0) {
+            return GuiColorOps.canonicalCornerMasks[slot];
+        }
+        // 录制和回放都可能首次请求同一象限。锁内构建完毕后以 Release 屏障发布只读遮罩。
         lock (GuiColorOps.canonicalCornerMasks) {
             byte[] hit = GuiColorOps.canonicalCornerMasks[slot];
             if (hit != null) { return hit; }
             byte[] cov = GuiColorOps.BuildCornerMask(r, ci, inverse);
             GuiColorOps.canonicalCornerMasks[slot] = cov;
+            Atomic.Store(ref GuiColorOps.canonicalCornerReady[slot], 1, MemoryOrder.Release);
             return cov;
         }
     }
@@ -543,21 +549,22 @@ public static class GuiColorOps {
         int rightI = (int)right;
         int count = rightI - leftI;
         int sxBase = (int)(left - (long)offsetX);
+        nint dstBase = (nint)dst;
+        nint srcBase = src != null ? (nint)src : (nint)0;
 
         for (int y = 0; y < dstHeight; y = y + 1) {
             int dstRow = y * dstStridePx;
+            nint dstRowPtr = dstBase + (nint)((long)dstRow * 4L);
             long sy = (long)y - (long)offsetY;
             if (sy < 0L || sy >= (long)srcHeight || count <= 0) {
-                for (int x = 0; x < dstWidth; x = x + 1) {
-                    dst[dstRow + x] = 0U;
-                }
+                NativeMemory.Fill(dstRowPtr, 0, (nint)((long)dstWidth * 4L));
                 continue;
             }
-            for (int x = 0; x < leftI; x = x + 1) {
-                dst[dstRow + x] = 0U;
+            if (leftI > 0) {
+                NativeMemory.Fill(dstRowPtr, 0, (nint)((long)leftI * 4L));
             }
-            for (int x = rightI; x < dstWidth; x = x + 1) {
-                dst[dstRow + x] = 0U;
+            if (rightI < dstWidth) {
+                NativeMemory.Fill(dstRowPtr + (nint)((long)rightI * 4L), 0, (nint)((long)(dstWidth - rightI) * 4L));
             }
 
             int syI = (int)sy;
@@ -565,9 +572,46 @@ public static class GuiColorOps {
             int dstIdx = dstRow + leftI;
 
             if (coverage == null) {
-                for (int x = 0; x < count; x = x + 1) {
-                    uint p = src[srcIdx + x];
-                    dst[dstIdx + x] = GuiColorOps.PremultiplyArgb(p, (p >> 24) & 255U);
+                nint sp = srcBase + (nint)((long)srcIdx * 4L);
+                nint dp = dstBase + (nint)((long)dstIdx * 4L);
+                int x = 0;
+                int lim4 = count - 3;
+                Vector128 vZero = Vector128.Zero;
+                while (x < lim4) {
+                    nint sAt = sp + (nint)(x * 4);
+                    nint dAt = dp + (nint)(x * 4);
+                    Vector128 v = Vector128.Load(sAt);
+                    if ((((v.Low & v.High) >>> 24) & 0xFF000000FFL) == 0xFF000000FFL) {
+                        Vector128.Store(dAt, v);
+                        x = x + 4;
+                        continue;
+                    }
+                    if ((((v.Low | v.High) >>> 24) & 0xFF000000FFL) == 0L) {
+                        Vector128.Store(dAt, vZero);
+                        x = x + 4;
+                        continue;
+                    }
+                    for (int k = 0; k < 4; k = k + 1) {
+                        uint p = NativeMemory.At<uint>(sAt, (long)k);
+                        uint a = p >>> 24;
+                        uint outP;
+                        if (a == 255U) {
+                            outP = p;
+                        } else if (a == 0U) {
+                            outP = 0U;
+                        } else {
+                            uint rb = (p & 0x00FF00FFU) * a;
+                            rb = ((rb + 0x00010001U + ((rb >>> 8) & 0x00FF00FFU)) >>> 8) & 0x00FF00FFU;
+                            uint g = GuiColorOps.Div255(((p >>> 8) & 255U) * a);
+                            outP = (a << 24) | rb | (g << 8);
+                        }
+                        NativeMemory.At<uint>(dAt, (long)k) = outP;
+                    }
+                    x = x + 4;
+                }
+                for (; x < count; x = x + 1) {
+                    uint p = NativeMemory.At<uint>(sp, (long)x);
+                    NativeMemory.At<uint>(dp, (long)x) = GuiColorOps.PremultiplyArgb(p, p >>> 24);
                 }
             } else {
                 int maskIdx = syI * coverageStride + sxBase;

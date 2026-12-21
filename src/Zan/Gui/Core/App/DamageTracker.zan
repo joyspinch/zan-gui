@@ -34,6 +34,10 @@ public class DamageTracker {
     int dmgY;
     int dmgW;
     int dmgH;
+    internal const int MaxDamageRects = 4;
+    internal const int MergeGapPx = 16;
+    internal int[] pendingRects = new int[20];
+    internal int pendingRectCount;
     // 本帧 PushClip 时锁定的上传矩形。dmg 在渲染期间还可能增长
     // （渲染中的 NoteDamage、PresentFrame 的 WidenDamageToGlass），
     // 但那些区域本帧没渲染过，画布上是上一帧的旧像素——上传它们
@@ -42,6 +46,9 @@ public class DamageTracker {
     int presentY;
     int presentW;
     int presentH;
+    internal int[] presentRects = new int[16];
+    internal int presentRectCount;
+    internal bool multiClipActive;
     // 本帧画过的玻璃面板矩形（glassPanels 强类型 Rect 实体列表为主表示，NoteGlassRect 记录，
     // BeginFrame 清空；glassRects 为扁平四元组整数视图）。损伤条带跨出某块玻璃时（模糊只能拿条带外
     // 的旧合成像素充数），下一帧把裁剪扩到相交面板的并集：模糊从
@@ -63,10 +70,13 @@ public class DamageTracker {
     // 救不回来——按 g_blur_partial_miss 的契约升级整窗帧，否则
     // 滚动串里每一帧都在欠账，整帧永远排不上。
     int blurMissStreak;
+    int paintSerial = 1;
 
     public DamageTracker(App owner) {
         app = owner;
     }
+
+    public int PaintSerial() { return this.paintSerial; }
 
     void NoteSpotlightDamage(Control hit) {
         // A pointer-follow effect can cover its owner's surface while the routed hit is a child.
@@ -86,18 +96,186 @@ public class DamageTracker {
         }
     }
 
+    internal int AddPendingRect(int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0 || app == null || app.canvas == null) { return 0; }
+        int cw = app.canvas.Width();
+        int ch = app.canvas.Height();
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        long x1L = (long)x + (long)w;
+        long y1L = (long)y + (long)h;
+        int x1 = x1L > (long)cw ? cw : (int)x1L;
+        int y1 = y1L > (long)ch ? ch : (int)y1L;
+        if (x1 <= x0 || y1 <= y0) { return 0; }
+        if (!partialPending) { pendingRectCount = 0; }
+        int slot = pendingRectCount * 4;
+        pendingRects[slot] = x0;
+        pendingRects[slot + 1] = y0;
+        pendingRects[slot + 2] = x1 - x0;
+        pendingRects[slot + 3] = y1 - y0;
+        pendingRectCount = pendingRectCount + 1;
+        this.CoalescePendingRects();
+        long sumArea = 0L;
+        int ux0 = cw;
+        int uy0 = ch;
+        int ux1 = 0;
+        int uy1 = 0;
+        for (int i = 0; i < pendingRectCount; i = i + 1) {
+            int b = i * 4;
+            int rx = pendingRects[b];
+            int ry = pendingRects[b + 1];
+            int rw = pendingRects[b + 2];
+            int rh = pendingRects[b + 3];
+            sumArea = sumArea + (long)rw * (long)rh;
+            if (rx < ux0) { ux0 = rx; }
+            if (ry < uy0) { uy0 = ry; }
+            if (rx + rw > ux1) { ux1 = rx + rw; }
+            if (ry + rh > uy1) { uy1 = ry + rh; }
+        }
+        long totalArea = (long)cw * (long)ch;
+        if (totalArea > 0L && sumArea * 10L > totalArea * 6L) {
+            partialPending = false;
+            pendingRectCount = 0;
+            return -1;
+        }
+        int uw = ux1 - ux0;
+        int uh = uy1 - uy0;
+        if (uw <= 0 || uh <= 0) {
+            partialPending = false;
+            pendingRectCount = 0;
+            return 0;
+        }
+        if (pendingRectCount > 1) {
+            long unionArea = (long)uw * (long)uh;
+            if (sumArea * 20L >= unionArea * 11L && (totalArea <= 0L || unionArea * 10L <= totalArea * 6L)) {
+                pendingRects[0] = ux0;
+                pendingRects[1] = uy0;
+                pendingRects[2] = uw;
+                pendingRects[3] = uh;
+                pendingRectCount = 1;
+            }
+        }
+        dmgX = ux0;
+        dmgY = uy0;
+        dmgW = uw;
+        dmgH = uh;
+        partialPending = true;
+        return 1;
+    }
+
+    private void MergeOverlappingPendingRects() {
+        bool merged = true;
+        while (merged && pendingRectCount > 1) {
+            merged = false;
+            for (int i = 0; i < pendingRectCount && !merged; i = i + 1) {
+                int bi = i * 4;
+                int ax0 = pendingRects[bi];
+                int ay0 = pendingRects[bi + 1];
+                int ax1 = ax0 + pendingRects[bi + 2];
+                int ay1 = ay0 + pendingRects[bi + 3];
+                for (int j = i + 1; j < pendingRectCount; j = j + 1) {
+                    int bj = j * 4;
+                    int bx0 = pendingRects[bj];
+                    int by0 = pendingRects[bj + 1];
+                    int bx1 = bx0 + pendingRects[bj + 2];
+                    int by1 = by0 + pendingRects[bj + 3];
+                    if (ax0 - MergeGapPx <= bx1 && bx0 - MergeGapPx <= ax1
+                        && ay0 - MergeGapPx <= by1 && by0 - MergeGapPx <= ay1) {
+                        int nx0 = ax0 < bx0 ? ax0 : bx0;
+                        int ny0 = ay0 < by0 ? ay0 : by0;
+                        int nx1 = ax1 > bx1 ? ax1 : bx1;
+                        int ny1 = ay1 > by1 ? ay1 : by1;
+                        pendingRects[bi] = nx0;
+                        pendingRects[bi + 1] = ny0;
+                        pendingRects[bi + 2] = nx1 - nx0;
+                        pendingRects[bi + 3] = ny1 - ny0;
+                        int last = (pendingRectCount - 1) * 4;
+                        if (bj != last) {
+                            pendingRects[bj] = pendingRects[last];
+                            pendingRects[bj + 1] = pendingRects[last + 1];
+                            pendingRects[bj + 2] = pendingRects[last + 2];
+                            pendingRects[bj + 3] = pendingRects[last + 3];
+                        }
+                        pendingRectCount = pendingRectCount - 1;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private void CoalescePendingRects() {
+        this.MergeOverlappingPendingRects();
+        while (pendingRectCount > MaxDamageRects) {
+            int bestI = 0;
+            int bestJ = 1;
+            long bestDead = 9223372036854775807L;
+            for (int i = 0; i < pendingRectCount; i = i + 1) {
+                int bi = i * 4;
+                int ax0 = pendingRects[bi];
+                int ay0 = pendingRects[bi + 1];
+                int aw = pendingRects[bi + 2];
+                int ah = pendingRects[bi + 3];
+                int ax1 = ax0 + aw;
+                int ay1 = ay0 + ah;
+                long areaA = (long)aw * (long)ah;
+                for (int j = i + 1; j < pendingRectCount; j = j + 1) {
+                    int bj = j * 4;
+                    int bx0 = pendingRects[bj];
+                    int by0 = pendingRects[bj + 1];
+                    int bw = pendingRects[bj + 2];
+                    int bh = pendingRects[bj + 3];
+                    int bx1 = bx0 + bw;
+                    int by1 = by0 + bh;
+                    int ux0 = ax0 < bx0 ? ax0 : bx0;
+                    int uy0 = ay0 < by0 ? ay0 : by0;
+                    int ux1 = ax1 > bx1 ? ax1 : bx1;
+                    int uy1 = ay1 > by1 ? ay1 : by1;
+                    long dead = (long)(ux1 - ux0) * (long)(uy1 - uy0) - areaA - (long)bw * (long)bh;
+                    if (dead < bestDead) {
+                        bestDead = dead;
+                        bestI = i;
+                        bestJ = j;
+                    }
+                }
+            }
+            int mbi = bestI * 4;
+            int mbj = bestJ * 4;
+            int mx0 = pendingRects[mbi] < pendingRects[mbj] ? pendingRects[mbi] : pendingRects[mbj];
+            int my0 = pendingRects[mbi + 1] < pendingRects[mbj + 1] ? pendingRects[mbi + 1] : pendingRects[mbj + 1];
+            int mx1 = (pendingRects[mbi] + pendingRects[mbi + 2]) > (pendingRects[mbj] + pendingRects[mbj + 2])
+                ? (pendingRects[mbi] + pendingRects[mbi + 2]) : (pendingRects[mbj] + pendingRects[mbj + 2]);
+            int my1 = (pendingRects[mbi + 1] + pendingRects[mbi + 3]) > (pendingRects[mbj] + pendingRects[mbj + 3])
+                ? (pendingRects[mbi + 1] + pendingRects[mbi + 3]) : (pendingRects[mbj] + pendingRects[mbj + 3]);
+            pendingRects[mbi] = mx0;
+            pendingRects[mbi + 1] = my0;
+            pendingRects[mbi + 2] = mx1 - mx0;
+            pendingRects[mbi + 3] = my1 - my0;
+            int last = (pendingRectCount - 1) * 4;
+            if (mbj != last) {
+                pendingRects[mbj] = pendingRects[last];
+                pendingRects[mbj + 1] = pendingRects[last + 1];
+                pendingRects[mbj + 2] = pendingRects[last + 2];
+                pendingRects[mbj + 3] = pendingRects[last + 3];
+            }
+            pendingRectCount = pendingRectCount - 1;
+            this.MergeOverlappingPendingRects();
+        }
+    }
+
     void NoteHoverDamage(Control oldControl, Control newControl) {
-        if (!app.AllowsPartialDamage()) { partialPending = false; return; }
-        // 同一批事件里已经有人要求过整窗重绘（RequestRedraw，说不清
-        // 改了哪些像素）：悬停不得反过来把它降级成一条条带，否则
-        // 那次状态变化改的像素永远不重画，一直就留在屏上。
+        if (oldControl != newControl) { this.paintSerial = this.paintSerial + 1; }
+        if (!app.AllowsPartialDamage()) { partialPending = false; pendingRectCount = 0; return; }
         if (partialBlocked) {
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
         if (app.blocksInputBelow || app.inputBlockPrevious
                 || app.capturedPointerControl != null) {
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
         if ((oldControl != null && oldControl.Tip != "")
@@ -106,61 +284,32 @@ public class DamageTracker {
                 || app.tooltipActiveLastFrame) {
             partialBlocked = true;
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
         bool hasRa = oldControl != null && oldControl.bw > 0 && oldControl.bh > 0;
         bool hasRb = newControl != null && newControl.bw > 0 && newControl.bh > 0;
         if (!hasRa && !hasRb) {
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
         if (app.canvas == null) {
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
         int pad = app.Scale(6);
-        int x0 = app.canvas.Width();
-        int y0 = app.canvas.Height();
-        int x1 = 0;
-        int y1 = 0;
         if (hasRa) {
-            if (oldControl.bx < x0) { x0 = oldControl.bx; }
-            if (oldControl.by < y0) { y0 = oldControl.by; }
-            if (oldControl.bx + oldControl.bw > x1) { x1 = oldControl.bx + oldControl.bw; }
-            if (oldControl.by + oldControl.bh > y1) { y1 = oldControl.by + oldControl.bh; }
+            if (this.AddPendingRect(oldControl.bx - pad, oldControl.by - pad, oldControl.bw + pad * 2, oldControl.bh + pad * 2) < 0) {
+                return;
+            }
         }
         if (hasRb) {
-            if (newControl.bx < x0) { x0 = newControl.bx; }
-            if (newControl.by < y0) { y0 = newControl.by; }
-            if (newControl.bx + newControl.bw > x1) { x1 = newControl.bx + newControl.bw; }
-            if (newControl.by + newControl.bh > y1) { y1 = newControl.by + newControl.bh; }
+            if (this.AddPendingRect(newControl.bx - pad, newControl.by - pad, newControl.bw + pad * 2, newControl.bh + pad * 2) < 0) {
+                return;
+            }
         }
-        x0 = x0 - pad;
-        y0 = y0 - pad;
-        x1 = x1 + pad;
-        y1 = y1 + pad;
-        // 本批事件里已声明的损伤（NoteDamage：勾选框、换标签、滚动……）
-        // 要一并算进来。悬停条带直接覆盖它们的话，那些区域既不重画
-        // 也不上传，屏上就挂着旧像素，直到下一次整窗重绘。
-        if (partialPending) {
-            if (dmgX < x0) { x0 = dmgX; }
-            if (dmgY < y0) { y0 = dmgY; }
-            if (dmgX + dmgW > x1) { x1 = dmgX + dmgW; }
-            if (dmgY + dmgH > y1) { y1 = dmgY + dmgH; }
-        }
-        if (x0 < 0) { x0 = 0; }
-        if (y0 < 0) { y0 = 0; }
-        if (x1 > app.canvas.Width()) { x1 = app.canvas.Width(); }
-        if (y1 > app.canvas.Height()) { y1 = app.canvas.Height(); }
-        if (x1 - x0 <= 0 || y1 - y0 <= 0) {
-            partialPending = false;
-            return;
-        }
-        dmgX = x0;
-        dmgY = y0;
-        dmgW = x1 - x0;
-        dmgH = y1 - y0;
-        partialPending = true;
     }
 
     // StyleBox 在画玻璃时登记面板矩形（本帧内有效）。见 glassPanels 与 glassRects。
@@ -236,6 +385,11 @@ public class DamageTracker {
         dmgY = y0;
         dmgW = w;
         dmgH = h;
+        pendingRects[0] = x0;
+        pendingRects[1] = y0;
+        pendingRects[2] = w;
+        pendingRects[3] = h;
+        pendingRectCount = 1;
         partialPending = true;
         return true;
     }
@@ -257,9 +411,6 @@ public class DamageTracker {
         if (!glassRefreshOwe || app.ScrollBurstActive()) { return; }
         if (glassRefreshArmedAt >= 0) {
             if (glassRefreshArmedAt != app.frameCount) {
-                // 还账帧已渲染：裁剪罩住了全部欠账面板，模糊重算过，
-                // 销账。期间若又有新的暂用（玻璃Deferred），NoteGlassDeferred
-                // 已把 armedAt 拍回 -1，走不到这里。
                 glassRefreshOwe = false;
                 glassRefreshArmedAt = 0 - 1;
                 if (glassDeferredPanels != null) { glassDeferredPanels.Clear(); }
@@ -315,6 +466,11 @@ public class DamageTracker {
         dmgY = y0;
         dmgW = w;
         dmgH = h;
+        pendingRects[0] = x0;
+        pendingRects[1] = y0;
+        pendingRects[2] = w;
+        pendingRects[3] = h;
+        pendingRectCount = 1;
         partialPending = true;
         glassRefreshArmedAt = app.frameCount;
     }
@@ -323,41 +479,69 @@ public class DamageTracker {
     // next-frame damage or nested clips installed by a component.
     public bool FrameDamageContains(int x, int y, int w, int h) {
         if (!partialFrame) { return true; }
-        return w >= 0 && h >= 0 && x >= presentX && y >= presentY
-        && (long)x + w <= (long)presentX + presentW
-        && (long)y + h <= (long)presentY + presentH;
+        if (w < 0 || h < 0) { return false; }
+        if (presentRectCount > 1) {
+            long x1 = (long)x + (long)w;
+            long y1 = (long)y + (long)h;
+            for (int i = 0; i < presentRectCount; i = i + 1) {
+                int b = i * 4;
+                int rx = presentRects[b];
+                int ry = presentRects[b + 1];
+                int rw = presentRects[b + 2];
+                int rh = presentRects[b + 3];
+                if (x >= rx && y >= ry && x1 <= (long)rx + (long)rw && y1 <= (long)ry + (long)rh) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return x >= presentX && y >= presentY
+            && (long)x + w <= (long)presentX + presentW
+            && (long)y + h <= (long)presentY + presentH;
     }
     public bool FrameDamageIntersects(int x, int y, int w, int h) {
         if (!partialFrame || presentW <= 0 || presentH <= 0) { return true; }
         if (w <= 0 || h <= 0) { return false; }
-        return (long)x + w > presentX && (long)y + h > presentY
-            && x < (long)presentX + presentW && y < (long)presentY + presentH;
+        long x1 = (long)x + (long)w;
+        long y1 = (long)y + (long)h;
+        if (x1 <= (long)presentX || y1 <= (long)presentY
+            || (long)x >= (long)presentX + (long)presentW
+            || (long)y >= (long)presentY + (long)presentH) {
+            return false;
+        }
+        if (presentRectCount > 1) {
+            for (int i = 0; i < presentRectCount; i = i + 1) {
+                int b = i * 4;
+                int rx = presentRects[b];
+                int ry = presentRects[b + 1];
+                int rw = presentRects[b + 2];
+                int rh = presentRects[b + 3];
+                if (x1 > (long)rx && y1 > (long)ry
+                    && (long)x < (long)rx + (long)rw
+                    && (long)y < (long)ry + (long)rh) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
     }
 
     // Require the next actual frame to be full without scheduling a redraw.
     // This does not change the current frame's clip; Present and abort keep the latch.
     public void RequireFullFrame() {
         forceFullNext = true;
+        this.paintSerial = this.paintSerial + 1;
     }
 
     // An input frame can arrive before the animation deadline. Its clip must
     // still visit active animations so they can request their following frame.
     internal void IncludeAnimation() {
-        if (app.Anim.animRectAll) { partialPending = false; return; }
+        if (app.Anim.animRectAll) { partialPending = false; pendingRectCount = 0; return; }
         if (!app.Anim.animRectValid) { return; }
         int x; int y; int w; int h;
         app.Anim.CommitAnimDamage(out x, out y, out w, out h);
-        if (partialPending) {
-            int right = Math.Max(dmgX + dmgW, x + w);
-            int bottom = Math.Max(dmgY + dmgH, y + h);
-            dmgX = Math.Min(dmgX, x);
-            dmgY = Math.Min(dmgY, y);
-            dmgW = right - dmgX;
-            dmgH = bottom - dmgY;
-        } else {
-            dmgX = x; dmgY = y; dmgW = w; dmgH = h;
-            partialPending = true;
-        }
+        this.AddPendingRect(x, y, w, h);
     }
 
     // 声明本次状态变化只改变 [x,y,w,h] 这块像素：下一帧被裁剪
@@ -365,44 +549,16 @@ public class DamageTracker {
     // 同一帧里任何 RequestRedraw 都会让下一帧回到整窗重绘。
     public void NoteDamage(int x, int y, int w, int h) {
         if (w <= 0 || h <= 0) { return; }
+        this.paintSerial = this.paintSerial + 1;
         if (!app.AllowsPartialDamage()) { partialBlocked = true; }
         app.needsRedraw = true;
         // 画布已销毁（离屏宿主拆除后仍收到悬停离开等通知）：没有可裁的视口，只记重绘。
         if (partialBlocked || app.blocksInputBelow || app.canvas == null) {
             partialPending = false;
+            pendingRectCount = 0;
             return;
         }
-        int x0 = x;
-        int y0 = y;
-        int x1 = x + w;
-        int y1 = y + h;
-        if (partialPending) {
-            if (dmgX < x0) { x0 = dmgX; }
-            if (dmgY < y0) { y0 = dmgY; }
-            if (dmgX + dmgW > x1) { x1 = dmgX + dmgW; }
-            if (dmgY + dmgH > y1) { y1 = dmgY + dmgH; }
-        }
-        if (x0 < 0) { x0 = 0; }
-        if (y0 < 0) { y0 = 0; }
-        if (x1 > app.canvas.Width()) { x1 = app.canvas.Width(); }
-        if (y1 > app.canvas.Height()) { y1 = app.canvas.Height(); }
-        if (x1 - x0 <= 0 || y1 - y0 <= 0) {
-            partialPending = false;
-            return;
-        }
-        int dw = x1 - x0;
-        int dh = y1 - y0;
-        // 若脏区面积超过视口总面积的 60%，平滑退回整帧绘制，避免条带频繁裁剪开销
-        int totalArea = app.canvas.Width() * app.canvas.Height();
-        if (totalArea > 0 && (long)dw * (long)dh * 10 > (long)totalArea * 6) {
-            partialPending = false;
-            return;
-        }
-        dmgX = x0;
-        dmgY = y0;
-        dmgW = dw;
-        dmgH = dh;
-        partialPending = true;
+        this.AddPendingRect(x, y, w, h);
     }
 
     // 滚轮把某块可滚动区域的内容平移了一段：变的只有这块像素，
@@ -415,10 +571,20 @@ public class DamageTracker {
         this.NoteDamage(x, y, w, h);
     }
 
+    internal void CancelMultiClip() {
+        if (multiClipActive) {
+            multiClipActive = false;
+            Zan.Gui.Graphics.GuiRuntime.CancelMultiClipCapture();
+        }
+    }
+
     // 强制下一帧完整重绘（任何非单纯
     // 悬停移动的情况：滚动、输入、缩放、动画、换肤……）。
     void CancelPartialFrame() {
         partialPending = false;
+        pendingRectCount = 0;
+        this.CancelMultiClip();
+        this.paintSerial = this.paintSerial + 1;
     }
 
     // 向下一次 Present 宣告扁平的 [x,y,w,h,...] 损伤矩形列表。

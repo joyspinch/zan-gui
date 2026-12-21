@@ -154,6 +154,17 @@ public partial class GuiRuntime {
         host.DrawSingleGlyphTile(surface, mask, x - pad, y - pad, color);
         return true;
     }
+
+    private static bool DrawNativeTextOutlinedLocked(GuiHost host, int surfaceId, int x, int y, string text, uint color, uint outlineColor, float size, int offsetPx) {
+        GuiSurface surface = host.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) { return false; }
+        GuiGlyphTile mask = MacCoreText.Rasterize(text, size, false);
+        if (mask == null || !mask.IsValid()) { return false; }
+        if (mask.Width > 2048 - 2 || mask.Height > 2048 - 2) { return false; }
+        int pad = MacCoreText.Padding(size);
+        host.DrawSingleGlyphTileOutlined(surface, mask, x - pad, y - pad, color, outlineColor, offsetPx);
+        return true;
+    }
 #endif
 
     private static bool ContainsNonBmp(string text) {
@@ -195,6 +206,29 @@ public partial class GuiRuntime {
         }
         if (GuiRuntime.textStatEnabled != 0) {
             GuiRuntime.RecordTextAtlasLocked(text, (int)(fontSize + 0.5f), bold);
+            if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
+            GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
+            GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
+        }
+    }
+
+    internal static void ExecuteTextOutlinedCmdLocked(GuiHost hostInst, int surfaceId, int x, int y, string text,
+                                                      int color, int outlineColor, float fontSize, int offsetPx) {
+        bool drawn = false;
+#if MACOS
+        if (GuiRuntime.useNativeDefaultFont && !GuiRuntime.ContainsNonBmp(text)) {
+            drawn = GuiRuntime.DrawNativeTextOutlinedLocked(hostInst, surfaceId, x, y, text,
+                unchecked((uint)color), unchecked((uint)outlineColor), fontSize, offsetPx);
+        }
+#endif
+        if (!drawn) {
+            int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            if (fontId <= 0) { return; }
+            hostInst.DrawTextOutlined(surfaceId, fontId, x, y, text,
+                unchecked((uint)color), unchecked((uint)outlineColor), offsetPx, fontSize);
+        }
+        if (GuiRuntime.textStatEnabled != 0) {
+            GuiRuntime.RecordTextAtlasLocked(text, (int)(fontSize + 0.5f), false);
             if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
             GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
             GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
@@ -475,6 +509,9 @@ public partial class GuiRuntime {
         if (rt != null && rt.IsRunning && GuiRuntime.CanRecordStreamFast() && rt.MainOwnsHost) {
             return GuiRuntime.host;
         }
+        if ((rt == null || !rt.IsRunning) && GuiRuntime.host != null && !GuiRuntime.host.IsDisposed) {
+            return GuiRuntime.host;
+        }
         return GuiRuntime.EnsureHostLocked();
     }
 
@@ -532,6 +569,28 @@ public partial class GuiRuntime {
 
     public static void DrawText(int surfaceId, int x, int y, string text, int color, int fontSize) {
         GuiRuntime.SubmitText(surfaceId, x, y, text, color, (float)fontSize, "", false, false, false, 0, null);
+    }
+
+    public static void DrawTextOutlined(int surfaceId, int x, int y, string text, int color, int outlineColor, int fontSize, int offsetPx) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        if ((color & 0xFF000000) == 0 && (offsetPx <= 0 || (outlineColor & 0xFF000000) == 0)) { return; }
+        if (GuiRuntime.CanRecordStreamFast() && GuiRuntime.textStatEnabled == 0) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPushTextOutlined(surfaceId, x, y, text, color, outlineColor, fontSize, offsetPx)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPushTextOutlined(surfaceId, x, y, text, color, outlineColor, fontSize, offsetPx);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.ExecuteTextOutlinedCmdLocked(GuiRuntime.EnsureHostLocked(), surfaceId, x, y, text,
+                color, outlineColor, (float)fontSize, offsetPx);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
     }
 
     public static void DrawTextBold(int surfaceId, int x, int y, string text, int color, int fontSize) {

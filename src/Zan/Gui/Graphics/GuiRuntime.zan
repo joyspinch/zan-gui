@@ -186,6 +186,9 @@ public partial class GuiRuntime {
     private static bool streamEnabled = false;
     private static int streamHasPending = 0;
     private static long renderThreadSyncCount = 0L;
+    private static int multiClipSurfaceId = -1;
+    private static int[] multiClipRects = new int[16];
+    private static int multiClipRectCount = 0;
 
     private static int[] EnsurePolyPtsScratchLocked(int needed) {
         if (GuiRuntime.polyPtsScratch == null || GuiRuntime.polyPtsScratch.Length < needed) {
@@ -234,6 +237,69 @@ public partial class GuiRuntime {
 
     private static bool CanRecordStreamFast() {
         return GuiRuntime.streamEnabled && Thread.CurrentId() == GuiRuntime.streamOwnerTid;
+    }
+
+    private static bool ShouldRecordExtendedStream() {
+        return (GuiRuntime.IsRenderThreadActive() || GuiRuntime.multiClipSurfaceId >= 0)
+            && GuiRuntime.CanRecordStreamFast();
+    }
+
+    internal static bool BeginMultiClipCapture(int surfaceId, int[] rects, int rectCount) {
+        if (surfaceId < 0 || rects == null || rectCount <= 1 || rectCount > 4) { return false; }
+        if (GuiRuntime.IsRenderThreadActive() || GuiRuntime.textStatEnabled != 0) { return false; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (h == null || h.IsDisposed || h.IsGpuActive || !GuiRuntime.CanRecordStreamFast()) { return false; }
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return false; }
+            int n = rectCount * 4;
+            for (int i = 0; i < n; i = i + 1) {
+                GuiRuntime.multiClipRects[i] = rects[i];
+            }
+            GuiRuntime.multiClipRectCount = rectCount;
+            GuiRuntime.multiClipSurfaceId = surfaceId;
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    internal static void EndMultiClipCapture() {
+        GuiRuntime.AcquireLock();
+        try {
+            if (GuiRuntime.multiClipSurfaceId < 0) { return; }
+            int sid = GuiRuntime.multiClipSurfaceId;
+            int rc = GuiRuntime.multiClipRectCount;
+            GuiRuntime.multiClipSurfaceId = -1;
+            GuiRuntime.multiClipRectCount = 0;
+            GuiHost h = GuiRuntime.host;
+            if (GuiRuntime.streamHasPending != 0 && GuiRuntime.inlineStream != null && GuiRuntime.inlineStream.Count > 0) {
+                GuiRuntime.streamHasPending = 0;
+                if (h != null && !h.IsDisposed && rc > 0) {
+                    GuiRuntime.inlineStream.ExecuteMultiClipCpu(h, sid, GuiRuntime.multiClipRects, rc, false);
+                } else {
+                    GuiRuntime.inlineStream.Reset();
+                }
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    internal static void CancelMultiClipCapture() {
+        GuiRuntime.AcquireLock();
+        try {
+            if (GuiRuntime.multiClipSurfaceId < 0) { return; }
+            GuiRuntime.multiClipSurfaceId = -1;
+            GuiRuntime.multiClipRectCount = 0;
+            GuiRuntime.streamHasPending = 0;
+            if (GuiRuntime.inlineStream != null) {
+                GuiRuntime.inlineStream.Reset();
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
     }
 
     // 刷新当前线程录制的命令缓冲：独立渲染线程开启时异步投递，否则单次持锁就地回放。
@@ -379,7 +445,13 @@ public partial class GuiRuntime {
                 }
             } else if (GuiRuntime.streamHasPending != 0 && GuiRuntime.inlineStream != null && GuiRuntime.inlineStream.Count > 0) {
                 GuiRuntime.streamHasPending = 0;
-                GuiRuntime.inlineStream.Execute(h);
+                if (GuiRuntime.multiClipSurfaceId >= 0 && GuiRuntime.multiClipRectCount > 0) {
+                    GuiRuntime.inlineStream.ExecuteMultiClipCpu(
+                        h, GuiRuntime.multiClipSurfaceId, GuiRuntime.multiClipRects, GuiRuntime.multiClipRectCount, true);
+                    if (GuiRuntime.inlineStream.Count > 0) { GuiRuntime.streamHasPending = 1; }
+                } else {
+                    GuiRuntime.inlineStream.Execute(h);
+                }
             }
             return h;
         }
@@ -649,7 +721,10 @@ public partial class GuiRuntime {
     public static int CreateSurface(int width, int height) {
         GuiRuntime.AcquireLock();
         try {
-            return GuiRuntime.EnsureHostLocked().CreateSurface(width, height);
+            GuiHost h = (!GuiRuntime.IsRenderThreadActive() && GuiRuntime.multiClipSurfaceId >= 0
+                && GuiRuntime.host != null && !GuiRuntime.host.IsDisposed)
+                ? GuiRuntime.host : GuiRuntime.EnsureHostLocked();
+            return h.CreateSurface(width, height);
         } finally {
             GuiRuntime.ReleaseLock();
         }

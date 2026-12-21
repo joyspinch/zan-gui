@@ -61,7 +61,7 @@ public class GuiHost : IDisposable {
         this.glyphTileCache = new GuiGlyphTileCache();
         this.textRunCache = new GuiTextRunCache();
         this.layoutScratch = new List<PositionedGlyph>();
-        this.glyphRunScratch = new GuiGlyphRun(0U, new GuiGlyphItem[1], 0);
+        this.glyphRunScratch = new GuiGlyphRun(0U, new GuiGlyphItem[4], 0);
         this.nextSurfaceId = 1;
         this.nextFontId = 1;
         this.nextGlyphTileId = 1U;
@@ -448,6 +448,37 @@ public class GuiHost : IDisposable {
         batch.Count = 0;
     }
 
+    public void DrawSingleGlyphTileOutlined(GuiSurface surface, GuiGlyphTile tile, int x, int y, uint color, uint outlineColor, int offsetPx) {
+        if (this.disposed || surface == null || tile == null || surface.ClipX0 >= surface.ClipX1 || surface.ClipY0 >= surface.ClipY1) { return; }
+        int o = offsetPx > 0 ? offsetPx : 0;
+        if (tile.Left == 0 && tile.Top == 0 &&
+            ((long)x - o >= surface.ClipX1 || (long)y - o >= surface.ClipY1 ||
+             (long)x + tile.Width + o <= surface.ClipX0 || (long)y + tile.Height + o <= surface.ClipY0)) { return; }
+        GuiGlyphRun batch = this.glyphRunScratch;
+        IGuiBackend be = this.ActiveBackend;
+        if (o > 0 && ((outlineColor >> 24) & 255U) != 0U) {
+            batch.Items[0] = new GuiGlyphItem(tile, x - o, y);
+            batch.Items[1] = new GuiGlyphItem(tile, x + o, y);
+            batch.Items[2] = new GuiGlyphItem(tile, x, y - o);
+            batch.Items[3] = new GuiGlyphItem(tile, x, y + o);
+            batch.Color = outlineColor;
+            batch.Count = 4;
+            be.GlyphRun(surface, batch);
+            batch.Items[0].Tile = null;
+            batch.Items[1].Tile = null;
+            batch.Items[2].Tile = null;
+            batch.Items[3].Tile = null;
+        }
+        if (((color >> 24) & 255U) != 0U) {
+            batch.Items[0] = new GuiGlyphItem(tile, x, y);
+            batch.Color = color;
+            batch.Count = 1;
+            be.GlyphRun(surface, batch);
+            batch.Items[0].Tile = null;
+        }
+        batch.Count = 0;
+    }
+
     // 排版 + 取 tile，产出相对笔位 (x, y) 的 (tile, dx, dy) 序列。
     private GuiTextRun BuildTextRun(TrueTypeFont font, string text, float sizePx, bool bold, bool oblique, Matrix2D linear) {
         if (this.layoutScratch == null) {
@@ -553,6 +584,59 @@ public class GuiHost : IDisposable {
         batch.Dy = run.Dy;
         try {
             this.ActiveBackend.GlyphRun(surface, batch);
+        } finally {
+            batch.Tiles = null;
+            batch.Dx = null;
+            batch.Dy = null;
+            batch.Count = 0;
+        }
+        return true;
+    }
+
+    public bool DrawTextOutlined(int surfaceId, int fontId, int x, int y, string text, uint color, uint outlineColor, int offsetPx, float sizePx) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        TrueTypeFont font = this.GetFont(fontId);
+        if (surface == null || !surface.IsValid() || font == null || sizePx <= 0.0f) {
+            return false;
+        }
+        if (text == null || text.Length == 0 || surface.ClipX0 >= surface.ClipX1 || surface.ClipY0 >= surface.ClipY1) {
+            return true;
+        }
+        int o = offsetPx > 0 ? offsetPx : 0;
+        bool hasOutline = o > 0 && ((outlineColor >> 24) & 255U) != 0U;
+        bool hasFill = ((color >> 24) & 255U) != 0U;
+        if (!hasOutline && !hasFill) { return true; }
+        this.textRunCache.SyncGeneration(TrueTypeFont.FallbackGeneration);
+        long runKey = GuiTextRunCache.MakeKey(fontId, sizePx, 0);
+        GuiTextRun run = this.textRunCache.TryGet(runKey, text);
+        if (run == null) {
+            run = this.BuildTextRun(font, text, sizePx, false, false, null);
+            this.textRunCache.Put(runKey, run);
+        }
+        if (run.Count <= 0) { return true; }
+        int pad = hasOutline ? o : 0;
+        if (run.InkX1 > run.InkX0 && run.InkY1 > run.InkY0 &&
+            ((long)x + run.InkX1 + pad <= surface.ClipX0 || (long)x + run.InkX0 - pad >= surface.ClipX1 ||
+             (long)y + run.InkY1 + pad <= surface.ClipY0 || (long)y + run.InkY0 - pad >= surface.ClipY1)) { return true; }
+        GuiGlyphRun batch = this.glyphRunScratch;
+        batch.Count = run.Count;
+        batch.Tiles = run.Tiles;
+        batch.Dx = run.Dx;
+        batch.Dy = run.Dy;
+        IGuiBackend be = this.ActiveBackend;
+        try {
+            if (hasOutline) {
+                batch.Color = outlineColor;
+                batch.OriginX = x - o; batch.OriginY = y; be.GlyphRun(surface, batch);
+                batch.OriginX = x + o; batch.OriginY = y; be.GlyphRun(surface, batch);
+                batch.OriginX = x; batch.OriginY = y - o; be.GlyphRun(surface, batch);
+                batch.OriginX = x; batch.OriginY = y + o; be.GlyphRun(surface, batch);
+            }
+            if (hasFill) {
+                batch.Color = color;
+                batch.OriginX = x; batch.OriginY = y;
+                be.GlyphRun(surface, batch);
+            }
         } finally {
             batch.Tiles = null;
             batch.Dx = null;

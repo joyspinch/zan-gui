@@ -315,9 +315,16 @@ public partial class StyleSheet {
     void ApplyBox(StyleBox b, string selector) {
         if (b == null || selector == null || selector == "") { return; }
         CssDeclNode block = this.Block(selector);
+        int lt = layeredRules == null ? 0 : layeredRules.Count;
+        if (lt == 0) {
+            if (block == null) { return; }
+            StyleSheet.ApplyBoxBlock(b, block, false);
+            StyleSheet.ApplyBoxBlock(b, block, true);
+            StyleSheet.ResolveCurrentColor(b);
+            return;
+        }
         List<CssDeclNode> layered = new List<CssDeclNode>();
         List<long> rank = new List<long>();
-        int lt = layeredRules == null ? 0 : layeredRules.Count;
         for (int i = 0; i < lt; i = i + 1) {
             StyleLayerRule r = layeredRules[i];
             if (r == null || r.selector != selector || r.block == null || !r.block.IsObject()) { continue; }
@@ -820,43 +827,105 @@ public partial class StyleSheet {
         }
         if (visual) { StyleSheet.CopyToControl(box, c); }
     }
+    static bool IsSelfOnlyInlineKey(string k) {
+        return k == "position" || k == "left" || k == "top" || k == "right" || k == "bottom"
+            || k == "opacity" || k == "z-index" || k == "background" || k == "background-color"
+            || k == "border-color" || k == "border-radius";
+    }
+    static bool InlineBlocksOnlyDifferInSelfProps(CssDeclNode prevBlock, CssDeclNode nextBlock) {
+        if (nextBlock == null) { return false; }
+        CssDeclNode prevImp = prevBlock != null ? prevBlock.Get("__zan_important") : null;
+        CssDeclNode nextImp = nextBlock.Get("__zan_important");
+        int nextCount = nextBlock.Count();
+        for (int i = 0; i < nextCount; i = i + 1) {
+            string k = nextBlock.KeyAt(i);
+            if (StyleSheet.InternalKey(k)) { continue; }
+            if (prevBlock == null) {
+                if (!StyleSheet.IsSelfOnlyInlineKey(k)) { return false; }
+                continue;
+            }
+            CssDeclNode pv = prevBlock.Get(k);
+            CssDeclNode nv = nextBlock.ValAt(i);
+            bool pImp = prevImp != null && prevImp.Get(k) != null;
+            bool nImp = nextImp != null && nextImp.Get(k) != null;
+            if (pv == null || pImp != nImp || StyleSheet.ValStr(pv) != StyleSheet.ValStr(nv)
+                || StyleSheet.IsPrescaled(prevBlock, k, pImp) != StyleSheet.IsPrescaled(nextBlock, k, nImp)) {
+                if (!StyleSheet.IsSelfOnlyInlineKey(k)) { return false; }
+            }
+        }
+        if (prevBlock != null) {
+            int prevCount = prevBlock.Count();
+            for (int i = 0; i < prevCount; i = i + 1) {
+                string k = prevBlock.KeyAt(i);
+                if (StyleSheet.InternalKey(k)) { continue; }
+                if (nextBlock.Get(k) == null && !StyleSheet.IsSelfOnlyInlineKey(k)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     static void ApplyInline(StyleNode c, string decls) {
-        if (c == null || decls == null) { return; }
+        StyleSheet.ApplyInlineDiff(c, decls);
+    }
+    static bool ApplyInlineDiff(StyleNode c, string decls) {
+        if (c == null || decls == null) { return false; }
         string inlineCss = StyleSheet.Trim(decls);
+        string prevCss = c.InlineStyleCss();
+        CssDeclNode prevBlock = c.InlineStyleBlock();
+        if (inlineCss == prevCss && (inlineCss == "" || prevBlock != null)) {
+            return false;
+        }
         c.SetInlineStyleCss(inlineCss);
-        if (inlineCss == "") { return; }
-        StyleSheet sheet = Css.Parse(".zan-inline { " + inlineCss + " }");
-        CssDeclNode block = sheet.Block(".zan-inline");
-        if (block == null) { return; }
+        if (inlineCss == "") { return true; }
+        bool cacheable = inlineCss.IndexOf("var(") < 0 && inlineCss.IndexOf("/*") < 0
+            && inlineCss.IndexOf("{") < 0 && inlineCss.IndexOf("}") < 0;
+        CssDeclNode block;
+        if (cacheable) {
+            block = Css.ParseBlockIndexed(inlineCss, null, null, 0);
+            if (block != null) { c.SetInlineStyleBlock(block); }
+        } else {
+            StyleSheet sheet = Css.Parse(".zan-inline { " + inlineCss + " }");
+            block = sheet.Block(".zan-inline");
+        }
+        if (block == null) { return true; }
         CssDeclNode w = block.Get("width");
         if (w != null) { c.SetStylePrefW(StyleSheet.Num(StyleSheet.ValStr(w))); }
         CssDeclNode h = block.Get("height");
         if (h != null) { c.SetStylePrefH(StyleSheet.Num(StyleSheet.ValStr(h))); }
         CssDeclNode gap = block.Get("gap");
         if (gap != null) { c.SetStyleGap(gap.AsInt(0)); }
+        if (!cacheable) { return true; }
+        if (prevBlock == null && prevCss != null && prevCss != "") { return true; }
+        return !StyleSheet.InlineBlocksOnlyDifferInSelfProps(prevBlock, block);
     }
     static void ReplayInline(StyleBox b, StyleNode c, int resolvedFont, bool fontPhysical) {
         if (b == null || c == null) { return; }
         string decls = c.InlineStyleCss();
         if (decls == null || decls == "") { return; }
-        string source = ".zan-inline { " + decls + " }";
-        StyleSheet sheet;
-        // Removing CSS comments can join the tokens that form var(.
-        if (decls.IndexOf("var(") < 0 && decls.IndexOf("/*") < 0) {
-            sheet = Css.Parse(source);
-        } else {
-            List<CssVarDecl> vars = b.envTheme == null ? new List<CssVarDecl>()
-                : Style.VarsFromTheme(b.envTheme);
-            int physicalCount = vars.Count;
-            if (b.envSheet != null && b.envSheet.vars != null) {
-                for (int i = 0; i < b.envSheet.vars.Count(); i = i + 1) {
-                    vars.Add(new CssVarDecl(b.envSheet.vars.KeyAt(i),
-                        StyleSheet.ValStr(b.envSheet.vars.ValAt(i))));
+        CssDeclNode block = c.InlineStyleBlock();
+        StyleSheet sheet = null;
+        if (block == null) {
+            // Removing CSS comments can join the tokens that form var(.
+            if (decls.IndexOf("var(") < 0 && decls.IndexOf("/*") < 0
+                && decls.IndexOf("{") < 0 && decls.IndexOf("}") < 0) {
+                block = Css.ParseBlockIndexed(decls, null, null, 0);
+                if (block != null) { c.SetInlineStyleBlock(block); }
+            } else {
+                string source = ".zan-inline { " + decls + " }";
+                List<CssVarDecl> vars = b.envTheme == null ? new List<CssVarDecl>()
+                    : Style.VarsFromTheme(b.envTheme);
+                int physicalCount = vars.Count;
+                if (b.envSheet != null && b.envSheet.vars != null) {
+                    for (int i = 0; i < b.envSheet.vars.Count(); i = i + 1) {
+                        vars.Add(new CssVarDecl(b.envSheet.vars.KeyAt(i),
+                            StyleSheet.ValStr(b.envSheet.vars.ValAt(i))));
+                    }
                 }
+                sheet = Css.ParseWithSources(source, vars, physicalCount);
+                block = sheet.Block(".zan-inline");
             }
-            sheet = Css.ParseWithSources(source, vars, physicalCount);
         }
-        CssDeclNode block = sheet.Block(".zan-inline");
         if (block == null) { return; }
         CssDeclNode imp = block.Get("__zan_important");
         bool setsFont = block.Get("font-size") != null || block.Get("font") != null;
@@ -865,7 +934,13 @@ public partial class StyleSheet {
             b.fontPx = resolvedFont;
             b.SetPrescaled(StyleBox.SourceFont(), fontPhysical);
         }
-        sheet.ApplyBox(b, ".zan-inline");
+        if (sheet != null && sheet.HasLayers()) {
+            sheet.ApplyBox(b, ".zan-inline");
+        } else {
+            StyleSheet.ApplyBoxBlock(b, block, false);
+            StyleSheet.ApplyBoxBlock(b, block, true);
+            StyleSheet.ResolveCurrentColor(b);
+        }
         Style.ScaleBox(b);
     }
     static void CopyToControl(StyleBox b, StyleNode c) {

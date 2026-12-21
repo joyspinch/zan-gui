@@ -72,6 +72,7 @@ public class GuiGlBatcher : IDisposable {
     public const int KindYuv420 = 16;
     public const int KindNv12 = 17;
     public const int KindTextMsdf = 18;
+    public const int KindConvexPoly = 19;
 
     private GuiGlContext context;
     private bool glReady;
@@ -356,12 +357,19 @@ public class GuiGlBatcher : IDisposable {
     // ---- Color unpacking helper ----
 
     [AlwaysInline]
-    private static void WriteArgb(float[] buf, int off, uint argb, bool forceOpaque) {
+    private static Vector128 PackArgbVec(uint argb, bool forceOpaque) {
         float[] lut = GuiGlBatcher.sByteToFloat;
-        buf[off] = lut[(int)((argb >> 16) & 255U)];
-        buf[off + 1] = lut[(int)((argb >> 8) & 255U)];
-        buf[off + 2] = lut[(int)(argb & 255U)];
-        buf[off + 3] = forceOpaque ? 1.0f : lut[(int)((argb >> 24) & 255U)];
+        return Vector128.Create(
+            lut[(int)((argb >> 16) & 255U)],
+            lut[(int)((argb >> 8) & 255U)],
+            lut[(int)(argb & 255U)],
+            forceOpaque ? 1.0f : lut[(int)((argb >> 24) & 255U)]
+        );
+    }
+
+    [AlwaysInline]
+    private static void WriteArgb(float[] buf, int off, uint argb, bool forceOpaque) {
+        Vector128.Store(buf, off, GuiGlBatcher.PackArgbVec(argb, forceOpaque));
     }
 
     // Allocates one 38-float quad slot, performing clip culling and auto-flush on capacity overflow.
@@ -464,16 +472,20 @@ public class GuiGlBatcher : IDisposable {
         return baseOff;
     }
 
-    // 与本批已入队的 shader-over 四边形是否有共同像素。超过记录上限后退回并集包围盒判定。
+    // 与本批已入队的 shader-over 四边形是否有共同像素。先判总并集包围盒快速短路，超过记录上限后直接采用并集包围盒判定。
     private bool OverlapsPendingOver(int qx0, int qy0, int qx1, int qy1) {
-        if (this.overRectCount > MaxOverRects) {
-            return (float)qx0 < this.overX1 && (float)qx1 > this.overX0 &&
-                   (float)qy0 < this.overY1 && (float)qy1 > this.overY0;
+        if ((float)qx0 >= this.overX1 || (float)qx1 <= this.overX0 ||
+            (float)qy0 >= this.overY1 || (float)qy1 <= this.overY0) {
+            return false;
         }
+        if (this.overRectCount > MaxOverRects) {
+            return true;
+        }
+        int[] rects = this.overRects;
         for (int i = 0; i < this.overRectCount; i = i + 1) {
             int ro = i * 4;
-            if (qx0 < this.overRects[ro + 2] && qx1 > this.overRects[ro] &&
-                qy0 < this.overRects[ro + 3] && qy1 > this.overRects[ro + 1]) {
+            if (qx0 < rects[ro + 2] && qx1 > rects[ro] &&
+                qy0 < rects[ro + 3] && qy1 > rects[ro + 1]) {
                 return true;
             }
         }
@@ -533,31 +545,21 @@ public class GuiGlBatcher : IDisposable {
         float hh = (float)h * 0.5f;
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)x + hw; v[off + 9] = (float)y + hh;
-        v[off + 10] = hw; v[off + 11] = hh;
-        v[off + 12] = (float)r; v[off + 13] = strokeThickness > 0 ? (float)strokeThickness : 0.0f;
-        v[off + 14] = (float)KindRect;
-        v[off + 15] = (float)(corners & 15);
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128 c0Vec = GuiGlBatcher.PackArgbVec(col0, forceOpaque);
+        Vector128 c1Vec = col1 == col0 ? c0Vec : GuiGlBatcher.PackArgbVec(col1, forceOpaque);
+        Vector128 c2Vec = col2 != 0U ? GuiGlBatcher.PackArgbVec(col2, forceOpaque) : zero;
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)x + hw, (float)y + hh, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create((float)r, strokeThickness > 0 ? (float)strokeThickness : 0.0f, (float)KindRect, (float)(corners & 15)));
         v[off + 16] = col2 != 0U ? 1.0f : 0.0f;
         v[off + 17] = (float)gradDir;
-        WriteArgb(v, off + 18, col0, forceOpaque);
-        if (col1 == col0) {
-            v[off + 22] = v[off + 18];
-            v[off + 23] = v[off + 19];
-            v[off + 24] = v[off + 20];
-            v[off + 25] = v[off + 21];
-        } else {
-            WriteArgb(v, off + 22, col1, forceOpaque);
-        }
-        if (col2 != 0U) {
-            WriteArgb(v, off + 26, col2, forceOpaque);
-        } else {
-            v[off + 26] = 0.0f; v[off + 27] = 0.0f; v[off + 28] = 0.0f; v[off + 29] = 0.0f;
-        }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128.Store(v, off + 18, c0Vec);
+        Vector128.Store(v, off + 22, c1Vec);
+        Vector128.Store(v, off + 26, c2Vec);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -647,19 +649,17 @@ public class GuiGlBatcher : IDisposable {
         float hh = (float)h * 0.5f;
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)x + hw; v[off + 9] = (float)y + hh;
-        v[off + 10] = hw; v[off + 11] = hh;
-        v[off + 12] = (float)r; v[off + 13] = thickness > 0 ? (float)thickness : 0.0f;
-        v[off + 14] = (float)kind;
-        v[off + 15] = (float)(corners & 15);
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)x + hw, (float)y + hh, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create((float)r, thickness > 0 ? (float)thickness : 0.0f, (float)kind, (float)(corners & 15)));
         v[off + 16] = 0.0f; v[off + 17] = kind == KindRect ? -1.0f : 0.0f;
-        WriteArgb(v, off + 18, fillColor, false);
-        WriteArgb(v, off + 22, borderColor, false);
-        v[off + 26] = 0.0f; v[off + 27] = 0.0f; v[off + 28] = 0.0f; v[off + 29] = 0.0f;
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(fillColor, false));
+        Vector128.Store(v, off + 22, GuiGlBatcher.PackArgbVec(borderColor, false));
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -695,17 +695,17 @@ public class GuiGlBatcher : IDisposable {
         float hh = (float)h * 0.5f;
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)x + hw; v[off + 9] = (float)y + hh;
-        v[off + 10] = hw; v[off + 11] = hh;
-        v[off + 12] = (float)r; v[off + 13] = blur > 0 ? (float)blur * 0.5f : 0.0f;
-        v[off + 14] = (float)KindShadow;
-        v[off + 15] = 15.0f; v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)x + hw, (float)y + hh, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create((float)r, blur > 0 ? (float)blur * 0.5f : 0.0f, (float)KindShadow, 15.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -771,17 +771,17 @@ public class GuiGlBatcher : IDisposable {
         if (off < 0) { return false; }
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)cx; v[off + 9] = (float)cy;
-        v[off + 10] = half; v[off + 11] = half;
-        v[off + 12] = (float)radius; v[off + 13] = (float)stroke;
-        v[off + 14] = (float)KindCircle;
-        v[off + 15] = 0.0f; v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)cx, (float)cy, half, half));
+        Vector128.Store(v, off + 12, Vector128.Create((float)radius, (float)stroke, (float)KindCircle, 0.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -803,17 +803,111 @@ public class GuiGlBatcher : IDisposable {
         uint a = (uint)(innerAlpha > 255 ? 255 : innerAlpha);
         uint packed = (color & 0x00FFFFFFU) | (a << 24);
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)cx; v[off + 9] = (float)cy;
-        v[off + 10] = half; v[off + 11] = half;
-        v[off + 12] = (float)radius; v[off + 13] = 0.0f;
-        v[off + 14] = (float)KindRadial;
-        v[off + 15] = 0.0f; v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, packed, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)cx, (float)cy, half, half));
+        Vector128.Store(v, off + 12, Vector128.Create((float)radius, 0.0f, (float)KindRadial, 0.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(packed, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
+        return true;
+    }
+
+    public bool PushConvexPolyQuad(
+        GuiSurface surface,
+        int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3,
+        int vertCount, uint color
+    ) {
+        if (surface == null || (vertCount != 3 && vertCount != 4)) { return false; }
+        int rx0 = x0; int ry0 = y0;
+        int rx1 = x1; int ry1 = y1;
+        int rx2 = x2; int ry2 = y2;
+        int rx3 = x3; int ry3 = y3;
+        int m = vertCount;
+        if (m == 4) {
+            if ((rx3 == rx0 && ry3 == ry0) || (rx2 == rx3 && ry2 == ry3)) {
+                m = 3;
+            } else if (rx1 == rx2 && ry1 == ry2) {
+                rx2 = rx3; ry2 = ry3; m = 3;
+            } else if (rx0 == rx1 && ry0 == ry1) {
+                rx1 = rx2; ry1 = ry2; rx2 = rx3; ry2 = ry3; m = 3;
+            }
+        }
+        if (m == 3) {
+            if ((rx0 == rx1 && ry0 == ry1) || (rx1 == rx2 && ry1 == ry2) || (rx2 == rx0 && ry2 == ry0)) {
+                return true;
+            }
+            long area2 = (long)(rx1 - rx0) * (long)(ry2 - ry0) - (long)(ry1 - ry0) * (long)(rx2 - rx0);
+            if (area2 == 0L) { return true; }
+            if (area2 < 0L) {
+                int tx = rx1; int ty = ry1;
+                rx1 = rx2; ry1 = ry2;
+                rx2 = tx; ry2 = ty;
+            }
+        } else {
+            long area2 = ((long)rx0 * (long)ry1 - (long)rx1 * (long)ry0)
+                       + ((long)rx1 * (long)ry2 - (long)rx2 * (long)ry1)
+                       + ((long)rx2 * (long)ry3 - (long)rx3 * (long)ry2)
+                       + ((long)rx3 * (long)ry0 - (long)rx0 * (long)ry3);
+            if (area2 == 0L) { return true; }
+            if (area2 < 0L) {
+                int tx = rx1; int ty = ry1;
+                rx1 = rx3; ry1 = ry3;
+                rx3 = tx; ry3 = ty;
+            }
+            long c0 = (long)(rx1 - rx0) * (long)(ry2 - ry1) - (long)(ry1 - ry0) * (long)(rx2 - rx1);
+            long c1 = (long)(rx2 - rx1) * (long)(ry3 - ry2) - (long)(ry2 - ry1) * (long)(rx3 - rx2);
+            long c2 = (long)(rx3 - rx2) * (long)(ry0 - ry3) - (long)(ry3 - ry2) * (long)(rx0 - rx3);
+            long c3 = (long)(rx0 - rx3) * (long)(ry1 - ry0) - (long)(ry0 - ry3) * (long)(rx1 - rx0);
+            if (c0 < 0L || c2 < 0L) {
+                bool okA = this.PushConvexPolyQuad(surface, rx1, ry1, rx2, ry2, rx3, ry3, 0, 0, 3, color);
+                bool okB = this.PushConvexPolyQuad(surface, rx1, ry1, rx3, ry3, rx0, ry0, 0, 0, 3, color);
+                return okA && okB;
+            }
+            if (c1 < 0L || c3 < 0L) {
+                bool okA = this.PushConvexPolyQuad(surface, rx0, ry0, rx1, ry1, rx2, ry2, 0, 0, 3, color);
+                bool okB = this.PushConvexPolyQuad(surface, rx0, ry0, rx2, ry2, rx3, ry3, 0, 0, 3, color);
+                return okA && okB;
+            }
+        }
+
+        int minX = rx0; int maxX = rx0;
+        int minY = ry0; int maxY = ry0;
+        if (rx1 < minX) { minX = rx1; } if (rx1 > maxX) { maxX = rx1; }
+        if (ry1 < minY) { minY = ry1; } if (ry1 > maxY) { maxY = ry1; }
+        if (rx2 < minX) { minX = rx2; } if (rx2 > maxX) { maxX = rx2; }
+        if (ry2 < minY) { minY = ry2; } if (ry2 > maxY) { maxY = ry2; }
+        if (m == 4) {
+            if (rx3 < minX) { minX = rx3; } if (rx3 > maxX) { maxX = rx3; }
+            if (ry3 < minY) { minY = ry3; } if (ry3 > maxY) { maxY = ry3; }
+        }
+        float bx0 = (float)(minX - 1);
+        float by0 = (float)(minY - 1);
+        float bx1 = (float)(maxX + 2);
+        float by1 = (float)(maxY + 2);
+        float cx0 = 0.0f; float cy0 = 0.0f; float cx1 = 0.0f; float cy1 = 0.0f;
+        int off = AllocQuadSlot(surface, KindConvexPoly, ref bx0, ref by0, ref bx1, ref by1,
+                                out cx0, out cy0, out cx1, out cy1);
+        if (off < 0) { return false; }
+
+        float[] v = this.verts;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(bx0, by0, bx1, by1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)rx0, (float)ry0, (float)rx1, (float)ry1));
+        Vector128.Store(v, off + 12, Vector128.Create((float)rx2, (float)ry2, (float)KindConvexPoly, m == 4 ? 1.0f : 0.0f));
+        v[off + 16] = 0.0f;
+        v[off + 17] = 0.0f;
+        WriteArgb(v, off + 18, color, false);
+        Vector128 col = Vector128.Create(v[off + 18], v[off + 19], v[off + 20], v[off + 21]);
+        Vector128.Store(v, off + 22, col);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, Vector128.Create((float)rx3, (float)ry3, 0.0f, 0.0f));
         return true;
     }
 
@@ -849,17 +943,17 @@ public class GuiGlBatcher : IDisposable {
         if (off < 0) { return false; }
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (float)cx; v[off + 9] = (float)cy;
-        v[off + 10] = half; v[off + 11] = half;
-        v[off + 12] = (float)rOuter; v[off + 13] = 0.0f;
-        v[off + 14] = (float)KindSector;
-        v[off + 15] = (float)a0; v[off + 16] = (float)rInner; v[off + 17] = (float)a1;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((float)cx, (float)cy, half, half));
+        Vector128.Store(v, off + 12, Vector128.Create((float)rOuter, 0.0f, (float)KindSector, (float)a0));
+        v[off + 16] = (float)rInner; v[off + 17] = (float)a1;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -895,18 +989,17 @@ public class GuiGlBatcher : IDisposable {
         if (off < 0) { return false; }
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = 0.0f; v[off + 5] = 0.0f; v[off + 6] = 0.0f; v[off + 7] = 0.0f;
-        v[off + 8] = (loX + hiX) * 0.5f; v[off + 9] = (loY + hiY) * 0.5f;
-        v[off + 10] = (hiX - loX) * 0.5f; v[off + 11] = (hiY - loY) * 0.5f;
-        v[off + 12] = halfWidth; v[off + 13] = 0.0f;
-        v[off + 14] = (float)KindCapsule;
-        v[off + 15] = unionPass ? 1.0f : 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create((loX + hiX) * 0.5f, (loY + hiY) * 0.5f, (hiX - loX) * 0.5f, (hiY - loY) * 0.5f));
+        Vector128.Store(v, off + 12, Vector128.Create(halfWidth, 0.0f, (float)KindCapsule, unionPass ? 1.0f : 0.0f));
         v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = ax; v[off + 35] = ay; v[off + 36] = bx; v[off + 37] = by;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, Vector128.Create(ax, ay, bx, by));
         return true;
     }
 
@@ -925,14 +1018,17 @@ public class GuiGlBatcher : IDisposable {
         if (off < 0) { return false; }
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        for (int i = 4; i < 14; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 14] = (float)KindUnion;
-        v[off + 15] = 0.0f; v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, zero);
+        Vector128.Store(v, off + 12, Vector128.Create(0.0f, 0.0f, (float)KindUnion, 0.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -975,17 +1071,19 @@ public class GuiGlBatcher : IDisposable {
         float cv1 = v0 + (v1 - v0) * ((y1 - origY0) * invH);
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = cu0; v[off + 5] = cv0; v[off + 6] = cu1; v[off + 7] = cv1;
-        v[off + 8] = dx + dw * 0.5f; v[off + 9] = dy + dh * 0.5f;
-        v[off + 10] = dw * 0.5f; v[off + 11] = dh * 0.5f;
-        v[off + 12] = 0.0f; v[off + 13] = 0.0f;
-        v[off + 14] = (float)glyphKind;
-        v[off + 15] = 0.0f; v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        WriteArgb(v, off + 18, color, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        float hw = dw * 0.5f;
+        float hh = dh * 0.5f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, Vector128.Create(cu0, cv0, cu1, cv1));
+        Vector128.Store(v, off + 8, Vector128.Create(dx + hw, dy + hh, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create(0.0f, 0.0f, (float)glyphKind, 0.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 
@@ -1526,18 +1624,19 @@ public class GuiGlBatcher : IDisposable {
         float cv1 = v0 + (v1 - v0) * ((y1 - origY0) * invH);
 
         float[] v = this.verts;
-        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
-        v[off + 4] = cu0; v[off + 5] = cv0; v[off + 6] = cu1; v[off + 7] = cv1;
-        v[off + 8] = dx + dw * 0.5f; v[off + 9] = dy + dh * 0.5f;
-        v[off + 10] = dw * 0.5f; v[off + 11] = dh * 0.5f;
-        v[off + 12] = 0.0f; v[off + 13] = 0.0f;
-        v[off + 14] = (float)KindBitmap;
-        v[off + 15] = useAtlas4 ? 1.0f : 0.0f;
+        float hw = dw * 0.5f;
+        float hh = dh * 0.5f;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, Vector128.Create(cu0, cv0, cu1, cv1));
+        Vector128.Store(v, off + 8, Vector128.Create(dx + hw, dy + hh, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create(0.0f, 0.0f, (float)KindBitmap, useAtlas4 ? 1.0f : 0.0f));
         v[off + 16] = cosA; v[off + 17] = sinA;
-        WriteArgb(v, off + 18, tintArgb, false);
-        for (int i = 22; i < 30; i = i + 1) { v[off + i] = 0.0f; }
-        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
-        v[off + 34] = 0.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 0.0f;
+        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(tintArgb, false));
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
         return true;
     }
 

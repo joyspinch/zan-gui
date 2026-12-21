@@ -9,6 +9,9 @@ using System.Collections.Generic;
 using Zan.Gui.Engine;
 using Zan.Gui.Graphics.Vector;
 using Zan.Gui.Engine.Core;
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Cpu;
+#endif
 #if !ZAN_GUI_CPU_ONLY
 using Zan.Gui.Graphics.Gl;
 #endif
@@ -61,6 +64,8 @@ internal sealed class GuiCommandStream : IDisposable {
     public const int OpFillColumnsAA = 33;
     public const int OpPushCornerClip = 34;
     public const int OpPopCornerClip = 35;
+    public const int OpFillConvexPoly = 36;
+    public const int OpDrawTextOutlined = 37;
 
     public const int StringPoolCap = 1024;
     public const int MaxStringPoolCap = 131072;
@@ -93,6 +98,8 @@ internal sealed class GuiCommandStream : IDisposable {
     private float[] quadBatchScratch;
     private float[] colorMatScratch;
     private GuiBitmap rawBmpScratch;
+    private int[] openClipsScratch;
+    private int[] openCornerClipsScratch;
 
     public GuiCommandStream() {
         this.buf = (nint)0;
@@ -801,6 +808,12 @@ internal sealed class GuiCommandStream : IDisposable {
             long off = JoinLong(NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
             int len = w * h;
             if (len > 0 && this.payloadBuf != (nint)0 && off >= 0L) {
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+                if (be is CpuGuiBackend cpuBe) {
+                    cpuBe.BlendTileNative(s, this.payloadBuf + (nint)off, x, y, w, h);
+                    return;
+                }
+#endif
                 uint[] tile = this.EnsureTileScratch(len);
                 NativeMemory.Copy((nint)tile, this.payloadBuf + (nint)off, (nint)(len * 4));
                 be.BlendTile(s, tile, x, y, w, h);
@@ -814,6 +827,12 @@ internal sealed class GuiCommandStream : IDisposable {
             int fx = NativeMemory.At<int>(p, b + 5L);
             long off = JoinLong(NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
             if (n >= 2 && this.payloadBuf != (nint)0 && off >= 0L) {
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+                if (be is CpuGuiBackend cpuBe) {
+                    cpuBe.PolylineNative(s, this.payloadBuf + (nint)off, n, unchecked((uint)color), thickness, fx);
+                    return;
+                }
+#endif
                 int[] pts = this.EnsurePolyPtsScratch(n * 2);
                 NativeMemory.Copy((nint)pts, this.payloadBuf + (nint)off, (nint)(n * 8));
                 be.Polyline(s, pts, n, unchecked((uint)color), thickness, fx);
@@ -829,9 +848,15 @@ internal sealed class GuiCommandStream : IDisposable {
             long cOff = JoinLong(NativeMemory.At<int>(p, b + 7L), NativeMemory.At<int>(p, b + 8L));
             long pOff = JoinLong(NativeMemory.At<int>(p, b + 9L), NativeMemory.At<int>(p, b + 10L));
             if (pathCount >= 1 && this.payloadBuf != (nint)0 && cOff >= 0L && pOff >= 0L) {
+                int totalInts = totalPts * 2;
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+                if (be is CpuGuiBackend cpuBe) {
+                    cpuBe.PolybatchNative(s, this.payloadBuf + (nint)pOff, this.payloadBuf + (nint)cOff, pathCount, totalInts, unchecked((uint)color), thickness, fx);
+                    return;
+                }
+#endif
                 int[] counts = this.EnsurePolyCountsScratch(pathCount);
                 NativeMemory.Copy((nint)counts, this.payloadBuf + (nint)cOff, (nint)(pathCount * 4));
-                int totalInts = totalPts * 2;
                 int[] pts = this.EnsurePolyPtsScratch(totalInts > 0 ? totalInts : 2);
                 if (totalInts > 0) {
                     NativeMemory.Copy((nint)pts, this.payloadBuf + (nint)pOff, (nint)(totalInts * 4));
@@ -1038,6 +1063,23 @@ internal sealed class GuiCommandStream : IDisposable {
             txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<float>(p, b + 5L),
             fam, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
             NativeMemory.At<int>(p, b + 7L), linear);
+    }
+
+    public bool TryPushTextOutlined(int surfaceId, int x, int y, string text, int color, int outlineColor, int fontSize, int offsetPx) {
+        if (!this.EnsureCapacity(1) || !this.EnsureStringCapacity(1)) { return false; }
+        int textSlot = this.strCount;
+        this.strPool[textSlot] = text;
+        this.strCount = this.strCount + 1;
+        return this.TryPush8(OpDrawTextOutlined, surfaceId, x, y, color, outlineColor, fontSize, offsetPx, textSlot);
+    }
+
+    private void ReplayTextOutlined(GuiHost host, int sid, nint p, long b) {
+        int tSlot = NativeMemory.At<int>(p, b + 8L);
+        string txt = this.strPool[tSlot];
+        GuiRuntime.ExecuteTextOutlinedCmdLocked(host, sid,
+            NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+            txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+            (float)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
     }
 
     public bool TryPushJob(Action job) {
@@ -1363,12 +1405,62 @@ internal sealed class GuiCommandStream : IDisposable {
             }
             return true;
         }
+        if (op == OpFillConvexPoly) {
+            int x0 = NativeMemory.At<int>(p, nb + 2L);
+            int y0 = NativeMemory.At<int>(p, nb + 3L);
+            int x1 = NativeMemory.At<int>(p, nb + 4L);
+            int y1 = NativeMemory.At<int>(p, nb + 5L);
+            int x2 = NativeMemory.At<int>(p, nb + 6L);
+            int y2 = NativeMemory.At<int>(p, nb + 7L);
+            int vc = NativeMemory.At<int>(p, nb + 10L);
+            int minX = x0 < x1 ? x0 : x1; if (x2 < minX) { minX = x2; }
+            int maxX = x0 > x1 ? x0 : x1; if (x2 > maxX) { maxX = x2; }
+            int minY = y0 < y1 ? y0 : y1; if (y2 < minY) { minY = y2; }
+            int maxY = y0 > y1 ? y0 : y1; if (y2 > maxY) { maxY = y2; }
+            if (vc == 4) {
+                int x3 = NativeMemory.At<int>(p, nb + 8L);
+                int y3 = NativeMemory.At<int>(p, nb + 9L);
+                if (x3 < minX) { minX = x3; } if (x3 > maxX) { maxX = x3; }
+                if (y3 < minY) { minY = y3; } if (y3 > maxY) { maxY = y3; }
+            }
+            bx0 = (minX - 1) > simX0 ? (minX - 1) : simX0;
+            by0 = (minY - 1) > simY0 ? (minY - 1) : simY0;
+            bx1 = (maxX + 2) < simX1 ? (maxX + 2) : simX1;
+            by1 = (maxY + 2) < simY1 ? (maxY + 2) : simY1;
+            return true;
+        }
+        if (op == OpDrawTextOutlined) {
+            int ty = NativeMemory.At<int>(p, nb + 3L);
+            int fs = NativeMemory.At<int>(p, nb + 6L);
+            int o = NativeMemory.At<int>(p, nb + 7L);
+            if (o < 0) { o = 0; }
+            int tSlot = NativeMemory.At<int>(p, nb + 8L);
+            string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+            bool single = fs > 0 && fs <= 128 && txt != null;
+            if (single) {
+                for (int k = 0; k < txt.Length; k = k + 1) {
+                    char ch = txt[k];
+                    if (ch == '\n' || ch == '\r') { single = false; break; }
+                }
+            }
+            if (single) {
+                int top = ty - fs - 4 - o;
+                int bot = ty + fs * 2 + 8 + o;
+                bx0 = simX0;
+                bx1 = simX1;
+                by0 = top > simY0 ? top : simY0;
+                by1 = bot < simY1 ? bot : simY1;
+            } else {
+                bx0 = simX0; by0 = simY0; bx1 = simX1; by1 = simY1;
+            }
+            return true;
+        }
         return false;
     }
 
     private static bool TrimOccludedRect(
-        nint p, int idx, int n, int sid, GuiSurface s, string[] strs,
-        ref int rx0, ref int ry0, ref int rx1, ref int ry1
+        GuiHost host, nint p, int idx, int n, int sid, GuiSurface s, string[] strs,
+        ref int rx0, ref int ry0, ref int rx1, ref int ry1, bool clampReset = false
     ) {
         int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
         int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
@@ -1385,11 +1477,24 @@ internal sealed class GuiCommandStream : IDisposable {
         int s0x0 = 0; int s0y0 = 0; int s0x1 = 0; int s0y1 = 0;
         int s1x0 = 0; int s1y0 = 0; int s1x1 = 0; int s1y1 = 0;
         int dX0 = cX1; int dY0 = cY1; int dX1 = cX0; int dY1 = cY0;
-        int maxJ = idx + 24 < n ? idx + 24 : n - 1;
+        int maxJ = idx + 4096 < n ? idx + 4096 : n - 1;
+        int sidOps = 0;
         for (int j = idx + 1; j <= maxJ; j = j + 1) {
             long nb = (long)j * (long)StrideInts;
             int op = NativeMemory.At<int>(p, nb);
-            if (IsTwoSlotOp(op) || NativeMemory.At<int>(p, nb + 1L) != sid) { break; }
+            if (op == OpCustomJob) { break; }
+            int opSid = NativeMemory.At<int>(p, nb + 1L);
+            if (opSid != sid) {
+                if ((op == OpBlitSurface || op == OpBlitSurfaceScaled || op == OpCompositeSurface || op == OpCompositeMatrix)
+                    && NativeMemory.At<int>(p, nb + 2L) == sid) {
+                    break;
+                }
+                if (IsTwoSlotOp(op)) { j = j + 1; }
+                continue;
+            }
+            if (IsTwoSlotOp(op)) { break; }
+            sidOps = sidOps + 1;
+            if (sidOps > 32) { break; }
             if (op == OpPushClip) {
                 if (stkDepth >= 2) { break; }
                 if (stkDepth == 0) { s0x0 = simX0; s0y0 = simY0; s0x1 = simX1; s0y1 = simY1; }
@@ -1410,7 +1515,11 @@ internal sealed class GuiCommandStream : IDisposable {
             }
             if (op == OpPopClip) {
                 if (NativeMemory.At<int>(p, nb + 2L) != 0) {
-                    simX0 = 0; simY0 = 0; simX1 = s.Width; simY1 = s.Height;
+                    if (clampReset) {
+                        simX0 = cX0; simY0 = cY0; simX1 = cX1; simY1 = cY1;
+                    } else {
+                        simX0 = 0; simY0 = 0; simX1 = s.Width; simY1 = s.Height;
+                    }
                     stkDepth = 0;
                     continue;
                 }
@@ -1420,7 +1529,34 @@ internal sealed class GuiCommandStream : IDisposable {
                 else { simX0 = s1x0; simY0 = s1y0; simX1 = s1x1; simY1 = s1y1; }
                 continue;
             }
-            bool isOpaqueWrite = op == OpClear || op == OpClearRect
+            int wx0 = 0; int wy0 = 0; int wx1 = 0; int wy1 = 0;
+            bool isBlitWrite = false;
+            if (op == OpBlitSurface && host != null) {
+                int srcSid = NativeMemory.At<int>(p, nb + 2L);
+                if (srcSid == sid) { break; }
+                GuiSurface srcSurf = host.GetSurface(srcSid);
+                if (srcSurf == null || !srcSurf.IsValid()) { continue; }
+                int dx = NativeMemory.At<int>(p, nb + 3L);
+                int dy = NativeMemory.At<int>(p, nb + 4L);
+                int sx = NativeMemory.At<int>(p, nb + 5L);
+                int sy = NativeMemory.At<int>(p, nb + 6L);
+                int cw = NativeMemory.At<int>(p, nb + 7L);
+                int ch = NativeMemory.At<int>(p, nb + 8L);
+                if (cw <= 0 || ch <= 0) { continue; }
+                if (sx < 0) { dx = dx - sx; cw = cw + sx; sx = 0; }
+                if (sy < 0) { dy = dy - sy; ch = ch + sy; sy = 0; }
+                if (sx + cw > srcSurf.Width) { cw = srcSurf.Width - sx; }
+                if (sy + ch > srcSurf.Height) { ch = srcSurf.Height - sy; }
+                if (cw <= 0 || ch <= 0) { continue; }
+                wx0 = dx > simX0 ? dx : simX0;
+                wy0 = dy > simY0 ? dy : simY0;
+                long bxEnd = (long)dx + (long)cw;
+                long byEnd = (long)dy + (long)ch;
+                wx1 = bxEnd < (long)simX1 ? (int)bxEnd : simX1;
+                wy1 = byEnd < (long)simY1 ? (int)byEnd : simY1;
+                isBlitWrite = true;
+            }
+            bool isOpaqueWrite = isBlitWrite || op == OpClear || op == OpClearRect
                 || (op == OpFillRect && (NativeMemory.At<int>(p, nb + 6L) & 0xff000000) == 0xff000000);
             if (!isOpaqueWrite) {
                 int bx0; int by0; int bx1; int by1;
@@ -1435,21 +1571,22 @@ internal sealed class GuiCommandStream : IDisposable {
                 }
                 continue;
             }
-            int wx0 = 0; int wy0 = 0; int wx1 = 0; int wy1 = 0;
-            if (op == OpClear) {
-                wx0 = simX0; wy0 = simY0; wx1 = simX1; wy1 = simY1;
-            } else {
-                int fx = NativeMemory.At<int>(p, nb + 2L);
-                int fy = NativeMemory.At<int>(p, nb + 3L);
-                int fw = NativeMemory.At<int>(p, nb + 4L);
-                int fh = NativeMemory.At<int>(p, nb + 5L);
-                if (fw <= 0 || fh <= 0) { continue; }
-                wx0 = fx > simX0 ? fx : simX0;
-                wy0 = fy > simY0 ? fy : simY0;
-                long fxEnd = (long)fx + (long)fw;
-                long fyEnd = (long)fy + (long)fh;
-                wx1 = fxEnd < (long)simX1 ? (int)fxEnd : simX1;
-                wy1 = fyEnd < (long)simY1 ? (int)fyEnd : simY1;
+            if (!isBlitWrite) {
+                if (op == OpClear) {
+                    wx0 = simX0; wy0 = simY0; wx1 = simX1; wy1 = simY1;
+                } else {
+                    int fx = NativeMemory.At<int>(p, nb + 2L);
+                    int fy = NativeMemory.At<int>(p, nb + 3L);
+                    int fw = NativeMemory.At<int>(p, nb + 4L);
+                    int fh = NativeMemory.At<int>(p, nb + 5L);
+                    if (fw <= 0 || fh <= 0) { continue; }
+                    wx0 = fx > simX0 ? fx : simX0;
+                    wy0 = fy > simY0 ? fy : simY0;
+                    long fxEnd = (long)fx + (long)fw;
+                    long fyEnd = (long)fy + (long)fh;
+                    wx1 = fxEnd < (long)simX1 ? (int)fxEnd : simX1;
+                    wy1 = fyEnd < (long)simY1 ? (int)fyEnd : simY1;
+                }
             }
             if (wx1 <= wx0 || wy1 <= wy0) { continue; }
             if (dX1 > dX0 && dY1 > dY0 && dX0 < wx1 && dX1 > wx0 && dY0 < wy1 && dY1 > wy0) {
@@ -1614,10 +1751,17 @@ internal sealed class GuiCommandStream : IDisposable {
             if (op == OpClear) {
                 gpu.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
             } else if (op == OpClearRect) {
-                gpu.ClearRect(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    (uint)NativeMemory.At<int>(p, b + 6L));
+                int cx = NativeMemory.At<int>(p, b + 2L);
+                int cy = NativeMemory.At<int>(p, b + 3L);
+                int cw = NativeMemory.At<int>(p, b + 4L);
+                int ch = NativeMemory.At<int>(p, b + 5L);
+                int rx0 = cx; int ry0 = cy;
+                long rx1L = (long)cx + (long)cw;
+                long ry1L = (long)cy + (long)ch;
+                int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, this.strPool, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                gpu.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 6L));
             } else if (op == OpDrawRound) {
                 gpu.DrawRound(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
@@ -1659,8 +1803,17 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
                     (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpFillConvexPoly) {
+                gpu.FillConvexPoly(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L),
+                    NativeMemory.At<int>(p, b + 10L), (uint)NativeMemory.At<int>(p, b + 11L));
             } else if (op == OpDrawText) {
                 this.ReplayText(host, sid, p, b);
+            } else if (op == OpDrawTextOutlined) {
+                this.ReplayTextOutlined(host, sid, p, b);
             } else if (op == OpBlit) {
                 this.ReplayBlit(host, sid, p, b);
             } else if (op == OpBlitSurface) {
@@ -1686,33 +1839,141 @@ internal sealed class GuiCommandStream : IDisposable {
     }
 #endif
 
+    public void ExecuteMultiClipCpu(GuiHost host, int mainSid, int[] rects, int rectCount, bool keepOpen) {
+        int n = this.count;
+        if (n <= 0 || this.buf == (nint)0 || host == null || host.IsDisposed || rects == null || rectCount <= 0) {
+            this.Reset();
+            return;
+        }
+        GuiSurface mainSurf = host.GetSurface(mainSid);
+        if (mainSurf == null || !mainSurf.IsValid()) {
+            this.Execute(host);
+            return;
+        }
+        this.ResolvePixels();
+        nint p = this.buf;
+        int openClipCount = 0;
+        int openCornerCount = 0;
+        if (keepOpen) {
+            for (int i = 0; i < n; i = i + 1) {
+                long b = (long)i * (long)StrideInts;
+                int op = NativeMemory.At<int>(p, b);
+                int sid = NativeMemory.At<int>(p, b + 1L);
+                if (sid == mainSid) {
+                    if (op == OpPushClip) {
+                        if (this.openClipsScratch == null) { this.openClipsScratch = new int[256]; }
+                        if (openClipCount < 64) {
+                            int cBase = openClipCount * 4;
+                            this.openClipsScratch[cBase] = NativeMemory.At<int>(p, b + 2L);
+                            this.openClipsScratch[cBase + 1] = NativeMemory.At<int>(p, b + 3L);
+                            this.openClipsScratch[cBase + 2] = NativeMemory.At<int>(p, b + 4L);
+                            this.openClipsScratch[cBase + 3] = NativeMemory.At<int>(p, b + 5L);
+                        }
+                        openClipCount = openClipCount + 1;
+                    } else if (op == OpPopClip) {
+                        if (NativeMemory.At<int>(p, b + 2L) != 0) { openClipCount = 0; }
+                        else if (openClipCount > 0) { openClipCount = openClipCount - 1; }
+                    } else if (op == OpPushCornerClip) {
+                        if (this.openCornerClipsScratch == null) { this.openCornerClipsScratch = new int[208]; }
+                        if (openCornerCount < 16) {
+                            int ccBase = openCornerCount * 13;
+                            long b1 = b + (long)StrideInts;
+                            for (int m = 0; m < 10; m = m + 1) {
+                                this.openCornerClipsScratch[ccBase + m] = NativeMemory.At<int>(p, b + 2L + (long)m);
+                            }
+                            this.openCornerClipsScratch[ccBase + 10] = NativeMemory.At<int>(p, b1 + 2L);
+                            this.openCornerClipsScratch[ccBase + 11] = NativeMemory.At<int>(p, b1 + 3L);
+                            this.openCornerClipsScratch[ccBase + 12] = NativeMemory.At<int>(p, b1 + 4L);
+                        }
+                        openCornerCount = openCornerCount + 1;
+                    } else if (op == OpPopCornerClip) {
+                        if (openCornerCount > 0) { openCornerCount = openCornerCount - 1; }
+                    }
+                }
+                if (IsTwoSlotOp(op)) { i = i + 1; }
+            }
+        }
+        this.count = 0;
+        IGuiBackend be = host.ActiveBackend;
+        try {
+            for (int k = 0; k < rectCount; k = k + 1) {
+                int rb = k * 4;
+                int rx = rects[rb];
+                int ry = rects[rb + 1];
+                int rw = rects[rb + 2];
+                int rh = rects[rb + 3];
+                if (rw <= 0 || rh <= 0) { continue; }
+                mainSurf.ResetClip();
+                mainSurf.PushClip(rx, ry, rw, rh);
+                be.SetClip(mainSurf, mainSurf.ClipX0, mainSurf.ClipY0, mainSurf.ClipX1, mainSurf.ClipY1);
+                this.ExecuteGenericCore(host, p, n, mainSid, rx, ry, rw, rh, k == 0);
+            }
+            mainSurf.ResetClip();
+            be.SetClip(mainSurf, mainSurf.ClipX0, mainSurf.ClipY0, mainSurf.ClipX1, mainSurf.ClipY1);
+        } finally {
+            this.payloadUsed = 0L;
+            this.ClearManagedPools();
+            if (keepOpen) {
+                int restoreClips = openClipCount < 64 ? openClipCount : 64;
+                for (int c = 0; c < restoreClips; c = c + 1) {
+                    int cBase = c * 4;
+                    this.TryPush5(OpPushClip, mainSid,
+                        this.openClipsScratch[cBase], this.openClipsScratch[cBase + 1],
+                        this.openClipsScratch[cBase + 2], this.openClipsScratch[cBase + 3]);
+                }
+                int restoreCorners = openCornerCount < 16 ? openCornerCount : 16;
+                for (int cc = 0; cc < restoreCorners; cc = cc + 1) {
+                    int ccBase = cc * 13;
+                    this.TryPushCornerClip(mainSid,
+                        this.openCornerClipsScratch[ccBase], this.openCornerClipsScratch[ccBase + 1],
+                        this.openCornerClipsScratch[ccBase + 2], this.openCornerClipsScratch[ccBase + 3],
+                        this.openCornerClipsScratch[ccBase + 4], this.openCornerClipsScratch[ccBase + 5],
+                        this.openCornerClipsScratch[ccBase + 6], this.openCornerClipsScratch[ccBase + 7],
+                        this.openCornerClipsScratch[ccBase + 9], this.openCornerClipsScratch[ccBase + 10],
+                        this.openCornerClipsScratch[ccBase + 11], this.openCornerClipsScratch[ccBase + 12],
+                        this.openCornerClipsScratch[ccBase + 8] != 0);
+                }
+            }
+        }
+    }
+
     private void ExecuteGeneric(GuiHost host, nint p, int n) {
+        this.ExecuteGenericCore(host, p, n, -1, 0, 0, 0, 0, true);
+    }
+
+    private void ExecuteGenericCore(GuiHost host, nint p, int n, int clampSid, int clampX, int clampY, int clampW, int clampH, bool runOnceOps) {
         string[] strs = this.strPool;
         Action[] jobs = this.jobPool;
         IGuiBackend be = host.ActiveBackend;
         int cachedSid = -1;
         GuiSurface cachedSurf = null;
+        int clampX1 = clampX + clampW;
+        int clampY1 = clampY + clampH;
         unchecked {
         for (int i = 0; i < n; i = i + 1) {
             long b = (long)i * (long)StrideInts;
             int op = NativeMemory.At<int>(p, b);
             if (IsTwoSlotOp(op)) { i++; }
             if (op == OpCustomJob) {
-                int jSlot = NativeMemory.At<int>(p, b + 2L);
-                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
-                    jobs[jSlot]();
+                if (runOnceOps) {
+                    int jSlot = NativeMemory.At<int>(p, b + 2L);
+                    if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
+                        jobs[jSlot]();
+                    }
                 }
                 cachedSid = -1;
                 cachedSurf = null;
                 continue;
             }
             int sid = NativeMemory.At<int>(p, b + 1L);
+            if (!runOnceOps && clampSid >= 0 && sid != clampSid) { continue; }
             if (sid != cachedSid) {
                 cachedSid = sid;
                 cachedSurf = host.GetSurface(sid);
             }
             GuiSurface s = cachedSurf;
             if (s == null || !s.IsValid()) { continue; }
+            bool clamped = sid == clampSid;
             if (op == OpFillRect) {
                 int fx = NativeMemory.At<int>(p, b + 2L);
                 int fy = NativeMemory.At<int>(p, b + 3L);
@@ -1725,7 +1986,7 @@ internal sealed class GuiCommandStream : IDisposable {
                     long ry1L = (long)fy + (long)fh;
                     int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
                     int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
-                    if (TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
                     be.FillRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, fcol);
                 } else {
                     be.FillRect(s, fx, fy, fw, fh, fcol);
@@ -1738,7 +1999,7 @@ internal sealed class GuiCommandStream : IDisposable {
                     (uint)NativeMemory.At<int>(p, b + 8L));
             } else if (op == OpClear) {
                 int rx0 = 0; int ry0 = 0; int rx1 = s.Width; int ry1 = s.Height;
-                if (i + 1 < n && TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
                 be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 2L));
             } else if (op == OpClearRect) {
                 int cx = NativeMemory.At<int>(p, b + 2L);
@@ -1750,7 +2011,7 @@ internal sealed class GuiCommandStream : IDisposable {
                 long ry1L = (long)cy + (long)ch;
                 int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
                 int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
-                if (i + 1 < n && TrimOccludedRect(p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
                 be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 6L));
             } else if (op == OpDrawRound) {
                 be.DrawRound(s,
@@ -1793,8 +2054,17 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
                     (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpFillConvexPoly) {
+                be.FillConvexPoly(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L),
+                    NativeMemory.At<int>(p, b + 10L), (uint)NativeMemory.At<int>(p, b + 11L));
             } else if (op == OpDrawText) {
                 this.ReplayText(host, sid, p, b);
+            } else if (op == OpDrawTextOutlined) {
+                this.ReplayTextOutlined(host, sid, p, b);
             } else if (op == OpBlit) {
                 this.ReplayBlit(host, sid, p, b);
             } else if (op == OpBlitSurface) {
@@ -1805,8 +2075,15 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L));
                 be.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
             } else if (op == OpPopClip) {
-                if (NativeMemory.At<int>(p, b + 2L) != 0) { s.ResetClip(); }
-                else { s.PopClip(); }
+                if (NativeMemory.At<int>(p, b + 2L) != 0) {
+                    s.ResetClip();
+                    if (clamped) { s.PushClip(clampX, clampY, clampW, clampH); }
+                } else {
+                    s.PopClip();
+                    if (clamped && (s.ClipX0 < clampX || s.ClipY0 < clampY || s.ClipX1 > clampX1 || s.ClipY1 > clampY1)) {
+                        s.PushClip(clampX, clampY, clampW, clampH);
+                    }
+                }
                 be.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
             } else if (op >= OpBlur && op <= OpPopCornerClip) {
                 this.ReplayExtendedOp(host, be, s, op, sid, p, b);

@@ -499,7 +499,11 @@ public partial class GuiGlBackend {
             if (!this.batcher.CopyWithin(srcT.Fbo, sx, srcGy0, dx, dstGy0, cw, ch)) { return false; }
         } else {
             this.Dev.Blit(srcT.Fbo, sx, srcGy0, dstT.Fbo, dx, dstGy0, cw, ch);
-            dstT.OpaqueDst = false;
+            if (!srcT.OpaqueDst) {
+                dstT.OpaqueDst = false;
+            } else if (CoversFullSurface(dst, dx, dy, cw, ch)) {
+                dstT.OpaqueDst = true;
+            }
         }
         dstT.MarkDirty(dx, dy, dx + cw, dy + ch);
         dstT.NoteGpuWrite(dx, dy, dx + cw, dy + ch);
@@ -534,10 +538,6 @@ public partial class GuiGlBackend {
         if (srcT.CpuAhead) {
             this.context.SyncFromCpu(src);
         }
-        if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
-            return false;
-        }
-
         float fiw = (float)src.Width;
         float fih = (float)src.Height;
         float invW = fiw > 0.0f ? (1.0f / fiw) : 0.0f;
@@ -549,13 +549,19 @@ public partial class GuiGlBackend {
         float fsy = sh > 0 ? (float)sy : 0.0f;
         float fsh = sh > 0 ? (float)sh : fih;
 
+        bool scaled = fdw != fsw || fdh != fsh;
+        if (!scaled && srcT.OpaqueDst && this.Dev.SupportsBlit()) {
+            return this.BlitSurface(dst, src, dx, dy, (int)fsx, (int)fsy, (int)fsw, (int)fsh);
+        }
+        if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
+            return false;
+        }
+
         // OpenGL FBO color attachment stores screen row 0 at v=1.0 and row H-1 at v=0.0.
         float u0 = fsx * invW;
         float u1 = (fsx + fsw) * invW;
         float v0 = 1.0f - fsy * invH;
         float v1 = 1.0f - (fsy + fsh) * invH;
-
-        bool scaled = fdw != fsw || fdh != fsh;
         if (scaled) {
             this.Dev.SetTextureFilter(srcT.ColorTex, GpuFilter.Linear, GpuFilter.Linear);
         }
@@ -607,16 +613,18 @@ public partial class GuiGlBackend {
             return;
         }
         if (srcT.CpuAhead) { this.context.SyncFromCpu(src); }
+        int deg = degTenths % 3600;
+        if (deg < 0) { deg = deg + 3600; }
+        bool isExact = deg == 0 && scalePm == 1000;
+        if (isExact && op == 1000 && srcT.OpaqueDst && this.Dev.SupportsBlit()) {
+            if (this.BlitSurface(dst, src, x, y, 0, 0, cw, ch)) { return; }
+        }
         if (!BeginGpuBatch(dst, GuiGlBatcher.ModeBlend)) {
             SyncToCpu(src);
             SyncToCpu(dst);
             this.cpuFallback.CompositeSurface(dst, src, x, y, cw, ch, scalePm, degTenths, op);
             return;
         }
-
-        int deg = degTenths % 3600;
-        if (deg < 0) { deg = deg + 3600; }
-        bool isExact = deg == 0 && scalePm == 1000;
         float hw = (float)cw * 0.5f;
         float hh = (float)ch * 0.5f;
         float dstCx = (float)x + hw;

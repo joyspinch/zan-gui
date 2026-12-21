@@ -7,6 +7,9 @@ using Zan.Gui.Engine;
 using Zan.Gui.Engine.Core;
 using Zan.Gui.Engine.Font;
 using Zan.Gui.Graphics.Font;
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Cpu;
+#endif
 #if !ZAN_GUI_CPU_ONLY
 using Zan.Gui.Graphics.Gl;
 #endif
@@ -74,7 +77,7 @@ public partial class GuiRuntime {
 
     public static void FillColumnsAA(int surfaceId, int x0, nint yyFPtr, int count, int baseY, int color, int solidA) {
         if (yyFPtr == (nint)0 || count <= 0 || solidA <= 0) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushFillColumnsAA(surfaceId, x0, yyFPtr, count, baseY, color, solidA)) {
                 GuiRuntime.FlushCommandStream();
@@ -99,7 +102,7 @@ public partial class GuiRuntime {
     // 矢量绘制的出口：已着色、已乘覆盖率的直通 alpha 图块按 Source-Over 叠到表面。
     public static void BlendTile(int surfaceId, uint[] pixels, int x, int y, int w, int h) {
         if (pixels == null || w <= 0 || h <= 0) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushBlendTile(surfaceId, pixels, x, y, w, h)) {
                 GuiRuntime.FlushCommandStream();
@@ -571,6 +574,34 @@ public partial class GuiRuntime {
         }
     }
 
+    public static void FillConvexPoly(
+        int surfaceId,
+        int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3,
+        int vertCount, int color
+    ) {
+        if (vertCount != 3 && vertCount != 4) { return; }
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush11(GuiCommandStream.OpFillConvexPoly, surfaceId, x0, y0, x1, y1, x2, y2, x3, y3, vertCount, color)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush11(GuiCommandStream.OpFillConvexPoly, surfaceId, x0, y0, x1, y1, x2, y2, x3, y3, vertCount, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                hostInst.ActiveBackend.FillConvexPoly(s, x0, y0, x1, y1, x2, y2, x3, y3, vertCount, unchecked((uint)color));
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
     public static void DrawLine(int surfaceId, int x0, int y0, int x1, int y1, int color, int thickness) {
         if (GuiRuntime.CanRecordStreamFast()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
@@ -616,7 +647,7 @@ public partial class GuiRuntime {
 
     public static void DrawPolylinePoints(int surfaceId, List<int> xs, List<int> ys, int n, int color, int thickness, int fx) {
         if (xs == null || ys == null || n < 2 || n > GuiRuntime.MaxPolyPoints) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushPolylineLists(surfaceId, xs, ys, n, color, thickness, fx)) {
                 GuiRuntime.FlushCommandStream();
@@ -662,7 +693,7 @@ public partial class GuiRuntime {
         }
         int totalInts = totalPts * 2;
         if (ptsList.Count < totalInts) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushPolybatchLists(surfaceId, ptsList, countsList, totalPts, color, thickness, fx)) {
                 GuiRuntime.FlushCommandStream();
@@ -693,7 +724,7 @@ public partial class GuiRuntime {
 
     private static void DispatchPolyline(int surfaceId, nint ptsPtr, int n, int color, int thickness, int fx) {
         if (ptsPtr == (nint)0 || n < 2 || n > GuiRuntime.MaxPolyPoints) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushPolylinePtr(surfaceId, ptsPtr, n, color, thickness, fx)) {
                 GuiRuntime.FlushCommandStream();
@@ -713,6 +744,12 @@ public partial class GuiRuntime {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             GuiSurface s = hostInst.GetSurface(surfaceId);
             if (s == null || !s.IsValid()) { return; }
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+            if (hostInst.ActiveBackend is CpuGuiBackend cpuBe) {
+                cpuBe.PolylineNative(s, ptsPtr, n, unchecked((uint)color), thickness, fx);
+                return;
+            }
+#endif
             int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(totalInts);
             Span<int> src = new Span<int>(ptsPtr, totalInts);
             for (int i = 0; i < totalInts; i = i + 1) { pts[i] = src[i]; }
@@ -732,7 +769,7 @@ public partial class GuiRuntime {
 
     private static void DispatchPolybatch(int surfaceId, nint ptsPtr, nint countsPtr, int pathCount, int color, int thickness, int fx) {
         if (ptsPtr == (nint)0 || countsPtr == (nint)0 || pathCount < 1 || pathCount > GuiRuntime.MaxBatchCount) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             Span<int> cFast = new Span<int>(countsPtr, pathCount);
             int fastPts = 0;
             bool valid = true;
@@ -760,16 +797,22 @@ public partial class GuiRuntime {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             GuiSurface s = hostInst.GetSurface(surfaceId);
             if (s == null || !s.IsValid()) { return; }
-            int[] counts = GuiRuntime.EnsurePolyCountsScratchLocked(pathCount);
             Span<int> cSpan = new Span<int>(countsPtr, pathCount);
             int totalPts = 0;
             for (int i = 0; i < pathCount; i = i + 1) {
                 int c = cSpan[i];
                 if (c < 0 || totalPts + c > GuiRuntime.MaxPolyPoints) { return; }
-                counts[i] = c;
                 totalPts = totalPts + c;
             }
             int totalInts = totalPts * 2;
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+            if (hostInst.ActiveBackend is CpuGuiBackend cpuBe) {
+                cpuBe.PolybatchNative(s, ptsPtr, countsPtr, pathCount, totalInts, unchecked((uint)color), thickness, fx);
+                return;
+            }
+#endif
+            int[] counts = GuiRuntime.EnsurePolyCountsScratchLocked(pathCount);
+            for (int i = 0; i < pathCount; i = i + 1) { counts[i] = cSpan[i]; }
             int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(totalInts > 0 ? totalInts : 2);
             if (totalInts > 0) {
                 Span<int> pSpan = new Span<int>(ptsPtr, totalInts);
@@ -813,7 +856,7 @@ public partial class GuiRuntime {
         }
         // 独立渲染线程激活时：静态有序列号图像（含大图）走 nativeBitmapCache 零重复拷贝保活；
         // 瞬态/流式位图拷贝入命令流原生载荷区异步上传，消除主线程 SyncForMainThread 阻塞。
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             bool canCache = (serial & (1UL << 63)) != 0UL && (serial & 0x80000000UL) == 0UL
                 && (long)width * (long)height * 4L <= MaxNativeBitmapCacheBytes / 4L;
             if (canCache) {
@@ -934,7 +977,7 @@ public partial class GuiRuntime {
         if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out width, out height, out stridePx, out serial)) {
             return;
         }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiNativeBitmapEntry cached = null;
             if ((serial & (1UL << 63)) != 0UL && (serial & 0x80000000UL) == 0UL
                 && (long)width * (long)height * 4L <= MaxNativeBitmapCacheBytes / 4L) {
@@ -998,7 +1041,7 @@ public partial class GuiRuntime {
     }
 
     public static void BlitSurfaceScaled(int dstId, int srcId, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPush10(GuiCommandStream.OpBlitSurfaceScaled, dstId, srcId, dx, dy, dw, dh, sx, sy, sw, sh)) {
                 GuiRuntime.FlushCommandStream();
@@ -1017,7 +1060,7 @@ public partial class GuiRuntime {
     }
 
     public static void CompositeSurface(int dstId, int srcId, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm) {
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.CanRecordStreamFast()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPush9(GuiCommandStream.OpCompositeSurface, dstId, srcId, x, y, w, h, scalePm, degTenths, opacityPm)) {
                 GuiRuntime.FlushCommandStream();
@@ -1057,7 +1100,7 @@ public partial class GuiRuntime {
         double invD,
         int opacityPm
     ) {
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushCompositeMatrix(dstId, srcId, srcW, srcH, dstCx, dstCy, outX0, outY0, outX1, outY1, invA, invC, invB, invD, opacityPm)) {
                 GuiRuntime.FlushCommandStream();
@@ -1087,7 +1130,7 @@ public partial class GuiRuntime {
     // CSS filter 颜色矩阵（m：20 个 float 行主序 4×5），原地作用于表面区域。
     public static void ColorMatrix(int surfaceId, int x, int y, int w, int h, float[] m) {
         if (m == null || m.Length < 20) { return; }
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPushColorMatrix(surfaceId, x, y, w, h, m)) {
                 GuiRuntime.FlushCommandStream();
@@ -1223,7 +1266,7 @@ public partial class GuiRuntime {
     }
 
     public static void BlurRoundCached(int surfaceId, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask) {
-        if (GuiRuntime.IsRenderThreadActive() && GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             if (!st.TryPush10(GuiCommandStream.OpBlur, surfaceId, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask)) {
                 GuiRuntime.FlushCommandStream();
