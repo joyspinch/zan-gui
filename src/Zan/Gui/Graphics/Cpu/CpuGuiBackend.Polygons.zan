@@ -1,0 +1,354 @@
+// CpuGuiBackend.zan: Complete pure-Zan CPU 2D software rasterizer implementing IGuiBackend.
+
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.Runtime.Intrinsics;
+using System.Threading;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics.Font;
+
+namespace Zan.Gui.Graphics.Cpu;
+
+public partial class CpuGuiBackend {
+    // ---- Lines, Polylines & Polybatch ----
+
+    private static bool ComputeCapsuleRowBounds(
+        double yc, double x0, double y0, double x1, double y1,
+        double seglen, double nx, double ny, double rr2, double[] outBounds
+    ) {
+        double lo = 1e30;
+        double hi = -1e30;
+        for (int e = 0; e < 2; e = e + 1) {
+            double ecx = e == 1 ? x1 : x0;
+            double ecy = e == 1 ? y1 : y0;
+            double dyc = yc - ecy;
+            double dyc2 = dyc * dyc;
+            if (dyc2 <= rr2) {
+                double hw = Math.Sqrt(rr2 - dyc2);
+                if (ecx - hw < lo) { lo = ecx - hw; }
+                if (ecx + hw > hi) { hi = ecx + hw; }
+            }
+        }
+        if (seglen > 0.0001) {
+            for (int e = 0; e < 2; e = e + 1) {
+                double sgn = e == 1 ? -1.0 : 1.0;
+                double ax = x0 + sgn * nx; double ay = y0 + sgn * ny;
+                double bx = x1 + sgn * nx; double by = y1 + sgn * ny;
+                double span = by - ay;
+                if (span > -0.0001 && span < 0.0001) { continue; }
+                double tt = (yc - ay) / span;
+                if (tt >= 0.0 && tt <= 1.0) {
+                    double xs = ax + (bx - ax) * tt;
+                    if (xs < lo) { lo = xs; }
+                    if (xs > hi) { hi = xs; }
+                }
+            }
+        }
+        if (lo > hi) { return false; }
+        outBounds[0] = lo;
+        outBounds[1] = hi;
+        return true;
+    }
+
+    private static bool ComputeCapsuleRowBoundsOut(
+        double yc, double x0, double y0, double x1, double y1,
+        double seglen, double nx, double ny, double rr2,
+        out double outLo, out double outHi
+    ) {
+        double lo = 1e30;
+        double hi = -1e30;
+        for (int e = 0; e < 2; e = e + 1) {
+            double ecx = e == 1 ? x1 : x0;
+            double ecy = e == 1 ? y1 : y0;
+            double dyc = yc - ecy;
+            double dyc2 = dyc * dyc;
+            if (dyc2 <= rr2) {
+                double hw = Math.Sqrt(rr2 - dyc2);
+                if (ecx - hw < lo) { lo = ecx - hw; }
+                if (ecx + hw > hi) { hi = ecx + hw; }
+            }
+        }
+        if (seglen > 0.0001) {
+            for (int e = 0; e < 2; e = e + 1) {
+                double sgn = e == 1 ? -1.0 : 1.0;
+                double ax = x0 + sgn * nx; double ay = y0 + sgn * ny;
+                double bx = x1 + sgn * nx; double by = y1 + sgn * ny;
+                double span = by - ay;
+                if (span > -0.0001 && span < 0.0001) { continue; }
+                double tt = (yc - ay) / span;
+                if (tt >= 0.0 && tt <= 1.0) {
+                    double xs = ax + (bx - ax) * tt;
+                    if (xs < lo) { lo = xs; }
+                    if (xs > hi) { hi = xs; }
+                }
+            }
+        }
+        if (lo > hi) { outLo = 0.0; outHi = 0.0; return false; }
+        outLo = lo;
+        outHi = hi;
+        return true;
+    }
+
+    public void FillConvexPoly(
+        GuiSurface surface,
+        int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3,
+        int vertCount, uint color
+    ) {
+        if (surface == null || !surface.PrepareCpuPixels() || (vertCount != 3 && vertCount != 4)) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+
+        int rawX0 = x0; int rawY0 = y0;
+        int rawX1 = x1; int rawY1 = y1;
+        int rawX2 = x2; int rawY2 = y2;
+        int rawX3 = x3; int rawY3 = y3;
+
+        // Deduplicate coincident adjacent vertices for 4-vertex polygons.
+        int m = vertCount;
+        if (m == 4) {
+            if (rawX3 == rawX0 && rawY3 == rawY0) {
+                m = 3;
+            } else if (rawX2 == rawX3 && rawY2 == rawY3) {
+                m = 3;
+            } else if (rawX1 == rawX2 && rawY1 == rawY2) {
+                rawX2 = rawX3; rawY2 = rawY3;
+                m = 3;
+            } else if (rawX0 == rawX1 && rawY0 == rawY1) {
+                rawX1 = rawX2; rawY1 = rawY2;
+                rawX2 = rawX3; rawY2 = rawY3;
+                m = 3;
+            }
+        }
+        if (m == 3) {
+            if ((rawX0 == rawX1 && rawY0 == rawY1) ||
+                (rawX1 == rawX2 && rawY1 == rawY2) ||
+                (rawX2 == rawX0 && rawY2 == rawY0)) {
+                return;
+            }
+        }
+
+        // Compute twice signed area in screen Y-down coordinates; positive = CW (outward normal = (ey, -ex)).
+        long area2;
+        if (m == 3) {
+            area2 = (long)(rawX1 - rawX0) * (long)(rawY2 - rawY0) - (long)(rawY1 - rawY0) * (long)(rawX2 - rawX0);
+            if (area2 == 0L) { return; }
+            if (area2 < 0L) {
+                int tx = rawX1; int ty = rawY1;
+                rawX1 = rawX2; rawY1 = rawY2;
+                rawX2 = tx; rawY2 = ty;
+            }
+        } else {
+            area2 = ((long)rawX0 * (long)rawY1 - (long)rawX1 * (long)rawY0)
+                  + ((long)rawX1 * (long)rawY2 - (long)rawX2 * (long)rawY1)
+                  + ((long)rawX2 * (long)rawY3 - (long)rawX3 * (long)rawY2)
+                  + ((long)rawX3 * (long)rawY0 - (long)rawX0 * (long)rawY3);
+            if (area2 == 0L) { return; }
+            if (area2 < 0L) {
+                int tx = rawX1; int ty = rawY1;
+                rawX1 = rawX3; rawY1 = rawY3;
+                rawX3 = tx; rawY3 = ty;
+            }
+            // Check convexity of normalized 4-gon; if concave or collinear vertex, split along reflex diagonal.
+            long c0 = (long)(rawX1 - rawX0) * (long)(rawY2 - rawY1) - (long)(rawY1 - rawY0) * (long)(rawX2 - rawX1);
+            long c1 = (long)(rawX2 - rawX1) * (long)(rawY3 - rawY2) - (long)(rawY2 - rawY1) * (long)(rawX3 - rawX2);
+            long c2 = (long)(rawX3 - rawX2) * (long)(rawY0 - rawY3) - (long)(rawY3 - rawY2) * (long)(rawX0 - rawX3);
+            long c3 = (long)(rawX0 - rawX3) * (long)(rawY1 - rawY0) - (long)(rawY0 - rawY3) * (long)(rawX1 - rawX0);
+            if (c0 < 0L || c2 < 0L) {
+                this.FillConvexPoly(surface, rawX1, rawY1, rawX2, rawY2, rawX3, rawY3, 0, 0, 3, color);
+                this.FillConvexPoly(surface, rawX1, rawY1, rawX3, rawY3, rawX0, rawY0, 0, 0, 3, color);
+                return;
+            }
+            if (c1 < 0L || c3 < 0L) {
+                this.FillConvexPoly(surface, rawX0, rawY0, rawX1, rawY1, rawX2, rawY2, 0, 0, 3, color);
+                this.FillConvexPoly(surface, rawX0, rawY0, rawX2, rawY2, rawX3, rawY3, 0, 0, 3, color);
+                return;
+            }
+        }
+
+        int minX = rawX0; int maxX = rawX0;
+        int minY = rawY0; int maxY = rawY0;
+        if (rawX1 < minX) { minX = rawX1; } if (rawX1 > maxX) { maxX = rawX1; }
+        if (rawY1 < minY) { minY = rawY1; } if (rawY1 > maxY) { maxY = rawY1; }
+        if (rawX2 < minX) { minX = rawX2; } if (rawX2 > maxX) { maxX = rawX2; }
+        if (rawY2 < minY) { minY = rawY2; } if (rawY2 > maxY) { maxY = rawY2; }
+        if (m == 4) {
+            if (rawX3 < minX) { minX = rawX3; } if (rawX3 > maxX) { maxX = rawX3; }
+            if (rawY3 < minY) { minY = rawY3; } if (rawY3 > maxY) { maxY = rawY3; }
+        }
+
+        int cx0 = GuiColorOps.ClampInt(minX - 1, surface.ClipX0, surface.ClipX1);
+        int cy0 = GuiColorOps.ClampInt(minY - 1, surface.ClipY0, surface.ClipY1);
+        int cx1 = GuiColorOps.ClampInt(maxX + 2, surface.ClipX0, surface.ClipX1);
+        int cy1 = GuiColorOps.ClampInt(maxY + 2, surface.ClipY0, surface.ClipY1);
+        if (cx1 <= cx0 || cy1 <= cy0) { return; }
+        surface.MarkDirty(cx0, cy0, cx1, cy1);
+
+        // Precompute outward edge unit normals: d_k(px + 0.5, py + 0.5) = nx_k * px + ny_k * (py + 0.5) + cOff_k.
+        double nx0 = 0.0; double ny0 = 0.0; double co0 = 0.0; double inv0 = 0.0;
+        double nx1 = 0.0; double ny1 = 0.0; double co1 = 0.0; double inv1 = 0.0;
+        double nx2 = 0.0; double ny2 = 0.0; double co2 = 0.0; double inv2 = 0.0;
+        double nx3 = 0.0; double ny3 = 0.0; double co3 = 0.0; double inv3 = 0.0;
+        int eCount = 0;
+
+        for (int k = 0; k < m; k = k + 1) {
+            int ax = k == 0 ? rawX0 : (k == 1 ? rawX1 : (k == 2 ? rawX2 : rawX3));
+            int ay = k == 0 ? rawY0 : (k == 1 ? rawY1 : (k == 2 ? rawY2 : rawY3));
+            int nk = (k + 1 == m) ? 0 : (k + 1);
+            int bx = nk == 0 ? rawX0 : (nk == 1 ? rawX1 : (nk == 2 ? rawX2 : rawX3));
+            int by = nk == 0 ? rawY0 : (nk == 1 ? rawY1 : (nk == 2 ? rawY2 : rawY3));
+            double ex = (double)(bx - ax);
+            double ey = (double)(by - ay);
+            double len2 = ex * ex + ey * ey;
+            if (len2 < 1e-12) { continue; }
+            double invLen = 1.0 / Math.Sqrt(len2);
+            double enx = ey * invLen;
+            double eny = -ex * invLen;
+            double eco = 0.5 * enx - enx * (double)ax - eny * (double)ay;
+            double einv = (enx > 1e-9 || enx < -1e-9) ? (1.0 / enx) : 0.0;
+            if (eCount == 0) { nx0 = enx; ny0 = eny; co0 = eco; inv0 = einv; }
+            else if (eCount == 1) { nx1 = enx; ny1 = eny; co1 = eco; inv1 = einv; }
+            else if (eCount == 2) { nx2 = enx; ny2 = eny; co2 = eco; inv2 = einv; }
+            else { nx3 = enx; ny3 = eny; co3 = eco; inv3 = einv; }
+            eCount = eCount + 1;
+        }
+        if (eCount < 3) { return; }
+
+        uint[] dstPx = surface.CpuPixels;
+        int stride = surface.Stride;
+        bool opaqueSrc = sa == 255U;
+        uint rgb = color & 0x00FFFFFFU;
+        uint sr = (rgb >> 16) & 255U;
+        uint sg = (rgb >> 8) & 255U;
+        uint sb = rgb & 255U;
+
+        for (int py = cy0; py < cy1; py = py + 1) {
+            double yc = (double)py + 0.5;
+            double b0 = ny0 * yc + co0;
+            double b1 = ny1 * yc + co1;
+            double b2 = ny2 * yc + co2;
+            double b3 = eCount == 4 ? (ny3 * yc + co3) : -1e9;
+
+            int outLo = cx0;
+            int outHi = cx1 - 1;
+            int inLo = cx0;
+            int inHi = cx1 - 1;
+            bool skipRow = false;
+
+            // Intersect half-planes for outer AA band (d < 0.5) and solid interior (d <= -0.5).
+            for (int k = 0; k < eCount; k = k + 1) {
+                double enx = k == 0 ? nx0 : (k == 1 ? nx1 : (k == 2 ? nx2 : nx3));
+                double eb = k == 0 ? b0 : (k == 1 ? b1 : (k == 2 ? b2 : b3));
+                double einv = k == 0 ? inv0 : (k == 1 ? inv1 : (k == 2 ? inv2 : inv3));
+                if (einv == 0.0) {
+                    if (eb >= 0.5) { skipRow = true; break; }
+                    if (eb > -0.5) { inLo = 1; inHi = 0; }
+                } else if (enx > 0.0) {
+                    double xOut = (0.5 - eb) * einv;
+                    int hi = xOut < (double)cx0 ? cx0 - 1 : (xOut > (double)cx1 ? cx1 - 1 : (int)Math.Ceiling(xOut) - 1);
+                    if (hi < outHi) { outHi = hi; }
+                    if (inLo <= inHi) {
+                        double xIn = (-0.5 - eb) * einv;
+                        int ihi = xIn < (double)(cx0 - 1) ? cx0 - 1 : (xIn > (double)cx1 ? cx1 - 1 : (int)Math.Floor(xIn));
+                        if (ihi < inHi) { inHi = ihi; }
+                    }
+                } else {
+                    double xOut = (0.5 - eb) * einv;
+                    int lo = xOut < (double)(cx0 - 1) ? cx0 : (xOut > (double)cx1 ? cx1 : (int)Math.Floor(xOut) + 1);
+                    if (lo > outLo) { outLo = lo; }
+                    if (inLo <= inHi) {
+                        double xIn = (-0.5 - eb) * einv;
+                        int ilo = xIn < (double)(cx0 - 1) ? cx0 : (xIn > (double)cx1 ? cx1 : (int)Math.Ceiling(xIn));
+                        if (ilo > inLo) { inLo = ilo; }
+                    }
+                }
+            }
+            if (skipRow || outLo > outHi) { continue; }
+            if (inLo < outLo) { inLo = outLo; }
+            if (inHi > outHi) { inHi = outHi; }
+
+            // Guard rounding on solid interior endpoints so d_k <= -0.5 strictly holds.
+            while (inLo <= inHi) {
+                double pxF = (double)inLo;
+                double d = nx0 * pxF + b0;
+                double t1 = nx1 * pxF + b1; if (t1 > d) { d = t1; }
+                double t2 = nx2 * pxF + b2; if (t2 > d) { d = t2; }
+                if (eCount == 4) { double t3 = nx3 * pxF + b3; if (t3 > d) { d = t3; } }
+                if (d <= -0.5) { break; }
+                inLo = inLo + 1;
+            }
+            while (inHi >= inLo) {
+                double pxF = (double)inHi;
+                double d = nx0 * pxF + b0;
+                double t1 = nx1 * pxF + b1; if (t1 > d) { d = t1; }
+                double t2 = nx2 * pxF + b2; if (t2 > d) { d = t2; }
+                if (eCount == 4) { double t3 = nx3 * pxF + b3; if (t3 > d) { d = t3; } }
+                if (d <= -0.5) { break; }
+                inHi = inHi - 1;
+            }
+
+            int row = py * stride;
+            if (inLo <= inHi) {
+                for (int px = outLo; px < inLo; px = px + 1) {
+                    double pxF = (double)px;
+                    double sd = nx0 * pxF + b0;
+                    double t1 = nx1 * pxF + b1; if (t1 > sd) { sd = t1; }
+                    double t2 = nx2 * pxF + b2; if (t2 > sd) { sd = t2; }
+                    if (eCount == 4) { double t3 = nx3 * pxF + b3; if (t3 > sd) { sd = t3; } }
+                    if (sd < 0.5) {
+                        int cov = GuiColorOps.CoverageToByte(0.5 - sd);
+                        uint a = cov == 255 ? sa : (cov > 0 ? GuiColorOps.Div255(sa * (uint)cov) : 0U);
+                        if (a > 0U) {
+                            uint dPx = dstPx[row + px];
+                            dstPx[row + px] = a == 255U ? color : ((dPx >> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueFast(dPx, sr, sg, sb, a)
+                                : GuiColorOps.BlendOver(dPx, (a << 24) | rgb));
+                        }
+                    }
+                }
+                int solidLen = inHi - inLo + 1;
+                if (opaqueSrc) {
+                    CpuGuiBackend.FillRunConst(dstPx, row + inLo, solidLen, color);
+                } else {
+                    CpuGuiBackend.BlendRunConst(dstPx, row + inLo, solidLen, color);
+                }
+                for (int px = inHi + 1; px <= outHi; px = px + 1) {
+                    double pxF = (double)px;
+                    double sd = nx0 * pxF + b0;
+                    double t1 = nx1 * pxF + b1; if (t1 > sd) { sd = t1; }
+                    double t2 = nx2 * pxF + b2; if (t2 > sd) { sd = t2; }
+                    if (eCount == 4) { double t3 = nx3 * pxF + b3; if (t3 > sd) { sd = t3; } }
+                    if (sd < 0.5) {
+                        int cov = GuiColorOps.CoverageToByte(0.5 - sd);
+                        uint a = cov == 255 ? sa : (cov > 0 ? GuiColorOps.Div255(sa * (uint)cov) : 0U);
+                        if (a > 0U) {
+                            uint dPx = dstPx[row + px];
+                            dstPx[row + px] = a == 255U ? color : ((dPx >> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueFast(dPx, sr, sg, sb, a)
+                                : GuiColorOps.BlendOver(dPx, (a << 24) | rgb));
+                        }
+                    }
+                }
+            } else {
+                for (int px = outLo; px <= outHi; px = px + 1) {
+                    double pxF = (double)px;
+                    double sd = nx0 * pxF + b0;
+                    double t1 = nx1 * pxF + b1; if (t1 > sd) { sd = t1; }
+                    double t2 = nx2 * pxF + b2; if (t2 > sd) { sd = t2; }
+                    if (eCount == 4) { double t3 = nx3 * pxF + b3; if (t3 > sd) { sd = t3; } }
+                    if (sd < 0.5) {
+                        int cov = GuiColorOps.CoverageToByte(0.5 - sd);
+                        uint a = cov == 255 ? sa : (cov > 0 ? GuiColorOps.Div255(sa * (uint)cov) : 0U);
+                        if (a > 0U) {
+                            uint dPx = dstPx[row + px];
+                            dstPx[row + px] = a == 255U ? color : ((dPx >> 24) == 255U
+                                ? GuiColorOps.BlendOverOpaqueFast(dPx, sr, sg, sb, a)
+                                : GuiColorOps.BlendOver(dPx, (a << 24) | rgb));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+}
