@@ -13,6 +13,7 @@ internal static class CpuGuiBlitOps {
     private const double Pi = 3.14159265358979323846;
     private const int MaxScaledCachePixels = 4 * 1024 * 1024;
     private const long BlitParallelMinPx = 131072L;
+    private const long YuvBlitParallelMinPx = 65536L;
     private const int BlitParallelMinRows = 32;
     private static long scaledCacheBytes;
     private static long scaledCacheTick;
@@ -26,6 +27,7 @@ internal static class CpuGuiBlitOps {
     private static int parSlotLock;
     private static Action<int, int> parNativeBlitAction;
     private static Action<int, int> parComp1to1Action;
+    private static Action<int, int> parYuvBlitAction;
     private static uint[] pDst;
     private static nint pDBase;
     private static int pDstStride;
@@ -41,6 +43,26 @@ internal static class CpuGuiBlitOps {
     private static int pSy0;
     private static int pDy0;
     private static int pOp;
+    private static int pYuvFmt;
+    private static int pYuvCs;
+    private static nint pYuvYPtr;
+    private static int pYuvYStride;
+    private static nint pYuvUPtr;
+    private static int pYuvUStride;
+    private static nint pYuvVPtr;
+    private static int pYuvVStride;
+    private static int pYuvW;
+    private static int pYuvH;
+    private static int pYuvCw;
+    private static int pYuvCh;
+    private static int pYuvStartSx;
+    private static int pYuvIsy;
+    private static int pYuvIsh;
+    private static int pYuvIdh;
+    private static int pYuvDy;
+    private static bool pYuvSameW;
+    private static bool pYuvSameH;
+    private static int[] pYuvXMap;
 
     private static bool BlitNativePixelsScaled(
         GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
@@ -293,6 +315,11 @@ internal static class CpuGuiBlitOps {
         int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
         int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
         if (x1 <= x0 || y1 <= y0) { return true; }
+        uint[] dpx = s.CpuPixels;
+        int dStride = s.Stride;
+        if (dpx == null || x0 < 0 || y0 < 0 || (long)(y1 - 1) * (long)dStride + (long)x1 > (long)dpx.Length) {
+            return false;
+        }
         s.MarkDirty(x0, y0, x1, y1);
 
         int cw = (width + 1) / 2;
@@ -303,32 +330,326 @@ internal static class CpuGuiBlitOps {
             : (uStride >= cw ? uStride : cw);
         int vs = format == 1 ? (vStride >= cw ? vStride : cw) : 0;
 
-        Span<byte> ySpan = new Span<byte>(yPtr, (height - 1) * ys + width);
-        Span<byte> uSpan = new Span<byte>(uPtr, (ch - 1) * us + (format == 2 ? cw * 2 : cw));
-        Span<byte> vSpan = format == 1 ? new Span<byte>(vPtr, (ch - 1) * vs + cw) : uSpan;
-        uint[] dpx = s.CpuPixels;
+        int count = x1 - x0;
+        int rows = y1 - y0;
+        long startSxL = (long)isx + (long)(x0 - dx);
+        long startSyL = (long)isy + (long)(y0 - dy);
+        bool sameW = (idw == isw && startSxL >= 0L && startSxL + (long)count <= (long)width);
+        bool sameH = (idh == ish && startSyL >= 0L && startSyL + (long)rows <= (long)height);
+        int startSx = sameW ? (int)startSxL : 0;
+        nint dBase = (nint)dpx;
 
-        for (int py = y0; py < y1; py = py + 1) {
-            int srcY = isy + (int)(((long)(py - dy) * (long)ish) / (long)idh);
-            if (srcY < 0) { srcY = 0; } else if (srcY >= height) { srcY = height - 1; }
-            int yRow = srcY * ys;
-            int cy = srcY >> 1;
-            if (cy >= ch) { cy = ch - 1; }
-            int uRow = cy * us;
-            int vRow = cy * vs;
-            int dRow = py * s.Stride;
-            for (int px = x0; px < x1; px = px + 1) {
-                int srcX = isx + (int)(((long)(px - dx) * (long)isw) / (long)idw);
-                if (srcX < 0) { srcX = 0; } else if (srcX >= width) { srcX = width - 1; }
-                int yv = (int)ySpan[yRow + srcX];
-                int cx = srcX >> 1;
-                if (cx >= cw) { cx = cw - 1; }
-                int uv = format == 2 ? (int)uSpan[uRow + cx * 2] : (int)uSpan[uRow + cx];
-                int vv = format == 2 ? (int)uSpan[uRow + cx * 2 + 1] : (int)vSpan[vRow + cx];
-                dpx[dRow + px] = CpuGuiBlitOps.YuvSampleToArgb(yv, uv, vv, colorSpace);
+        bool canParallel = ((long)count * (long)rows >= CpuGuiBlitOps.YuvBlitParallelMinPx
+            && rows >= CpuGuiBlitOps.BlitParallelMinRows);
+        if (canParallel && Atomic.CompareExchangeBool(ref CpuGuiBlitOps.parSlotLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            try {
+                int[] xMap = null;
+                if (!sameW) {
+                    xMap = CpuGuiBlitOps.nativeScaleXMap;
+                    if (xMap == null || xMap.Length < count) {
+                        xMap = new int[count < 2048 ? 2048 : count];
+                        CpuGuiBlitOps.nativeScaleXMap = xMap;
+                    }
+                    CpuGuiBlitOps.FillYuvXMap(xMap, count, x0, dx, isx, isw, idw, width);
+                }
+                if (CpuGuiBlitOps.parYuvBlitAction == null) {
+                    CpuGuiBlitOps.parYuvBlitAction = (int ya, int yb) => {
+                        CpuGuiBlitOps.BlitYuvRows(
+                            CpuGuiBlitOps.pDBase, CpuGuiBlitOps.pDstStride,
+                            CpuGuiBlitOps.pYuvFmt, CpuGuiBlitOps.pYuvCs,
+                            CpuGuiBlitOps.pYuvYPtr, CpuGuiBlitOps.pYuvYStride,
+                            CpuGuiBlitOps.pYuvUPtr, CpuGuiBlitOps.pYuvUStride,
+                            CpuGuiBlitOps.pYuvVPtr, CpuGuiBlitOps.pYuvVStride,
+                            CpuGuiBlitOps.pYuvW, CpuGuiBlitOps.pYuvH, CpuGuiBlitOps.pYuvCw, CpuGuiBlitOps.pYuvCh,
+                            CpuGuiBlitOps.pX0, CpuGuiBlitOps.pCount,
+                            CpuGuiBlitOps.pYuvStartSx, CpuGuiBlitOps.pYuvDy,
+                            CpuGuiBlitOps.pYuvIsy, CpuGuiBlitOps.pYuvIsh, CpuGuiBlitOps.pYuvIdh,
+                            CpuGuiBlitOps.pYuvSameW, CpuGuiBlitOps.pYuvSameH, CpuGuiBlitOps.pYuvXMap,
+                            ya, yb);
+                    };
+                }
+                CpuGuiBlitOps.pDBase = dBase;
+                CpuGuiBlitOps.pDstStride = dStride;
+                CpuGuiBlitOps.pYuvFmt = format;
+                CpuGuiBlitOps.pYuvCs = colorSpace;
+                CpuGuiBlitOps.pYuvYPtr = yPtr;
+                CpuGuiBlitOps.pYuvYStride = ys;
+                CpuGuiBlitOps.pYuvUPtr = uPtr;
+                CpuGuiBlitOps.pYuvUStride = us;
+                CpuGuiBlitOps.pYuvVPtr = vPtr;
+                CpuGuiBlitOps.pYuvVStride = vs;
+                CpuGuiBlitOps.pYuvW = width;
+                CpuGuiBlitOps.pYuvH = height;
+                CpuGuiBlitOps.pYuvCw = cw;
+                CpuGuiBlitOps.pYuvCh = ch;
+                CpuGuiBlitOps.pX0 = x0;
+                CpuGuiBlitOps.pCount = count;
+                CpuGuiBlitOps.pYuvStartSx = startSx;
+                CpuGuiBlitOps.pYuvDy = dy;
+                CpuGuiBlitOps.pYuvIsy = isy;
+                CpuGuiBlitOps.pYuvIsh = ish;
+                CpuGuiBlitOps.pYuvIdh = idh;
+                CpuGuiBlitOps.pYuvSameW = sameW;
+                CpuGuiBlitOps.pYuvSameH = sameH;
+                CpuGuiBlitOps.pYuvXMap = xMap;
+                Parallel.ForRange(y0, y1, CpuGuiBlitOps.parYuvBlitAction);
+                CpuGuiBlitOps.pYuvXMap = null;
+            } finally {
+                Atomic.Store(ref CpuGuiBlitOps.parSlotLock, 0, MemoryOrder.Release);
             }
+            return true;
+        }
+
+        int[] localXMap = null;
+        if (!sameW) {
+            if (!canParallel && Atomic.CompareExchangeBool(ref CpuGuiBlitOps.parSlotLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                try {
+                    localXMap = CpuGuiBlitOps.nativeScaleXMap;
+                    if (localXMap == null || localXMap.Length < count) {
+                        localXMap = new int[count < 2048 ? 2048 : count];
+                        CpuGuiBlitOps.nativeScaleXMap = localXMap;
+                    }
+                    CpuGuiBlitOps.FillYuvXMap(localXMap, count, x0, dx, isx, isw, idw, width);
+                    CpuGuiBlitOps.BlitYuvRows(
+                        dBase, dStride, format, colorSpace,
+                        yPtr, ys, uPtr, us, vPtr, vs,
+                        width, height, cw, ch,
+                        x0, count, startSx, dy, isy, ish, idh,
+                        sameW, sameH, localXMap, y0, y1);
+                } finally {
+                    Atomic.Store(ref CpuGuiBlitOps.parSlotLock, 0, MemoryOrder.Release);
+                }
+                return true;
+            }
+            localXMap = new int[count];
+            CpuGuiBlitOps.FillYuvXMap(localXMap, count, x0, dx, isx, isw, idw, width);
+        }
+        if (canParallel) {
+            Parallel.ForRange(y0, y1, (int ya, int yb) => {
+                CpuGuiBlitOps.BlitYuvRows(
+                    dBase, dStride, format, colorSpace,
+                    yPtr, ys, uPtr, us, vPtr, vs,
+                    width, height, cw, ch,
+                    x0, count, startSx, dy, isy, ish, idh,
+                    sameW, sameH, localXMap, ya, yb);
+            });
+        } else {
+            CpuGuiBlitOps.BlitYuvRows(
+                dBase, dStride, format, colorSpace,
+                yPtr, ys, uPtr, us, vPtr, vs,
+                width, height, cw, ch,
+                x0, count, startSx, dy, isy, ish, idh,
+                sameW, sameH, localXMap, y0, y1);
         }
         return true;
+    }
+
+    private static void FillYuvXMap(int[] xMap, int count, int x0, int dx, int isx, int isw, int idw, int width) {
+        long iswL = (long)isw;
+        long idwL = (long)idw;
+        for (int i = 0; i < count; i = i + 1) {
+            int srcX = isx + (int)(((long)(x0 + i - dx) * iswL) / idwL);
+            if (srcX < 0) { srcX = 0; } else if (srcX >= width) { srcX = width - 1; }
+            xMap[i] = srcX;
+        }
+    }
+
+    private static void BlitYuvRows(
+        nint dBase, int dStride,
+        int format, int colorSpace,
+        nint yPtr, int ys, nint uPtr, int us, nint vPtr, int vs,
+        int width, int height, int cw, int ch,
+        int x0, int count, int startSx, int dy, int isy, int ish, int idh,
+        bool sameW, bool sameH, int[] xMap,
+        int ya, int yb
+    ) {
+        int prevSrcY = -1;
+        nint prevDstRow = (nint)0;
+        long ishL = (long)ish;
+        long idhL = (long)idh;
+        bool isNv12 = (format == 2);
+
+        for (int py = ya; py < yb; py = py + 1) {
+            int srcY = sameH ? (isy + (py - dy)) : (isy + (int)(((long)(py - dy) * ishL) / idhL));
+            if (!sameH) {
+                if (srcY < 0) { srcY = 0; } else if (srcY >= height) { srcY = height - 1; }
+            }
+            nint dstRow = dBase + (nint)(((long)py * (long)dStride + (long)x0) * 4L);
+            if (srcY == prevSrcY && prevDstRow != (nint)0) {
+                NativeMemory.Copy(dstRow, prevDstRow, (nint)(count * 4));
+                continue;
+            }
+            nint yRow = yPtr + (nint)((long)srcY * (long)ys);
+            int cy = srcY >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            nint uRow = uPtr + (nint)((long)cy * (long)us);
+            nint vRow = isNv12 ? (nint)0 : (vPtr + (nint)((long)cy * (long)vs));
+
+            if (sameW) {
+                int i = 0;
+                int sx = startSx;
+                if ((sx & 1) != 0 && i < count) {
+                    int yv = (int)NativeMemory.Read<byte>(yRow + (nint)sx);
+                    int cx = sx >> 1;
+                    if (cx >= cw) { cx = cw - 1; }
+                    int uv;
+                    int vv;
+                    if (isNv12) {
+                        ushort uv01 = NativeMemory.Read<ushort>(uRow + (nint)(cx * 2));
+                        uv = (int)(uv01 & 255);
+                        vv = (int)(uv01 >> 8);
+                    } else {
+                        uv = (int)NativeMemory.Read<byte>(uRow + (nint)cx);
+                        vv = (int)NativeMemory.Read<byte>(vRow + (nint)cx);
+                    }
+                    NativeMemory.Write<uint>(dstRow, CpuGuiBlitOps.YuvSampleToArgb(yv, uv, vv, colorSpace));
+                    i = 1;
+                    sx = sx + 1;
+                }
+                while (i + 1 < count) {
+                    ushort y01 = NativeMemory.Read<ushort>(yRow + (nint)sx);
+                    int y0v = (int)(y01 & 255);
+                    int y1v = (int)(y01 >> 8);
+                    int cx = sx >> 1;
+                    int d;
+                    int e;
+                    if (isNv12) {
+                        ushort uv01 = NativeMemory.Read<ushort>(uRow + (nint)(cx * 2));
+                        d = (int)(uv01 & 255) - 128;
+                        e = (int)(uv01 >> 8) - 128;
+                    } else {
+                        d = (int)NativeMemory.Read<byte>(uRow + (nint)cx) - 128;
+                        e = (int)NativeMemory.Read<byte>(vRow + (nint)cx) - 128;
+                    }
+                    ulong p01 = CpuGuiBlitOps.PackYuvPair(y0v, y1v, d, e, colorSpace);
+                    NativeMemory.Write<ulong>(dstRow + (nint)(i * 4), p01);
+                    i = i + 2;
+                    sx = sx + 2;
+                }
+                if (i < count) {
+                    int yv = (int)NativeMemory.Read<byte>(yRow + (nint)sx);
+                    int cx = sx >> 1;
+                    if (cx >= cw) { cx = cw - 1; }
+                    int uv;
+                    int vv;
+                    if (isNv12) {
+                        ushort uv01 = NativeMemory.Read<ushort>(uRow + (nint)(cx * 2));
+                        uv = (int)(uv01 & 255);
+                        vv = (int)(uv01 >> 8);
+                    } else {
+                        uv = (int)NativeMemory.Read<byte>(uRow + (nint)cx);
+                        vv = (int)NativeMemory.Read<byte>(vRow + (nint)cx);
+                    }
+                    NativeMemory.Write<uint>(dstRow + (nint)(i * 4), CpuGuiBlitOps.YuvSampleToArgb(yv, uv, vv, colorSpace));
+                }
+            } else {
+                int i = 0;
+                while (i + 1 < count) {
+                    int sx0 = xMap[i];
+                    int sx1 = xMap[i + 1];
+                    int y0v = (int)NativeMemory.Read<byte>(yRow + (nint)sx0);
+                    int y1v = (int)NativeMemory.Read<byte>(yRow + (nint)sx1);
+                    int cx0 = sx0 >> 1;
+                    if (cx0 >= cw) { cx0 = cw - 1; }
+                    int cx1 = sx1 >> 1;
+                    if (cx1 >= cw) { cx1 = cw - 1; }
+                    if (cx0 == cx1) {
+                        int d;
+                        int e;
+                        if (isNv12) {
+                            ushort uv01 = NativeMemory.Read<ushort>(uRow + (nint)(cx0 * 2));
+                            d = (int)(uv01 & 255) - 128;
+                            e = (int)(uv01 >> 8) - 128;
+                        } else {
+                            d = (int)NativeMemory.Read<byte>(uRow + (nint)cx0) - 128;
+                            e = (int)NativeMemory.Read<byte>(vRow + (nint)cx0) - 128;
+                        }
+                        NativeMemory.Write<ulong>(dstRow + (nint)(i * 4), CpuGuiBlitOps.PackYuvPair(y0v, y1v, d, e, colorSpace));
+                    } else {
+                        int u0; int v0; int u1; int v1;
+                        if (isNv12) {
+                            ushort uvA = NativeMemory.Read<ushort>(uRow + (nint)(cx0 * 2));
+                            ushort uvB = NativeMemory.Read<ushort>(uRow + (nint)(cx1 * 2));
+                            u0 = (int)(uvA & 255); v0 = (int)(uvA >> 8);
+                            u1 = (int)(uvB & 255); v1 = (int)(uvB >> 8);
+                        } else {
+                            u0 = (int)NativeMemory.Read<byte>(uRow + (nint)cx0);
+                            v0 = (int)NativeMemory.Read<byte>(vRow + (nint)cx0);
+                            u1 = (int)NativeMemory.Read<byte>(uRow + (nint)cx1);
+                            v1 = (int)NativeMemory.Read<byte>(vRow + (nint)cx1);
+                        }
+                        uint p0 = CpuGuiBlitOps.YuvSampleToArgb(y0v, u0, v0, colorSpace);
+                        uint p1 = CpuGuiBlitOps.YuvSampleToArgb(y1v, u1, v1, colorSpace);
+                        NativeMemory.Write<ulong>(dstRow + (nint)(i * 4), (ulong)p0 | ((ulong)p1 << 32));
+                    }
+                    i = i + 2;
+                }
+                if (i < count) {
+                    int sx = xMap[i];
+                    int yv = (int)NativeMemory.Read<byte>(yRow + (nint)sx);
+                    int cx = sx >> 1;
+                    if (cx >= cw) { cx = cw - 1; }
+                    int uv;
+                    int vv;
+                    if (isNv12) {
+                        ushort uv01 = NativeMemory.Read<ushort>(uRow + (nint)(cx * 2));
+                        uv = (int)(uv01 & 255);
+                        vv = (int)(uv01 >> 8);
+                    } else {
+                        uv = (int)NativeMemory.Read<byte>(uRow + (nint)cx);
+                        vv = (int)NativeMemory.Read<byte>(vRow + (nint)cx);
+                    }
+                    NativeMemory.Write<uint>(dstRow + (nint)(i * 4), CpuGuiBlitOps.YuvSampleToArgb(yv, uv, vv, colorSpace));
+                }
+            }
+            prevSrcY = srcY;
+            prevDstRow = dstRow;
+        }
+    }
+
+    private static ulong PackYuvPair(int y0, int y1, int d, int e, int colorSpace) {
+        int r0; int g0; int b0;
+        int r1; int g1; int b1;
+        if (colorSpace == 2) {
+            int cr = 459 * e - 4640;
+            int cg = -55 * d - 136 * e - 4640;
+            int cb = 541 * d - 4640;
+            int y0s = 298 * y0;
+            int y1s = 298 * y1;
+            r0 = (y0s + cr) >> 8; g0 = (y0s + cg) >> 8; b0 = (y0s + cb) >> 8;
+            r1 = (y1s + cr) >> 8; g1 = (y1s + cg) >> 8; b1 = (y1s + cb) >> 8;
+        } else if (colorSpace == 1) {
+            int dr = (359 * e + 128) >> 8;
+            int dg = (88 * d + 183 * e + 128) >> 8;
+            int db = (454 * d + 128) >> 8;
+            r0 = y0 + dr; g0 = y0 - dg; b0 = y0 + db;
+            r1 = y1 + dr; g1 = y1 - dg; b1 = y1 + db;
+        } else if (colorSpace == 3) {
+            int dr = (403 * e + 128) >> 8;
+            int dg = (48 * d + 120 * e + 128) >> 8;
+            int db = (475 * d + 128) >> 8;
+            r0 = y0 + dr; g0 = y0 - dg; b0 = y0 + db;
+            r1 = y1 + dr; g1 = y1 - dg; b1 = y1 + db;
+        } else {
+            int cr = 409 * e - 4640;
+            int cg = -100 * d - 208 * e - 4640;
+            int cb = 516 * d - 4640;
+            int y0s = 298 * y0;
+            int y1s = 298 * y1;
+            r0 = (y0s + cr) >> 8; g0 = (y0s + cg) >> 8; b0 = (y0s + cb) >> 8;
+            r1 = (y1s + cr) >> 8; g1 = (y1s + cg) >> 8; b1 = (y1s + cb) >> 8;
+        }
+        if ((uint)(r0 | g0 | b0 | r1 | g1 | b1) > 255U) {
+            if (r0 < 0) { r0 = 0; } else if (r0 > 255) { r0 = 255; }
+            if (g0 < 0) { g0 = 0; } else if (g0 > 255) { g0 = 255; }
+            if (b0 < 0) { b0 = 0; } else if (b0 > 255) { b0 = 255; }
+            if (r1 < 0) { r1 = 0; } else if (r1 > 255) { r1 = 255; }
+            if (g1 < 0) { g1 = 0; } else if (g1 > 255) { g1 = 255; }
+            if (b1 < 0) { b1 = 0; } else if (b1 > 255) { b1 = 255; }
+        }
+        uint p0 = 0xFF000000U | ((uint)r0 << 16) | ((uint)g0 << 8) | (uint)b0;
+        uint p1 = 0xFF000000U | ((uint)r1 << 16) | ((uint)g1 << 8) | (uint)b1;
+        return (ulong)p0 | ((ulong)p1 << 32);
     }
 
     private static uint YuvSampleToArgb(int y, int u, int v, int colorSpace) {
@@ -356,9 +677,11 @@ internal static class CpuGuiBlitOps {
             g = (298 * c - 100 * d - 208 * e + 128) >> 8;
             b = (298 * c + 516 * d + 128) >> 8;
         }
-        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
-        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
-        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        if ((uint)(r | g | b) > 255U) {
+            if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+            if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+            if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        }
         return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
     }
 

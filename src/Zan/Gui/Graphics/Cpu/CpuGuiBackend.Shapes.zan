@@ -1647,8 +1647,327 @@ public partial class CpuGuiBackend {
         }
     }
 
+    private const int SectorStampSlots = 64;
+    private const int MaxSectorStampRadius = 96;
+    private int[] sectorStampKeys;
+    private int[] sectorStampBounds;
+    private int[][] sectorStampRowStart;
+    private uint[][] sectorStampCmds;
+    private uint[] sectorCmdScratch;
+
+    private int EnsureSectorStamp(int riClamped, int rOuter, int a0Mod, int sweepI) {
+        if (this.sectorStampKeys == null) {
+            this.sectorStampKeys = new int[CpuGuiBackend.SectorStampSlots * 4];
+            for (int i = 0; i < CpuGuiBackend.SectorStampSlots * 4; i = i + 4) {
+                this.sectorStampKeys[i + 1] = -1;
+            }
+            this.sectorStampBounds = new int[CpuGuiBackend.SectorStampSlots * 4];
+            this.sectorStampRowStart = new int[CpuGuiBackend.SectorStampSlots][];
+            this.sectorStampCmds = new uint[CpuGuiBackend.SectorStampSlots][];
+        }
+        uint h = unchecked((uint)riClamped * 2654435761U ^ (uint)rOuter * 40503U ^ (uint)a0Mod * 131U ^ (uint)sweepI * 17U);
+        int baseSlot = (int)(h & (uint)(CpuGuiBackend.SectorStampSlots - 1));
+        int[] keys = this.sectorStampKeys;
+        int emptySlot = -1;
+        for (int p = 0; p < 4; p = p + 1) {
+            int cand = (baseSlot + p) & (CpuGuiBackend.SectorStampSlots - 1);
+            int cko = cand * 4;
+            int kr = keys[cko + 1];
+            if (kr == rOuter && keys[cko] == riClamped && keys[cko + 2] == a0Mod && keys[cko + 3] == sweepI) {
+                return cand;
+            }
+            if (kr < 0 && emptySlot < 0) { emptySlot = cand; }
+        }
+        int slot = emptySlot >= 0
+            ? emptySlot
+            : ((baseSlot + (int)((h >>> 6) & 3U)) & (CpuGuiBackend.SectorStampSlots - 1));
+        int ko = slot * 4;
+
+        double a0 = (double)a0Mod;
+        double sweep = (double)sweepI;
+        double a1 = a0 + sweep;
+        double ri = (double)riClamped;
+        double ro = (double)rOuter;
+        bool hasHole = ri > 0.0;
+        double roOut = ro + 0.5; double roIn = ro - 0.5;
+        double riOut = ri - 0.5 < 0.0 ? 0.0 : ri - 0.5; double riIn = ri + 0.5;
+        double roOut2 = roOut * roOut; double roIn2 = roIn > 0.0 ? roIn * roIn : 0.0;
+        double riOut2 = riOut * riOut; double riIn2 = riIn * riIn;
+        bool full = sweep >= 360.0;
+        bool wide = sweep > 180.0;
+
+        double radScale = CpuGuiBackend.Pi / 180.0;
+        double e0x = Math.Sin(a0 * radScale); double e0y = -Math.Cos(a0 * radScale);
+        double e1x = Math.Sin(a1 * radScale); double e1y = -Math.Cos(a1 * radScale);
+
+        int relX0 = -rOuter - 1; int relX1 = rOuter + 1;
+        int relY0 = -rOuter - 1; int relY1 = rOuter + 1;
+        if (!full) {
+            double xmn = e0x * ri; double xmx = xmn;
+            double ymn = e0y * ri; double ymx = ymn;
+            double[] cxPts = this.arcPtsXScratch;
+            double[] cyPts = this.arcPtsYScratch;
+            int n = 0;
+            cxPts[n] = e0x * ro; cyPts[n] = e0y * ro; n = n + 1;
+            cxPts[n] = e1x * ri; cyPts[n] = e1y * ri; n = n + 1;
+            cxPts[n] = e1x * ro; cyPts[n] = e1y * ro; n = n + 1;
+            if (!hasHole) { cxPts[n] = 0.0; cyPts[n] = 0.0; n = n + 1; }
+            for (int k = 0; k <= 8; k = k + 1) {
+                double ca = (double)(k * 90);
+                if (ca >= a0 && ca <= a1) {
+                    cxPts[n] = Math.Sin(ca * radScale) * ro;
+                    cyPts[n] = -Math.Cos(ca * radScale) * ro;
+                    n = n + 1;
+                }
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (cxPts[i] < xmn) { xmn = cxPts[i]; } if (cxPts[i] > xmx) { xmx = cxPts[i]; }
+                if (cyPts[i] < ymn) { ymn = cyPts[i]; } if (cyPts[i] > ymx) { ymx = cyPts[i]; }
+            }
+            int nx0 = (int)Math.Floor(xmn) - 1; int nx1 = (int)Math.Ceiling(xmx) + 1;
+            int ny0 = (int)Math.Floor(ymn) - 1; int ny1 = (int)Math.Ceiling(ymx) + 1;
+            if (nx0 > relX0) { relX0 = nx0; } if (nx1 < relX1) { relX1 = nx1; }
+            if (ny0 > relY0) { relY0 = ny0; } if (ny1 < relY1) { relY1 = ny1; }
+        }
+
+        int rowCount = relY1 >= relY0 ? (relY1 - relY0 + 1) : 0;
+        int[] rowStart = new int[rowCount + 1];
+        uint[] scratch = this.sectorCmdScratch;
+        if (scratch == null) {
+            scratch = new uint[2048];
+            this.sectorCmdScratch = scratch;
+        }
+        int cmdLen = 0;
+        int[] spStart = this.spanStartScratch;
+        int[] spEnd = this.spanEndScratch;
+
+        for (int ry = 0; ry < rowCount; ry = ry + 1) {
+            rowStart[ry] = cmdLen;
+            int dy = relY0 + ry;
+            double wy = (double)dy + 0.5;
+            double wy2 = wy * wy;
+            if (wy2 > roOut2) { continue; }
+            double half = Math.Sqrt(roOut2 - wy2);
+            int rx0 = (int)Math.Ceiling(-half - 0.5);
+            int rx1 = (int)Math.Floor(half - 0.5);
+            if (rx0 < relX0) { rx0 = relX0; } if (rx1 > relX1) { rx1 = relX1; }
+
+            int nspan = 1;
+            if (hasHole && wy2 < riOut2) {
+                double hi = Math.Sqrt(riOut2 - wy2);
+                int hx0 = (int)Math.Floor(-hi - 0.5);
+                int hx1 = (int)Math.Ceiling(hi - 0.5);
+                spStart[0] = rx0; spEnd[0] = hx0 < rx1 ? hx0 : rx1;
+                spStart[1] = hx1 > rx0 ? hx1 : rx0; spEnd[1] = rx1;
+                nspan = 2;
+            } else {
+                spStart[0] = rx0; spEnd[0] = rx1;
+            }
+
+            for (int sp = 0; sp < nspan; sp = sp + 1) {
+                int x0 = spStart[sp] < relX0 ? relX0 : spStart[sp];
+                int x1 = spEnd[sp] > relX1 ? relX1 : spEnd[sp];
+                int solidStart = 0;
+                int solidLen = 0;
+                for (int dx = x0; dx <= x1; dx = dx + 1) {
+                    double wx = (double)dx + 0.5;
+                    double d2 = wx * wx + wy2;
+                    int cov = 0;
+                    if (d2 <= roOut2 && (!hasHole || d2 >= riOut2)) {
+                        double radCov = 1.0;
+                        if (d2 > roIn2) { radCov = roOut - Math.Sqrt(d2); }
+                        else if (hasHole && d2 < riIn2) { radCov = Math.Sqrt(d2) - riOut; }
+                        if (radCov > 0.0) {
+                            if (radCov > 1.0) { radCov = 1.0; }
+                            double angCov = 1.0;
+                            if (!full) {
+                                if (wide) {
+                                    double covLo = (e1x * wy - e1y * wx) + 0.5;
+                                    double covHi = (wx * e0y - wy * e0x) + 0.5;
+                                    if (covLo > 1.0) { covLo = 1.0; } else if (covLo < 0.0) { covLo = 0.0; }
+                                    if (covHi > 1.0) { covHi = 1.0; } else if (covHi < 0.0) { covHi = 0.0; }
+                                    angCov = 1.0 - covLo * covHi;
+                                } else {
+                                    double covLo = (e0x * wy - e0y * wx) + 0.5;
+                                    double covHi = (wx * e1y - wy * e1x) + 0.5;
+                                    if (covLo <= 0.0 || covHi <= 0.0) { angCov = 0.0; }
+                                    else {
+                                        if (covLo > 1.0) { covLo = 1.0; }
+                                        if (covHi > 1.0) { covHi = 1.0; }
+                                        angCov = covLo * covHi;
+                                    }
+                                }
+                            }
+                            if (angCov > 0.0) {
+                                cov = (int)(radCov * angCov * 255.0);
+                            }
+                        }
+                    }
+                    if (cov >= 255) {
+                        if (solidLen == 0) { solidStart = dx; }
+                        solidLen = solidLen + 1;
+                    } else {
+                        if (solidLen > 0) {
+                            if (cmdLen >= scratch.Length) {
+                                uint[] next = new uint[scratch.Length * 2];
+                                NativeMemory.Copy((nint)next, (nint)scratch, cmdLen * 4);
+                                scratch = next;
+                                this.sectorCmdScratch = scratch;
+                            }
+                            scratch[cmdLen] = 0x80000000U | ((uint)(solidStart + 512) << 16) | (uint)solidLen;
+                            cmdLen = cmdLen + 1;
+                            solidLen = 0;
+                        }
+                        if (cov > 0) {
+                            if (cmdLen >= scratch.Length) {
+                                uint[] next = new uint[scratch.Length * 2];
+                                NativeMemory.Copy((nint)next, (nint)scratch, cmdLen * 4);
+                                scratch = next;
+                                this.sectorCmdScratch = scratch;
+                            }
+                            scratch[cmdLen] = ((uint)(dx + 512) << 16) | (uint)cov;
+                            cmdLen = cmdLen + 1;
+                        }
+                    }
+                }
+                if (solidLen > 0) {
+                    if (cmdLen >= scratch.Length) {
+                        uint[] next = new uint[scratch.Length * 2];
+                        NativeMemory.Copy((nint)next, (nint)scratch, cmdLen * 4);
+                        scratch = next;
+                        this.sectorCmdScratch = scratch;
+                    }
+                    scratch[cmdLen] = 0x80000000U | ((uint)(solidStart + 512) << 16) | (uint)solidLen;
+                    cmdLen = cmdLen + 1;
+                }
+            }
+        }
+        rowStart[rowCount] = cmdLen;
+
+        uint[] cmds = new uint[cmdLen];
+        if (cmdLen > 0) {
+            NativeMemory.Copy((nint)cmds, (nint)scratch, cmdLen * 4);
+        }
+        keys[ko] = riClamped;
+        keys[ko + 1] = rOuter;
+        keys[ko + 2] = a0Mod;
+        keys[ko + 3] = sweepI;
+        int[] bnds = this.sectorStampBounds;
+        bnds[ko] = relX0;
+        bnds[ko + 1] = relY0;
+        bnds[ko + 2] = relX1;
+        bnds[ko + 3] = relY1;
+        this.sectorStampRowStart[slot] = rowStart;
+        this.sectorStampCmds[slot] = cmds;
+        return slot;
+    }
+
     public void FillSector(GuiSurface surface, int cx, int cy, int rInner, int rOuter, int a0Deg, int a1Deg, uint color) {
         if (surface == null || !surface.PrepareCpuPixels() || rOuter <= 0) { return; }
+        int loDeg = a0Deg < a1Deg ? a0Deg : a1Deg;
+        int hiDeg = a0Deg < a1Deg ? a1Deg : a0Deg;
+        long rawSweep = (long)hiDeg - (long)loDeg;
+        if (rawSweep <= 0L) { return; }
+
+        int riClamped = rInner < 0 ? 0 : rInner;
+        if (rOuter <= CpuGuiBackend.MaxSectorStampRadius && riClamped <= rOuter && loDeg >= -3600 && hiDeg <= 3600) {
+            int sweepI = rawSweep > 360L ? 360 : (int)rawSweep;
+            int a0Mod = loDeg % 360;
+            if (a0Mod < 0) { a0Mod = a0Mod + 360; }
+            int slot = this.EnsureSectorStamp(riClamped, rOuter, a0Mod, sweepI);
+            int bo = slot * 4;
+            int relX0 = this.sectorStampBounds[bo];
+            int relY0 = this.sectorStampBounds[bo + 1];
+            int relX1 = this.sectorStampBounds[bo + 2];
+            int relY1 = this.sectorStampBounds[bo + 3];
+            int sBx0 = cx + relX0; int sBx1 = cx + relX1;
+            int sBy0 = cy + relY0; int sBy1 = cy + relY1;
+            if (sBx0 < surface.ClipX0) { sBx0 = surface.ClipX0; }
+            if (sBy0 < surface.ClipY0) { sBy0 = surface.ClipY0; }
+            if (sBx1 > surface.ClipX1 - 1) { sBx1 = surface.ClipX1 - 1; }
+            if (sBy1 > surface.ClipY1 - 1) { sBy1 = surface.ClipY1 - 1; }
+            if (sBx0 > sBx1 || sBy0 > sBy1) { return; }
+            surface.MarkDirty(sBx0, sBy0, sBx1 + 1, sBy1 + 1);
+            uint sa = (color >>> 24) & 255U;
+            if (sa == 0U) { return; }
+
+            uint[] dstPx = surface.CpuPixels;
+            int stride = surface.Stride;
+            uint rgb = color & 0x00FFFFFFU;
+            uint srcRb = color & 0x00FF00FFU;
+            uint sg = (color >>> 8) & 255U;
+            bool opaqueSrc = sa == 255U;
+            int[] rowStart = this.sectorStampRowStart[slot];
+            uint[] cmds = this.sectorStampCmds[slot];
+            bool xUnclipped = (cx + relX0 >= sBx0) && (cx + relX1 <= sBx1);
+
+            if (xUnclipped) {
+                for (int py = sBy0; py <= sBy1; py = py + 1) {
+                    int ry = (py - cy) - relY0;
+                    int c0 = rowStart[ry];
+                    int c1 = rowStart[ry + 1];
+                    int row = py * stride;
+                    for (int ci = c0; ci < c1; ci = ci + 1) {
+                        uint cmd = cmds[ci];
+                        if ((cmd & 0x80000000U) != 0U) {
+                            int px0 = cx + (int)((cmd >>> 16) & 0x7FFFU) - 512;
+                            int len = (int)(cmd & 0xFFFFU);
+                            if (opaqueSrc) { CpuGuiBackend.FillRunConst(dstPx, row + px0, len, color); }
+                            else { CpuGuiBackend.BlendRunConst(dstPx, row + px0, len, color); }
+                        } else {
+                            int px = cx + (int)(cmd >>> 16) - 512;
+                            uint a = GuiColorOps.Div255(sa * (cmd & 0xFFU));
+                            if (a > 0U) {
+                                int idx = row + px;
+                                uint d = dstPx[idx];
+                                dstPx[idx] = a == 255U
+                                    ? (0xFF000000U | rgb)
+                                    : ((d >>> 24) == 255U
+                                        ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, a)
+                                        : GuiColorOps.BlendOver(d, (a << 24) | rgb));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int py = sBy0; py <= sBy1; py = py + 1) {
+                    int ry = (py - cy) - relY0;
+                    int c0 = rowStart[ry];
+                    int c1 = rowStart[ry + 1];
+                    int row = py * stride;
+                    for (int ci = c0; ci < c1; ci = ci + 1) {
+                        uint cmd = cmds[ci];
+                        if ((cmd & 0x80000000U) != 0U) {
+                            int px0 = cx + (int)((cmd >>> 16) & 0x7FFFU) - 512;
+                            int px1 = px0 + (int)(cmd & 0xFFFFU) - 1;
+                            if (px0 < sBx0) { px0 = sBx0; }
+                            if (px1 > sBx1) { px1 = sBx1; }
+                            int len = px1 - px0 + 1;
+                            if (len > 0) {
+                                if (opaqueSrc) { CpuGuiBackend.FillRunConst(dstPx, row + px0, len, color); }
+                                else { CpuGuiBackend.BlendRunConst(dstPx, row + px0, len, color); }
+                            }
+                        } else {
+                            int px = cx + (int)(cmd >>> 16) - 512;
+                            if (px >= sBx0 && px <= sBx1) {
+                                uint a = GuiColorOps.Div255(sa * (cmd & 0xFFU));
+                                if (a > 0U) {
+                                    int idx = row + px;
+                                    uint d = dstPx[idx];
+                                    dstPx[idx] = a == 255U
+                                        ? (0xFF000000U | rgb)
+                                        : ((d >>> 24) == 255U
+                                            ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, a)
+                                            : GuiColorOps.BlendOver(d, (a << 24) | rgb));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         double a0 = (double)a0Deg;
         double a1 = (double)a1Deg;
         if (a1 < a0) { double tmp = a0; a0 = a1; a1 = tmp; }
