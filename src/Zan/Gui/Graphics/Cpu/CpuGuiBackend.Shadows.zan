@@ -112,9 +112,9 @@ public partial class CpuGuiBackend {
     private double[] shadowPrevW = new double[8];
     private double[] shadowPrevC = new double[8];
     private uint[] shadowRow;
-    private const int MaxRoundShadowTilePixels = 262144;
-    private const int RoundShadowTileSets = 64;
-    private const int RoundShadowTileSlots = 128;
+    private const int MaxRoundShadowTilePixels = 524288;
+    private const int RoundShadowTileSets = 32;
+    private const int RoundShadowTileSlots = 64;
     private GuiRoundShadowTile[] roundShadowTiles;
     private ulong[] roundShadowTicks;
     private ulong roundShadowClock;
@@ -177,6 +177,29 @@ public partial class CpuGuiBackend {
                         uint pixel = unchecked((uint)Marshal.ReadInt32(sp));
                         if (pixel != 0U) {
                             uint pa = pixel >>> 24;
+                            ulong pairS = (ulong)pixel | ((ulong)pixel << 32);
+                            if (sp + (nint)16 <= end && NativeMemory.ReadUnaligned<ulong>(sp) == pairS
+                                && NativeMemory.ReadUnaligned<ulong>(sp + (nint)8) == pairS) {
+                                nint runSp = sp + (nint)16;
+                                while (runSp + (nint)16 <= end
+                                    && NativeMemory.ReadUnaligned<ulong>(runSp) == pairS
+                                    && NativeMemory.ReadUnaligned<ulong>(runSp + (nint)8) == pairS) {
+                                    runSp = runSp + (nint)16;
+                                }
+                                while (runSp + (nint)4 <= end && unchecked((uint)Marshal.ReadInt32(runSp)) == pixel) {
+                                    runSp = runSp + (nint)4;
+                                }
+                                int runLen = (int)((runSp - sp) >> 2);
+                                if (pa == 255U) {
+                                    GuiColorOps.FillPx(dst, (int)((dp - dstBase) >> 2), runLen, pixel);
+                                } else {
+                                    CpuGuiBackend.BlendRunConstPtr(dp, runLen, pixel, sr, sg, sb, pa);
+                                }
+                                haveLast = false;
+                                sp = runSp;
+                                dp = dp + (nint)(runLen * 4);
+                                continue;
+                            }
                             if (pa == 255U) {
                                 Marshal.WriteInt32(dp, unchecked((int)pixel));
                             } else {
@@ -270,6 +293,8 @@ public partial class CpuGuiBackend {
         int k1 = 0;
         uint mid = 0U;
         // 剖面关于中心行对称（2·中心为整数）：只算上半（含中心）的“规范行”，同一份颜色叠到它和它的镜像行。
+        double straightLim = hy - rd - 3.0 * sigma;
+        bool prevStraight = false;
         int sum2y = 2 * y + h;
         int ciEnd = (sum2y - 1) / 2;
         int ciStart = sum2y - y1;
@@ -280,11 +305,23 @@ public partial class CpuGuiBackend {
             bool useB = mi != ci && mi >= y0 && mi < y1;
             if (!useA && !useB) { continue; }
             double dy = (double)ci + 0.5 - ((double)y + hy);
-            if (!CpuGuiBackend.ShadowRowSamples(dy, hx, hy, rd, sigma, ws, cs)) { havePrev = false; continue; }
-            bool same = havePrev;
-            if (same) {
-                for (int k = 0; k < 8; k = k + 1) {
-                    if (ws[k] != pw[k] || cs[k] != pc[k]) { same = false; break; }
+            double ady = dy < 0.0 ? -dy : dy;
+            bool isStraight = ady <= straightLim;
+            bool same = false;
+            if (isStraight && prevStraight && havePrev) {
+                same = true;
+            } else {
+                if (!CpuGuiBackend.ShadowRowSamples(dy, hx, hy, rd, sigma, ws, cs)) {
+                    havePrev = false;
+                    prevStraight = false;
+                    continue;
+                }
+                prevStraight = isStraight;
+                same = havePrev;
+                if (same) {
+                    for (int k = 0; k < 8; k = k + 1) {
+                        if (ws[k] != pw[k] || cs[k] != pc[k]) { same = false; break; }
+                    }
                 }
             }
             if (!same) {

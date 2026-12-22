@@ -736,8 +736,16 @@ public class GuiGlContext : IDisposable {
         if (surface.Painted) {
             t.CpuAhead = true;
         } else {
-            this.device.Clear(fbo, false, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f);
-            t.CpuAhead = false;
+            uint cc = surface.PendingClearColor;
+            if (cc != 0U) {
+                float r; float g; float b; float a;
+                GuiGlBatcher.UnpackArgb(cc, out r, out g, out b, out a);
+                this.device.Clear(fbo, false, 0, 0, 0, 0, r, g, b, a);
+                t.NoteFullClear(cc, ((cc >> 24) & 255U) == 255U);
+            } else {
+                this.device.Clear(fbo, false, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+                t.CpuAhead = false;
+            }
         }
         return true;
     }
@@ -1188,8 +1196,16 @@ public class GuiGlContext : IDisposable {
 
     // 空闲/后台内存与显存瘦身：LRU 纹理收紧至预算 25%、释放临时回读大数组与过期 CPU 影子缓冲。
     public void TrimIdleMemory() {
-        long target = this.bitmapCacheBudget / 4L;
-        this.TrimBitmapCache(target);
+        this.TrimTransientMemory(this.bitmapCacheBudget / 4L);
+    }
+
+    // 窗口失焦时轻量回收瞬态显存与过期 CPU 影子缓冲，保留 50% 热纹理缓存避免重聚焦闪烁重载。
+    public void TrimUnfocusedMemory() {
+        this.TrimTransientMemory(this.bitmapCacheBudget / 2L);
+    }
+
+    private void TrimTransientMemory(long bitmapTargetBytes) {
+        this.TrimBitmapCache(bitmapTargetBytes);
         if (this.IsReady && this.MakeCurrent()) {
             if (this.transientBitmapTex != 0U) {
                 this.device.DestroyTexture(this.transientBitmapTex);

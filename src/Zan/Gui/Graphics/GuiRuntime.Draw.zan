@@ -488,7 +488,7 @@ public partial class GuiRuntime {
     public static void FillCircles(int surfaceId, nint dataPtr, int count) {
         if (dataPtr == (nint)0 || count < 1 || count > GuiRuntime.MaxBatchCount) { return; }
         Span<int> data = new Span<int>(dataPtr, count * 4);
-        if (GuiRuntime.CanRecordStreamFast()) {
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
             GuiCommandStream st = GuiRuntime.ActiveRecordStream();
             for (int i = 0; i < count; i = i + 1) {
                 int b = i * 4;
@@ -636,6 +636,41 @@ public partial class GuiRuntime {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             GuiSurface s = hostInst.GetSurface(surfaceId);
             if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawLine(s, x0, y0, x1, y1, unchecked((uint)color), thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawLines(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiRuntime.MaxBatchCount) { return; }
+        Span<int> data = new Span<int>(dataPtr, count * 6);
+        if (GuiRuntime.ShouldRecordExtendedStream()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 6;
+                if (!st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, data[b], data[b + 1], data[b + 2], data[b + 3], data[b + 4])) {
+                    GuiRuntime.FlushCommandStream();
+                    st = GuiRuntime.ActiveRecordStream();
+                    st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, data[b], data[b + 1], data[b + 2], data[b + 3], data[b + 4]);
+                }
+                long idx = (long)(st.Count - 1) * (long)GuiCommandStream.StrideInts;
+                if (idx >= 0L && st.BufferPtr != (nint)0) {
+                    NativeMemory.At<int>(st.BufferPtr, idx + 7L) = data[b + 5];
+                }
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            IGuiBackend be = hostInst.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 6;
+                be.DrawLine(s, data[b], data[b + 1], data[b + 2], data[b + 3], unchecked((uint)data[b + 4]), data[b + 5]);
+            }
         } finally {
             GuiRuntime.ReleaseLock();
         }

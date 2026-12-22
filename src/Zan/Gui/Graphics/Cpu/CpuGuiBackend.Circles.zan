@@ -386,6 +386,69 @@ public partial class CpuGuiBackend {
         }
     }
 
+    private void RunParRadial(int ya, int yb) {
+        CpuGuiBackend.FillRadialRows(
+            this.parPxA, this.parInt0, this.parInt1, this.parInt2, this.parInt3,
+            this.parInt4, this.parInt5, this.parInt6,
+            this.parU0, this.parU1, this.parU2, this.parU3,
+            ya, yb);
+    }
+
+    private static void FillRadialRows(
+        uint[] dst, int stride, int cx, int cy, int radius, int peak,
+        int clipX0, int clipX1m,
+        uint rgb, uint sr, uint sg, uint sb,
+        int yStart, int yEnd
+    ) {
+        long r2 = (long)radius * (long)radius;
+        uint srcRb = (sr << 16) | sb;
+        for (int py = yStart; py < yEnd; py = py + 1) {
+            long dy = (long)(py - cy);
+            long span = r2 - dy * dy;
+            if (span <= 0L) { continue; }
+            int dxMax = (int)Math.Sqrt((double)span);
+            while (dxMax > 0 && (long)dxMax * (long)dxMax >= span) { dxMax = dxMax - 1; }
+            while ((long)(dxMax + 1) * (long)(dxMax + 1) < span) { dxMax = dxMax + 1; }
+            int xLo = cx - dxMax < clipX0 ? clipX0 : cx - dxMax;
+            int xHi = cx + dxMax > clipX1m ? clipX1m : cx + dxMax;
+            if (xLo > xHi) { continue; }
+            int row = py * stride;
+            int dMin = 0;
+            if (cx < xLo) { dMin = xLo - cx; }
+            else if (cx > xHi) { dMin = cx - xHi; }
+            int dMaxL = cx - xLo;
+            int dMaxR = xHi - cx;
+            int dMax = dMaxL > dMaxR ? dMaxL : dMaxR;
+            long dx2 = (long)dMin * (long)dMin;
+            long step = ((long)dMin << 1) + 1L;
+            for (int dx = dMin; dx <= dMax; dx = dx + 1) {
+                long t = ((span - dx2) << 8) / r2;
+                dx2 = dx2 + step;
+                step = step + 2L;
+                int a = (int)(((long)peak * t * t) >> 16);
+                if (a <= 0) { continue; }
+                if (a > 255) { a = 255; }
+                uint ua = (uint)a;
+                int pxL = cx - dx;
+                if (pxL >= xLo && pxL <= xHi) {
+                    uint dL = dst[row + pxL];
+                    dst[row + pxL] = (dL >>> 24) == 255U
+                        ? GuiColorOps.BlendOverOpaqueRbG(dL, srcRb, sg, ua)
+                        : GuiColorOps.BlendOver(dL, (ua << 24) | rgb);
+                }
+                if (dx > 0) {
+                    int pxR = cx + dx;
+                    if (pxR >= xLo && pxR <= xHi) {
+                        uint dR = dst[row + pxR];
+                        dst[row + pxR] = (dR >>> 24) == 255U
+                            ? GuiColorOps.BlendOverOpaqueRbG(dR, srcRb, sg, ua)
+                            : GuiColorOps.BlendOver(dR, (ua << 24) | rgb);
+                    }
+                }
+            }
+        }
+    }
+
     public void FillRadial(GuiSurface surface, int cx, int cy, int radius, uint color, int innerAlpha) {
         if (surface == null || !surface.PrepareCpuPixels() || radius <= 0) { return; }
         int peak = GuiColorOps.ClampInt(innerAlpha, 0, 255);
@@ -394,34 +457,35 @@ public partial class CpuGuiBackend {
         uint sr = (rgb >> 16) & 255U;
         uint sg = (rgb >> 8) & 255U;
         uint sb = rgb & 255U;
-        long r2 = (long)radius * (long)radius;
 
         int yLo = cy - radius < surface.ClipY0 ? surface.ClipY0 : cy - radius;
         int yHi = cy + radius > surface.ClipY1 - 1 ? surface.ClipY1 - 1 : cy + radius;
-        if (yLo > yHi) { return; }
+        int xLoBound = cx - radius < surface.ClipX0 ? surface.ClipX0 : cx - radius;
+        int xHiBound = cx + radius > surface.ClipX1 - 1 ? surface.ClipX1 - 1 : cx + radius;
+        if (yLo > yHi || xLoBound > xHiBound) { return; }
         surface.MarkDirty(cx - radius, yLo, cx + radius + 1, yHi + 1);
 
-        for (int py = yLo; py <= yHi; py = py + 1) {
-            long dy = (long)(py - cy);
-            long span = r2 - dy * dy;
-            if (span <= 0L) { continue; }
-            int dxMax = (int)Math.Sqrt((double)span);
-            while (dxMax > 0 && (long)dxMax * (long)dxMax >= span) { dxMax = dxMax - 1; }
-            while ((long)(dxMax + 1) * (long)(dxMax + 1) < span) { dxMax = dxMax + 1; }
-            int xLo = cx - dxMax < surface.ClipX0 ? surface.ClipX0 : cx - dxMax;
-            int xHi = cx + dxMax > surface.ClipX1 - 1 ? surface.ClipX1 - 1 : cx + dxMax;
-            int row = py * surface.Stride;
-            for (int px = xLo; px <= xHi; px = px + 1) {
-                long dx = (long)(px - cx);
-                long t = ((span - dx * dx) << 8) / r2;
-                int a = (int)(((long)peak * t * t) >> 16);
-                if (a <= 0) { continue; }
-                if (a > 255) { a = 255; }
-                uint d = surface.CpuPixels[row + px];
-                surface.CpuPixels[row + px] = (d >> 24) == 255U
-                    ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, (uint)a)
-                    : GuiColorOps.BlendOver(d, ((uint)a << 24) | rgb);
-            }
+        int rows = yHi - yLo + 1;
+        long estPx = (long)(xHiBound - xLoBound + 1) * (long)rows;
+        if (estPx >= CpuGuiBackend.RasterParallelMinPx && rows >= CpuGuiBackend.RasterParallelMinRows) {
+            this.parPxA = surface.CpuPixels;
+            this.parInt0 = surface.Stride;
+            this.parInt1 = cx;
+            this.parInt2 = cy;
+            this.parInt3 = radius;
+            this.parInt4 = peak;
+            this.parInt5 = surface.ClipX0;
+            this.parInt6 = surface.ClipX1 - 1;
+            this.parU0 = rgb;
+            this.parU1 = sr;
+            this.parU2 = sg;
+            this.parU3 = sb;
+            this.DispatchPar(yLo, yHi + 1, CpuGuiBackend.ParOpRadial);
+            this.parPxA = null;
+        } else {
+            CpuGuiBackend.FillRadialRows(
+                surface.CpuPixels, surface.Stride, cx, cy, radius, peak,
+                surface.ClipX0, surface.ClipX1 - 1, rgb, sr, sg, sb, yLo, yHi + 1);
         }
     }
 

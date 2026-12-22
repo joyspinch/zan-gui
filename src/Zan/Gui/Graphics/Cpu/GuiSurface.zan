@@ -29,12 +29,14 @@ public class GuiSurface {
     public int Width;
     public int Height;
     public int Stride; // Row stride in pixels (equals Width)
-    // 透明 GPU 表面只登记容量。尺寸、裁剪和绘制均不需要 CPU 副本。
+    // GPU 表面（含带初始底色的表面）只登记容量与待清屏颜色，尺寸、裁剪和 GPU 绘制均不分配 CPU 副本。
     private int pendingPixels;
+    private uint pendingClearColor;
+    internal uint PendingClearColor { get { return this.pendingClearColor; } }
     internal uint[] CpuPixels;
     public uint[] Pixels {
         get { this.EnsurePixels(); return this.CpuPixels; }
-        set { this.CpuPixels = value; this.pendingPixels = 0; }
+        set { this.CpuPixels = value; this.pendingPixels = 0; this.pendingClearColor = 0U; }
     }
 
     public int ClipX0;
@@ -81,8 +83,9 @@ public class GuiSurface {
         this.Height = height;
         this.Stride = width;
         int n = width * height;
-        if (gpu && clearColor == 0U) {
+        if (gpu) {
             this.pendingPixels = n;
+            this.pendingClearColor = clearColor;
         } else {
             this.CpuPixels = new uint[n];
             if (clearColor != 0U) { GuiColorOps.FillPx(this.CpuPixels, 0, n, clearColor); }
@@ -108,8 +111,13 @@ public class GuiSurface {
 
     private void EnsurePixels() {
         if (this.pendingPixels > 0) {
-            this.CpuPixels = new uint[this.pendingPixels];
+            int n = this.pendingPixels;
+            uint cc = this.pendingClearColor;
+            uint[] px = new uint[n];
+            if (cc != 0U) { GuiColorOps.FillPx(px, 0, n, cc); }
+            this.CpuPixels = px;
             this.pendingPixels = 0;
+            this.pendingClearColor = 0U;
         }
     }
 
@@ -125,6 +133,7 @@ public class GuiSurface {
         int needed = (int)countL;
         int aligned = (needed + 16383) & ~16383;
         if (aligned < needed) { aligned = needed; }
+        this.pendingClearColor = 0U;
         if (gpu) {
             if (this.CpuPixels != null && this.CpuPixels.Length >= needed) {
                 GuiColorOps.FillPx(this.CpuPixels, 0, needed, 0U);
@@ -276,9 +285,10 @@ public class GuiSurface {
     }
 
     public uint GetPixel(int x, int y) {
-        if (x < 0 || y < 0 || x >= this.Width || y >= this.Height || this.CpuPixels == null || !this.IsValid()) {
+        if (x < 0 || y < 0 || x >= this.Width || y >= this.Height || !this.IsValid()) {
             return 0U;
         }
+        if (this.CpuPixels == null) { return this.pendingClearColor; }
         return this.CpuPixels[y * this.Stride + x];
     }
 

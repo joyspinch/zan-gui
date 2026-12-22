@@ -73,10 +73,13 @@ public class MtlGpuDevice : IGpuDevice {
     private const int ProgBcomp = 2;
     private const int ProgClear = 3;
     private const int ProgCmat = 4;
-    private const int ProgCount = 5;
+    private const int ProgShapeSingle = 5;
+    private const int ProgBackdrop = 6;
+    private const int ProgOpaque = 7;
+    private const int ProgCount = 8;
     private const int FastTexCap = 4096;
     private const int FastTargetCap = 1024;
-    private const int FastPipeCap = 160;
+    private const int FastPipeCap = 256;
     private const int FastSamplerCap = 16;
 
     private bool ready;
@@ -294,6 +297,12 @@ public class MtlGpuDevice : IGpuDevice {
         this.ffn[ProgClear] = this.Function("zclear_fs");
         this.vfn[ProgCmat] = this.Function("zblur_vs");
         this.ffn[ProgCmat] = this.Function("zcmat_fs");
+        this.vfn[ProgShapeSingle] = this.Function("zshape_vs");
+        this.ffn[ProgShapeSingle] = this.Function("zshape_single_fs");
+        this.vfn[ProgBackdrop] = this.Function("zbackdrop_vs");
+        this.ffn[ProgBackdrop] = this.Function("zbackdrop_fs");
+        this.vfn[ProgOpaque] = this.Function("zshape_vs");
+        this.ffn[ProgOpaque] = this.Function("zopaque_fs");
         for (int i = 0; i < ProgCount; i = i + 1) {
             if (this.vfn[i] == (nint)0 || this.ffn[i] == (nint)0) {
                 this.lastError = "Metal shader entry point missing.";
@@ -302,12 +311,15 @@ public class MtlGpuDevice : IGpuDevice {
         }
         // 核心主管线建不出来就整体退回 GL；其余常用混合与滤镜 PSO 同步预热，消除首帧悬停/模糊/清屏懒编译卡顿。
         if (this.Pipeline(ProgShape, PixBgra8, GpuBlend.Premul) == (nint)0
-            || this.Pipeline(ProgShape, PixR8, GpuBlend.Max) == (nint)0) {
+            || this.Pipeline(ProgShapeSingle, PixR8, GpuBlend.Max) == (nint)0) {
             return false;
         }
-        this.Pipeline(ProgShape, PixBgra8, GpuBlend.Off);
-        this.Pipeline(ProgShape, PixBgra8, GpuBlend.SrcAlpha);
-        this.Pipeline(ProgShape, PixBgra8, GpuBlend.PremulOver);
+        this.Pipeline(ProgShapeSingle, PixBgra8, GpuBlend.Off);
+        this.Pipeline(ProgShapeSingle, PixBgra8, GpuBlend.SrcAlpha);
+        this.Pipeline(ProgShapeSingle, PixBgra8, GpuBlend.PremulOver);
+        this.Pipeline(ProgBackdrop, PixBgra8, GpuBlend.SrcAlpha);
+        this.Pipeline(ProgBackdrop, PixR8, GpuBlend.Max);
+        this.Pipeline(ProgOpaque, PixBgra8, GpuBlend.Off);
         this.Pipeline(ProgBlur, PixBgra8, GpuBlend.Off);
         this.Pipeline(ProgBcomp, PixBgra8, GpuBlend.SrcAlpha);
         this.Pipeline(ProgClear, PixBgra8, GpuBlend.Off);
@@ -898,6 +910,20 @@ public class MtlGpuDevice : IGpuDevice {
         MtlObjc.Release(this.readbackBuffer);
         this.readbackBuffer = (nint)0;
         this.readbackCapacity = 0L;
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            if (this.ringCap[i] > 512L * 1024L && (i != this.ringIdx || this.ringOff == 0L)) {
+                bool idle = this.ringFence[i] == (nint)0 || (long)MtlObjc.Msg(this.ringFence[i], MtlObjc.SelStatus) >= 4L;
+                if (idle) {
+                    MtlObjc.Release(this.ringFence[i]);
+                    MtlObjc.Release(this.ringBuf[i]);
+                    this.ringFence[i] = (nint)0;
+                    this.ringBuf[i] = (nint)0;
+                    this.ringPtr[i] = (nint)0;
+                    this.ringCap[i] = 0L;
+                    this.encVbuf = (nint)0;
+                }
+            }
+        }
     }
 
     public void ReadPixels(uint target, int x, int y, int w, int h, nint dst) {
@@ -1024,16 +1050,78 @@ public class MtlGpuDevice : IGpuDevice {
         return t;
     }
 
+    private int ClassifyShapeBatch(nint data, int count, bool straightOver, out int blendOut, out long vertCountOut) {
+        blendOut = this.wantBlend;
+        vertCountOut = 4L;
+        if (straightOver) {
+            return ProgShapeSingle;
+        }
+        if (this.wantBlend == GpuBlend.Premul) {
+            return ProgShape;
+        }
+        bool coverage = this.wantBlend == GpuBlend.Max;
+        if (!coverage && this.wantBlend != GpuBlend.SrcAlpha) {
+            return ProgShapeSingle;
+        }
+        bool allOpaqueRect = !coverage;
+        bool canBackdrop = true;
+        bool backdropUseful = false;
+        bool hasRadial = false;
+        for (int i = 0; i < count; i = i + 1) {
+            long o = (long)i * 38L;
+            int kind = (int)NativeMemory.At<float>(data, o + 14L);
+            if (allOpaqueRect) {
+                if (kind != 0 || NativeMemory.At<float>(data, o + 12L) > 0.0f
+                    || NativeMemory.At<float>(data, o + 13L) > 0.0f
+                    || NativeMemory.At<float>(data, o + 21L) < 0.9999f) {
+                    allOpaqueRect = false;
+                } else if (NativeMemory.At<float>(data, o + 17L) >= 0.0f) {
+                    if (NativeMemory.At<float>(data, o + 25L) < 0.9999f
+                        || (NativeMemory.At<float>(data, o + 16L) > 0.5f && NativeMemory.At<float>(data, o + 29L) < 0.9999f)) {
+                        allOpaqueRect = false;
+                    }
+                }
+            }
+            if (canBackdrop) {
+                if (coverage) {
+                    if (kind != 4 || NativeMemory.At<float>(data, o + 15L) <= 0.5f) { canBackdrop = false; }
+                    else { backdropUseful = true; }
+                } else if (kind == 0) {
+                    if (NativeMemory.At<float>(data, o + 12L) > 0.0f || NativeMemory.At<float>(data, o + 13L) > 0.0f
+                        || NativeMemory.At<float>(data, o + 17L) >= 0.0f) { canBackdrop = false; }
+                } else if (kind == 4) {
+                    if (NativeMemory.At<float>(data, o + 15L) > 0.5f) { canBackdrop = false; }
+                } else if (kind == 2) { backdropUseful = true; hasRadial = true; }
+                else if (kind == 7) { backdropUseful = true; }
+                else if (kind == 13 && NativeMemory.At<float>(data, o + 17L) > 0.5f) { backdropUseful = true; }
+                else { canBackdrop = false; }
+            }
+            if (!allOpaqueRect && !canBackdrop) { break; }
+        }
+        if (allOpaqueRect) {
+            blendOut = GpuBlend.Off;
+            return ProgOpaque;
+        }
+        if (canBackdrop && backdropUseful) {
+            if (hasRadial) { vertCountOut = 8L; }
+            return ProgBackdrop;
+        }
+        return ProgShapeSingle;
+    }
+
     public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
         if (quadCount <= 0 || instances == (nint)0) { return; }
         long bytes = (long)quadCount * (long)BytesPerQuad;
+        int effBlend = this.wantBlend;
+        long vertCount = 4L;
+        int prog = this.ClassifyShapeBatch(instances, quadCount, straightOver, out effBlend, out vertCount);
         // 先占环再开通道：环扩容会换缓冲区对象，顺序反了会白设一次顶点缓冲。
         long off = this.RingAlloc(bytes);
         if (off < 0L) { return; }
         NativeMemory.Copy((nint)((long)this.ringPtr[this.ringIdx] + off), instances, (int)bytes);
-        MtlTex t = this.BeginDraw(5);
+        MtlTex t = this.BeginDraw(prog == ProgOpaque ? 0 : (prog == ProgBackdrop ? 3 : 5));
         if (t == null) { return; }
-        this.UsePipeline(ProgShape, PixelFormatOf(t.Format), this.wantBlend);
+        this.UsePipeline(prog, PixelFormatOf(t.Format), effBlend);
         nint buf = this.ringBuf[this.ringIdx];
         if (this.encVbuf == buf) {
             NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, this.renc, this.selSetVbufOff, off, 0L);
@@ -1053,7 +1141,7 @@ public class MtlGpuDevice : IGpuDevice {
             this.encUVpH = vpH;
             this.encUSo = so;
         }
-        NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, this.renc, this.selDrawInst, 4L, 0L, 4L, (long)quadCount);
+        NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, this.renc, this.selDrawInst, 4L, 0L, vertCount, (long)quadCount);
         MtlGpuDevice.DrawCalls = MtlGpuDevice.DrawCalls + 1L;
     }
 

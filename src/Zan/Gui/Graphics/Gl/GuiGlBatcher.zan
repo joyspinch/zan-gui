@@ -663,6 +663,86 @@ public class GuiGlBatcher : IDisposable {
         return true;
     }
 
+    private static float ShadowErfF(float x) {
+        float s = x < 0.0f ? -1.0f : 1.0f;
+        float a = x < 0.0f ? -x : x;
+        float t = 1.0f + (0.278393f + (0.230389f + 0.078108f * (a * a)) * a) * a;
+        t = t * t;
+        return s - s / (t * t);
+    }
+
+    private static float EvalShadowCenterCov(float hw, float hh, float r, float sigma) {
+        float lim = 3.0f * sigma;
+        float st = -lim < -hh ? -hh : (-lim > hh ? hh : -lim);
+        float en = lim < -hh ? -hh : (lim > hh ? hh : lim);
+        float stp = (en - st) * 0.125f;
+        if (stp <= 0.0f) { return 0.0f; }
+        float kk = 0.70710678f / sigma;
+        float inv2s2 = 1.0f / (2.0f * sigma * sigma);
+        float norm = stp / (2.50662827f * sigma);
+        float v = 0.0f;
+        for (int k = 0; k < 8; k = k + 1) {
+            float yk = st + stp * ((float)k + 0.5f);
+            float ay = yk < 0.0f ? -yk : yk;
+            float wk = (float)Math.Exp((double)(-(yk * yk) * inv2s2)) * norm;
+            float delta = hh - r - ay;
+            if (delta > 0.0f) { delta = 0.0f; }
+            float q = r * r - delta * delta;
+            float c = hw - r + (q > 0.0f ? (float)Math.Sqrt((double)q) : 0.0f);
+            v = v + wk * 0.5f * (ShadowErfF(c * kk) - ShadowErfF(-c * kk));
+        }
+        if (v < 0.0f) { v = 0.0f; } else if (v > 1.0f) { v = 1.0f; }
+        return (float)Math.Floor((double)(v * 255.0f + 0.5f)) / 255.0f;
+    }
+
+    private bool PushShadowPart(GuiSurface surface, float centerX, float centerY, float hw, float hh,
+                                int r, float sigma, Vector128 colVec, float x0, float y0, float x1, float y1) {
+        float cx0 = 0.0f; float cy0 = 0.0f; float cx1 = 0.0f; float cy1 = 0.0f;
+        int off = AllocQuadSlot(surface, KindShadow, ref x0, ref y0, ref x1, ref y1,
+                                out cx0, out cy0, out cx1, out cy1);
+        if (off < 0) { return false; }
+        float[] v = this.verts;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create(centerX, centerY, hw, hh));
+        Vector128.Store(v, off + 12, Vector128.Create((float)r, sigma, (float)KindShadow, 15.0f));
+        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
+        Vector128.Store(v, off + 18, colVec);
+        Vector128.Store(v, off + 22, zero);
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
+        return true;
+    }
+
+    private bool PushShadowCorePart(GuiSurface surface, Vector128 colVec, float covCore,
+                                    float x0, float y0, float x1, float y1) {
+        float origW = x1 - x0;
+        float origH = y1 - y0;
+        float origCx = x0 + origW * 0.5f;
+        float origCy = y0 + origH * 0.5f;
+        float cx0 = 0.0f; float cy0 = 0.0f; float cx1 = 0.0f; float cy1 = 0.0f;
+        int off = AllocQuadSlot(surface, KindRect, ref x0, ref y0, ref x1, ref y1,
+                                out cx0, out cy0, out cx1, out cy1);
+        if (off < 0) { return false; }
+        float[] v = this.verts;
+        Vector128 zero = Vector128.Create(0.0f);
+        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
+        Vector128.Store(v, off + 4, zero);
+        Vector128.Store(v, off + 8, Vector128.Create(origCx, origCy, origW * 0.5f, origH * 0.5f));
+        Vector128.Store(v, off + 12, Vector128.Create(0.0f, 0.0f, (float)KindRect, 15.0f));
+        v[off + 16] = 0.0f; v[off + 17] = -1.0f;
+        Vector128.Store(v, off + 18, colVec);
+        v[off + 21] = v[off + 21] * covCore;
+        Vector128.Store(v, off + 22, colVec);
+        v[off + 25] = v[off + 21];
+        Vector128.Store(v, off + 26, zero);
+        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
+        Vector128.Store(v, off + 34, zero);
+        return true;
+    }
+
     public bool PushShadowQuad(
         GuiSurface surface,
         int x,
@@ -674,39 +754,42 @@ public class GuiGlBatcher : IDisposable {
         uint color
     ) {
         if (surface == null || w <= 0 || h <= 0) { return false; }
-        // 高斯 σ = blur/2，影响到 3σ（与 CPU ShadowReachPx 一致）。
-        float pad = (float)(blur > 0 ? (blur * 3 + 1) / 2 + 1 : 0);
-        float x0 = (float)x - pad;
-        float y0 = (float)y - pad;
-        float x1 = (float)(x + w) + pad;
-        float y1 = (float)(y + h) + pad;
-        float cx0 = 0.0f;
-        float cy0 = 0.0f;
-        float cx1 = 0.0f;
-        float cy1 = 0.0f;
-        int off = AllocQuadSlot(surface, KindShadow, ref x0, ref y0, ref x1, ref y1,
-                                out cx0, out cy0, out cx1, out cy1);
-        if (off < 0) { return false; }
-
         int r = radius < 0 ? 0 : radius;
         if (r > w / 2) { r = w / 2; }
         if (r > h / 2) { r = h / 2; }
         float hw = (float)w * 0.5f;
         float hh = (float)h * 0.5f;
-
-        float[] v = this.verts;
-        Vector128 zero = Vector128.Create(0.0f);
-        Vector128.Store(v, off, Vector128.Create(x0, y0, x1, y1));
-        Vector128.Store(v, off + 4, zero);
-        Vector128.Store(v, off + 8, Vector128.Create((float)x + hw, (float)y + hh, hw, hh));
-        Vector128.Store(v, off + 12, Vector128.Create((float)r, blur > 0 ? (float)blur * 0.5f : 0.0f, (float)KindShadow, 15.0f));
-        v[off + 16] = 0.0f; v[off + 17] = 0.0f;
-        Vector128.Store(v, off + 18, GuiGlBatcher.PackArgbVec(color, false));
-        Vector128.Store(v, off + 22, zero);
-        Vector128.Store(v, off + 26, zero);
-        Vector128.Store(v, off + 30, Vector128.Create(cx0, cy0, cx1, cy1));
-        Vector128.Store(v, off + 34, zero);
-        return true;
+        float centerX = (float)x + hw;
+        float centerY = (float)y + hh;
+        float sigma = blur > 0 ? (float)blur * 0.5f : 0.0f;
+        Vector128 colVec = GuiGlBatcher.PackArgbVec(color, false);
+        // 高斯 σ = blur/2，影响到 3σ（与 CPU ShadowReachPx 一致）。
+        int padI = blur > 0 ? (blur * 3 + 1) / 2 + 1 : 0;
+        if (blur > 0 && this.IsGlReady) {
+            float kk = 0.70710678f / sigma;
+            int insetX = Math.Max(r, CeilInt(4.5f / kk)) + 1;
+            int insetY = r + CeilInt(3.0f * sigma) + 1;
+            if (insetX < w / 2 && insetY < h / 2 && (long)(w - 2 * insetX) * (long)(h - 2 * insetY) >= 4096L) {
+                float outX0 = (float)(x - padI);
+                float outY0 = (float)(y - padI);
+                float outX1 = (float)(x + w + padI);
+                float outY1 = (float)(y + h + padI);
+                float inX0 = (float)(x + insetX);
+                float inY0 = (float)(y + insetY);
+                float inX1 = (float)(x + w - insetX);
+                float inY1 = (float)(y + h - insetY);
+                bool pTop = this.PushShadowPart(surface, centerX, centerY, hw, hh, r, sigma, colVec, outX0, outY0, outX1, inY0);
+                bool pBot = this.PushShadowPart(surface, centerX, centerY, hw, hh, r, sigma, colVec, outX0, inY1, outX1, outY1);
+                bool pLft = this.PushShadowPart(surface, centerX, centerY, hw, hh, r, sigma, colVec, outX0, inY0, inX0, inY1);
+                bool pRgt = this.PushShadowPart(surface, centerX, centerY, hw, hh, r, sigma, colVec, inX1, inY0, outX1, inY1);
+                float covCore = EvalShadowCenterCov(hw, hh, (float)r, sigma);
+                bool pCore = covCore > 0.0f && this.PushShadowCorePart(surface, colVec, covCore, inX0, inY0, inX1, inY1);
+                return pTop || pBot || pLft || pRgt || pCore;
+            }
+        }
+        float pad = (float)padI;
+        return this.PushShadowPart(surface, centerX, centerY, hw, hh, r, sigma, colVec,
+                                   (float)x - pad, (float)y - pad, (float)(x + w) + pad, (float)(y + h) + pad);
     }
 
     // 内阴影：盒子 (bx, by, bw, bh, br) 内，颜色 × (1 − 洞的高斯覆盖) × 盒子覆盖。
@@ -1955,8 +2038,10 @@ public class GuiGlBatcher : IDisposable {
     private bool EnsureSnapshotStorage(int width, int height) {
         IGpuDevice dev = this.context.Device;
         if (this.snapW < width || this.snapH < height) {
+            int allocW = width > this.snapW ? width : this.snapW;
+            int allocH = height > this.snapH ? height : this.snapH;
             this.ReleaseDestinationSnapshot();
-            uint tex = dev.CreateTexture(width, height, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
+            uint tex = dev.CreateTexture(allocW, allocH, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
             uint fbo = tex != 0U ? dev.CreateTarget(tex) : 0U;
             if (fbo == 0U) {
                 dev.DestroyTexture(tex);
@@ -1964,8 +2049,8 @@ public class GuiGlBatcher : IDisposable {
             }
             this.snapTex = tex;
             this.snapFbo = fbo;
-            this.snapW = width;
-            this.snapH = height;
+            this.snapW = allocW;
+            this.snapH = allocH;
         }
         return true;
     }
@@ -1980,8 +2065,7 @@ public class GuiGlBatcher : IDisposable {
     }
 
     private bool EnsureDestinationSnapshot(GuiGlSurfaceTarget t) {
-        // 三个后端均用片元的整数像素坐标读取快照。拷贝和采样同址，较小画布可复用大纹理。
-        if (!this.EnsureSnapshotStorage(t.Width, t.Height)) { return false; }
+        // 三个后端均用片元的整数像素坐标读取快照。按本批真实目标上界 64px 对齐高水位分配，避免局部混色占满整张 4K/Retina 快照显存。
         IGpuDevice dev = this.context.Device;
         int bx0 = (int)Math.Floor((double)this.overX0) - 1;
         int by0 = (int)Math.Floor((double)this.overY0) - 1;
@@ -1991,8 +2075,14 @@ public class GuiGlBatcher : IDisposable {
         if (by0 < 0) { by0 = 0; }
         if (bx1 > t.Width) { bx1 = t.Width; }
         if (by1 > t.Height) { by1 = t.Height; }
+        int gy0 = t.Height - by1;
+        int gy1 = t.Height - by0;
+        int reqW = bx1 > 64 ? ((bx1 + 63) & ~63) : 64;
+        int reqH = gy1 > 64 ? ((gy1 + 63) & ~63) : 64;
+        if (reqW > t.Width) { reqW = t.Width; }
+        if (reqH > t.Height) { reqH = t.Height; }
+        if (!this.EnsureSnapshotStorage(reqW, reqH)) { return false; }
         if (bx1 > bx0 && by1 > by0) {
-            int gy0 = t.Height - by1;
             this.destinationSnapshotBlits = this.destinationSnapshotBlits + 1L;
             dev.Blit(t.Fbo, bx0, gy0, this.snapFbo, bx0, gy0, bx1 - bx0, by1 - by0);
         }
