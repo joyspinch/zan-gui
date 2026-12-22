@@ -131,18 +131,40 @@ public partial class Style {
         Style.cachedScaleTag = "@" + Convert.ToString(dpi) + "/" + Convert.ToString(metrics);
         return Style.cachedScaleTag;
     }
+    const int HotCacheCap = 2048;
+    static weak StyleHost s_warmHost;
+    static long s_warmCacheId;
+    static int s_warmGen = -1;
+    static Dict<string, StyleBox> s_warmCache;
+
     public static StyleBox CacheGet(StyleHost app, string key) {
         if (app == null || key == null) { return null; }
         Style.statResolve = Style.statResolve + 1;
         int gen = app.HostBgThemeGen();
         Dict<string, StyleBox> cache = app.HostStyleCache();
         if (cache == null || app.HostStyleCacheGen() != gen) {
+            if (Style.s_warmHost == app) {
+                Style.s_warmCache = null;
+                Style.s_warmHost = null;
+                Style.s_warmCacheId = 0L;
+            }
             app.HostSetStyleCache(new Dict<string, StyleBox>(), gen);
             return null;
         }
-        StyleBox hit;
+        StyleBox hit = null;
         if (cache.TryGetValue(key, out hit)) {
             Style.statHit = Style.statHit + 1;
+            return hit;
+        }
+        if (Style.s_warmCache != null
+            && Style.s_warmHost == app
+            && Style.s_warmGen == gen
+            && Style.s_warmCacheId == app.HostStyleCacheId()
+            && Style.s_warmCache.TryGetValue(key, out hit)) {
+            Style.statHit = Style.statHit + 1;
+            if (cache.Count < Style.HotCacheCap) {
+                cache.Add(key, hit);
+            }
             return hit;
         }
         return null;
@@ -153,11 +175,16 @@ public partial class Style {
         if (cache == null) { return; }
         if (cache.ContainsKey(key)) { return; }
         // Row IDs, generated classes and ancestor signatures can be unique on every scroll.
-        // Bound the per-host lookup table without changing selector identity. Existing
-        // controls keep their resolved boxes, misses rebuild from the current sheets.
-        if (cache.Count >= 2048) {
+        // Rotate the full hot table into a single warm generation so active on-screen
+        // controls promote smoothly on hit instead of triggering a full-table stampede.
+        if (cache.Count >= Style.HotCacheCap) {
+            int gen = app.HostBgThemeGen();
+            Style.s_warmHost = app;
+            Style.s_warmGen = gen;
+            Style.s_warmCache = cache;
             cache = new Dict<string, StyleBox>();
-            app.HostSetStyleCache(cache, app.HostBgThemeGen());
+            app.HostSetStyleCache(cache, gen);
+            Style.s_warmCacheId = app.HostStyleCacheId();
         }
         cache.Add(key, box);
     }

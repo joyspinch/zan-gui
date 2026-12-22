@@ -145,8 +145,9 @@ public partial class StyleBox {
         }
         if ((specular & 4) != 0) {
             int tint = this.AccentOr(this.FgOr(unchecked((int)4294967295)));
-            StyleFx.PaintRipple(app, StyleFx.TakePaintOwner(), rx, ry, rw, rh, r,
-                                ColorMath.WithAlpha(tint, 96));
+            StyleFx.PaintRippleCorners(app, StyleFx.TakePaintOwner(), rx, ry, rw, rh,
+                this.CornerPx(0, r), this.CornerPx(1, r), this.CornerPx(2, r), this.CornerPx(3, r),
+                ColorMath.WithAlpha(tint, 96));
         }
         if (paintAnim != 0) { this.PaintAnimFx(app, rx, ry, rw, rh, r); }
     }
@@ -193,17 +194,16 @@ public partial class StyleBox {
             c.ShadowInsetRect(rx, ry, rw, rh, r, idx, idy, ibl < 0 ? 0 : ibl, isp, this.Fade(shadow));
         }
         if (sheen > 0) { this.PaintSheen(app, rx, ry, rw, rh, r); }
-        if (material > 0) { this.PaintMaterial(app, rx, ry, rw, rh, r); }
+        if (material > 0 && materialMix > 0) { this.PaintMaterial(app, rx, ry, rw, rh, r); }
         if (!combined) { this.PaintBorders(app, rx, ry, rw, rh, r); }
     }
-    // 静态毛玻璃：模糊底 + 着色 + 光泽三遍合成的结果按槽缓存终帧，底图与外观不变时整块贴回。
-    // 只有"模糊 + 底色 + 光泽"且无外阴影、边框、动效、材质的玻璃面板走终帧缓存；
-    // 其余组合的绘制范围或时间相关，保持原路径。
+    // 静态毛玻璃：模糊底 + 底色/渐变 + 光泽 + 静态材质 + 实线边框合成的终帧按槽缓存，
+    // 底图与外观键不变时整块贴回；带阴影（绘制越出盒外或依赖洞遮罩）、浮雕或时变/指针动效保持原路径。
     bool StaticGlassEligible() {
-        return blur > 0 && sheen > 0 && shadow == 0 && shadow2 == 0 && emboss == 0
-            && specular == 0 && paintAnim == 0 && material == 0 && bgTo == 0 && borderStyle == 0
-            && !layerTransformOwned && this.BorderWOr(0) <= 0
-            && borderTopW <= 0 && borderRightW <= 0 && borderBottomW <= 0 && borderLeftW <= 0;
+        int r = this.RadiusOr(0);
+        return blur > 0 && shadow == 0 && shadow2 == 0 && emboss == 0
+            && specular == 0 && paintAnim == 0 && borderStyle != 1
+            && !layerTransformOwned && !this.MixedRadii(r);
     }
 
     static int[] s_glassKeyScratch = null;
@@ -218,22 +218,61 @@ public partial class StyleBox {
         if (blurPx <= 0) { return false; }
         int corners = this.Corners();
         int fill = this.Fade(bg);
-        int strength = sheen;
-        if (!treeComposite && opacity < 1000) {
+        int toCol = bgTo != 0 ? this.Fade(bgTo) : 0;
+        int viaCol = bgVia != 0 ? this.Fade(bgVia) : 0;
+        int strength = sheen > 0 ? sheen : 0;
+        if (strength > 0 && !treeComposite && opacity < 1000) {
             strength = (int)((long)strength * (long)(opacity > 0 ? opacity : 0) / 1000L);
         }
+        int matId = (material > 0 && materialMix > 0) ? material : 0;
+        int matMix = matId > 0 ? materialMix : 0;
+        if (matMix > 0 && !treeComposite && opacity < 1000) {
+            matMix = (int)((long)matMix * (long)(opacity > 0 ? opacity : 0) / 1000L);
+        }
+        int bw = this.BorderWOr(0);
+        int bCol = this.Fade(borderColor);
+        int tw = this.BorderTopPx();
+        int rwSide = this.BorderRightPx();
+        int bwSide = this.BorderBottomPx();
+        int lw = this.BorderLeftPx();
+        int sideCols = 0;
+        unchecked {
+            sideCols = (borderTopColor != 0 ? this.Fade(borderTopColor) : 0)
+                ^ ((borderRightColor != 0 ? this.Fade(borderRightColor) : 0) * 31)
+                ^ ((borderBottomColor != 0 ? this.Fade(borderBottomColor) : 0) * 131)
+                ^ ((borderLeftColor != 0 ? this.Fade(borderLeftColor) : 0) * 977);
+        }
         int[] key = StyleBox.s_glassKeyScratch;
-        if (key == null) { key = new int[9]; StyleBox.s_glassKeyScratch = key; }
-        key[0] = blurPx; key[1] = r; key[2] = corners; key[3] = fill; key[4] = strength;
-        key[5] = sheenColor; key[6] = app.HostScale(120); key[7] = app.HostScale(18); key[8] = c.opacityPm;
+        if (key == null || key.Length != 21) { key = new int[21]; StyleBox.s_glassKeyScratch = key; }
+        key[0] = blurPx; key[1] = r; key[2] = corners; key[3] = fill;
+        key[4] = toCol; key[5] = viaCol; key[6] = bgDir;
+        key[7] = strength; key[8] = sheenColor;
+        key[9] = app.HostScale(120); key[10] = app.HostScale(18); key[11] = c.opacityPm;
+        key[12] = matId; key[13] = matMix; key[14] = app.HostDpiScale();
+        key[15] = tw; key[16] = rwSide; key[17] = bwSide; key[18] = lw;
+        key[19] = bCol; key[20] = sideCols;
         if (c.BeginStaticGlass(slot, x, y, w, h, key, dirty)) { return true; }
         if (r > 0) { c.BlurRoundCached(x, y, w, h, blurPx, slot, dirty, r, corners); }
         else { c.BlurRectCached(x, y, w, h, blurPx, slot, dirty); }
-        if (fill != 0) {
+        bool combined = bgTo == 0 && borderStyle != 1
+            && borderTopW < 0 && borderRightW < 0
+            && borderBottomW < 0 && borderLeftW < 0;
+        if (combined) {
+            if (bw > 0) {
+                c.SurfaceRoundRectIn(x, y, w, h, r, corners, fill, bCol, bw);
+            } else if (fill != 0) {
+                if (r > 0) { c.FillRoundRectIn(x, y, w, h, r, corners, fill); }
+                else { c.FillRect(x, y, w, h, fill); }
+            }
+        } else if (bgTo != 0) {
+            this.PaintGradient(app, x, y, w, h, r);
+        } else if (fill != 0) {
             if (r > 0) { c.FillRoundRectIn(x, y, w, h, r, corners, fill); }
             else { c.FillRect(x, y, w, h, fill); }
         }
-        this.PaintSheen(app, x, y, w, h, r);
+        if (sheen > 0) { this.PaintSheen(app, x, y, w, h, r); }
+        if (material > 0 && materialMix > 0) { this.PaintMaterial(app, x, y, w, h, r); }
+        if (!combined) { this.PaintBorders(app, x, y, w, h, r); }
         c.EndStaticGlass(slot);
         return true;
     }
@@ -248,13 +287,13 @@ public partial class StyleBox {
         int tint = this.AccentOr(this.FgOr(0));
         if (paintAnim == Style.PaintAnimSkeleton()) {
             if (app.HostReducedMotion()) { return; }
-            int hi = ColorMath.LerpColor(bg != 0 ? bg : tint, unchecked((int)4294967295), 240);
+            int hi = ColorMath.LerpOklab((bg != 0 ? bg : tint) | unchecked((int)4278190080), unchecked((int)4294967295), 240);
             StyleFx.ShimmerSkeleton(app, x, y, w, h, r, 0, ColorMath.WithAlpha(hi, 96), ms);
             return;
         }
         if (app.HostReducedMotion()) { return; }
         if (paintAnim == Style.PaintAnimShimmer()) {
-            StyleFx.CardSheen(app, x, y, w, h, tint, ms);
+            StyleFx.CardSheen(app, x, y, w, h, r, tint, ms);
         } else if (paintAnim == Style.PaintAnimGlow()) {
             StyleFx.BorderGlow(app, x, y, w, h, r, tint, ms, 220);
         } else if (paintAnim == Style.PaintAnimBeam()) {
@@ -262,11 +301,11 @@ public partial class StyleBox {
         } else if (paintAnim == Style.PaintAnimBreath()) {
             StyleFx.CardBreath(app, x, y, w, h, r, tint, ms);
         } else if (paintAnim == Style.PaintAnimAurora()) {
-            StyleFx.CardAurora(app, x, y, w, h, tint);
+            StyleFx.CardAurora(app, x, y, w, h, r, tint);
         } else if (paintAnim == Style.PaintAnimMotes()) {
-            StyleFx.CardMotes(app, x, y, w, h, tint);
+            StyleFx.CardMotes(app, x, y, w, h, r, tint);
         } else if (paintAnim == Style.PaintAnimOrbit()) {
-            int colB = bgTo != 0 ? bgTo : ColorMath.LerpColor(tint, unchecked((int)4294967295), 450);
+            int colB = bgTo != 0 ? bgTo : ColorMath.LerpOklab(tint | unchecked((int)4278190080), unchecked((int)4294967295), 450);
             StyleFx.GradientBorder(app, x, y, w, h, r, tint, colB, ms);
         }
     }
@@ -506,32 +545,51 @@ public partial class StyleBox {
     private const int MaterialTileWidth = 192;
     private const int MaterialTileHeight = 64;
 
+    // 材质瓦片物理像素整数倍率：消除 125%/150%/175%/250% 分数 DPI 非整数采样导致的
+    // 绢丝（silk）摩尔条纹与 300% 大卡片颗粒粗大块状失真，并统一大卡片与紧凑输入框的纹理尺度。
+    static int MaterialTilePitch(int dpiScale, int mat) {
+        if (dpiScale < 200) { return 1; }
+        if (mat == 8) {
+            return dpiScale >= 250 ? (dpiScale >= 400 ? 3 : 2) : 1;
+        }
+        return dpiScale >= 350 ? 3 : 2;
+    }
+
     void PaintGrainedMaterial(StyleHost app, Canvas canvas, int x, int y, int w, int h, int r, int border) {
         // Standard fields and selected segments are only 20–32 logical pixels high.
         // Reuse the card tile. Tiny icons stay untextured.
         if (w < app.HostScale(48) || h < app.HostScale(20) || !canvas.IsRectInClip(x, y, w, h)) { return; }
-        // Keep the tile inside the diagonal of the inner rounded corner.
-        int inset = border + (Math.Max(0, r - border) * 3 + 9) / 10;
-        int width = w - inset * 2;
-        int height = h - inset * 2;
+        int left = x + border;
+        int top = y + border;
+        int width = w - border * 2;
+        int height = h - border * 2;
         if (width <= 0 || height <= 0) { return; }
         bool compact = h < app.HostScale(34);
         if (material == 8) {
-            int glow = this.Fade((int)0x36FFFFFF);
+            int glow = this.FadeMaterial((int)0x36FFFFFF);
             canvas.FillGradMask(x, y, w, h, r, this.Corners(), 2, 0x00FFFFFF, glow, 0x00FFFFFF);
         } else if (material == 9) {
-            int edge = this.Fade(compact ? (int)0x1C0D1A28 : (int)0x260D1A28);
+            int edge = this.FadeMaterial(compact ? (int)0x1C0D1A28 : (int)0x260D1A28);
             int depth = compact ? app.HostScale(4) : Math.Min(h / 3, app.HostScale(14));
             int innerR = Math.Max(0, r - border);
             if (depth < innerR * 2) {
-                canvas.FillGradMask(x + border, y + border, w - border * 2, h - border * 2,
+                canvas.FillGradMask(left, top, width, height,
                     innerR, this.Corners(), 0, 0x000D1A28, 0x000D1A28, edge);
             } else {
-                canvas.FillVGradMask(x + border, y + h - border - depth, w - border * 2, depth,
+                canvas.FillVGradMask(left, y + h - border - depth, width, depth,
                     innerR, this.Corners() & Corner.Bottom(), 0x000D1A28, edge);
             }
         }
-        if ((!treeComposite && opacity < 1000) || canvas.opacityPm < 1000) { return; }
+        int tileAlphaPm = materialMix;
+        if (!treeComposite && opacity < 1000) {
+            tileAlphaPm = (int)((long)tileAlphaPm * (long)(opacity > 0 ? opacity : 0) / 1000L);
+        }
+        if (canvas.opacityPm < 1000) {
+            tileAlphaPm = (int)((long)tileAlphaPm * (long)(canvas.opacityPm > 0 ? canvas.opacityPm : 0) / 1000L);
+        }
+        if (tileAlphaPm <= 0) { return; }
+        int tileAlpha = (tileAlphaPm * 255 + 500) / 1000;
+        if (tileAlpha <= 0) { return; }
         string key = "mem:zan/style/paper";
         if (material == 3) { key = "mem:zan/style/stoneware"; }
         else if (material == 6) { key = "mem:zan/style/metal"; }
@@ -539,27 +597,39 @@ public partial class StyleBox {
         else if (material == 9) { key = "mem:zan/style/rock"; }
         else if (material == 10) { key = "mem:zan/style/ink"; }
         if (Canvas.MemImageWidth(key) == 0 && !this.RegisterMaterialTile(key)) { return; }
-        int tileWidth = Math.Max(1, app.HostScale(MaterialTileWidth));
-        int tileHeight = Math.Max(1, app.HostScale(MaterialTileHeight));
-        // Keep threads fine on dense displays. Integer pitch avoids a moiré pattern on silk.
-        if (compact) {
-            int pitch = material == 8 ? 1 : 2;
-            tileWidth = Math.Min(tileWidth, MaterialTileWidth * pitch);
-            tileHeight = Math.Min(tileHeight, MaterialTileHeight * pitch);
+        int pitch = StyleBox.MaterialTilePitch(app.HostDpiScale(), material);
+        int tileWidth = MaterialTileWidth * pitch;
+        int tileHeight = MaterialTileHeight * pitch;
+        int limit = Math.Min(w, h) / 2;
+        int innerLimit = Math.Min(width, height) / 2;
+        int tl = this.ContentRadius(0, limit, innerLimit, border, border);
+        int tr = this.ContentRadius(1, limit, innerLimit, border, border);
+        int br = this.ContentRadius(2, limit, innerLimit, border, border);
+        int bl = this.ContentRadius(3, limit, innerLimit, border, border);
+        bool roundClip = (tl | tr | br | bl) > 0;
+        // 沿圆角内缘精确抗锯齿裁切纹理瓦片，消除矩形内缩造成的圆角卡片四周无纹理空白环带。
+        if (roundClip) {
+            canvas.PushCornerClip(left, top, width, height, tl, tr, br, bl, false);
+        } else {
+            canvas.PushClip(left, top, width, height);
         }
-        int left = x + inset;
-        int top = y + inset;
-        canvas.PushClip(left, top, width, height);
         try {
             for (int dy = top; dy < top + height; dy = dy + tileHeight) {
                 if (!canvas.IsRectInClip(left, dy, width, tileHeight)) { continue; }
                 for (int dx = left; dx < left + width; dx = dx + tileWidth) {
                     if (canvas.IsRectInClip(dx, dy, tileWidth, tileHeight)) {
-                        canvas.BlitMemImage(key, dx, dy, tileWidth, tileHeight, 0, 0, 0, 0);
+                        if (tileAlpha >= 255) {
+                            canvas.BlitMemImage(key, dx, dy, tileWidth, tileHeight, 0, 0, 0, 0);
+                        } else {
+                            canvas.BlitMemImageAlpha(key, dx, dy, tileWidth, tileHeight, tileAlpha);
+                        }
                     }
                 }
             }
-        } finally { canvas.PopClip(); }
+        } finally {
+            if (roundClip) { canvas.PopClipRoundCorners(); }
+            else { canvas.PopClip(); }
+        }
     }
 
     private bool RegisterMaterialTile(string key) {
@@ -613,12 +683,17 @@ public partial class StyleBox {
                     if (grain < 12) { value = ColorMath.WithAlpha(0x00824824, 9 + grain * 2); }
                     if (grain == 11) { pixels[(at + MaterialTileWidth) % pixels.Length] = 0x66FFF9EE; }
                 } else if (material == 8) {
-                    // Fine straight threads with alternating highlights at their crossings.
+                    // Fine straight threads with seamless periodic slub lustre modulation across 192x64.
                     int warp = x % 3;
                     int weft = y % 4;
-                    if (warp == 0) { value = weft == 0 ? 0x0A6B4C3C : 0x136B4C3C; }
-                    else if (weft == 0) { value = 0x0A6B4C3C; }
-                    else if (weft == 1) { value = 0x38FFFFFF; }
+                    int wx = x % 24;
+                    int wy = y % 16;
+                    int tx = wx <= 12 ? wx : 24 - wx;
+                    int ty = wy <= 8 ? wy : 16 - wy;
+                    int slub = tx * 2 + ty * 3;
+                    if (warp == 0) { value = ColorMath.WithAlpha(0x006B4C3C, (weft == 0 ? 9 : 16) + slub / 12); }
+                    else if (weft == 0) { value = ColorMath.WithAlpha(0x006B4C3C, 8 + slub / 16); }
+                    else if (weft == 1) { value = ColorMath.WithAlpha(0x00FFFFFF, 44 + slub / 2); }
                 } else if (material == 9) {
                     // Angular, unpolished mineral grains on a low-contrast base.
                     seed = StyleBox.MaterialRandom(seed);
@@ -637,7 +712,7 @@ public partial class StyleBox {
     }
     // 皮肤表面精加工，使用标准盒子的圆角、边框与透明度。
     void PaintMaterial(StyleHost app, int x, int y, int w, int h, int r) {
-        if (app == null || material <= 0 || w < 12 || h < 12) { return; }
+        if (app == null || material <= 0 || materialMix <= 0 || w < 12 || h < 12) { return; }
         Canvas c = app.HostCanvas();
         if (c == null) { return; }
         int corners = this.Corners();
@@ -645,16 +720,25 @@ public partial class StyleBox {
         if (bw < 0) { bw = 0; }
         int col = sheenColor != 0 ? sheenColor : (int)0xFFFFFFFF;
         if (material == 1) {
-            // 液态/磨砂晶体玻璃：斜向折射微光带 + 晶莹内棱
-            int diagPeak = this.Fade(ColorMath.WithAlpha(col, 34));
-            int diagMid = this.Fade(ColorMath.WithAlpha(col, 10));
+            // 液态/磨砂晶体玻璃：斜向折射微光带 + 非对称菲涅耳内折光棱（含带外框的玻璃卡片）
+            int diagPeak = this.FadeMaterial(ColorMath.WithAlpha(col, 34));
+            int diagMid = this.FadeMaterial(ColorMath.WithAlpha(col, 10));
             int diagZero = ColorMath.WithAlpha(col, 0);
             c.FillGradMask(x, y, w, h, r, corners, 2, diagPeak, diagMid, diagZero);
-            if (bw == 0 && w >= 28 && h >= 24) {
-                int pad = 1;
-                int ir = r > pad ? r - pad : 0;
-                c.DrawRoundRectIn(x + pad, y + pad, w - pad * 2, h - pad * 2, ir, corners,
-                                  this.Fade(ColorMath.WithAlpha(col, 42)), 1);
+            if (w >= 28 && h >= 24) {
+                int pad = bw > 0 ? bw : 1;
+                if (w > pad * 2 + 4 && h > pad * 2 + 4) {
+                    int ir = r > pad ? r - pad : 0;
+                    c.DrawRoundRectIn(x + pad, y + pad, w - pad * 2, h - pad * 2, ir, corners,
+                                      this.FadeMaterial(ColorMath.WithAlpha(col, bw > 0 ? 30 : 42)), 1);
+                    int topInset = r > pad ? (r * 3 + 3) / 4 : pad;
+                    if (topInset < pad) { topInset = pad; }
+                    int topSpan = w - topInset * 2 - 2;
+                    if (topSpan > 6) {
+                        c.FillGradMask(x + topInset + 1, y + pad, topSpan, 1, 0, 0, 1,
+                            diagZero, this.FadeMaterial(ColorMath.WithAlpha(col, bw > 0 ? 54 : 44)), diagZero);
+                    }
+                }
             }
             return;
         }
@@ -663,15 +747,15 @@ public partial class StyleBox {
             // A short gradient strip clamps its radius to half the strip height and leaks
             // outside rounded fields. Use one full mask when the lower reflection cannot fit.
             if (h < app.HostScale(34) || Math.Min(h / 5, app.HostScale(16)) < r * 2) {
-                c.FillGradMask(x, y, w, h, r, corners, 0, this.Fade(ColorMath.WithAlpha(col, 22)),
-                    ColorMath.WithAlpha(col, 0), this.Fade((int)0x10CFF2EE));
+                c.FillGradMask(x, y, w, h, r, corners, 0, this.FadeMaterial(ColorMath.WithAlpha(col, 22)),
+                    ColorMath.WithAlpha(col, 0), this.FadeMaterial((int)0x10CFF2EE));
                 return;
             }
             int domeH = h * 36 / 100;
             int maxDome = app.HostScale(38);
             if (domeH > maxDome) { domeH = maxDome; }
             if (domeH >= 6) {
-                int topC = this.Fade(ColorMath.WithAlpha(col, 52));
+                int topC = this.FadeMaterial(ColorMath.WithAlpha(col, 52));
                 int zeroC = ColorMath.WithAlpha(col, 0);
                 c.FillGradMask(x, y, w, domeH, r, corners & Corner.Top(), 0, topC, zeroC, zeroC);
             }
@@ -679,7 +763,7 @@ public partial class StyleBox {
             int maxPool = app.HostScale(16);
             if (poolH > maxPool) { poolH = maxPool; }
             if (poolH >= 5 && h >= 24) {
-                int poolC = this.Fade(ColorMath.WithAlpha((int)0xFFCFF2EE, 46));
+                int poolC = this.FadeMaterial(ColorMath.WithAlpha((int)0xFFCFF2EE, 46));
                 int zeroP = ColorMath.WithAlpha(poolC, 0);
                 c.FillGradMask(x, y + h - poolH, w, poolH, r, corners & Corner.Bottom(), 0, zeroP, zeroP, poolC);
             }
@@ -691,8 +775,8 @@ public partial class StyleBox {
             int inset = bw + 1;
             int spanW = w - (r > inset ? r : inset) * 2 - 2;
             int spanH = h - (r > inset ? r : inset) * 2 - 2;
-            int warmHi = this.Fade((int)0x48FFFAF0);
-            int clayLo = this.Fade((int)0x20362212);
+            int warmHi = this.FadeMaterial((int)0x48FFFAF0);
+            int clayLo = this.FadeMaterial((int)0x20362212);
             if (spanW > 4) {
                 int sx0 = x + (r > inset ? r : inset) + 1;
                 c.FillRect(sx0, y + inset, spanW, 1, warmHi);
@@ -710,19 +794,22 @@ public partial class StyleBox {
             return;
         }
         if (material == 5) {
-            // 宋代玄漆描金（qijin）：内嵌细描泥金发丝框 + 顶部暖香槟金镜面棱
+            // 宋代玄漆描金（qijin）：内嵌细描泥金发丝框 + 向圆角自然渐隐收尖的暖香槟金镜面棱
             int inset = bw + 1;
-            int spanW = w - (r > inset ? r : inset) * 2 - 2;
+            int taper = r > inset ? (r * 3 + 3) / 4 : inset;
+            if (taper < inset) { taper = inset; }
+            int spanW = w - taper * 2 - 2;
             if (spanW > 4) {
-                int sx0 = x + (r > inset ? r : inset) + 1;
-                c.FillRect(sx0, y + inset, spanW, 1, this.Fade((int)0x56FFE9B8));
+                int sx0 = x + taper + 1;
+                c.FillGradMask(sx0, y + inset, spanW, 1, 0, 0, 1,
+                    (int)0x00FFE9B8, this.FadeMaterial((int)0x64FFE9B8), (int)0x00FFE9B8);
             }
             if (w >= app.HostScale(72) && h >= app.HostScale(34)) {
                 int pad = bw + app.HostScale(3);
                 if (w > pad * 2 + 8 && h > pad * 2 + 8) {
                     int ir = r > pad ? r - pad : 0;
                     c.DrawRoundRectIn(x + pad, y + pad, w - pad * 2, h - pad * 2, ir, corners,
-                                      this.Fade((int)0x3ED6A956), 1);
+                                      this.FadeMaterial((int)0x3ED6A956), 1);
                 }
             }
             return;
@@ -734,14 +821,14 @@ public partial class StyleBox {
             int spanW = w - (r > inset ? r : inset) * 2 - 2;
             if (spanW > 4) {
                 int sx0 = x + (r > inset ? r : inset) + 1;
-                c.FillRect(sx0, y + inset, spanW, 1, this.Fade((int)0x4EDBEAFF));
-                c.FillRect(sx0, y + h - 1 - inset, spanW, 1, this.Fade((int)0x5A000000));
+                c.FillRect(sx0, y + inset, spanW, 1, this.FadeMaterial((int)0x4EDBEAFF));
+                c.FillRect(sx0, y + h - 1 - inset, spanW, 1, this.FadeMaterial((int)0x5A000000));
             }
             if (h >= 24) {
                 int band = h / 3;
                 int maxB = app.HostScale(28);
                 if (band > maxB) { band = maxB; }
-                int topS = this.Fade((int)0x18DBEAFE);
+                int topS = this.FadeMaterial((int)0x18DBEAFE);
                 int zeroS = (int)0x00DBEAFE;
                 if (band < r * 2) {
                     c.FillGradMask(x, y, w, h, r, corners, 0, topS, zeroS, zeroS);
@@ -757,7 +844,7 @@ public partial class StyleBox {
             if (w > inset * 2 + 12 && h >= 20) {
                 int hiW = w - inset * 2 - 4;
                 if (hiW > 6) {
-                    c.FillRect(x + inset + 2, y + inset + 1, hiW, 2, this.Fade((int)0x55FFFFFF));
+                    c.FillRect(x + inset + 2, y + inset + 1, hiW, 2, this.FadeMaterial((int)0x55FFFFFF));
                 }
             }
             return;
@@ -941,23 +1028,8 @@ public partial class StyleBox {
         if (c == null) { return; }
         c.DrawText(x, y, text, this.FgOr(fallbackColor), this.FontOr(fallbackFont));
     }
-    void DrawRun(Canvas c, int x, int y, string s, int color, int fs) {
-        if (c == null || s == null || s == "") { return; }
-        if (tsColor != 0) { this.DrawTextShadow(c, x, y, s, fs); }
-        if (letterSpacing == 0) {
-            // 具备原生粗体支持的平台（如 macOS CoreText）不做 1px 双重绘制——
-            // 灰阶抗锯齿下双绘会把笔画糊成一团（标题/分组名发虚发重）。
-            // 其它平台保持原双绘口径。
-            bool nativeBold = Platform.Host().SupportsNativeBoldText();
-            if (fontWeight >= 600 && nativeBold) {
-                c.DrawTextBold(x, y, s, color, fs);
-                return;
-            }
-            c.DrawText(x, y, s, color, fs);
-            if (fontWeight >= 600) { c.DrawText(x + 1, y, s, color, fs); }
-            return;
-        }
-        bool nativeBoldSpaced = fontWeight >= 600 && Platform.Host().SupportsNativeBoldText();
+    private void DrawSpacedGlyphs(Canvas c, int x, int y, string s, int color, int fs, bool bold) {
+        bool nativeBoldSpaced = bold && Platform.Host().SupportsNativeBoldText();
         int cx = x;
         int i = 0;
         int len = s.Length;
@@ -979,11 +1051,29 @@ public partial class StyleBox {
                 c.DrawTextBold(cx, y, ch, color, fs);
             } else {
                 c.DrawText(cx, y, ch, color, fs);
-                if (fontWeight >= 600) { c.DrawText(cx + 1, y, ch, color, fs); }
+                if (bold) { c.DrawText(cx + 1, y, ch, color, fs); }
             }
             cx = cx + w + letterSpacing;
             i = next;
         }
+    }
+    void DrawRun(Canvas c, int x, int y, string s, int color, int fs) {
+        if (c == null || s == null || s == "") { return; }
+        if (tsColor != 0) { this.DrawTextShadow(c, x, y, s, fs); }
+        if (letterSpacing == 0) {
+            // 具备原生粗体支持的平台（如 macOS CoreText）不做 1px 双重绘制——
+            // 灰阶抗锯齿下双绘会把笔画糊成一团（标题/分组名发虚发重）。
+            // 其它平台保持原双绘口径。
+            bool nativeBold = Platform.Host().SupportsNativeBoldText();
+            if (fontWeight >= 600 && nativeBold) {
+                c.DrawTextBold(x, y, s, color, fs);
+                return;
+            }
+            c.DrawText(x, y, s, color, fs);
+            if (fontWeight >= 600) { c.DrawText(x + 1, y, s, color, fs); }
+            return;
+        }
+        this.DrawSpacedGlyphs(c, x, y, s, color, fs, fontWeight >= 600);
     }
     void DrawTextShadow(Canvas c, int x, int y, string s, int fs) {
         if (c == null || s == null || s == "") { return; }
@@ -996,18 +1086,41 @@ public partial class StyleBox {
             if (dy > r) { r = dy; }
             if (r < 0) { r = 0 - r; }
             if (r < 1) { r = 1; }
-            c.DrawText(x - r, y, s, col, fs);
-            c.DrawText(x + r, y, s, col, fs);
-            c.DrawText(x, y - r, s, col, fs);
-            c.DrawText(x, y + r, s, col, fs);
+            if (letterSpacing == 0) {
+                c.DrawText(x - r, y, s, col, fs);
+                c.DrawText(x + r, y, s, col, fs);
+                c.DrawText(x, y - r, s, col, fs);
+                c.DrawText(x, y + r, s, col, fs);
+            } else {
+                this.DrawSpacedGlyphs(c, x - r, y, s, col, fs, false);
+                this.DrawSpacedGlyphs(c, x + r, y, s, col, fs, false);
+                this.DrawSpacedGlyphs(c, x, y - r, s, col, fs, false);
+                this.DrawSpacedGlyphs(c, x, y + r, s, col, fs, false);
+            }
             return;
         }
-        c.DrawText(x + dx, y + dy, s, col, fs);
+        if (letterSpacing == 0) {
+            c.DrawText(x + dx, y + dy, s, col, fs);
+        } else {
+            this.DrawSpacedGlyphs(c, x + dx, y + dy, s, col, fs, fontWeight >= 600);
+        }
+    }
+    static int RuneCount(string s) {
+        if (s == null) { return 0; }
+        int n = s.Length;
+        int count = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if ((s[i] & 192) != 128) { count = count + 1; }
+        }
+        return count;
     }
     static int MeasureSpaced(string s, int fs, int spacing) {
         if (s == null || s == "") { return 0; }
         int w = Canvas.MeasureText(s, fs);
-        if (spacing != 0) { w = w + spacing * s.Length; }
+        if (spacing != 0) {
+            int runes = StyleBox.RuneCount(s);
+            if (runes > 1) { w = w + spacing * (runes - 1); }
+        }
         return w;
     }
     static string Truncate(string s, int fs, int spacing, int avail) {

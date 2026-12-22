@@ -322,10 +322,159 @@ class VisualTransitionsTest {
         }
     }
 
+    static void OklabChromaPreservedInTransition() {
+        App app = App.CreateOffscreen("vt-oklab", 120, 80);
+        Button btn = new Button("");
+        btn.ClassName = "ok";
+        app.sheet = Css.Parse(
+            "button.ok { background: #0055ff; border: 0; border-radius: 0; transition: background 200ms linear; }\n"
+            + "button.ok:hover { background: #ffaa00; }\n");
+        app.SetRootControl(btn);
+        Frame(app, btn, 1000);
+        app.ProcessOffscreenInput(1, 30, 30, 0, 0, 0, 0);
+        Frame(app, btn, 1000);
+        Frame(app, btn, 1100);
+        int midPx = app.canvas.GetPixel(30, 30);
+        int oklabExpected = ColorMath.LerpOklab(unchecked((int)0xFF0055FF), unchecked((int)0xFFFFAA00), 500);
+        int srgbMuddy = ColorMath.LerpColor(unchecked((int)0xFF0055FF), unchecked((int)0xFFFFAA00), 500);
+        Check(midPx == oklabExpected && midPx != srgbMuddy
+            && ColorMath.RelativeLuminance(midPx) > ColorMath.RelativeLuminance(srgbMuddy) + 0.05,
+            "transition midpoint uses OKLab interpolation instead of muddy sRGB gray");
+    }
+
+    static void CheckWave3GradientScrollAndTextHistory() {
+        // 1) Premultiplied-alpha OKLab fade preserves warm hue instead of darkening toward black (0,0,0).
+        int fadeMid = ColorMath.LerpOklab(unchecked((int)0xFFFFAA00), 0x00000000, 500);
+        if (((fadeMid >> 16) & 255) < 245 || ((fadeMid >> 8) & 255) < 160 || ((fadeMid >> 24) & 255) < 126) {
+            throw new Exception("premultiplied OKLab alpha fade darkened chroma");
+        }
+
+        // 2) Low-slope dark FillVGrad 4x4 Bayer dithering: anti-banding, odd-offset translation invariance, solid purity.
+        App gApp = App.CreateOffscreen("vt-grad-dither", 120, 300);
+        gApp.BeginOffscreenFrame();
+        gApp.canvas.Clear(unchecked((int)0xFF000000));
+        int darkTop = unchecked((int)0xFF121418);
+        int darkBot = unchecked((int)0xFF1A1D24);
+        gApp.canvas.FillVGrad(10, 10, 32, 256, darkTop, darkBot);
+        gApp.canvas.FillVGrad(53, 13, 32, 256, darkTop, darkBot);
+        int solidDark = unchecked((int)0xFF161920);
+        gApp.canvas.FillVGrad(10, 272, 16, 16, solidDark, solidDark);
+        gApp.EndOffscreenFrame();
+
+        int ditheredRows = 0;
+        for (int dy = 0; dy < 256; dy = dy + 1) {
+            int p0 = gApp.canvas.GetPixel(10, 10 + dy);
+            bool rowVaries = false;
+            for (int dx = 0; dx < 32; dx = dx + 1) {
+                int a = gApp.canvas.GetPixel(10 + dx, 10 + dy);
+                int b = gApp.canvas.GetPixel(53 + dx, 13 + dy);
+                if (a != b) {
+                    throw new Exception("FillVGrad local Bayer dithering broke translation invariance");
+                }
+                if (dx < 4 && a != p0) { rowVaries = true; }
+            }
+            if (rowVaries) { ditheredRows = ditheredRows + 1; }
+        }
+        if (ditheredRows < 120) {
+            throw new Exception("low-slope dark FillVGrad failed to dither intermediate sub-LSB rows");
+        }
+        int prevCellSum = 0;
+        for (int blk = 0; blk < 64; blk = blk + 1) {
+            int cellSum = 0;
+            for (int by = 0; by < 4; by = by + 1) {
+                for (int bx = 0; bx < 4; bx = bx + 1) {
+                    int px = gApp.canvas.GetPixel(10 + bx, 10 + blk * 4 + by);
+                    cellSum = cellSum + ((px >> 16) & 255) + ((px >> 8) & 255) + (px & 255);
+                }
+            }
+            if (blk > 0 && cellSum < prevCellSum) {
+                throw new Exception("4x4 Bayer cell sum regressed non-monotonically");
+            }
+            prevCellSum = cellSum;
+        }
+        for (int sy = 0; sy < 16; sy = sy + 1) {
+            for (int sx = 0; sx < 16; sx = sx + 1) {
+                if (gApp.canvas.GetPixel(10 + sx, 272 + sy) != solidDark) {
+                    throw new Exception("solid FillVGrad introduced dither noise");
+                }
+            }
+        }
+
+        // 3) ScrollColumn.gutter-auto symmetric width vs overflowing reserve.
+        ScrollColumn autoCol = new ScrollColumn();
+        autoCol.Class = "gutter-auto";
+        Label r1 = new Label(); r1.Prefer(100, 20);
+        Label r2 = new Label(); r2.Prefer(100, 20);
+        autoCol.Add(r1); autoCol.Add(r2);
+        autoCol.Arrange(0, 0, 200, 100);
+        if (r1.bw != 200) { throw new Exception("ScrollColumn.gutter-auto failed to reclaim 12dp when non-overflowing"); }
+        autoCol.Arrange(0, 0, 200, 30);
+        if (r1.bw != 188) { throw new Exception("ScrollColumn.gutter-auto failed to reserve 12dp when overflowing"); }
+
+        // 4) ScrollState quiet 4dp resting pill -> 6dp expanded on 5dp outer grab hover + dual-bar corner clearance.
+        App sApp = App.CreateOffscreen("vt-scroll-polish", 140, 140);
+        sApp.sheet = Css.Parse(
+            "scrollbar { background: transparent; }\n"
+            + "scrollbar::thumb { background: #4080ff; }\n"
+            + "scrollbar::thumb:hover { background: #80c0ff; }\n");
+        Control dual = new Control();
+        dual.SetProp("style", "overflow:auto;display:block;background:#000000");
+        Control big = new Control();
+        big.SetProp("style", "width:300px;height:300px");
+        dual.Add(big);
+        dual.UseApp(sApp);
+        dual.MeasureTree(sApp);
+        dual.Arrange(0, 0, 100, 100);
+        sApp.SetRootControl(dual);
+        sApp.FreezeAnimClock(1000);
+        sApp.ProcessOffscreenInput(1, 10, 10, 0, 0, 0, 0);
+        sApp.BeginOffscreenFrame();
+        sApp.canvas.Clear(unchecked((int)0xFF000000));
+        dual.RenderTree(sApp);
+        dual.RenderTree(sApp);
+        sApp.EndOffscreenFrame();
+        // Track at 1x DPI: width=6, inset=2 -> x in [92..98). Quiet 4dp pill sits flush right at [94..98).
+        if ((sApp.canvas.GetPixel(92, 12) & 0xFFFFFF) != 0 || (sApp.canvas.GetPixel(95, 12) & 0xFFFFFF) == 0) {
+            throw new Exception("resting scrollbar thumb should render as quiet 4dp outer pill");
+        }
+        if ((sApp.canvas.GetPixel(95, 95) & 0xFFFFFF) != 0) {
+            throw new Exception("dual scrollbars collided in shared bottom-right corner");
+        }
+        // Hover inside 5dp outer grab zone (x=89 is 3px left of track.x=92, y=12 inside thumb): expands to full 6dp [92..98).
+        sApp.ProcessOffscreenInput(1, 89, 12, 0, 0, 0, 0);
+        sApp.BeginOffscreenFrame();
+        sApp.canvas.Clear(unchecked((int)0xFF000000));
+        dual.RenderTree(sApp);
+        dual.RenderTree(sApp);
+        sApp.EndOffscreenFrame();
+        if ((sApp.canvas.GetPixel(92, 12) & 0xFFFFFF) == 0 || (sApp.canvas.GetPixel(95, 12) & 0xFFFFFF) == 0) {
+            throw new Exception("hovering 5dp grab zone failed to expand scrollbar thumb to 6dp");
+        }
+        sApp.SetRootControl(null);
+        sApp.canvas.Destroy();
+        gApp.canvas.Destroy();
+
+        // 5) TextEditBuffer head-indexed undo/redo queue across >64 capacity rollover and compaction.
+        TextEditBuffer buf = new TextEditBuffer("");
+        for (int i = 0; i < 90; i = i + 1) {
+            buf.Insert("a", 0, false, null);
+        }
+        if (buf.text.Length != 90) { throw new Exception("TextEditBuffer insert length mismatch"); }
+        for (int u = 0; u < 10; u = u + 1) {
+            if (!buf.Undo()) { throw new Exception("TextEditBuffer Undo failed after head rollover"); }
+        }
+        if (buf.text.Length != 80) { throw new Exception("TextEditBuffer Undo length mismatch"); }
+        for (int r = 0; r < 10; r = r + 1) {
+            if (!buf.Redo()) { throw new Exception("TextEditBuffer Redo failed after head rollover"); }
+        }
+        if (buf.text.Length != 90) { throw new Exception("TextEditBuffer Redo length mismatch"); }
+    }
+
     static void Main() {
         Dispatcher.Init();
         HoverOutEases();
         DisabledEases();
+        OklabChromaPreservedInTransition();
         SweptSlotsResumeFromZero();
         PaintAnimParsing();
         BorderBeamMoves();
@@ -333,6 +482,7 @@ class VisualTransitionsTest {
         SpotlightEmbossRipple();
         BackdropFxAnimates();
         CheckBackgroundChanges();
+        CheckWave3GradientScrollAndTextHistory();
         Console.WriteLine("visual transitions ok");
     }
 }

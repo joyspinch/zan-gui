@@ -290,24 +290,67 @@ public class ScrollState : AppLoopOwner, AppLoopParticipant, AppLoopStopped {
     int extent, int mode, bool horizontal, bool hovered) {
         this.PaintBarFor(null, app, new Rect(x, y, w, h), offset, extent, mode, horizontal, hovered);
     }
+    private bool SharesDualBarCorner(Control owner, bool horizontal) {
+        if (owner == null) { return false; }
+        Rect otherView = owner.ScrollBarViewport(!horizontal);
+        if (otherView.width <= 0 || otherView.height <= 0) { return false; }
+        int otherMode = horizontal ? owner.StyleOverflowY() : owner.StyleOverflowX();
+        int otherClient = horizontal ? otherView.height : otherView.width;
+        int otherExtent = horizontal ? owner.scrollExtent : owner.scrollExtentX;
+        if (!this.WantsBar(otherExtent, otherClient, otherMode)) { return false; }
+        Rect selfView = owner.ScrollBarViewport(horizontal);
+        return selfView.Right() == otherView.Right() && selfView.Bottom() == otherView.Bottom();
+    }
     internal void PaintBarFor(Control owner, App app, Rect view, int offset,
         int extent, int mode, bool horizontal, bool hovered) {
         if (app == null || app.canvas == null) { return; }
         int client = horizontal ? view.width : view.height;
         if (view.width <= 0 || view.height <= 0 || !this.WantsBar(extent, client, mode)) { return; }
         Rect track = this.TrackFor(owner, app, view, horizontal);
+        if (this.SharesDualBarCorner(owner, horizontal)) {
+            int corner = app.Scale(barW + 2);
+            int minSpan = app.Scale(28);
+            if (horizontal) {
+                if (track.width - corner >= minSpan) { track.width = track.width - corner; }
+            } else {
+                if (track.height - corner >= minSpan) { track.height = track.height - corner; }
+            }
+        }
         int span = horizontal ? track.width : track.height;
         int length = this.TrackThumbLength(app, client, extent, span);
         int start = this.TrackThumbStart(horizontal ? track.x : track.y, client, extent, offset, span - length);
-        Rect thumb = horizontal ? new Rect(start, track.y, length, track.height)
-        : new Rect(track.x, start, track.width, length);
-        bool overThumb = hovered && thumb.Contains(app.mouseX, app.mouseY);
-        bool overBar = hovered && track.Contains(app.mouseX, app.mouseY);
+        Rect fullThumb = horizontal ? new Rect(start, track.y, length, track.height)
+            : new Rect(track.x, start, track.width, length);
+        int grab = owner != null ? app.Scale(5) : 0;
+        Rect thumbHit = horizontal
+            ? new Rect(fullThumb.x, fullThumb.y - grab, fullThumb.width, fullThumb.height + grab)
+            : new Rect(fullThumb.x - grab, fullThumb.y, fullThumb.width + grab, fullThumb.height);
+        Rect barHit = horizontal
+            ? new Rect(track.x, track.y - grab, track.width, track.height + grab)
+            : new Rect(track.x - grab, track.y, track.width + grab, track.height);
+        bool overThumb = hovered && thumbHit.Contains(app.mouseX, app.mouseY);
+        bool overBar = hovered && barHit.Contains(app.mouseX, app.mouseY);
         bool dragging = dragAxis == (horizontal ? 2 : 1);
-        StyleBox trackStyle = Style.FullRef(app, "scrollbar", "", "", Style.SNormal());
-        int state = dragging || overThumb ? Style.SHover() : Style.SNormal();
+        bool activeThumb = dragging || overThumb;
+        Rect thumb = fullThumb;
+        if (!activeThumb) {
+            int quietW = Math.Max(1, app.Scale(4));
+            if (horizontal) {
+                if (quietW < thumb.height) {
+                    thumb = new Rect(thumb.x, thumb.Bottom() - quietW, thumb.width, quietW);
+                }
+            } else {
+                if (quietW < thumb.width) {
+                    thumb = new Rect(thumb.Right() - quietW, thumb.y, quietW, thumb.height);
+                }
+            }
+        }
+        int trackState = dragging ? Style.SActive() : (overBar ? Style.SHover() : Style.SNormal());
+        StyleBox trackStyle = Style.FullRef(app, "scrollbar", "", "", trackState);
+        int state = dragging ? Style.SActive() : (overThumb ? Style.SHover() : Style.SNormal());
         StyleBox thumbStyle = Style.PartRef(app, "scrollbar", "thumb", "", "", "", state);
-        int radius = (horizontal ? track.height : track.width) / 2;
+        int trackRadius = (horizontal ? track.height : track.width) / 2;
+        int thumbRadius = (horizontal ? thumb.height : thumb.width) / 2;
         Canvas c = app.canvas;
         // 条与内容的视口可能不同。先限到实际绘制条带，只保存它与圆角相交的部分。
         bool showTrack = trackStyle.bg != 0 && (dragging || overBar);
@@ -321,9 +364,9 @@ public class ScrollState : AppLoopOwner, AppLoopParticipant, AppLoopStopped {
                     view.x, view.y, view.width, view.height);
             }
             if (showTrack) {
-                c.FillRoundRect(track.x, track.y, track.width, track.height, radius, trackStyle.bg);
+                c.FillRoundRect(track.x, track.y, track.width, track.height, trackRadius, trackStyle.bg);
             }
-            c.FillRoundRect(thumb.x, thumb.y, thumb.width, thumb.height, radius, thumbStyle.bg);
+            c.FillRoundRect(thumb.x, thumb.y, thumb.width, thumb.height, thumbRadius, thumbStyle.bg);
         } finally {
             if (rounded) { c.PopClipRoundCorners(); }
             c.PopClip();

@@ -141,11 +141,15 @@ public partial class Style {
             }
         }
     }
+    const int BaseSheetLruCap = 32;
     static Dict<int, StyleSheet> lastBaseSheets;
     static int lastBaseScale;
     static StyleSheet lastBaseSheet;
-    static List<string> baseSheetLruKeys;
-    static List<StyleSheet> baseSheetLruVals;
+    static string[] baseSheetLruKeys;
+    static StyleSheet[] baseSheetLruVals;
+    static int[] baseSheetLruTicks;
+    static int baseSheetLruCount;
+    static int baseSheetLruClock;
     static int baseSheetLruVer;
     static string VarsFingerprint(List<CssVarDecl> vars) {
         if (vars == null || vars.Count == 0) { return ""; }
@@ -171,7 +175,13 @@ public partial class Style {
                 || Css.StartsWithStr(k, "--switch-") || Css.StartsWithStr(k, "--slider-")
                 || Css.StartsWithStr(k, "--check-") || Css.StartsWithStr(k, "--popup-")
                 || Css.StartsWithStr(k, "--row-") || Css.StartsWithStr(k, "--anim-")
-                || Css.StartsWithStr(k, "--motion-") || Css.StartsWithStr(k, "--interactive-")) {
+                || Css.StartsWithStr(k, "--motion-") || Css.StartsWithStr(k, "--interactive-")
+                || Css.StartsWithStr(k, "--traffic-") || Css.StartsWithStr(k, "--surface-")
+                || Css.StartsWithStr(k, "--accent-") || Css.StartsWithStr(k, "--code-")
+                || Css.StartsWithStr(k, "--segment-") || Css.StartsWithStr(k, "--segmented-")
+                || Css.StartsWithStr(k, "--progress-") || Css.StartsWithStr(k, "--tag-")
+                || Css.StartsWithStr(k, "--scrollbar-") || Css.StartsWithStr(k, "--font-size-")
+                || k == "--caption-close-bg") {
                 CssDeclNode valNode = skinSheet.vars.ValAt(i);
                 if (valNode != null) { dst.Add(new CssVarDecl(k, valNode.AsString(""))); }
             }
@@ -184,15 +194,16 @@ public partial class Style {
             baseSheets = new Dict<int, StyleSheet>();
             app.HostSetBaseSheets(baseSheets, gen);
         }
-        int scale = app.HostMetricsScale();
-        if (Style.lastBaseSheets == baseSheets && Style.lastBaseScale == scale
+        bool isolateApp = app.HostIsolateAppSheet();
+        int cacheKey = app.HostMetricsScale() * 2 + (isolateApp ? 1 : 0);
+        if (Style.lastBaseSheets == baseSheets && Style.lastBaseScale == cacheKey
             && Style.lastBaseSheet != null) {
             return Style.lastBaseSheet;
         }
         StyleSheet hit;
-        if (baseSheets.TryGetValue(scale, out hit)) {
+        if (baseSheets.TryGetValue(cacheKey, out hit)) {
             Style.lastBaseSheets = baseSheets;
-            Style.lastBaseScale = scale;
+            Style.lastBaseScale = cacheKey;
             Style.lastBaseSheet = hit;
             return hit;
         }
@@ -203,44 +214,55 @@ public partial class Style {
         } else {
             int ver = Skin.BaseCssVersion();
             if (Style.baseSheetLruKeys == null || Style.baseSheetLruVer != ver) {
-                Style.baseSheetLruKeys = new List<string>();
-                Style.baseSheetLruVals = new List<StyleSheet>();
+                Style.baseSheetLruKeys = new string[Style.BaseSheetLruCap];
+                Style.baseSheetLruVals = new StyleSheet[Style.BaseSheetLruCap];
+                Style.baseSheetLruTicks = new int[Style.BaseSheetLruCap];
+                Style.baseSheetLruCount = 0;
+                Style.baseSheetLruClock = 0;
                 Style.baseSheetLruVer = ver;
             }
             List<CssVarDecl> vars = Style.VarsFromTheme(app.HostTheme());
             int physicalCount = vars.Count;
-            if (!app.HostIsolateAppSheet()) {
+            if (!isolateApp) {
                 Style.AppendSkinTokenVars(vars, app.HostSheet());
+            } else {
+                Style.AppendSkinTokenVars(vars, app.HostSkinSheet());
             }
             string fp = Style.VarsFingerprint(vars);
-            int hitIdx = 0 - 1;
-            for (int i = Style.baseSheetLruKeys.Count - 1; i >= 0; i = i - 1) {
+            int hitIdx = -1;
+            for (int i = 0; i < Style.baseSheetLruCount; i = i + 1) {
                 if (Style.baseSheetLruKeys[i] == fp) {
                     hitIdx = i;
                     break;
                 }
             }
+            Style.baseSheetLruClock = Style.baseSheetLruClock + 1;
             if (hitIdx >= 0) {
                 made = Style.baseSheetLruVals[hitIdx];
-                if (hitIdx < Style.baseSheetLruKeys.Count - 1) {
-                    Style.baseSheetLruKeys.RemoveAt(hitIdx);
-                    Style.baseSheetLruVals.RemoveAt(hitIdx);
-                    Style.baseSheetLruKeys.Add(fp);
-                    Style.baseSheetLruVals.Add(made);
-                }
+                Style.baseSheetLruTicks[hitIdx] = Style.baseSheetLruClock;
             } else {
                 made = Css.ParseWithSources(css, vars, physicalCount);
-                if (Style.baseSheetLruKeys.Count >= 32) {
-                    Style.baseSheetLruKeys.RemoveAt(0);
-                    Style.baseSheetLruVals.RemoveAt(0);
+                int slot = 0;
+                if (Style.baseSheetLruCount < Style.BaseSheetLruCap) {
+                    slot = Style.baseSheetLruCount;
+                    Style.baseSheetLruCount = Style.baseSheetLruCount + 1;
+                } else {
+                    int minTick = Style.baseSheetLruTicks[0];
+                    for (int i = 1; i < Style.BaseSheetLruCap; i = i + 1) {
+                        if (Style.baseSheetLruTicks[i] < minTick) {
+                            minTick = Style.baseSheetLruTicks[i];
+                            slot = i;
+                        }
+                    }
                 }
-                Style.baseSheetLruKeys.Add(fp);
-                Style.baseSheetLruVals.Add(made);
+                Style.baseSheetLruKeys[slot] = fp;
+                Style.baseSheetLruVals[slot] = made;
+                Style.baseSheetLruTicks[slot] = Style.baseSheetLruClock;
             }
         }
-        baseSheets.Add(scale, made);
+        baseSheets.Add(cacheKey, made);
         Style.lastBaseSheets = baseSheets;
-        Style.lastBaseScale = scale;
+        Style.lastBaseScale = cacheKey;
         Style.lastBaseSheet = made;
         return made;
     }
@@ -273,7 +295,8 @@ public partial class Style {
         int limiting = t.bgActive;
         double limit = ColorMath.RelativeLuminance(limiting);
         int[] surfaces = new int[] { t.bgHover, t.bgPrimary, t.bgSecondary,
-            ColorMath.LerpColor(t.bgPrimary, tint, 220), ColorMath.LerpColor(t.bgSecondary, tint, 220) };
+            ColorMath.LerpColor(t.bgPrimary, tint, 220), ColorMath.LerpColor(t.bgSecondary, tint, 220),
+            ColorMath.LerpOklab(t.bgPrimary, tint, 220), ColorMath.LerpOklab(t.bgSecondary, tint, 220) };
         for (int i = 0; i < surfaces.Length; i++) {
             double lum = ColorMath.RelativeLuminance(surfaces[i]);
             if (light ? lum < limit : lum > limit) { limiting = surfaces[i]; limit = lum; }
@@ -285,9 +308,9 @@ public partial class Style {
         Style.AddVar(dst, name + "-ink", Style.ActionInk(theme, tint));
         Style.AddVar(dst, name + "-ghost-hover-bg", ColorMath.ScaleAlpha(tint, 120));
         Style.AddVar(dst, name + "-ghost-active-bg", ColorMath.ScaleAlpha(tint, 215));
-        int soft = ColorMath.LerpColor(surface, tint, 90);
-        int softHover = ColorMath.LerpColor(surface, tint, 150);
-        int softActive = ColorMath.LerpColor(surface, tint, 200);
+        int soft = ColorMath.LerpOklab(surface, tint, 90);
+        int softHover = ColorMath.LerpOklab(surface, tint, 150);
+        int softActive = ColorMath.LerpOklab(surface, tint, 200);
         int surfA = StyleBox.AlphaOf(surface);
         if (surfA < 200) {
             int chipA = surfA * 72 / 100;
@@ -312,6 +335,7 @@ public partial class Style {
         Style.AddVarN(dst, "font-size-small", t.fontSizeSmall);
         Style.AddVarN(dst, "font-size-medium", t.fontSizeMedium);
         Style.AddVarN(dst, "font-size-large", t.fontSizeLarge);
+        Style.AddVarN(dst, "font-size-h3", t.ScaleMetric(18));
         Style.AddVarN(dst, "font-size-huge", t.fontSizeHuge);
         Style.AddVarN(dst, "height-tiny", t.heightTiny);
         Style.AddVarN(dst, "height-small", t.heightSmall);
@@ -352,7 +376,13 @@ public partial class Style {
         Style.AddVarMs(dst, "anim-fast", Motion.Fast);
         Style.AddVarMs(dst, "anim-medium", Motion.Medium);
         Style.AddVarMs(dst, "anim-slow", Motion.Slow);
+        Style.AddVarMs(dst, "anim-overlay", 260);
+        Style.AddVarMs(dst, "anim-effect", 320);
+        Style.AddVarMs(dst, "anim-bounce", 360);
+        Style.AddVarMs(dst, "anim-skeleton", 1600);
         Style.AddVar(dst, "primary", t.primary);
+        Style.AddVar(dst, "accent-secondary", t.primary);
+        Style.AddVar(dst, "accent-emphasis", t.primary);
         Style.AddVar(dst, "info", t.info);
         Style.AddVar(dst, "success", t.success);
         Style.AddVar(dst, "warning", t.warning);
@@ -412,9 +442,10 @@ public partial class Style {
         Style.AddVar(dst, "field-bg", fieldBg);
         int popupBg = ColorMath.WithAlpha(glass ? t.bgPrimary : t.bgSecondary, 255);
         Style.AddVar(dst, "popup-bg", popupBg);
-        Style.AddVar(dst, "selection-bg", ColorMath.LerpColor(t.bgPrimary, t.primary, 96));
+        Style.AddVar(dst, "selection-bg", ColorMath.LerpOklab(t.bgPrimary, t.primary, 96));
         Style.AddVar(dst, "scrollbar", t.scrollbar);
         Style.AddVar(dst, "scrollbar-hover", t.scrollbarHover);
+        Style.AddVar(dst, "scrollbar-active", t.scrollbarHover);
         Style.AddVar(dst, "overlay", t.overlay);
         Style.AddVar(dst, "scrim", t.scrim);
         Style.AddVar(dst, "scrim-chip", t.scrimChip);
@@ -450,14 +481,14 @@ public partial class Style {
         Style.AddVar(dst, "btn-bg-end", ColorMath.LerpOklab(t.bgSecondary, t.bgTertiary, isLight ? 240 : 240));
         Style.AddVar(dst, "btn-hover-bg-end", ColorMath.LerpOklab(t.bgHover, t.bgTertiary, isLight ? 200 : 200));
         Style.AddVar(dst, "btn-border-top", isLight
-            ? ColorMath.LerpColor(t.borderPrimary, (int)0xFFFFFFFF, 340)
-            : ColorMath.LerpColor(t.borderPrimary, t.textPrimary, 140));
+            ? ColorMath.LerpOklab(t.borderPrimary, (int)0xFFFFFFFF, 340)
+            : ColorMath.LerpOklab(t.borderPrimary, t.textPrimary, 140));
         Style.AddVar(dst, "btn-border-bottom", isLight
-            ? ColorMath.LerpColor(t.borderPrimary, t.textPrimary, 160)
-            : ColorMath.LerpColor(t.borderSecondary, (int)0xFF000000, 320));
+            ? ColorMath.LerpOklab(t.borderPrimary, t.textPrimary, 160)
+            : ColorMath.LerpOklab(t.borderSecondary, (int)0xFF000000, 320));
         Style.AddVar(dst, "input-border-top", isLight
-            ? ColorMath.LerpColor(t.borderPrimary, t.textPrimary, 160)
-            : ColorMath.LerpColor(t.borderSecondary, (int)0xFF000000, 260));
+            ? ColorMath.LerpOklab(t.borderPrimary, t.textPrimary, 160)
+            : ColorMath.LerpOklab(t.borderSecondary, (int)0xFF000000, 260));
         Style.AddVar(dst, "shadow-soft", ColorMath.ScaleAlpha(t.shadowColor, t.brutal != 0 ? 1000 : 540));
         Style.AddVar(dst, "primary-hover", t.primaryHover);
         Style.AddVar(dst, "primary-pressed", t.primaryPressed);
@@ -480,10 +511,10 @@ public partial class Style {
         Style.AddVar(dst, "disabled-fg", disabledInk);
         // Inactive controls still communicate a value. Derive quiet, opaque steps
         // once per theme so translucent borders cannot erase it on a light panel.
-        int selection = ColorMath.LerpColor(t.bgDisabled, disabledInk, 240);
-        Style.AddVar(dst, "segment-edge", ColorMath.LerpColor(t.bgPrimary, t.textPrimary, isLight ? 340 : 300));
-        Style.AddVar(dst, "choice-disabled-edge", ColorMath.LerpColor(t.bgDisabled, disabledInk, 440));
-        Style.AddVar(dst, "choice-disabled-mark", ColorMath.LerpColor(t.bgDisabled, disabledInk, 780));
+        int selection = ColorMath.LerpOklab(t.bgDisabled, disabledInk, 240);
+        Style.AddVar(dst, "segment-edge", ColorMath.LerpOklab(t.bgPrimary, t.textPrimary, isLight ? 340 : 340));
+        Style.AddVar(dst, "choice-disabled-edge", ColorMath.LerpOklab(t.bgDisabled, disabledInk, 440));
+        Style.AddVar(dst, "choice-disabled-mark", ColorMath.LerpOklab(t.bgDisabled, disabledInk, 780));
         Style.AddVar(dst, "choice-disabled-selected", selection);
         Style.AddVar(dst, "choice-disabled-ink", Style.SoftForeground(disabledInk, selection));
         Style.AddVar(dst, "disabled-border", t.borderSecondary);
@@ -520,6 +551,9 @@ public partial class Style {
     public static string Tok(string name, int v) {
         return "  --" + name + ": #" + Style.Hex8(v) + ";\n";
     }
+    public static string TokRaw(string name, string raw) {
+        return "  --" + name + ": " + raw + ";\n";
+    }
     public static string TokN(string name, int v) {
         return "  --" + name + ": " + Convert.ToString(v) + ";\n";
     }
@@ -541,13 +575,32 @@ public partial class Style {
         bool glass = t.glass != 0;
         int focusBase = t.borderFocus != 0 ? t.borderFocus : t.primary;
         int surfBg = glass ? ColorMath.ScaleAlpha(t.bgPrimary, t.glassTint) : t.bgPrimary;
-        int fieldBg = glass ? ColorMath.ScaleAlpha(t.bgPrimary, 700) : t.bgPrimary;
+        int fieldBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 186 : 114) : (isLight ? t.bgSecondary : t.bgPrimary);
         int popupBg = ColorMath.WithAlpha(glass ? t.bgPrimary : t.bgSecondary, 255);
+        int cardBg = glass ? ColorMath.WithAlpha(t.bgSecondary, 72) : t.bgSecondary;
+        int cardBorder = t.borderSecondary;
+        int shellBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 148 : 96) : t.bgSecondary;
+        int drawerSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 196 : 178) : ColorMath.WithAlpha(t.bgSecondary, 255);
+        int modalSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 204 : 188) : ColorMath.WithAlpha(isLight ? t.bgSecondary : t.bgTertiary, 255);
+        int popupSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 200 : 184) : ColorMath.WithAlpha(isLight ? t.bgSecondary : t.bgTertiary, 255);
+        int tableSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 124 : 96) : t.bgSecondary;
+        int dockSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 136 : 124) : t.bgSecondary;
+        int dockItemBg = glass ? ColorMath.WithAlpha(t.bgTertiary, isLight ? 200 : 144) : (isLight ? t.bgSecondary : t.bgTertiary);
+        int codeSurfBg = glass ? ColorMath.WithAlpha(t.bgPrimary, isLight ? 164 : 140) : (isLight ? t.bgSecondary : t.bgPrimary);
+        int gutterSurfBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 122 : 116) : (isLight ? t.bgPrimary : t.bgSecondary);
+        int titlebarBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 172 : 162) : t.bgSecondary;
+        int rowHeaderBg = glass ? ColorMath.WithAlpha(t.bgTertiary, isLight ? 138 : 126) : t.bgTertiary;
+        int rowDataBg = glass ? ColorMath.WithAlpha(t.bgSecondary, isLight ? 104 : 76) : t.bgSecondary;
+        int rowStripeBg = glass ? ColorMath.WithAlpha(t.bgPrimary, isLight ? 68 : 58) : t.bgPrimary;
+        int rowSelBg = ColorMath.LerpOklab(ColorMath.WithAlpha(t.bgPrimary, 255), t.primary, isLight ? 140 : 210);
+        int rowSelFg = Style.SoftForeground(t.primary, rowSelBg);
         StringBuilder sb = new StringBuilder();
         sb.Append("\n:root {\n");
         sb.Append(Style.Tok("primary", t.primary));
         sb.Append(Style.Tok("primary-hover", t.primaryHover));
         sb.Append(Style.Tok("primary-pressed", t.primaryPressed));
+        sb.Append(Style.Tok("accent-secondary", t.primary));
+        sb.Append(Style.Tok("accent-emphasis", t.primary));
         sb.Append(Style.Tok("primary-grad-end", ColorMath.LerpOklab(t.primary, t.primaryPressed, 620)));
         sb.Append(Style.Tok("primary-hover-grad-end", ColorMath.LerpOklab(t.primaryHover, t.primary, 540)));
         sb.Append(Style.Tok("text-inverse", t.textInverse));
@@ -565,9 +618,16 @@ public partial class Style {
         sb.Append(Style.Tok("bg-disabled", t.bgDisabled));
         sb.Append(Style.Tok("drawer-bg", ColorMath.WithAlpha(t.bgPrimary, 255)));
         sb.Append(Style.Tok("surface-bg", surfBg));
+        sb.Append(Style.Tok("surface-secondary-bg", t.bgSecondary));
+        sb.Append(Style.Tok("surface-tertiary-bg", t.bgTertiary));
         sb.Append(Style.Tok("field-bg", fieldBg));
+        sb.Append(Style.Tok("field-hover-bg", isLight ? ColorMath.WithAlpha(t.bgSecondary, StyleBox.AlphaOf(fieldBg)) : t.bgHover));
+        sb.Append(Style.Tok("field-focus-bg", fieldBg));
+        sb.Append(Style.TokRaw("field-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("field-hover-border", t.borderHover));
+        sb.Append(Style.TokRaw("field-focus-border", "1 #" + Style.Hex8(focusBase)));
         sb.Append(Style.Tok("popup-bg", popupBg));
-        sb.Append(Style.Tok("selection-bg", ColorMath.LerpColor(t.bgPrimary, t.primary, 96)));
+        sb.Append(Style.Tok("selection-bg", ColorMath.LerpOklab(t.bgPrimary, t.primary, 96)));
         sb.Append(Style.Tok("surface-grad-end", glass ? surfBg : ColorMath.LerpOklab(t.bgPrimary, t.bgSecondary, isLight ? 380 : 280)));
         sb.Append(Style.Tok("titlebar-grad-end", ColorMath.LerpOklab(t.bgSecondary, t.bgTertiary, isLight ? 340 : 420)));
         sb.Append(Style.Tok("btn-bg-end", ColorMath.LerpOklab(t.bgSecondary, t.bgTertiary, 240)));
@@ -582,6 +642,109 @@ public partial class Style {
         sb.Append(Style.Tok("border-primary", t.borderPrimary));
         sb.Append(Style.Tok("border-secondary", t.borderSecondary));
         sb.Append(Style.Tok("divider", t.divider));
+        sb.Append(Style.Tok("tab-selected-color", t.primary));
+        sb.Append(Style.TokRaw("tab-selected-bg", "var(--primary-soft-bg)"));
+        sb.Append(Style.Tok("tab-card-selected-edge", t.borderPrimary));
+        sb.Append(Style.Tok("tab-segment-selected-edge", t.borderPrimary));
+        sb.Append(Style.Tok("switch-track-on", t.primary));
+        sb.Append(Style.Tok("switch-track-on-hover", t.primaryHover));
+        sb.Append(Style.Tok("switch-track-on-border", t.primaryHover));
+        sb.Append(Style.Tok("slider-fill-bg", t.primary));
+        sb.Append(Style.TokRaw("slider-thumb-border", "2 #" + Style.Hex8(t.primary)));
+        sb.Append(Style.Tok("progress-fill-bg", t.primary));
+        sb.Append(Style.Tok("progress-track-bg", t.bgTertiary));
+        sb.Append(Style.TokRaw("progress-track-border", "1 #" + Style.Hex8(t.borderSecondary)));
+        sb.Append(Style.Tok("card-hover-border-color", t.borderHover));
+        sb.Append(Style.TokRaw("btn-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("btn-hover-border-color", t.borderHover));
+        sb.Append(Style.Tok("btn-active-border-color", t.primary));
+        sb.Append(Style.TokRaw("btn-secondary-bg", "var(--primary-soft-bg)"));
+        sb.Append(Style.TokRaw("btn-secondary-hover-bg", "var(--primary-soft-hover-bg)"));
+        sb.Append(Style.TokRaw("btn-secondary-active-bg", "var(--primary-soft-active-bg)"));
+        sb.Append(Style.TokRaw("btn-secondary-color", "var(--primary-soft-fg)"));
+        sb.Append(Style.TokRaw("btn-secondary-border", "1 #" + Style.Hex8(ColorMath.ScaleAlpha(t.primary, 280))));
+        sb.Append(Style.Tok("btn-secondary-hover-border-color", t.borderHover));
+        sb.Append(Style.TokRaw("btn-ghost-hover-border-color", "transparent"));
+        sb.Append(Style.Tok("btn-outline-bg", isLight ? t.bgSecondary : t.bgPrimary));
+        sb.Append(Style.Tok("btn-outline-border", t.borderPrimary));
+        sb.Append(Style.Tok("btn-quaternary-bg", isLight ? t.bgTertiary : t.bgSecondary));
+        sb.Append(Style.TokRaw("btn-quaternary-border", "0 transparent"));
+        sb.Append(Style.TokRaw("tag-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.TokRaw("check-border", "1 #" + Style.Hex8(t.borderHover)));
+        sb.Append(Style.Tok("slider-track-bg", t.bgTertiary));
+        sb.Append(Style.TokRaw("slider-track-border", "1 #" + Style.Hex8(t.borderSecondary)));
+        sb.Append(Style.Tok("switch-track-off", isLight ? t.textTertiary : t.bgTertiary));
+        sb.Append(Style.Tok("switch-track-off-hover", isLight ? t.textSecondary : t.bgHover));
+        sb.Append(Style.Tok("switch-track-off-border", t.borderPrimary));
+        sb.Append(Style.Tok("tooltip-bg", t.tooltipBg));
+        sb.Append(Style.Tok("tooltip-border", t.tooltipBorder));
+        sb.Append(Style.Tok("row-data-header-bg", rowHeaderBg));
+        sb.Append(Style.Tok("row-data-bg", rowDataBg));
+        sb.Append(Style.Tok("row-data-stripe-bg", rowStripeBg));
+        sb.Append(Style.Tok("row-table-stripe-bg", rowStripeBg));
+        sb.Append(Style.Tok("row-hover-bg", t.bgHover));
+        sb.Append(Style.Tok("row-selected-bg", rowSelBg));
+        sb.Append(Style.Tok("row-selected-fg", rowSelFg));
+        sb.Append(Style.Tok("surface-titlebar-bg", titlebarBg));
+        sb.Append(Style.Tok("surface-titlebar-border", t.divider));
+        sb.Append(Style.Tok("surface-dialog-shell-bg", shellBg));
+        sb.Append(Style.Tok("surface-dialog-shell-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-card-bg", cardBg));
+        sb.Append(Style.Tok("surface-card-border", cardBorder));
+        sb.Append(Style.Tok("surface-drawer-bg", drawerSurfBg));
+        sb.Append(Style.Tok("surface-drawer-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-modal-bg", modalSurfBg));
+        sb.Append(Style.Tok("surface-modal-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-popup-bg", popupSurfBg));
+        sb.Append(Style.Tok("surface-popup-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-table-bg", tableSurfBg));
+        sb.Append(Style.Tok("surface-table-border", t.borderPrimary));
+        sb.Append(Style.TokRaw("surface-list-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("surface-datatable-bg", tableSurfBg));
+        sb.Append(Style.Tok("surface-datatable-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-datatable-panel-bg", glass ? ColorMath.WithAlpha(t.bgTertiary, isLight ? 146 : 114) : t.bgTertiary));
+        sb.Append(Style.Tok("surface-datatable-panel-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-chart-bg", tableSurfBg));
+        sb.Append(Style.TokRaw("surface-chart-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("surface-chart-tooltip-bg", popupSurfBg));
+        sb.Append(Style.Tok("surface-chart-tooltip-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-code-bg", codeSurfBg));
+        sb.Append(Style.TokRaw("surface-code-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("surface-code-gutter-bg", gutterSurfBg));
+        sb.Append(Style.Tok("surface-dock-bg", dockSurfBg));
+        sb.Append(Style.Tok("surface-dock-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-dock-item-bg", dockItemBg));
+        sb.Append(Style.Tok("surface-dock-item-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-workflow-bg", glass ? ColorMath.WithAlpha(t.bgPrimary, isLight ? 102 : 80) : t.bgPrimary));
+        sb.Append(Style.Tok("surface-workflow-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-workflow-node-bg", glass ? shellBg : t.bgSecondary));
+        sb.Append(Style.Tok("surface-workflow-node-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-workflow-node-hover-border", t.borderHover));
+        sb.Append(Style.Tok("surface-workflow-node-selected-bg", isLight ? t.bgSecondary : t.bgTertiary));
+        sb.Append(Style.Tok("surface-workflow-minimap-bg", popupSurfBg));
+        sb.Append(Style.Tok("surface-workflow-minimap-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-bubble-other-bg", tableSurfBg));
+        sb.Append(Style.TokRaw("surface-bubble-other-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.TokRaw("surface-bubble-mine-border", "0 transparent"));
+        sb.Append(Style.Tok("surface-dragger-bg", tableSurfBg));
+        sb.Append(Style.Tok("surface-dragger-border", t.borderPrimary));
+        sb.Append(Style.Tok("surface-dragger-hover-bg", t.bgHover));
+        sb.Append(Style.Tok("surface-chrome-bg", tableSurfBg));
+        sb.Append(Style.TokRaw("surface-chrome-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.TokRaw("surface-chrome-bottom-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.TokRaw("surface-bar-border", "0 transparent"));
+        sb.Append(Style.TokRaw("surface-bar-top-border", "1 #" + Style.Hex8(t.divider)));
+        sb.Append(Style.Tok("surface-ribbon-tabs-bg", rowHeaderBg));
+        sb.Append(Style.Tok("surface-ribbon-active-bg", isLight ? t.bgSecondary : t.bgTertiary));
+        sb.Append(Style.Tok("surface-alert-bg", tableSurfBg));
+        sb.Append(Style.TokRaw("surface-alert-border", "1 #" + Style.Hex8(t.borderPrimary)));
+        sb.Append(Style.Tok("surface-collapse-header-bg", tableSurfBg));
+        sb.Append(Style.Tok("surface-collapse-hover-bg", t.bgHover));
+        sb.Append(Style.Tok("surface-collapse-content-bg", glass ? rowStripeBg : t.bgPrimary));
+        sb.Append(Style.Tok("segmented-bg", glass ? rowHeaderBg : t.bgTertiary));
+        sb.Append(Style.Tok("segmented-border", t.borderPrimary));
+        sb.Append(Style.Tok("segmented-pill-bg", dockItemBg));
+        sb.Append(Style.Tok("segmented-pill-border", t.borderSecondary));
         if (t.bgGradTop != 0) { sb.Append(Style.Tok("bg-grad-top", t.bgGradTop)); }
         if (t.bgGradBottom != 0) { sb.Append(Style.Tok("bg-grad-bottom", t.bgGradBottom)); }
         sb.Append("}\n");
@@ -618,15 +781,18 @@ public partial class Style {
         return t.fontSizeMedium;
     }
     public static string Hex8(int v) {
-        int x = v;
-        string outp = "";
-        for (int i = 0; i < 8; i = i + 1) {
-            int nib = x % 16;
-            if (nib < 0) { nib = nib + 16; }
-            outp = Style.HexDigit(nib) + outp;
-            x = (x - nib) / 16;
-        }
-        return outp;
+        string digits = "0123456789ABCDEF";
+        byte[] buf = new byte[8];
+        uint u = unchecked((uint)v);
+        buf[0] = (byte)(digits[(int)((u >> 28) & 15U)] & 255);
+        buf[1] = (byte)(digits[(int)((u >> 24) & 15U)] & 255);
+        buf[2] = (byte)(digits[(int)((u >> 20) & 15U)] & 255);
+        buf[3] = (byte)(digits[(int)((u >> 16) & 15U)] & 255);
+        buf[4] = (byte)(digits[(int)((u >> 12) & 15U)] & 255);
+        buf[5] = (byte)(digits[(int)((u >> 8) & 15U)] & 255);
+        buf[6] = (byte)(digits[(int)((u >> 4) & 15U)] & 255);
+        buf[7] = (byte)(digits[(int)(u & 15U)] & 255);
+        return buf.ToStr(0, 8);
     }
     public static string HexDigit(int n) {
         if (n == 10) { return "A"; }

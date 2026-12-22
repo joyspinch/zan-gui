@@ -6,7 +6,9 @@ namespace Zan.Gui.Core.Styling;
 // 由 BackdropPainter 在窗口底色之上、内容之下按相位绘制；颜色取 effects::* 部件，
 // 缺省回落到各效果自带的美术色。
 public class BackdropFx {
-    static List<int> damage;
+    static List<int> s_damageActive;
+    static List<int> s_damageSpare;
+    static List<int> s_damageEmpty = new List<int>();
     static int clipX;
     static int clipY;
     static int clipR;
@@ -14,17 +16,28 @@ public class BackdropFx {
     static int[] s_sinQuarter = new int[] {
         0, 174, 342, 500, 643,
         766, 866, 940, 985, 1000 };
+    static string[] s_rainGlyphs = new string[] {
+        "0", "1", "7", "2",
+        "X", "Z", "$", "#",
+        "K", "R", "+", "=",
+        "<", ">", "|", "*" };
     static List<int> TakeDamage() {
-        List<int> d = BackdropFx.damage;
-        /* 首帧先于任何 Mark 到来时 damage 还是 null（wasm 的首帧
-         * FxPresent 早于第一笔带记录的绘制），调用方直接 .Count 会
-         * 空引用——"取走并清空"的契约是空列表，不是 null。 */
-        if (d == null) { d = new List<int>(); }
-        BackdropFx.damage = new List<int>();
+        List<int> d = BackdropFx.s_damageActive;
+        if (d == null || d.Count == 0) {
+            if (BackdropFx.s_damageEmpty.Count > 0) { BackdropFx.s_damageEmpty.Clear(); }
+            return BackdropFx.s_damageEmpty;
+        }
+        if (BackdropFx.s_damageSpare == null) {
+            BackdropFx.s_damageSpare = new List<int>(128);
+        } else {
+            BackdropFx.s_damageSpare.Clear();
+        }
+        BackdropFx.s_damageActive = BackdropFx.s_damageSpare;
+        BackdropFx.s_damageSpare = d;
         return d;
     }
     static void Mark(int x, int y, int w, int h) {
-        if (BackdropFx.damage == null) { BackdropFx.damage = new List<int>(); }
+        if (BackdropFx.s_damageActive == null) { BackdropFx.s_damageActive = new List<int>(128); }
         int x0 = x;
         int y0 = y;
         int x1 = x + w;
@@ -34,10 +47,10 @@ public class BackdropFx {
         if (x1 > BackdropFx.clipR) { x1 = BackdropFx.clipR; }
         if (y1 > BackdropFx.clipB) { y1 = BackdropFx.clipB; }
         if (x1 <= x0 || y1 <= y0) { return; }
-        BackdropFx.damage.Add(x0);
-        BackdropFx.damage.Add(y0);
-        BackdropFx.damage.Add(x1 - x0);
-        BackdropFx.damage.Add(y1 - y0);
+        BackdropFx.s_damageActive.Add(x0);
+        BackdropFx.s_damageActive.Add(y0);
+        BackdropFx.s_damageActive.Add(x1 - x0);
+        BackdropFx.s_damageActive.Add(y1 - y0);
     }
     static bool IsDarkTheme(Theme t) {
         if (t == null) { return false; }
@@ -82,14 +95,36 @@ public class BackdropFx {
         BackdropFx.Mark(cx - pad, cy - pad, pad * 2, pad * 2);
         c.DrawArc(cx, cy, rIn, rOut, a0, a1, color, thick);
     }
-    static void FL(Canvas c, int x0, int y0, int x1, int y1, int color, int thick) {
-        if (thick <= 0 || (x0 == x1 && y0 == y1)) { return; }
-        int pad = thick + 4;
+    static void MarkLine(int x0, int y0, int x1, int y1, int pad) {
+        int dx = x1 - x0;
+        int dy = y1 - y0;
+        int adx = dx < 0 ? 0 - dx : dx;
+        int ady = dy < 0 ? 0 - dy : dy;
+        // 长斜线（如散景斜掠光带、暗金金属扫光、长流星）切成阶梯子矩形，避免单个外接巨框覆盖全屏毛玻璃面板。
+        if (adx > 48 && ady > 48) {
+            int steps = 6;
+            for (int s = 0; s < steps; s = s + 1) {
+                int sx0 = x0 + dx * s / steps;
+                int sy0 = y0 + dy * s / steps;
+                int sx1 = x0 + dx * (s + 1) / steps;
+                int sy1 = y0 + dy * (s + 1) / steps;
+                int slx = sx0 < sx1 ? sx0 : sx1;
+                int sly = sy0 < sy1 ? sy0 : sy1;
+                int srx = sx0 > sx1 ? sx0 : sx1;
+                int sry = sy0 > sy1 ? sy0 : sy1;
+                BackdropFx.Mark(slx - pad, sly - pad, srx - slx + pad * 2, sry - sly + pad * 2);
+            }
+            return;
+        }
         int lx = x0 < x1 ? x0 : x1;
         int ly = y0 < y1 ? y0 : y1;
         int rx = x0 > x1 ? x0 : x1;
         int ry = y0 > y1 ? y0 : y1;
         BackdropFx.Mark(lx - pad, ly - pad, rx - lx + pad * 2, ry - ly + pad * 2);
+    }
+    static void FL(Canvas c, int x0, int y0, int x1, int y1, int color, int thick) {
+        if (thick <= 0 || (x0 == x1 && y0 == y1)) { return; }
+        BackdropFx.MarkLine(x0, y0, x1, y1, thick + 4);
         c.DrawLine(x0, y0, x1, y1, color, thick);
     }
     static void DT(Canvas c, int x, int y, string s, int color, int fs) {
@@ -163,10 +198,10 @@ public class BackdropFx {
                         int now, Theme t, int dpi) {
         if (c == null || w <= 0 || h <= 0) { return; }
         if (dpi <= 0) { dpi = 100; }
-        if (BackdropFx.damage == null) {
-            BackdropFx.damage = new List<int>();
+        if (BackdropFx.s_damageActive == null) {
+            BackdropFx.s_damageActive = new List<int>(128);
         } else {
-            BackdropFx.damage.Clear();
+            BackdropFx.s_damageActive.Clear();
         }
         BackdropFx.clipX = x;
         BackdropFx.clipY = y;
@@ -175,50 +210,50 @@ public class BackdropFx {
         c.PushClip(x, y, w, h);
         // 组合预设共用一次裁剪、损伤记录和排帧。慢层沿用主题色，前景保持独立节奏。
         if (kind == BackdropFx.KindMistRipples()) {
-            int mist = Style.Part(app, "effects", "mist", "", "a", "", Style.SNormal()).FgOr(0);
-            int water = Style.Part(app, "effects", "mist", "", "b", "", Style.SNormal()).FgOr(0);
-            int rim = Style.Part(app, "effects", "mist", "", "c", "", Style.SNormal()).FgOr(0);
+            int mist = Style.PartRef(app, "effects", "mist", "", "a", "", Style.SNormal()).FgOr(0);
+            int water = Style.PartRef(app, "effects", "mist", "", "b", "", Style.SNormal()).FgOr(0);
+            int rim = Style.PartRef(app, "effects", "mist", "", "c", "", Style.SNormal()).FgOr(0);
             BackdropFx.Ink(c, x, y, w, h, now / 2, mist, rim, dpi);
             BackdropFx.Ripples(c, x, y, w, h, now / 2, mist, water, rim, BackdropFx.IsDarkTheme(t), dpi);
         }
         if (kind == BackdropFx.KindPetalShade()) {
-            int shade = Style.Part(app, "effects", "shade", "", "a", "", Style.SNormal()).FgOr(0);
-            int bloom = Style.Part(app, "effects", "shade", "", "b", "", Style.SNormal()).FgOr(0);
-            int tint = Style.Part(app, "effects", "shade", "", "c", "", Style.SNormal()).FgOr(0);
+            int shade = Style.PartRef(app, "effects", "shade", "", "a", "", Style.SNormal()).FgOr(0);
+            int bloom = Style.PartRef(app, "effects", "shade", "", "b", "", Style.SNormal()).FgOr(0);
+            int tint = Style.PartRef(app, "effects", "shade", "", "c", "", Style.SNormal()).FgOr(0);
             BackdropFx.Ink(c, x, y, w, h, now / 3, tint, shade, dpi);
             BackdropFx.Petals(c, x, y, w, h, now / 2, bloom, tint, dpi);
         }
         if (kind == BackdropFx.KindStarlight()) {
-            int sky = Style.Part(app, "effects", "starlight", "", "a", "", Style.SNormal()).FgOr(0);
-            int glow = Style.Part(app, "effects", "starlight", "", "b", "", Style.SNormal()).FgOr(0);
-            int spark = Style.Part(app, "effects", "starlight", "", "c", "", Style.SNormal()).FgOr(0);
+            int sky = Style.PartRef(app, "effects", "starlight", "", "a", "", Style.SNormal()).FgOr(0);
+            int glow = Style.PartRef(app, "effects", "starlight", "", "b", "", Style.SNormal()).FgOr(0);
+            int spark = Style.PartRef(app, "effects", "starlight", "", "c", "", Style.SNormal()).FgOr(0);
             BackdropFx.Stars(c, x, y, w, h, now / 3, sky, dpi);
             BackdropFx.Fireflies(c, x, y, w, h, now / 2, glow, spark, sky, BackdropFx.IsDarkTheme(t), dpi);
         }
         if (kind == BackdropFx.KindStars()) {
-            int star = Style.Part(app, "effects", "star", "", "", "",
-                                  Style.SNormal()).FgOr(0);
+            int star = Style.PartRef(app, "effects", "star", "", "", "",
+                                     Style.SNormal()).FgOr(0);
             BackdropFx.Stars(c, x, y, w, h, now, star, dpi);
         }
         if (kind == BackdropFx.KindAurora())    { BackdropFx.Aurora(c, x, y, w, h, now, dpi); }
         if (kind == BackdropFx.KindLightfall()) {
-            int particleA = Style.Part(app, "effects", "particle", "", "a", "",
-                                       Style.SNormal()).FgOr(0);
-            int particleB = Style.Part(app, "effects", "particle", "", "b", "",
-                                       Style.SNormal()).FgOr(0);
-            int particleC = Style.Part(app, "effects", "particle", "", "c", "",
-                                       Style.SNormal()).FgOr(0);
+            int particleA = Style.PartRef(app, "effects", "particle", "", "a", "",
+                                          Style.SNormal()).FgOr(0);
+            int particleB = Style.PartRef(app, "effects", "particle", "", "b", "",
+                                          Style.SNormal()).FgOr(0);
+            int particleC = Style.PartRef(app, "effects", "particle", "", "c", "",
+                                          Style.SNormal()).FgOr(0);
             BackdropFx.Lightfall(c, x, y, w, h, now, particleA, particleB,
                                  particleC, dpi);
         }
         if (kind == BackdropFx.KindInk()) {
-            int inkA = Style.Part(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
-            int inkB = Style.Part(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
+            int inkA = Style.PartRef(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
+            int inkB = Style.PartRef(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
             BackdropFx.Ink(c, x, y, w, h, now, inkA, inkB, dpi);
         }
         if (kind == BackdropFx.KindPetals()) {
-            int petalA = Style.Part(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
-            int petalB = Style.Part(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
+            int petalA = Style.PartRef(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
+            int petalB = Style.PartRef(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
             BackdropFx.Petals(c, x, y, w, h, now, petalA, petalB, dpi);
         }
         if (kind == BackdropFx.KindFortune())   { BackdropFx.Fortune(c, x, y, w, h, now, dpi); }
@@ -227,10 +262,10 @@ public class BackdropFx {
         if (BackdropFx.IsWorkspaceFx(kind)) {
             // Mix in the skin’s foreground ink to keep low-alpha marks legible through tinted surfaces.
             bool dark = BackdropFx.IsDarkTheme(t);
-            int wsPrimary = Style.Part(app, "effects", "workspace", "", "a", "", Style.SNormal()).FgOr(0);
-            int wsInk = Style.Part(app, "effects", "workspace", "", "b", "", Style.SNormal()).FgOr(0);
+            int wsPrimary = Style.PartRef(app, "effects", "workspace", "", "a", "", Style.SNormal()).FgOr(0);
+            int wsInk = Style.PartRef(app, "effects", "workspace", "", "b", "", Style.SNormal()).FgOr(0);
             int tint = (wsPrimary != 0 && wsInk != 0)
-                ? ColorMath.LerpColor(wsPrimary, wsInk, dark ? 420 : 250)
+                ? ColorMath.LerpOklab(wsPrimary | unchecked((int)4278190080), wsInk | unchecked((int)4278190080), dark ? 420 : 250)
                 : Theme.Rgb(77, 108, 146);
             if (kind == BackdropFx.KindDriftingPanes()) { BackdropFx.DriftingPanes(c, x, y, w, h, now, tint, dark, dpi); }
             if (kind == BackdropFx.KindCornerLight()) { BackdropFx.CornerLight(c, x, y, w, h, now, tint, dark, dpi); }
@@ -238,25 +273,25 @@ public class BackdropFx {
             if (kind == BackdropFx.KindDotPulse()) { BackdropFx.DotPulse(c, x, y, w, h, now, tint, dark, dpi); }
         }
         if (kind == BackdropFx.KindFireflies()) {
-            int ffA = Style.Part(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
-            int ffB = Style.Part(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
-            int ffC = Style.Part(app, "effects", "particle", "", "c", "", Style.SNormal()).FgOr(0);
+            int ffA = Style.PartRef(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
+            int ffB = Style.PartRef(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
+            int ffC = Style.PartRef(app, "effects", "particle", "", "c", "", Style.SNormal()).FgOr(0);
             BackdropFx.Fireflies(c, x, y, w, h, now, ffA, ffB, ffC, BackdropFx.IsDarkTheme(t), dpi);
         }
         if (kind == BackdropFx.KindRipples()) {
-            int rpA = Style.Part(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
-            int rpB = Style.Part(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
-            int rpC = Style.Part(app, "effects", "particle", "", "c", "", Style.SNormal()).FgOr(0);
+            int rpA = Style.PartRef(app, "effects", "particle", "", "a", "", Style.SNormal()).FgOr(0);
+            int rpB = Style.PartRef(app, "effects", "particle", "", "b", "", Style.SNormal()).FgOr(0);
+            int rpC = Style.PartRef(app, "effects", "particle", "", "c", "", Style.SNormal()).FgOr(0);
             BackdropFx.Ripples(c, x, y, w, h, now, rpA, rpB, rpC, BackdropFx.IsDarkTheme(t), dpi);
         }
         if (kind == BackdropFx.KindRain())      { BackdropFx.Rain(c, x, y, w, h, now, t, dpi); }
         if (kind == BackdropFx.KindBokeh()) {
-            int bokehA = Style.Part(app, "effects", "bokeh", "", "a", "",
-                                    Style.SNormal()).FgOr(0);
-            int bokehB = Style.Part(app, "effects", "bokeh", "", "b", "",
-                                    Style.SNormal()).FgOr(0);
-            int bokehC = Style.Part(app, "effects", "bokeh", "", "c", "",
-                                    Style.SNormal()).FgOr(0);
+            int bokehA = Style.PartRef(app, "effects", "bokeh", "", "a", "",
+                                       Style.SNormal()).FgOr(0);
+            int bokehB = Style.PartRef(app, "effects", "bokeh", "", "b", "",
+                                       Style.SNormal()).FgOr(0);
+            int bokehC = Style.PartRef(app, "effects", "bokeh", "", "c", "",
+                                       Style.SNormal()).FgOr(0);
             bool dark = BackdropFx.IsDarkTheme(t);
             // CSS 可按窗口短边指定远景光斑直径，近景小光斑保留原来的物理尺寸。
             int extent = Math.Min(w, h);
@@ -264,10 +299,10 @@ public class BackdropFx {
             BackdropFx.Bokeh(c, x, y, w, h, now, bokehA, bokehB, bokehC, dark, dpi, Math.Min(diameter, extent));
         }
         if (kind == BackdropFx.KindMesh()) {
-            int meshA = Style.Part(app, "effects", "mesh", "", "a", "",
-                                   Style.SNormal()).FgOr(0);
-            int meshB = Style.Part(app, "effects", "mesh", "", "b", "",
-                                   Style.SNormal()).FgOr(0);
+            int meshA = Style.PartRef(app, "effects", "mesh", "", "a", "",
+                                      Style.SNormal()).FgOr(0);
+            int meshB = Style.PartRef(app, "effects", "mesh", "", "b", "",
+                                      Style.SNormal()).FgOr(0);
             bool dark = BackdropFx.IsDarkTheme(t);
             BackdropFx.Mesh(c, x, y, w, h, now, meshA, meshB, dark, dpi);
         }
@@ -564,11 +599,7 @@ public class BackdropFx {
     }
     static void Rain(Canvas c, int x, int y, int w, int h, int now,
                      Theme t, int dpi) {
-        List<string> glyphs = new List<string>{
-            "0", "1", "7", "2",
-            "X", "Z", "$", "#",
-            "K", "R", "+", "=",
-            "<", ">", "|", "*" };
+        string[] glyphs = BackdropFx.s_rainGlyphs;
         int colw = BackdropFx.Px(18, dpi);
         int rowh = BackdropFx.Px(16, dpi);
         int cols = w / colw;
@@ -588,7 +619,7 @@ public class BackdropFx {
                 for (int k = 0; k < trail; k = k + 1) {
                     int row = head - k;
                     if (row >= 0 && row < rows) {
-                        int gi = BackdropFx.Hash(col * 131 + row + (k == 0 ? now / 120 : 0), 127) % glyphs.Count;
+                        int gi = BackdropFx.Hash(col * 131 + row + (k == 0 ? now / 120 : 0), 127) & 15;
                         int px = x + col * colw;
                         int py = y + row * rowh;
                         if (k == 0) {

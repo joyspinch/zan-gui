@@ -182,6 +182,33 @@ public class StyleFx {
         }
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
+    static bool PushCornersClip(Canvas c, int x, int y, int w, int h,
+                                int tl, int tr, int br, int bl) {
+        int lim = Math.Min(w, h) / 2;
+        int c0 = tl > lim ? lim : (tl > 0 ? tl : 0);
+        int c1 = tr > lim ? lim : (tr > 0 ? tr : 0);
+        int c2 = br > lim ? lim : (br > 0 ? br : 0);
+        int c3 = bl > lim ? lim : (bl > 0 ? bl : 0);
+        if ((c0 | c1 | c2 | c3) > 0) {
+            c.PushCornerClip(x, y, w, h, c0, c1, c2, c3, false);
+            return true;
+        }
+        c.PushClip(x, y, w, h);
+        return false;
+    }
+    static bool PushBoxClip(Canvas c, int x, int y, int w, int h, int radius) {
+        int r = Fx.ClampRadius(w, h, radius);
+        if (r > 0) {
+            c.PushClipRoundCorners(x, y, w, h, r, Corner.All());
+            return true;
+        }
+        c.PushClip(x, y, w, h);
+        return false;
+    }
+    static void PopBoxClip(Canvas c, bool rounded) {
+        if (rounded) { c.PopClipRoundCorners(); }
+        else { c.PopClip(); }
+    }
     // 边缘流光（Border Beam）：带白热彗星头与渐隐长尾的单向沿边流光。
     static void BorderBeam(RenderHost app, int x, int y, int w, int h,
                            int radius, int color, int periodMs, int intensity) {
@@ -204,37 +231,41 @@ public class StyleFx {
         int span = tailLen + leadLen;
         if (span / arcStep > 56) { arcStep = span / 56; }
         if (arcStep < 2) { arcStep = 2; }
-        int hotCol = ColorMath.LerpColor(color, unchecked((int)4294967295), 620);
+        int opaqueCol = color | unchecked((int)4278190080);
+        int hotCol = ColorMath.LerpOklab(opaqueCol, unchecked((int)4294967295), 620);
         int rimA = intensity * 10 / 100;
-        c.PushClip(x, y, w, h);
-        if (rimA > 0) {
-            c.DrawRoundRect(x, y, w, h, radius, ColorMath.WithAlpha(color, rimA), 1);
-        }
-        for (int off = -tailLen; off <= leadLen; off = off + arcStep) {
-            int p = 0;
-            if (off <= 0) {
-                int behind = -off;
-                int t = (tailLen - behind) * 1000 / tailLen;
-                p = t * t / 1000;
-            } else {
-                int t = (leadLen - off) * 1000 / leadLen;
-                p = StyleFx.Ease(t);
+        bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
+        try {
+            if (rimA > 0) {
+                c.DrawRoundRect(x, y, w, h, radius, ColorMath.WithAlpha(color, rimA), 1);
             }
-            if (p <= 15) { continue; }
-            int d = head + off;
-            if (d < 0) { d = d + per; }
-            else if (d >= per) { d = d - per; }
-            int a = intensity * p / 1000;
-            int gr = baseR + (baseR * p / 1500);
-            int col = p > 720 ? ColorMath.LerpColor(color, hotCol, (p - 720) * 1000 / 280) : color;
-            int px = x; int py = y;
-            StyleFx.PerimeterPoint(x, y, w, h, radius, d, out px, out py);
-            c.FillRadial(px, py, gr, col, a);
+            for (int off = -tailLen; off <= leadLen; off = off + arcStep) {
+                int p = 0;
+                if (off <= 0) {
+                    int behind = -off;
+                    int t = (tailLen - behind) * 1000 / tailLen;
+                    p = t * t / 1000;
+                } else {
+                    int t = (leadLen - off) * 1000 / leadLen;
+                    p = StyleFx.Ease(t);
+                }
+                if (p <= 15) { continue; }
+                int d = head + off;
+                if (d < 0) { d = d + per; }
+                else if (d >= per) { d = d - per; }
+                int a = intensity * p / 1000;
+                int gr = baseR + (baseR * p / 1500);
+                int col = p > 720 ? ColorMath.LerpOklab(opaqueCol, hotCol, (p - 720) * 1000 / 280) : color;
+                int px = x; int py = y;
+                StyleFx.PerimeterPoint(x, y, w, h, radius, d, out px, out py);
+                c.FillRadial(px, py, gr, col, a);
+            }
+            int hx = x; int hy = y;
+            StyleFx.PerimeterPoint(x, y, w, h, radius, head, out hx, out hy);
+            c.FillRadial(hx, hy, baseR + 1, unchecked((int)4294967295), intensity * 92 / 100);
+        } finally {
+            StyleFx.PopBoxClip(c, rounded);
         }
-        int hx = x; int hy = y;
-        StyleFx.PerimeterPoint(x, y, w, h, radius, head, out hx, out hy);
-        c.FillRadial(hx, hy, baseR + 1, unchecked((int)4294967295), intensity * 92 / 100);
-        c.PopClip();
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
     static void Emboss(RenderHost app, int x, int y, int w, int h, int radius,
@@ -243,8 +274,8 @@ public class StyleFx {
         Canvas c = app.HostCanvas();
         if (c == null) { return; }
         int off = app.HostScale(4);
-        int lite = ColorMath.LerpColor(bgPrimary, unchecked((int)4294967295), 70);
-        int dark = ColorMath.LerpColor(bgPrimary, unchecked((int)4278190080), 45);
+        int lite = ColorMath.LerpOklab(bgPrimary, unchecked((int)4294967295), 70);
+        int dark = ColorMath.LerpOklab(bgPrimary, unchecked((int)4278190080), 45);
         int up = lite;
         int down = dark;
         if (pressed) { up = dark; down = lite; }
@@ -275,7 +306,7 @@ public class StyleFx {
         int arcStep = gr > 4 ? gr : 4;
         if ((reach * 2) / arcStep > 36) { arcStep = (reach * 2) / 36; }
         if (arcStep < 2) { arcStep = 2; }
-        c.PushClip(x, y, w, h);
+        bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
         try {
             for (int side = 0; side < 2; side = side + 1) {
                 int anchor = side == 0 ? md : opp;
@@ -293,7 +324,7 @@ public class StyleFx {
                 }
             }
         } finally {
-            c.PopClip();
+            StyleFx.PopBoxClip(c, rounded);
         }
     }
     static int[] spotKeys;
@@ -376,19 +407,16 @@ public class StyleFx {
         int reach = Math.Max(app.HostScale(64), Math.Min(app.HostScale(140), Math.Min(w, h)));
         int alpha = 115 * strength / 1000 * StyleFx.Ease(hv) / 1000;
         if (alpha > 0) {
-            if (tl + tr + br + bl > 0) {
-                c.PushCornerClip(x, y, w, h, tl, tr, br, bl, false);
-                try { c.FillRadial(px, py, reach, color, alpha); }
-                finally { c.PopClipRoundCorners(); }
-            } else {
-                c.PushClip(x, y, w, h);
-                try { c.FillRadial(px, py, reach, color, alpha); }
-                finally { c.PopClip(); }
-            }
+            bool rounded = StyleFx.PushCornersClip(c, x, y, w, h, tl, tr, br, bl);
+            try { c.FillRadial(px, py, reach, color, alpha); }
+            finally { StyleFx.PopBoxClip(c, rounded); }
         }
         if (!inside || hv < 1000) { app.RequestPaintAnimationFrameIn(x, y, w, h); }
     }
     static void CardSheen(RenderHost app, int x, int y, int w, int h, int color, int periodMs) {
+        StyleFx.CardSheen(app, x, y, w, h, 0, color, periodMs);
+    }
+    static void CardSheen(RenderHost app, int x, int y, int w, int h, int radius, int color, int periodMs) {
         if (app == null || w <= 0 || h <= 0) { return; }
         Canvas c = app.HostCanvas();
         if (c == null || !c.IsRectInClip(x, y, w, h)) { return; }
@@ -397,31 +425,38 @@ public class StyleFx {
         if (bandW < minBand) { bandW = minBand; }
         int span = w + bandW * 2;
         int bx = x - bandW + StyleFx.Saw(app, periodMs) * span / 1000;
-        int tint = ColorMath.LerpColor(color, unchecked((int)4294967295), 650);
+        int tint = ColorMath.LerpOklab(color | unchecked((int)4278190080), unchecked((int)4294967295), 650);
         int edge = ColorMath.WithAlpha(tint, 0);
         int peak = ColorMath.WithAlpha(tint, 44);
-        c.PushClip(x, y, w, h);
-        c.FillGradMask(bx, y, bandW, h, 0, Corner.All(), 2, edge, peak, edge);
-        c.PopClip();
+        bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
+        try {
+            c.FillGradMask(bx, y, bandW, h, 0, Corner.All(), 2, edge, peak, edge);
+        } finally {
+            StyleFx.PopBoxClip(c, rounded);
+        }
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
     static void CardAurora(RenderHost app, int x, int y, int w, int h, int color) {
+        StyleFx.CardAurora(app, x, y, w, h, 0, color);
+    }
+    static void CardAurora(RenderHost app, int x, int y, int w, int h, int radius, int color) {
         if (app == null || w <= 0 || h <= 0) { return; }
         Canvas c = app.HostCanvas();
         if (c == null || !c.IsRectInClip(x, y, w, h)) { return; }
-        c.PushClip(x, y, w, h);
+        int opaqueCol = color | unchecked((int)4278190080);
+        bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
         try {
             int r = (w + h) / 6;
             int n = 3;
             for (int i = 0; i < n; i = i + 1) {
                 int px = x + w * ((StyleFx.Saw(app, 11000 + i * 2600) + i * 300) % 1000) / 1000;
                 int py = y + h * StyleFx.Pulse(app, 7000 + i * 1900) / 1000;
-                int col = ColorMath.LerpColor(color, unchecked((int)4294967295), i * 250);
+                int col = ColorMath.LerpOklab(opaqueCol, unchecked((int)4294967295), i * 250);
                 int a = 24 + 22 * StyleFx.Pulse(app, 5200 + i * 800) / 1000;
                 StyleFx.PointGlow(c, px, py, r, col, a);
             }
         } finally {
-            c.PopClip();
+            StyleFx.PopBoxClip(c, rounded);
         }
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
@@ -444,12 +479,17 @@ public class StyleFx {
         c.DrawRoundRect(x, y, w, h, radius, ColorMath.WithAlpha(color, innerA), rimW);
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
-    // 现代点击水波纹：从点击点 (cx, cy) 缓出扩散并平滑淡出，裁切在控件边界内。
+    // 现代点击水波纹：从点击点 (cx, cy) 缓出扩散并平滑淡出，裁切在控件圆角边界内。
     public static void Ripple(RenderHost app, int x, int y, int w, int h, int radius,
+                              int cx, int cy, int progressPm, int color) {
+        StyleFx.RippleCorners(app, x, y, w, h, radius, radius, radius, radius, cx, cy, progressPm, color);
+    }
+    static void RippleCorners(RenderHost app, int x, int y, int w, int h,
+                              int tl, int tr, int br, int bl,
                               int cx, int cy, int progressPm, int color) {
         if (app == null || w <= 0 || h <= 0 || progressPm <= 0 || progressPm >= 1000) { return; }
         Canvas c = app.HostCanvas();
-        if (c == null) { return; }
+        if (c == null || !c.IsRectInClip(x, y, w, h)) { return; }
         int p = StyleFx.Ease(progressPm);
         int dx0 = cx - x; int dx1 = (x + w) - cx;
         int dy0 = cy - y; int dy1 = (y + h) - cy;
@@ -463,14 +503,14 @@ public class StyleFx {
         if (baseAlpha == 0) { baseAlpha = 88; }
         int alpha = baseAlpha * (1000 - progressPm) / 1000;
         if (alpha <= 0) { return; }
-        c.PushClip(x, y, w, h);
+        bool rounded = StyleFx.PushCornersClip(c, x, y, w, h, tl, tr, br, bl);
         try {
             c.FillRadial(cx, cy, r, color, alpha);
         } finally {
-            c.PopClip();
+            StyleFx.PopBoxClip(c, rounded);
         }
     }
-    // 骨架屏扫光占位符：圆角底面 + 平滑斜向高光波，替代生硬闪烁。
+    // 骨架屏扫光占位符：圆角底面 + 平滑高光波（严格沿容器圆角抗锯齿裁剪，避免亮带溢出四角）。
     public static void ShimmerSkeleton(RenderHost app, int x, int y, int w, int h, int radius,
                                        int baseColor, int highlightColor, int periodMs) {
         if (app == null || w <= 0 || h <= 0) { return; }
@@ -490,24 +530,31 @@ public class StyleFx {
         int mid = bx + bandW / 2;
         int bEnd = bx + bandW;
         int xEnd = x + w;
-        if (hiA > 0 && mid > bx) {
-            int l0 = bx > x ? bx : x;
-            int l1 = mid < xEnd ? mid : xEnd;
-            if (l1 > l0) {
-                int a0 = hiA * (l0 - bx) / (mid - bx);
-                int a1 = hiA * (l1 - bx) / (mid - bx);
-                c.FillGradMask(l0, y, l1 - l0, h, 0, Corner.All(), 1,
-                    ColorMath.WithAlpha(hi, a0), ColorMath.WithAlpha(hi, (a0 + a1) / 2), ColorMath.WithAlpha(hi, a1));
-            }
-        }
-        if (hiA > 0 && bEnd > mid) {
-            int r0 = mid > x ? mid : x;
-            int r1 = bEnd < xEnd ? bEnd : xEnd;
-            if (r1 > r0) {
-                int a0 = hiA * (bEnd - r0) / (bEnd - mid);
-                int a1 = hiA * (bEnd - r1) / (bEnd - mid);
-                c.FillGradMask(r0, y, r1 - r0, h, 0, Corner.All(), 1,
-                    ColorMath.WithAlpha(hi, a0), ColorMath.WithAlpha(hi, (a0 + a1) / 2), ColorMath.WithAlpha(hi, a1));
+        if (hiA > 0 && bEnd > x && bx < xEnd) {
+            bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
+            try {
+                if (mid > bx) {
+                    int l0 = bx > x ? bx : x;
+                    int l1 = mid < xEnd ? mid : xEnd;
+                    if (l1 > l0) {
+                        int a0 = hiA * (l0 - bx) / (mid - bx);
+                        int a1 = hiA * (l1 - bx) / (mid - bx);
+                        c.FillGradMask(l0, y, l1 - l0, h, 0, Corner.All(), 1,
+                            ColorMath.WithAlpha(hi, a0), ColorMath.WithAlpha(hi, (a0 + a1) / 2), ColorMath.WithAlpha(hi, a1));
+                    }
+                }
+                if (bEnd > mid) {
+                    int r0 = mid > x ? mid : x;
+                    int r1 = bEnd < xEnd ? bEnd : xEnd;
+                    if (r1 > r0) {
+                        int a0 = hiA * (bEnd - r0) / (bEnd - mid);
+                        int a1 = hiA * (bEnd - r1) / (bEnd - mid);
+                        c.FillGradMask(r0, y, r1 - r0, h, 0, Corner.All(), 1,
+                            ColorMath.WithAlpha(hi, a0), ColorMath.WithAlpha(hi, (a0 + a1) / 2), ColorMath.WithAlpha(hi, a1));
+                    }
+                }
+            } finally {
+                StyleFx.PopBoxClip(c, rounded);
             }
         }
         app.RequestPaintAnimationFrameIn(x, y, w, h);
@@ -555,10 +602,13 @@ public class StyleFx {
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
     static void CardMotes(RenderHost app, int x, int y, int w, int h, int color) {
+        StyleFx.CardMotes(app, x, y, w, h, 0, color);
+    }
+    static void CardMotes(RenderHost app, int x, int y, int w, int h, int radius, int color) {
         if (app == null || w <= 0 || h <= 0) { return; }
         Canvas c = app.HostCanvas();
         if (c == null || !c.IsRectInClip(x, y, w, h)) { return; }
-        c.PushClip(x, y, w, h);
+        bool rounded = StyleFx.PushBoxClip(c, x, y, w, h, radius);
         try {
             int n = 7;
             int gr = app.HostScale(4);
@@ -570,7 +620,7 @@ public class StyleFx {
                 StyleFx.PointGlow(c, cx, cy, gr, color, a);
             }
         } finally {
-            c.PopClip();
+            StyleFx.PopBoxClip(c, rounded);
         }
         app.RequestPaintAnimationFrameIn(x, y, w, h);
     }
@@ -623,6 +673,10 @@ public class StyleFx {
     }
     // 水波纹起点按控件内相对坐标登记，变换图层内绘制时仍落在按下点。
     static void PaintRipple(RenderHost app, int key, int x, int y, int w, int h, int radius, int color) {
+        StyleFx.PaintRippleCorners(app, key, x, y, w, h, radius, radius, radius, radius, color);
+    }
+    static void PaintRippleCorners(RenderHost app, int key, int x, int y, int w, int h,
+                                   int tl, int tr, int br, int bl, int color) {
         if (app == null || key == 0 || StyleFx.rippleKeys == null) { return; }
         for (int i = 0; i < 16; i = i + 1) {
             if (StyleFx.rippleKeys[i] != key) { continue; }
@@ -634,7 +688,8 @@ public class StyleFx {
             }
             int p = (int)((long)elapsed * 1000 / dur);
             if (p < 1) { p = 1; }
-            StyleFx.Ripple(app, x, y, w, h, radius, x + StyleFx.rippleX[i], y + StyleFx.rippleY[i], p, color);
+            StyleFx.RippleCorners(app, x, y, w, h, tl, tr, br, bl,
+                x + StyleFx.rippleX[i], y + StyleFx.rippleY[i], p, color);
             app.RequestPaintAnimationFrameIn(x, y, w, h);
             return;
         }

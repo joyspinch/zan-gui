@@ -65,6 +65,7 @@ public partial class StyleBox {
     int feedbackArea; // 0 action, 1 lower edge, 2 indicator owned by a parent control
     int feedback; // Interaction finish, independent of static grain and fill.
     int material;    // 表面材质精加工：0 无，1 glass，2 glaze，3 stoneware，4 paper，5 lacquer，6 metal，7 pop，8 silk，9 rock，10 ink
+    int materialMix; // 材质混合千分比（0..1000）：聚焦/失焦等状态过渡期平滑淡入淡出，消除首帧纹理跳闪
     int padL; int padT; int padR; int padB;
     int marL; int marT; int marR; int marB;
     int width; int height;
@@ -229,7 +230,7 @@ public partial class StyleBox {
         this.shadow = 0; this.shadowDx = 0; this.shadowDy = 0; this.shadowBlur = 0; this.shadowInset = 0; this.shadowSpread = 0;
         this.shadow2 = 0; this.shadow2Dx = 0; this.shadow2Dy = 0; this.shadow2Blur = 0; this.shadow2Spread = 0;
         this.borderStyle = 0; this.emboss = 0; this.specular = 0; this.fxId = 0;
-        this.sheen = 0; this.sheenColor = 0; this.material = 0; this.feedback = 0; this.feedbackArea = 0;
+        this.sheen = 0; this.sheenColor = 0; this.material = 0; this.materialMix = 1000; this.feedback = 0; this.feedbackArea = 0;
         this.padL = 0 - 1; this.padT = 0 - 1; this.padR = 0 - 1; this.padB = 0 - 1;
         this.marL = 0; this.marT = 0; this.marR = 0; this.marB = 0;
         this.width = 0 - 1; this.height = 0 - 1;
@@ -304,7 +305,7 @@ public partial class StyleBox {
         borderStyle = s.borderStyle; emboss = s.emboss;
         specular = s.specular; fxId = s.fxId;
         spotlightStrength = s.spotlightStrength; spotlightColor = s.spotlightColor;
-        sheen = s.sheen; sheenColor = s.sheenColor; material = s.material; feedback = s.feedback; feedbackArea = s.feedbackArea;
+        sheen = s.sheen; sheenColor = s.sheenColor; material = s.material; materialMix = s.materialMix; feedback = s.feedback; feedbackArea = s.feedbackArea;
         padL = s.padL; padT = s.padT; padR = s.padR; padB = s.padB;
         marL = s.marL; marT = s.marT; marR = s.marR; marB = s.marB;
         width = s.width; height = s.height;
@@ -559,6 +560,41 @@ public partial class StyleBox {
         d.shadowBlur = StyleBox.LerpVal(a.shadowBlur, b.shadowBlur, cp);
         d.shadowSpread = StyleBox.LerpVal(a.shadowSpread, b.shadowSpread, cp);
     }
+    private static void BlendMaterialInto(StyleBox d, StyleBox a, StyleBox b, int cp) {
+        int ma = a.material > 0 ? a.materialMix : 0;
+        int mb = b.material > 0 ? b.materialMix : 0;
+        if (a.material == 0 && b.material == 0) {
+            d.material = 0; d.materialMix = 1000;
+            return;
+        }
+        if (a.material == b.material) {
+            int mix = StyleBox.LerpVal(ma, mb, cp);
+            if (mix <= 0) { d.material = 0; d.materialMix = 1000; }
+            else { d.material = b.material; d.materialMix = mix > 1000 ? 1000 : mix; }
+            return;
+        }
+        if (a.material == 0) {
+            int mix = (int)((long)mb * (long)cp / 1000L);
+            if (mix <= 0) { d.material = 0; d.materialMix = 1000; }
+            else { d.material = b.material; d.materialMix = mix > 1000 ? 1000 : mix; }
+            return;
+        }
+        if (b.material == 0) {
+            int mix = (int)((long)ma * (long)(1000 - cp) / 1000L);
+            if (mix <= 0) { d.material = 0; d.materialMix = 1000; }
+            else { d.material = a.material; d.materialMix = mix > 1000 ? 1000 : mix; }
+            return;
+        }
+        if (cp < 500) {
+            int mix = (int)((long)ma * (long)(500 - cp) / 500L);
+            if (mix <= 0) { d.material = 0; d.materialMix = 1000; }
+            else { d.material = a.material; d.materialMix = mix > 1000 ? 1000 : mix; }
+        } else {
+            int mix = (int)((long)mb * (long)(cp - 500) / 500L);
+            if (mix <= 0) { d.material = 0; d.materialMix = 1000; }
+            else { d.material = b.material; d.materialMix = mix > 1000 ? 1000 : mix; }
+        }
+    }
     internal static void BlendSurfaceInto(StyleBox d, StyleBox a, StyleBox b, int p) {
         StyleBox.BlendSurfaceInto(d, a, b, p, 0);
     }
@@ -621,9 +657,15 @@ public partial class StyleBox {
             d.blur = b.blur;
         }
         d.filterSpec = b.filterSpec;
-        d.sheen = all ? StyleBox.LerpVal(a.sheen, b.sheen, cp) : b.sheen;
-        d.sheenColor = all ? StyleBox.MixColor(a.sheenColor, b.sheenColor, cp) : b.sheenColor;
-        d.material = b.material; d.feedback = b.feedback; d.feedbackArea = b.feedbackArea;
+        bool blendFinish = all || (propMask & MotionSpec.PropBg()) != 0;
+        d.sheen = blendFinish ? StyleBox.LerpVal(a.sheen, b.sheen, cp) : b.sheen;
+        d.sheenColor = blendFinish ? StyleBox.MixColor(a.sheenColor, b.sheenColor, cp) : b.sheenColor;
+        if (blendFinish) {
+            StyleBox.BlendMaterialInto(d, a, b, cp);
+        } else {
+            d.material = b.material; d.materialMix = b.materialMix;
+        }
+        d.feedback = b.feedback; d.feedbackArea = b.feedbackArea;
         d.spotlightStrength = all ? StyleBox.LerpVal(a.spotlightStrength, b.spotlightStrength, cp) : b.spotlightStrength;
         d.spotlightColor = all ? StyleBox.MixColor(a.spotlightColor, b.spotlightColor, cp) : b.spotlightColor;
         if (all || (propMask & MotionSpec.PropRadius()) != 0) {
@@ -664,6 +706,7 @@ public partial class StyleBox {
         if (a.opacity != b.opacity) { mask = mask | 16; }
         if (a.blur != b.blur || a.filterSpec != b.filterSpec) { mask = mask | 32; }
         if (a.sheen != b.sheen || a.sheenColor != b.sheenColor
+            || a.material != b.material || (a.material != 0 && a.materialMix != b.materialMix)
             || a.spotlightStrength != b.spotlightStrength || a.spotlightColor != b.spotlightColor) { mask = mask | 64; }
         if (a.radius != b.radius || a.radiusTL != b.radiusTL || a.radiusTR != b.radiusTR
             || a.radiusBR != b.radiusBR || a.radiusBL != b.radiusBL) { mask = mask | 128; }
@@ -711,6 +754,7 @@ public partial class StyleBox {
         if ((diffMask & 64) != 0) {
             d.sheen = StyleBox.LerpVal(a.sheen, b.sheen, cp);
             d.sheenColor = StyleBox.MixColor(a.sheenColor, b.sheenColor, cp);
+            StyleBox.BlendMaterialInto(d, a, b, cp);
             d.spotlightStrength = StyleBox.LerpVal(a.spotlightStrength, b.spotlightStrength, cp);
             d.spotlightColor = StyleBox.MixColor(a.spotlightColor, b.spotlightColor, cp);
         }
@@ -733,13 +777,12 @@ public partial class StyleBox {
     static int MixColor(int c0, int c1, int p) {
         if (c0 == c1) { return c0; }
         int cp = p < 0 ? 0 : (p > 1000 ? 1000 : p);
-        if (c0 == 0) { return ColorMath.ScaleAlpha(c1, cp); }
-        if (c1 == 0) { return ColorMath.ScaleAlpha(c0, 1000 - cp); }
-        int rgb = ColorMath.LerpColor(c0, c1, cp);
         int a0 = StyleBox.AlphaOf(c0);
         int a1 = StyleBox.AlphaOf(c1);
-        int a = a0 + (a1 - a0) * cp / 1000;
-        return ColorMath.ScaleAlpha(rgb, a * 1000 / 255);
+        if (a0 == 0 && a1 == 0) { return 0; }
+        if (a0 == 0) { return ColorMath.ScaleAlpha(c1, cp); }
+        if (a1 == 0) { return ColorMath.ScaleAlpha(c0, 1000 - cp); }
+        return ColorMath.LerpOklab(c0, c1, cp);
     }
     static int MixMetric(int v0, int v1, int p) {
         if (v0 < 0) { return v1; }
@@ -752,6 +795,12 @@ public partial class StyleBox {
         if (treeComposite || opacity >= 1000) { return color; }
         if (opacity <= 0) { return 0; }
         return ColorMath.ScaleAlpha(color, opacity);
+    }
+    int FadeMaterial(int color) {
+        int c = this.Fade(color);
+        if (c == 0 || materialMix >= 1000) { return c; }
+        if (materialMix <= 0) { return 0; }
+        return ColorMath.ScaleAlpha(c, materialMix);
     }
     internal bool SameSurface(StyleBox b) {
         if (b == null) { return false; }
@@ -768,7 +817,8 @@ public partial class StyleBox {
             && shadowBlur == b.shadowBlur && shadowInset == b.shadowInset && shadowSpread == b.shadowSpread
             && shadow2 == b.shadow2 && shadow2Dx == b.shadow2Dx && shadow2Dy == b.shadow2Dy
             && shadow2Blur == b.shadow2Blur && shadow2Spread == b.shadow2Spread
-            && sheen == b.sheen && sheenColor == b.sheenColor && material == b.material && feedback == b.feedback
+            && sheen == b.sheen && sheenColor == b.sheenColor && material == b.material
+            && (material == 0 || materialMix == b.materialMix) && feedback == b.feedback
             && feedbackArea == b.feedbackArea && emboss == b.emboss
             && specular == b.specular && spotlightStrength == b.spotlightStrength
             && spotlightColor == b.spotlightColor

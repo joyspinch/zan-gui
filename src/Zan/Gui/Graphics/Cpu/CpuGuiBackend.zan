@@ -128,6 +128,7 @@ public partial class CpuGuiBackend : IGuiBackend {
     private double[] arcPtsYScratch;
     private uint[] tapSumsScratch;
     private uint[] gradLutScratch;
+    private ulong[] gradLut16Scratch;
     private uint[] blurBufAScratch;
     private uint[] blurBufBScratch;
     private int[] blurColAScratch;
@@ -160,6 +161,7 @@ public partial class CpuGuiBackend : IGuiBackend {
     private GuiSurface parSurf;
     private uint[] parPxA;
     private uint[] parPxB;
+    private ulong[] parU64A;
     private int parInt0;
     private int parInt1;
     private int parInt2;
@@ -262,6 +264,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         this.arcPtsYScratch = new double[14];
         this.tapSumsScratch = new uint[4];
         this.gradLutScratch = new uint[0];
+        this.gradLut16Scratch = new ulong[0];
         this.blurBufAScratch = new uint[0];
         this.blurBufBScratch = new uint[0];
         this.blurColAScratch = new int[0];
@@ -353,6 +356,15 @@ public partial class CpuGuiBackend : IGuiBackend {
         return this.gradLutScratch;
     }
 
+    private ulong[] EnsureGradLut16Scratch(int needed) {
+        if (this.gradLut16Scratch.Length < needed) {
+            int cap = this.gradLut16Scratch.Length > 0 ? this.gradLut16Scratch.Length : 256;
+            while (cap < needed) { cap = cap * 2; }
+            this.gradLut16Scratch = new ulong[cap];
+        }
+        return this.gradLut16Scratch;
+    }
+
     private void EnsureBlurScratch(int rw, int rh, bool needBufA, bool fullResolution) {
         int pixels = rw * rh;
         if (needBufA && this.blurBufAScratch.Length < pixels) {
@@ -393,6 +405,67 @@ public partial class CpuGuiBackend : IGuiBackend {
         }
     }
 
+    private static void FillRunQuad4(uint[] pixels, int offset, int count, int phase, uint p0, uint p1, uint p2, uint p3) {
+        if (p0 == p1 && p1 == p2 && p2 == p3) { CpuGuiBackend.FillRunConst(pixels, offset, count, p0); return; }
+        if (count <= 0 || pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
+        int ph = phase & 3;
+        uint c0 = ph == 0 ? p0 : (ph == 1 ? p1 : (ph == 2 ? p2 : p3));
+        uint c1 = ph == 0 ? p1 : (ph == 1 ? p2 : (ph == 2 ? p3 : p0));
+        uint c2 = ph == 0 ? p2 : (ph == 1 ? p3 : (ph == 2 ? p0 : p1));
+        uint c3 = ph == 0 ? p3 : (ph == 1 ? p0 : (ph == 2 ? p1 : p2));
+        nint cur = (nint)pixels + (nint)offset * 4;
+        nint end = cur + (nint)count * 4;
+        if (count >= 4) {
+            Marshal.WriteInt32(cur, unchecked((int)c0));
+            Marshal.WriteInt32(cur + 4, unchecked((int)c1));
+            Marshal.WriteInt32(cur + 8, unchecked((int)c2));
+            Marshal.WriteInt32(cur + 12, unchecked((int)c3));
+            Vector128 vQuad = Vector128.Load(cur);
+            nint p = cur + 16;
+            nint end64 = end - 64;
+            while (p <= end64) {
+                Vector128.Store(p, vQuad);
+                Vector128.Store(p + 16, vQuad);
+                Vector128.Store(p + 32, vQuad);
+                Vector128.Store(p + 48, vQuad);
+                p = p + 64;
+            }
+            nint end16 = end - 16;
+            while (p <= end16) {
+                Vector128.Store(p, vQuad);
+                p = p + 16;
+            }
+            int rem = (int)((end - p) >> 2);
+            if (rem >= 1) { Marshal.WriteInt32(p, unchecked((int)c0)); }
+            if (rem >= 2) { Marshal.WriteInt32(p + 4, unchecked((int)c1)); }
+            if (rem >= 3) { Marshal.WriteInt32(p + 8, unchecked((int)c2)); }
+            return;
+        }
+        if (count >= 1) { Marshal.WriteInt32(cur, unchecked((int)c0)); }
+        if (count >= 2) { Marshal.WriteInt32(cur + 4, unchecked((int)c1)); }
+        if (count >= 3) { Marshal.WriteInt32(cur + 8, unchecked((int)c2)); }
+    }
+
+    private static void BlendRunQuad4(uint[] pixels, int offset, int count, int phase, uint p0, uint p1, uint p2, uint p3) {
+        if (p0 == p1 && p1 == p2 && p2 == p3) { CpuGuiBackend.BlendRunConst(pixels, offset, count, p0); return; }
+        if (count <= 0 || pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
+        int ph = phase & 3;
+        uint c0 = ph == 0 ? p0 : (ph == 1 ? p1 : (ph == 2 ? p2 : p3));
+        uint c1 = ph == 0 ? p1 : (ph == 1 ? p2 : (ph == 2 ? p3 : p0));
+        uint c2 = ph == 0 ? p2 : (ph == 1 ? p3 : (ph == 2 ? p0 : p1));
+        uint c3 = ph == 0 ? p3 : (ph == 1 ? p0 : (ph == 2 ? p1 : p2));
+        uint sa = (c0 >>> 24) & 255U;
+        for (int k = 0; k < count; k = k + 1) {
+            int km = k & 3;
+            uint c = km == 0 ? c0 : (km == 1 ? c1 : (km == 2 ? c2 : c3));
+            int idx = offset + k;
+            uint d = pixels[idx];
+            pixels[idx] = (d >>> 24) == 255U
+                ? GuiColorOps.BlendOverOpaqueRbG(d, c & 16711935U, (c >>> 8) & 255U, sa)
+                : GuiColorOps.BlendOver(d, c);
+        }
+    }
+
     private static void BlendRunConstPtr(nint cur, int count, uint src, uint sr, uint sg, uint sb, uint sa) {
         if (count <= 0) { return; }
         nint end = cur + (nint)count * 4;
@@ -429,7 +502,7 @@ public partial class CpuGuiBackend : IGuiBackend {
                         cur = cur + (nint)8;
                         continue;
                     }
-                    uint d0 = (uint)d01;
+                    uint d0 = unchecked((uint)d01);
                     uint d1 = (uint)(d01 >>> 32);
                     if (d0 == d1) {
                         lastD = d0;
@@ -457,14 +530,14 @@ public partial class CpuGuiBackend : IGuiBackend {
                                 ? GuiColorOps.BlendOverOpaqueRbG(d0, srcRb, sg, sa)
                                 : GuiColorOps.BlendOver(d0, src)));
                         }
-                        uint out0 = (uint)lastOut;
+                        uint out0 = unchecked((uint)lastOut);
                         if (d1 != lastD) {
                             lastD = d1;
                             lastOut = unchecked((int)((d1 >>> 24) == 255U
                                 ? GuiColorOps.BlendOverOpaqueRbG(d1, srcRb, sg, sa)
                                 : GuiColorOps.BlendOver(d1, src)));
                         }
-                        NativeMemory.Write<ulong>(cur, (ulong)out0 | ((ulong)(uint)lastOut << 32));
+                        NativeMemory.Write<ulong>(cur, (ulong)out0 | ((ulong)unchecked((uint)lastOut) << 32));
                         pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
                         vOut = Vector128.Create(lastOut);
                     }
@@ -482,7 +555,8 @@ public partial class CpuGuiBackend : IGuiBackend {
         while (cur + (nint)8 <= end) {
             ulong d01 = NativeMemory.Read<ulong>(cur);
             if (unchecked((long)d01) == pairD) {
-                NativeMemory.Write<ulong>(cur, (ulong)(uint)lastOut | ((ulong)(uint)lastOut << 32));
+                uint uLastOut = unchecked((uint)lastOut);
+                NativeMemory.Write<ulong>(cur, (ulong)uLastOut | ((ulong)uLastOut << 32));
                 cur = cur + (nint)8;
                 continue;
             }
@@ -1306,6 +1380,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         this.polyRowLo = new int[0];
         this.polyRowHi = new int[0];
         this.gradLutScratch = new uint[0];
+        this.gradLut16Scratch = new ulong[0];
         this.blurBufAScratch = new uint[0];
         this.blurBufBScratch = new uint[0];
         this.blurColAScratch = new int[0];

@@ -68,7 +68,8 @@ public class ControlRenderEngine {
         app.RequestAnimationFrame();
     }
 
-    private static bool CanBoundsCullNode(Control host, App app) {
+    private static bool CanBoundsCullNode(Control host, App app,
+                                          int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (host.app != app || host.Tip != "" || host.surfaceFrom != null || host.wiresOwnEvents
             || host is Zan.Gui.Core.NativeWindowHost
             || host.ChildControlsRenderedByOwner()
@@ -90,7 +91,11 @@ public class ControlRenderEngine {
             return false;
         }
         StyleBox style = host.computedStyle;
-        if (style == null || !host.ComputedStyleCurrent(app)
+        if (style == null) { return false; }
+        bool styleOk = (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq)
+            ? host.ComputedStyleCurrentPass(app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)
+            : host.ComputedStyleCurrent(app);
+        if (!styleOk
             || host.SurfaceState(app) != host.computedStyleState
             || style.shadow != 0 || style.shadow2 != 0 || style.blur != 0 || style.filterSpec != null
             || style.tx != 0 || style.ty != 0
@@ -99,29 +104,32 @@ public class ControlRenderEngine {
         return true;
     }
 
-    private static bool CanBoundsCullSubtree(Control host, App app) {
+    private static bool CanBoundsCullSubtree(Control host, App app,
+                                             int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (!host.Visible) { return true; }
-        if (!ControlRenderEngine.CanBoundsCullNode(host, app)) { return false; }
+        if (!ControlRenderEngine.CanBoundsCullNode(host, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return false; }
         StyleBox style = host.computedStyle;
         List<Control> kids = host.RawChildNodes();
-        if (kids.Count == 0 || host.IsScrollContainer() || (style != null && style.overflow != 0)) {
+        if (kids.Count == 0 || host.IsScrollContainer() || (style != null && style.overflow != 0)
+            || host.ChildrenWithinBoundsForRender()) {
             return true;
         }
         for (int i = 0; i < kids.Count; i = i + 1) {
-            if (!ControlRenderEngine.CanBoundsCullSubtree(kids[i], app)) { return false; }
+            if (!ControlRenderEngine.CanBoundsCullSubtree(kids[i], app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return false; }
         }
         return true;
     }
 
-    private static bool CanBoundsCull(Control host, App app, bool needClippedChildren) {
+    private static bool CanBoundsCull(Control host, App app, bool needClippedChildren,
+                                      int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (app.Damage == null || !app.Damage.partialFrame || app.Damage.forceFullNext
             || NativeLayer.HasTrackedFor(app)
             || app.paintOffsetX != 0 || app.paintOffsetY != 0 || app.canvas.opacityPm != 1000) {
             return false;
         }
         return needClippedChildren
-            ? ControlRenderEngine.CanBoundsCullSubtree(host, app)
-            : ControlRenderEngine.CanBoundsCullNode(host, app);
+            ? ControlRenderEngine.CanBoundsCullSubtree(host, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)
+            : ControlRenderEngine.CanBoundsCullNode(host, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
     }
 
     private static bool PaintCulled(Control host, App app) {
@@ -161,6 +169,7 @@ public class ControlRenderEngine {
         if (c.IsRectInClip(host.bx - padX, host.by - padY, w + padX * 2, h + padY * 2)) { return false; }
         StyleBox cs = host.computedStyle;
         if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0)) { return true; }
+        if (host.ChildrenWithinBoundsForRender()) { return true; }
         List<Control> kids = host.RawChildNodes();
         for (int i = 0; i < kids.Count; i = i + 1) {
             if (!ControlRenderEngine.SubtreeOutsideClip(kids[i], app, c, margin)) { return false; }
@@ -168,8 +177,9 @@ public class ControlRenderEngine {
         return true;
     }
 
-    private static bool SkipBoundedPaint(Control host, App app) {
-        if (!ControlRenderEngine.CanBoundsCull(host, app, true)) { return false; }
+    private static bool SkipBoundedPaint(Control host, App app,
+                                         int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
+        if (!ControlRenderEngine.CanBoundsCull(host, app, true, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return false; }
         app.culledControlPaints = app.culledControlPaints + 1;
         return true;
     }
@@ -238,7 +248,7 @@ public class ControlRenderEngine {
                                        int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (app.preparationFrameAborted) { return; }
         if (app.preparedHostFrameValid && !app.ContinuePreparedFrame()) { return; }
-        if (partialFrame && node.app == app && ControlRenderEngine.SkipBoundedPaint(node, app)) { return; }
+        if (partialFrame && node.app == app && ControlRenderEngine.SkipBoundedPaint(node, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return; }
         Control prevCtx = app.styleCtx;
         app.styleCtx = node;
         if (node.app != app) { node.InheritApp(app); }
@@ -308,7 +318,7 @@ public class ControlRenderEngine {
         }
         Control ownerParent = node.parent;
         int revision = node.LayoutRevisionForRender();
-        bool skipSelf = partialFrame && ControlRenderEngine.CanBoundsCull(node, app, false);
+        bool skipSelf = partialFrame && ControlRenderEngine.CanBoundsCull(node, app, false, passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
         bool groupFill = !skipSelf && ControlRenderEngine.GroupFill(node, app, surface, count);
         if (skipSelf) {
             app.culledControlPaints = app.culledControlPaints + 1;
@@ -384,16 +394,48 @@ public class ControlRenderEngine {
         app.styleCtx = prevCtx;
     }
 
+    private static bool StyleHasPadOrShift(StyleBox s) {
+        return s != null && (s.tx != 0 || s.ty != 0 || (s.scale > 0 && s.scale != 1000)
+            || (s.rotate % 360) != 0 || s.shadow != 0 || s.shadow2 != 0 || s.blur != 0
+            || s.emboss != 0 || s.filterSpec != null);
+    }
+
+    private static bool FastChildOutsideClip(Control host, int clipX0, int clipY0, int clipX1, int clipY1, int margin) {
+        if (!host.visible) { return true; }
+        if (host.surfaceFrom != null || (host.Tip != null && host.Tip.Length > 0)
+            || !host.ChildrenWithinBoundsForRender()) { return false; }
+        if (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
+            || (host.extra.surfaceTransitionKey != 0
+                && host.extra.surfaceTransitionKey != host.extra.paintedSurfaceTransitionKey))) {
+            return false;
+        }
+        if (ControlRenderEngine.StyleHasPadOrShift(host.computedStyle)
+            || ControlRenderEngine.StyleHasPadOrShift(host.surfaceNormal)
+            || ControlRenderEngine.StyleHasPadOrShift(host.surfaceTarget)) { return false; }
+        int w = host.bw > 0 ? host.bw : 0;
+        int h = host.bh > 0 ? host.bh : 0;
+        return host.bx + w + margin <= clipX0 || host.by + h + margin <= clipY0
+            || host.bx - margin >= clipX1 || host.by - margin >= clipY1;
+    }
+
     private static void RenderSimpleChildren(Control node, App app, int count, bool selfDisabled, bool partialFrame, Control ownerParent,
                                              int revision, int structRev, Control root, int generation,
                                              long sequence, int phase, int frame,
                                              int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         List<Control> kids = node.RawChildNodes();
         int cullMargin = app.Scale(64);
+        bool canCull = app.paintOffsetX == 0 && app.paintOffsetY == 0
+            && app.nativeLayers.Count == 0 && !NativeLayer.HasTrackedFor(app);
+        int clipX0 = 0;
+        int clipY0 = 0;
+        int clipX1 = 0;
+        int clipY1 = 0;
+        bool fastClip = canCull && app.canvas.TryFastClipBounds(out clipX0, out clipY0, out clipX1, out clipY1);
         if (count == 1) {
             Control child = kids[0];
             if (node.OwnsLayoutChildForRender(child) && node.ChildInViewport(child)
-                && !ControlRenderEngine.PaintCulledWithMargin(child, app, cullMargin)) {
+                && !(fastClip && ControlRenderEngine.FastChildOutsideClip(child, clipX0, clipY0, clipX1, clipY1, cullMargin))
+                && !(canCull && ControlRenderEngine.SubtreeOutsideClip(child, app, app.canvas, cullMargin))) {
                 ControlRenderEngine.RenderTreeNode(child, app, selfDisabled, partialFrame,
                     root, generation, sequence, phase, frame, structRev,
                     passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
@@ -402,12 +444,21 @@ public class ControlRenderEngine {
         }
         List<Control> ordered = node.PaintChildrenFast();
         bool liveList = ordered == kids;
+        bool defaultOwns = liveList && node.UsesBaseFlowOnlyCore();
         int i = 0;
         while (i < count) {
             if (liveList && i >= ordered.Count) { break; }
             Control child = ordered[i];
-            if (!node.OwnsLayoutChildForRender(child) || !node.ChildInViewport(child)
-                || ControlRenderEngine.PaintCulledWithMargin(child, app, cullMargin)) { i = i + 1; continue; }
+            if (defaultOwns ? (child == null || child.parent != node) : !node.OwnsLayoutChildForRender(child)) {
+                i = i + 1; continue;
+            }
+            if (fastClip && ControlRenderEngine.FastChildOutsideClip(child, clipX0, clipY0, clipX1, clipY1, cullMargin)) {
+                i = i + 1; continue;
+            }
+            if (!node.ChildInViewport(child)
+                || (canCull && ControlRenderEngine.SubtreeOutsideClip(child, app, app.canvas, cullMargin))) {
+                i = i + 1; continue;
+            }
             ControlRenderEngine.RenderTreeNode(child, app, selfDisabled, partialFrame,
                 root, generation, sequence, phase, frame, structRev,
                 passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
@@ -488,7 +539,7 @@ public class ControlRenderEngine {
             long sequence = frameEventSeq;
             int phase = framePhase;
             int frame = frameNum;
-            bool skipSelf = partialFrame && !pushedLayer && ControlRenderEngine.CanBoundsCull(node, app, false);
+            bool skipSelf = partialFrame && !pushedLayer && ControlRenderEngine.CanBoundsCull(node, app, false, passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
             bool groupFill = !skipSelf && ControlRenderEngine.GroupFill(node, app, surface, kids.Count);
             if (skipSelf) {
                 app.culledControlPaints = app.culledControlPaints + 1;

@@ -867,6 +867,7 @@ public partial class GuiGlBackend {
             SyncToCpu(surface);
             return this.cpuFallback.SaveRegion(surface, x, y, w, h);
         }
+        if (r.MaskSlot >= 0 && h > r.MaskY) { r.MaskSlot = -1; }
         int gy0 = t.Height - (y + h);
         this.Dev.Blit(t.Fbo, x, gy0, r.Fbo, 0, 0, w, h);
         return r;
@@ -899,19 +900,30 @@ public partial class GuiGlBackend {
         if (this.savedRetired == null || this.savedRetired.Count == 0 ||
             this.savedRetiredFlush == this.batcher.FlushCount) { return; }
         if (this.savedPool == null) { this.savedPool = new List<GuiSavedRegion>(); }
-        for (int i = 0; i < this.savedRetired.Count; i = i + 1) { this.savedPool.Add(this.savedRetired[i]); }
+        for (int i = this.savedRetired.Count - 1; i >= 0; i = i - 1) {
+            this.savedPool.Add(this.savedRetired[i]);
+        }
         this.savedRetired.Clear();
     }
 
     private GuiSavedRegion AcquireSavedRegion(int w, int h) {
         this.RecycleRetired();
         if (this.savedPool != null) {
+            int fallback = -1;
             for (int i = this.savedPool.Count - 1; i >= 0; i = i - 1) {
                 GuiSavedRegion c = this.savedPool[i];
                 if (c.TexW >= w && c.TexH >= h) {
-                    this.savedPool.RemoveAt(i);
-                    return c;
+                    if (c.MaskSlot >= 0 && c.MaskW == w && c.MaskY * 2 == h) {
+                        this.savedPool.RemoveAt(i);
+                        return c;
+                    }
+                    if (fallback < 0) { fallback = i; }
                 }
+            }
+            if (fallback >= 0) {
+                GuiSavedRegion hit = this.savedPool[fallback];
+                this.savedPool.RemoveAt(fallback);
+                return hit;
             }
         }
         int tw = (w + 63) & ~63;
@@ -933,6 +945,8 @@ public partial class GuiGlBackend {
 
     // 遮罩按行倒序写到纹理第 h..2h-1 行；四个通道同值，GLES/桌面通道顺序都不受影响。
     private void UploadMask(GuiSavedRegion r, byte[] mask, int w, int h) {
+        int slot = w == h ? GuiColorOps.CanonicalCornerSlot(mask, w) : -1;
+        if (slot >= 0 && r.MaskSlot == slot && r.MaskW == w && r.MaskY == h) { return; }
         if (this.maskUpload == null || this.maskUpload.Length < w * h) { this.maskUpload = new uint[w * h]; }
         uint[] up = this.maskUpload;
         for (int row = 0; row < h; row = row + 1) {
@@ -941,6 +955,9 @@ public partial class GuiGlBackend {
             for (int c = 0; c < w; c = c + 1) { up[dst + c] = (uint)mask[src + c] * 0x01010101U; }
         }
         this.Dev.UploadTexture(r.Texture, 0, h, w, h, (nint)up, w);
+        r.MaskSlot = slot;
+        r.MaskW = w;
+        r.MaskY = h;
     }
 
     private bool UploadTile(uint[] pixels, int w, int h) {

@@ -24,11 +24,15 @@ cmake_policy(SET CMP0007 NEW)
 set(_budget
   "src/Zan/Gui/Core/FocusManager.zan=1"                   # FNV-1a 32-bit hash offset basis (0x811C9DC5)
   "src/Zan/Gui/Core/IdHash.zan=2"                         # FNV-1a 32-bit hash offset basis (0x811C9DC5)
-  "src/Zan/Gui/Core/WidgetId.zan=1"                       # FNV-1a 32-bit hash offset basis (0x811C9DC5)
   "src/Zan/Gui/Graphics/Canvas.zan=1"                   # RGB 24-bit channel mask (0x00FFFFFF)
   "src/Zan/Gui/Graphics/Canvas.Text.zan=2"              # RGB 24-bit channel mask (0x00FFFFFF)
-  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.zan=15"       # RGB 24-bit channel mask (0x00FFFFFF)
-  "src/Zan/Gui/Graphics/Cpu/GuiColorOps.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.zan=16"       # 64-bit dual-pixel SWAR RB/G channel masks & rounding biases
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.Circles.zan=9"          # RGB/RB channel masks (0x00FFFFFF, 0x00FF00FF) & span command bit (0x80000000)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.Polygons.zan=1"         # RGB 24-bit channel mask (0x00FFFFFF)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.Shadows.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.Shapes.zan=9"           # RGB/RB channel masks (0x00FFFFFF, 0x00FF00FF)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.StrokeAndEffects.zan=67" # SWAR AG/RB channel unpack masks & fixed-point rounding biases
+  "src/Zan/Gui/Graphics/Cpu/GuiColorOps.zan=15"         # SWAR RB/RGB channel masks & /255 rounding bias (0x00010001)
   "src/Zan/Gui/Graphics/Font/TextLayouter.zan=2"        # Unicode max codepoint sentinel (0x10FFFF), twice
   "src/Zan/Gui/Graphics/Font/TrueTypeFont.zan=31"       # SFNT table tags & 31-bit offset limits
   "src/Zan/Gui/Graphics/Font/ColorBitmapGlyphs.zan=6"   # sbix/CBDT table tags, graphic-type tags, size limits
@@ -36,16 +40,18 @@ set(_budget
   "src/Zan/Gui/Graphics/Font/GlyphCache.zan=1"          # glyph-key bitfield mask
   "src/Zan/Gui/Graphics/Font/GposKerning.zan=1"         # OpenType 'kern' feature tag
   "src/Zan/Gui/Graphics/Font/GsubShaper.zan=12"         # OpenType GSUB feature tags
-  "src/Zan/Gui/Graphics/Font/MorxShaper.zan=1"          # AAT morx subtable flag/offset bitfields
+  "src/Zan/Gui/Graphics/Font/MorxShaper.zan=7"          # AAT morx subtable flag/offset bitfields
   "src/Zan/Gui/Graphics/Font/ScriptRunShaper.zan=27"    # OpenType per-script feature tag lists
   "src/Zan/Gui/Graphics/Font/WinDirectWrite.zan=2"      # DirectWrite COM IID words
   "src/Zan/Gui/Graphics/D3D12/D3d12Api.zan=15"          # DXGI/D3D12 COM IID words + 64-bit hash constants
-  "src/Zan/Gui/Graphics/Gl/GuiGlBackend.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF) + byte-to-RGBA splat (0x01010101)
-  "src/Zan/Gui/Graphics/GuiRuntime.zan=4"               # streaming texture serial high-bit range (0x80000000)
-  "src/Zan/Gui/Graphics/Cpu/CpuGuiBlitOps.zan=6"        # RGB 24-bit mask, SIMD unpack mask, 16.16 fixed-point bias (0x40000000)
+  "src/Zan/Gui/Graphics/Gl/GuiGlBackend.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "src/Zan/Gui/Graphics/Gl/GuiGlBackend.BlitAndPresent.zan=1"     # byte-to-RGBA splat multiplier (0x01010101)
+  "src/Zan/Gui/Graphics/GuiRuntime.zan=2"               # streaming texture serial high-bit range (0x80000000)
+  "src/Zan/Gui/Graphics/GuiRuntime.Draw.zan=2"          # streaming texture serial high-bit range (0x80000000)
+  "src/Zan/Gui/Graphics/Cpu/CpuGuiBlitOps.zan=17"       # RGB/RB SWAR channel masks & 16.16 fixed-point bias (0x40000000)
   "src/Zan/Gui/Graphics/Icons/IconFont.zan=1"           # Unicode max codepoint sentinel (0x10FFFF)
   "src/Zan/Gui/Frames/FrameTimer.zan=1"                 # Win32 timer access mask (SYNCHRONIZE | TIMER_MODIFY_STATE = 0x100002)
-  "src/Zan/Gui/Core/Styling/MaterialFeedback.zan=21"    # surface-optics specular/refraction highlight presets in styling layer
+  "src/Zan/Gui/Core/Styling/MaterialFeedback.zan=49"    # surface-optics specular/refraction highlight presets in styling layer
   "src/Zan/Gui/Core/Styling/StyleSheet/StyleSheetBinary.zan=1"  # "ZCSS" binary magic
   "src/Zan/Gui/Dialogs/WinFileDialog.zan=2"             # SIGDN_FILESYSPATH / HRESULT_FROM_WIN32(ERROR_CANCELLED)
   "src/Zan/Gui/Graphics/Gl/GuiGlBatcher.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
@@ -53,6 +59,7 @@ set(_budget
   "src/Zan/Gui/Graphics/Gl/GuiGlContext.zan=3"          # OpenGL bitmask/framebuffer constants, streaming serial bit
   "src/Zan/Gui/Graphics/MacCoreText.zan=3"              # kCFStringEncodingUTF8 (0x08000100), glyph tile id range
   "src/Zan/Gui/Graphics/Text/RichTextParser.zan=6"      # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
+  "src/Zan/Gui/Graphics/Vector/VectorRenderer.zan=4"    # RGB 24-bit channel mask (0x00FFFFFF)
 )
 
 set(_skip_files

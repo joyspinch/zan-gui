@@ -5,6 +5,7 @@ using System;
 using System.Interop;
 using System.Runtime.Intrinsics;
 using System.Threading;
+using Zan.Gui;
 
 namespace Zan.Gui.Engine.Core;
 
@@ -292,7 +293,7 @@ public static class GuiColorOps {
         return (oa << 24) | (orC << 16) | (ogC << 8) | obC;
     }
 
-    // 3-stop linear gradient interpolation (tPermille in [0..1000]), matching grad_sample.
+    // 3-stop perceptual OKLab gradient interpolation (tPermille in [0..1000]).
     // When via == 0, performs direct 2-stop interpolation from -> to.
     [AlwaysInline]
     public static uint GradientSample(uint from, uint via, uint to, int tPermille) {
@@ -308,16 +309,37 @@ public static class GuiColorOps {
                 t = (t - 500) * 2;
             }
         }
-        uint outColor = 0U;
-        int sh = 0;
-        while (sh <= 24) {
-            int ca = (int)((a >> sh) & 255U);
-            int cb = (int)((b >> sh) & 255U);
-            int c = ca + ((cb - ca) * t) / 1000;
-            outColor = outColor | ((uint)(c & 255) << sh);
-            sh = sh + 8;
-        }
-        return outColor;
+        return unchecked((uint)ColorMath.LerpOklab(unchecked((int)a), unchecked((int)b), t));
+    }
+
+    // High-precision 12-bit sub-LSB OKLab gradient sample for 4x4 Bayer anti-banding.
+    [AlwaysInline]
+    public static ulong GradientSample16(uint from, uint via, uint to, int num, int denom) {
+        if (denom <= 0 || num <= 0) { return ColorMath.PackArgb16(from); }
+        if (num >= denom) { return ColorMath.PackArgb16(to); }
+        if (via == 0U) { return ColorMath.LerpOklab16(from, to, num, denom); }
+        int twice = num * 2;
+        if (twice <= denom) { return ColorMath.LerpOklab16(from, via, twice, denom); }
+        return ColorMath.LerpOklab16(via, to, twice - denom, denom);
+    }
+
+    // 4x4 Bayer ordered threshold in [0..15] indexed by local gradient coordinates (i & 3, j & 3).
+    [AlwaysInline]
+    public static int BayerThreshold(int localX, int localY) {
+        int r = localY & 3;
+        int rowPacked = r == 0 ? 41600 : (r == 1 ? 28236 : (r == 2 ? 37299 : 23935));
+        return (rowPacked >>> ((localX & 3) << 2)) & 15;
+    }
+
+    [AlwaysInline]
+    public static uint DitherArgb16(ulong sample16, int bayer) {
+        uint a = (uint)((sample16 >>> 48) & 255UL);
+        if (a == 0U) { return 0U; }
+        uint ub = (uint)bayer;
+        uint r = (((uint)(sample16 >>> 32) & 65535U) + ub) >>> 4;
+        uint g = (((uint)(sample16 >>> 16) & 65535U) + ub) >>> 4;
+        uint b = (((uint)sample16 & 65535U) + ub) >>> 4;
+        return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
     // Unified fill + border AA blending matching surface_round_color in gui_runtime_draw.c.
@@ -416,6 +438,19 @@ public static class GuiColorOps {
             Atomic.Store(ref GuiColorOps.canonicalCornerReady[slot], 1, MemoryOrder.Release);
             return cov;
         }
+    }
+
+    public static int CanonicalCornerSlot(byte[] mask, int r) {
+        if (mask == null || r <= 0 || r > GuiColorOps.MaxCachedCornerRadius) {
+            return -1;
+        }
+        int baseSlot = r << 3;
+        for (int k = 0; k < 8; k = k + 1) {
+            if (GuiColorOps.canonicalCornerMasks[baseSlot + k] == mask) {
+                return baseSlot + k;
+            }
+        }
+        return -1;
     }
 
     private static byte[] BuildCornerMask(int r, int ci, bool inverse) {
