@@ -16,17 +16,22 @@ public static class SystemFontCatalog {
     private const int MaxFiles = 6000;
     private const int MaxDepth = 6;
 
+    private static string catalogLock = "Zan.Gui.Graphics.Font.SystemFontCatalog.catalogLock";
+    private static long catalogEpoch = 0L;
     private static List<FallbackFace> catalog = null;
     private static List<string> extraDirs = new List<string>();
 
     // 宿主追加的字体目录（如 wasm 的 /fonts 预载目录、应用私有字体），参与发现与字族匹配。
     public static void AddFontDirectory(string dir) {
         if (dir == null || dir.Length == 0) { return; }
-        for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
-            if (SystemFontCatalog.extraDirs[i] == dir) { return; }
+        lock (SystemFontCatalog.catalogLock) {
+            for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
+                if (SystemFontCatalog.extraDirs[i] == dir) { return; }
+            }
+            SystemFontCatalog.extraDirs.Add(dir);
+            SystemFontCatalog.catalog = null;
+            SystemFontCatalog.catalogEpoch = SystemFontCatalog.catalogEpoch + 1L;
         }
-        SystemFontCatalog.extraDirs.Add(dir);
-        SystemFontCatalog.catalog = null;
     }
 
     private static string HomeDir() {
@@ -66,8 +71,10 @@ public static class SystemFontCatalog {
             dirs.Add(home + "/.fonts");
         }
 #endif
-        for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
-            dirs.Add(SystemFontCatalog.extraDirs[i]);
+        lock (SystemFontCatalog.catalogLock) {
+            for (int i = 0; i < SystemFontCatalog.extraDirs.Count; i = i + 1) {
+                dirs.Add(SystemFontCatalog.extraDirs[i]);
+            }
         }
         return dirs;
     }
@@ -243,7 +250,11 @@ public static class SystemFontCatalog {
 
     // 系统字体目录里的全部字面（未探针，惰性枚举一次）。
     public static List<FallbackFace> DiscoveredFaces() {
-        if (SystemFontCatalog.catalog != null) { return SystemFontCatalog.catalog; }
+        long epoch = 0L;
+        lock (SystemFontCatalog.catalogLock) {
+            if (SystemFontCatalog.catalog != null) { return SystemFontCatalog.catalog; }
+            epoch = SystemFontCatalog.catalogEpoch;
+        }
         List<FallbackFace> faces = new List<FallbackFace>();
         List<string> dirs = SystemFontCatalog.FontDirectories();
         List<string> files = new List<string>();
@@ -270,22 +281,33 @@ public static class SystemFontCatalog {
                 faces.Add(new FallbackFace(files[i], k, "", true));
             }
         }
-        SystemFontCatalog.catalog = faces;
-        return faces;
+        lock (SystemFontCatalog.catalogLock) {
+            if (SystemFontCatalog.catalog != null) { return SystemFontCatalog.catalog; }
+            if (SystemFontCatalog.catalogEpoch == epoch) {
+                SystemFontCatalog.catalog = faces;
+            }
+            return faces;
+        }
     }
 
     private static TrueTypeFont EnsureProbe(FallbackFace face) {
-        if (face.State == FallbackFace.StateFailed) { return null; }
-        if (face.Font != null) { return face.Font; }
-        if (face.Probe == null) {
-            face.Probe = TrueTypeFont.LoadProbe(face.Path, face.FaceIndex);
-            if (face.Probe == null) {
+        lock (SystemFontCatalog.catalogLock) {
+            if (face.State == FallbackFace.StateFailed) { return null; }
+            if (face.Font != null) { return face.Font; }
+            if (face.Probe != null) { return face.Probe; }
+        }
+        TrueTypeFont loaded = TrueTypeFont.LoadProbe(face.Path, face.FaceIndex);
+        lock (SystemFontCatalog.catalogLock) {
+            if (face.Font != null) { return face.Font; }
+            if (face.Probe != null) { return face.Probe; }
+            if (loaded == null) {
                 face.State = FallbackFace.StateFailed;
                 return null;
             }
+            face.Probe = loaded;
             face.State = FallbackFace.StateProbed;
+            return loaded;
         }
-        return face.Probe;
     }
 
     private static bool NameEquals(string a, string b) {

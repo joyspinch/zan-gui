@@ -37,6 +37,7 @@ internal static class D3d12Api {
     public static nint IidD3D12RootSignature;
     public static nint IidD3D12PipelineState;
 
+    private static string shaderCacheLock = "Zan.Gui.Graphics.D3D12.D3d12Api.shaderCacheLock";
     private static Dictionary<string, byte[]> shaderMemCache;
     private static string shaderCacheDir;
 
@@ -218,21 +219,27 @@ internal static class D3d12Api {
     // ---- 两级 DXBC 字节码缓存（进程内存 + %LOCALAPPDATA%/Zan/d3d12_gui_cache）----
 
     private static string EnsureCacheDir() {
-        if (D3d12Api.shaderCacheDir != null) { return D3d12Api.shaderCacheDir; }
+        lock (D3d12Api.shaderCacheLock) {
+            if (D3d12Api.shaderCacheDir != null) { return D3d12Api.shaderCacheDir; }
+        }
         string root = Environment.GetEnvironmentVariable("LOCALAPPDATA");
         if (root == null || root.Length == 0) { root = Environment.GetEnvironmentVariable("TEMP"); }
-        if (root == null || root.Length == 0) {
-            D3d12Api.shaderCacheDir = "";
-            return "";
+        string resolved = "";
+        if (root != null && root.Length > 0) {
+            string dir = root + "\\Zan\\d3d12_gui_cache";
+            try {
+                if (!Directory.Exists(dir)) { Directory.CreateDirectoryRecursive(dir); }
+                resolved = dir;
+            } catch (Exception) {
+                resolved = "";
+            }
         }
-        string dir = root + "\\Zan\\d3d12_gui_cache";
-        try {
-            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
-            D3d12Api.shaderCacheDir = dir;
-        } catch (Exception) {
-            D3d12Api.shaderCacheDir = "";
+        lock (D3d12Api.shaderCacheLock) {
+            if (D3d12Api.shaderCacheDir == null) {
+                D3d12Api.shaderCacheDir = resolved;
+            }
+            return D3d12Api.shaderCacheDir;
         }
-        return D3d12Api.shaderCacheDir;
     }
 
     private static string ComputeKey(string src, string entry, string target) {
@@ -283,11 +290,15 @@ internal static class D3d12Api {
     public static nint CompileHlsl(string src, string entry, string target, out string errOut) {
         errOut = "";
         if (D3d12Api.FnD3DCompile == (nint)0) { errOut = "D3DCompile unavailable."; return (nint)0; }
-        if (D3d12Api.shaderMemCache == null) { D3d12Api.shaderMemCache = new Dictionary<string, byte[]>(); }
         string key = ComputeKey(src, entry, target);
 
         byte[] cached = null;
-        if (D3d12Api.shaderMemCache.TryGetValue(key, out cached) && cached != null) {
+        lock (D3d12Api.shaderCacheLock) {
+            if (D3d12Api.shaderMemCache != null) {
+                D3d12Api.shaderMemCache.TryGetValue(key, out cached);
+            }
+        }
+        if (cached != null) {
             nint b = WrapBytesAsBlob(cached);
             if (b != (nint)0) { return b; }
         }
@@ -299,7 +310,10 @@ internal static class D3d12Api {
                 if (sz >= 32L && sz < 4194304L) {
                     byte[] diskBytes = File.ReadAllBytes(diskPath);
                     if (diskBytes != null && diskBytes.Length >= 32) {
-                        D3d12Api.shaderMemCache[key] = diskBytes;
+                        lock (D3d12Api.shaderCacheLock) {
+                            if (D3d12Api.shaderMemCache == null) { D3d12Api.shaderMemCache = new Dictionary<string, byte[]>(); }
+                            D3d12Api.shaderMemCache[key] = diskBytes;
+                        }
                         nint b = WrapBytesAsBlob(diskBytes);
                         if (b != (nint)0) { return b; }
                     }
@@ -338,7 +352,10 @@ internal static class D3d12Api {
         if (ptr != (nint)0 && len > 0UL && len < 4194304UL) {
             byte[] raw = new byte[(int)len];
             for (int i = 0; i < (int)len; i = i + 1) { raw[i] = NativeMemory.Read<byte>(ptr + (nint)i); }
-            D3d12Api.shaderMemCache[key] = raw;
+            lock (D3d12Api.shaderCacheLock) {
+                if (D3d12Api.shaderMemCache == null) { D3d12Api.shaderMemCache = new Dictionary<string, byte[]>(); }
+                D3d12Api.shaderMemCache[key] = raw;
+            }
             if (diskPath.Length > 0) {
                 try { File.WriteAllBytes(diskPath, raw); } catch (Exception) { /* best-effort: ignore non-fatal transport send/flush failure */ }
             }
