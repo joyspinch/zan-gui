@@ -56,8 +56,11 @@ public partial class IosPlatform {
         if (fnChdir == (nint)0) { return; }
         nint dir = Marshal.StringToHGlobalUtf8(exe.Substring(0, slash));
         if (dir == (nint)0) { return; }
-        NativeMemory.InvokeWithCC<int>("c", fnChdir, dir);
-        Marshal.FreeHGlobal(dir);
+        try {
+            NativeMemory.InvokeWithCC<int>("c", fnChdir, dir);
+        } finally {
+            Marshal.FreeHGlobal(dir);
+        }
     }
 
     // 次线程默认栈只有 512 KiB；用户 Main（含 GUI 布局递归）给足 8 MiB。
@@ -70,23 +73,34 @@ public partial class IosPlatform {
         nint fnCreate = Interop.Symbol(lib, "pthread_create");
         nint fnDetach = Interop.Symbol(lib, "pthread_detach");
         if (fnAttrInit == (nint)0 || fnCreate == (nint)0) { return false; }
-        nint attr = NativeMemory.Alloc(128);
-        nint tidBox = NativeMemory.Alloc(8);
-        if (attr == (nint)0 || tidBox == (nint)0) { return false; }
-        NativeMemory.Fill(attr, 0, 128);
-        NativeMemory.InvokeWithCC<int>("c", fnAttrInit, attr);
-        if (fnAttrStack != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", fnAttrStack, attr, 8L * 1024L * 1024L);
+        nint attr = (nint)0;
+        nint tidBox = (nint)0;
+        bool attrInited = false;
+        try {
+            attr = NativeMemory.Alloc(128);
+            tidBox = NativeMemory.Alloc(8);
+            if (attr == (nint)0 || tidBox == (nint)0) { return false; }
+            NativeMemory.Fill(attr, 0, 128);
+            NativeMemory.Fill(tidBox, 0, 8);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttrInit, attr) == 0) {
+                attrInited = true;
+            }
+            if (fnAttrStack != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnAttrStack, attr, 8L * 1024L * 1024L);
+            }
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnCreate, tidBox, attr,
+                NativeMemory.FunctionPointer(IosPlatform.UserThreadMain), (nint)0);
+            if (rc == 0 && fnDetach != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnDetach, Marshal.ReadIntPtr(tidBox, 0));
+            }
+            return rc == 0;
+        } finally {
+            if (attrInited && attr != (nint)0 && fnAttrDestroy != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnAttrDestroy, attr);
+            }
+            if (tidBox != (nint)0) { NativeMemory.Free(tidBox); }
+            if (attr != (nint)0) { NativeMemory.Free(attr); }
         }
-        int rc = NativeMemory.InvokeWithCC<int>("c", fnCreate, tidBox, attr,
-            NativeMemory.FunctionPointer(IosPlatform.UserThreadMain), (nint)0);
-        if (fnAttrDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnAttrDestroy, attr); }
-        if (rc == 0 && fnDetach != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", fnDetach, Marshal.ReadIntPtr(tidBox, 0));
-        }
-        NativeMemory.Free(attr);
-        NativeMemory.Free(tidBox);
-        return rc == 0;
     }
 
     [UnmanagedCallersOnly]
@@ -117,8 +131,13 @@ public partial class IosPlatform {
 
     internal static void AddProtocol(nint cls, string name) {
         nint np = Marshal.StringToHGlobalUtf8(name);
-        nint proto = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(IosPlatform.objcLib, "objc_getProtocol"), np);
-        Marshal.FreeHGlobal(np);
+        if (np == (nint)0) { return; }
+        nint proto = (nint)0;
+        try {
+            proto = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(IosPlatform.objcLib, "objc_getProtocol"), np);
+        } finally {
+            Marshal.FreeHGlobal(np);
+        }
         if (proto != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(IosPlatform.objcLib, "class_addProtocol"), cls, proto);
         }

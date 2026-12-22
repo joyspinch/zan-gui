@@ -277,27 +277,33 @@ public partial class Win32Shell {
         if (winW > sw || winH > sh) {
             nint edc = Win32Shell.GetDC(hwnd);
             if (edc != 0) {
-                int bgr = ((Win32Shell.bgColor & 255) << 16)
-                    | (Win32Shell.bgColor & 65280)
-                    | ((Win32Shell.bgColor >> 16) & 255);
-                nint brush = Win32Shell.CreateSolidBrush(bgr);
-                nint rc = Win32Shell.scratchRect;
-                if (winW > sw) {
-                    new Span<int>(rc, 1)[0] = sw;
-                    new Span<int>(rc + 4, 1)[0] = 0;
-                    new Span<int>(rc + 8, 1)[0] = winW;
-                    new Span<int>(rc + 12, 1)[0] = winH;
-                    Win32Shell.FillRect(edc, rc, brush);
+                nint brush = 0;
+                try {
+                    int bgr = ((Win32Shell.bgColor & 255) << 16)
+                        | (Win32Shell.bgColor & 65280)
+                        | ((Win32Shell.bgColor >> 16) & 255);
+                    brush = Win32Shell.CreateSolidBrush(bgr);
+                    nint rc = Win32Shell.scratchRect;
+                    if (brush != 0 && rc != 0) {
+                        if (winW > sw) {
+                            new Span<int>(rc, 1)[0] = sw;
+                            new Span<int>(rc + 4, 1)[0] = 0;
+                            new Span<int>(rc + 8, 1)[0] = winW;
+                            new Span<int>(rc + 12, 1)[0] = winH;
+                            Win32Shell.FillRect(edc, rc, brush);
+                        }
+                        if (winH > sh) {
+                            new Span<int>(rc, 1)[0] = 0;
+                            new Span<int>(rc + 4, 1)[0] = sh;
+                            new Span<int>(rc + 8, 1)[0] = sw;
+                            new Span<int>(rc + 12, 1)[0] = winH;
+                            Win32Shell.FillRect(edc, rc, brush);
+                        }
+                    }
+                } finally {
+                    if (brush != 0) { Win32Shell.DeleteObject(brush); }
+                    Win32Shell.ReleaseDC(hwnd, edc);
                 }
-                if (winH > sh) {
-                    new Span<int>(rc, 1)[0] = 0;
-                    new Span<int>(rc + 4, 1)[0] = sh;
-                    new Span<int>(rc + 8, 1)[0] = sw;
-                    new Span<int>(rc + 12, 1)[0] = winH;
-                    Win32Shell.FillRect(edc, rc, brush);
-                }
-                Win32Shell.DeleteObject(brush);
-                Win32Shell.ReleaseDC(hwnd, edc);
             }
         }
     }
@@ -358,8 +364,12 @@ public partial class Win32Shell {
         if (cfg.lwDc == 0 || cfg.lwW != ww || cfg.lwH != wh) {
             Win32Shell.ReleaseLayeredResources(cfg);
             nint screen = Win32Shell.GetDC(0);
-            cfg.lwDc = Win32Shell.CreateCompatibleDC(screen);
-            Win32Shell.ReleaseDC(0, screen);
+            try {
+                cfg.lwDc = Win32Shell.CreateCompatibleDC(screen);
+            } finally {
+                if (screen != 0) { Win32Shell.ReleaseDC(0, screen); }
+            }
+            if (cfg.lwDc == 0) { return false; }
             Win32Shell.FillBitmapInfo(ww, wh);
             nint bits = 0;
             cfg.lwBitmap = Win32Shell.CreateDIBSection(cfg.lwDc,
@@ -385,27 +395,30 @@ public partial class Win32Shell {
         Win32Shell.lwW = cfg.lwW;
         Win32Shell.lwH = cfg.lwH;
         nint screenDc = Win32Shell.GetDC(0);
-        nint size = sc + 24;
-        new Span<int>(size, 1)[0] = ww;
-        new Span<int>(size + 4, 1)[0] = wh;
-        nint src = sc + 32;
-        new Span<int>(src, 1)[0] = 0;
-        new Span<int>(src + 4, 1)[0] = 0;
-        nint blend = sc + 40;
-        new Span<byte>(blend, 1)[0] = 0;         // AC_SRC_OVER
-        new Span<byte>(blend + 1, 1)[0] = 0;
-        int constAlpha = (op * 255) / 100;
-        if (constAlpha < 0) { constAlpha = 0; }
-        if (constAlpha > 255) { constAlpha = 255; }
-        new Span<byte>(blend + 2, 1)[0] = (byte)constAlpha;
-        new Span<byte>(blend + 3, 1)[0] = 1;         // AC_SRC_ALPHA
-        nint dstPt = sc + 48;
-        new Span<int>(dstPt, 1)[0] = wx;
-        new Span<int>(dstPt + 4, 1)[0] = wy;
-        int ulw = Win32Shell.UpdateLayeredWindow(hwnd, screenDc, dstPt, size,
-            cfg.lwDc, src, 0, blend, 2);
-        Win32Shell.ReleaseDC(0, screenDc);
-        return ulw != 0;
+        try {
+            nint size = sc + 24;
+            new Span<int>(size, 1)[0] = ww;
+            new Span<int>(size + 4, 1)[0] = wh;
+            nint src = sc + 32;
+            new Span<int>(src, 1)[0] = 0;
+            new Span<int>(src + 4, 1)[0] = 0;
+            nint blend = sc + 40;
+            new Span<byte>(blend, 1)[0] = 0;         // AC_SRC_OVER
+            new Span<byte>(blend + 1, 1)[0] = 0;
+            int constAlpha = (op * 255) / 100;
+            if (constAlpha < 0) { constAlpha = 0; }
+            if (constAlpha > 255) { constAlpha = 255; }
+            new Span<byte>(blend + 2, 1)[0] = (byte)constAlpha;
+            new Span<byte>(blend + 3, 1)[0] = 1;         // AC_SRC_ALPHA
+            nint dstPt = sc + 48;
+            new Span<int>(dstPt, 1)[0] = wx;
+            new Span<int>(dstPt + 4, 1)[0] = wy;
+            int ulw = Win32Shell.UpdateLayeredWindow(hwnd, screenDc, dstPt, size,
+                cfg.lwDc, src, 0, blend, 2);
+            return ulw != 0;
+        } finally {
+            if (screenDc != 0) { Win32Shell.ReleaseDC(0, screenDc); }
+        }
     }
     static void AcrylicApply(nint hwnd, int state, int tintArgb) {
         if (!Win32Shell.setWinCompInit) {

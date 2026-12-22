@@ -100,23 +100,26 @@ internal class WindowsClipboard : INativeClipboardPlatform {
     private static nint AllocWideGlobal(string text) {
         nint wide = Wide.Of(text != null ? text : "");
         if (wide == (nint)0) { return (nint)0; }
-        int units = Wide.Length(wide);
-        int byteCount = (units + 1) * 2;
-        nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)byteCount);
-        if (hGlobal == (nint)0) {
+        nint hGlobal = (nint)0;
+        bool adopted = false;
+        try {
+            int units = Wide.Length(wide);
+            int byteCount = (units + 1) * 2;
+            hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)byteCount);
+            if (hGlobal == (nint)0) { return (nint)0; }
+            nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
+            if (dst == (nint)0) { return (nint)0; }
+            try {
+                NativeMemory.Copy(dst, wide, byteCount);
+            } finally {
+                WindowsClipboard.WinGlobalUnlock(hGlobal);
+            }
+            adopted = true;
+            return hGlobal;
+        } finally {
+            if (!adopted && hGlobal != (nint)0) { WindowsClipboard.WinGlobalFree(hGlobal); }
             Wide.Free(wide);
-            return (nint)0;
         }
-        nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
-        if (dst == (nint)0) {
-            WindowsClipboard.WinGlobalFree(hGlobal);
-            Wide.Free(wide);
-            return (nint)0;
-        }
-        NativeMemory.Copy(dst, wide, byteCount);
-        WindowsClipboard.WinGlobalUnlock(hGlobal);
-        Wide.Free(wide);
-        return hGlobal;
     }
 
     private static nint AllocBytesGlobal(byte[] data, bool nulTerminate) {
@@ -124,19 +127,25 @@ internal class WindowsClipboard : INativeClipboardPlatform {
         int allocLen = nulTerminate ? (len + 1) : (len > 0 ? len : 1);
         nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)allocLen);
         if (hGlobal == (nint)0) { return (nint)0; }
-        nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
-        if (dst == (nint)0) {
-            WindowsClipboard.WinGlobalFree(hGlobal);
-            return (nint)0;
+        bool adopted = false;
+        try {
+            nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
+            if (dst == (nint)0) { return (nint)0; }
+            try {
+                if (len > 0) {
+                    Marshal.Copy(data, 0, dst, len);
+                }
+                if (nulTerminate) {
+                    NativeMemory.Fill(dst + (nint)len, 0, 1);
+                }
+            } finally {
+                WindowsClipboard.WinGlobalUnlock(hGlobal);
+            }
+            adopted = true;
+            return hGlobal;
+        } finally {
+            if (!adopted && hGlobal != (nint)0) { WindowsClipboard.WinGlobalFree(hGlobal); }
         }
-        if (len > 0) {
-            Marshal.Copy(data, 0, dst, len);
-        }
-        if (nulTerminate) {
-            NativeMemory.Fill(dst + (nint)len, 0, 1);
-        }
-        WindowsClipboard.WinGlobalUnlock(hGlobal);
-        return hGlobal;
     }
 
     private static string ReadUtf8Format(uint format, int maxBytes) {

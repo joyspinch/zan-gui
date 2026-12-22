@@ -60,7 +60,7 @@ internal sealed class D3d12DeferredRelease {
     }
 }
 
-public class D3d12GpuDevice : IGpuDevice {
+public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private const int RingSlots = 3;
     private const long RingInitialBytes = 256L * 1024L;
     private const long RingBatchBytes = 2L * 1024L * 1024L;
@@ -276,30 +276,34 @@ public class D3d12GpuDevice : IGpuDevice {
     private nint TryHardwareDevice(nint fac, string filter, ref nint warp) {
         nint fnEnum = D3d12Api.VtblSlot(fac, 12);
         nint descBuf = NativeMemory.Alloc(320);
-        nint dev = (nint)0;
-        for (uint i = 0u; i < 16u; i = i + 1u) {
-            nint cand = (nint)0;
-            int hr = NativeMemory.Invoke<int>(fnEnum, fac, i, ref cand);
-            if (hr < 0 || cand == (nint)0) { break; }
-            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(cand, 10), cand, descBuf);
-            if (hr < 0) { D3d12Api.Release(ref cand); continue; }
-            if ((NativeMemory.Read<uint>(descBuf + (nint)304) & 2u) != 0u) {
-                if (warp == (nint)0) { warp = cand; } else { D3d12Api.Release(ref cand); }
-                continue;
+        if (descBuf == (nint)0) { return (nint)0; }
+        try {
+            nint dev = (nint)0;
+            for (uint i = 0u; i < 16u; i = i + 1u) {
+                nint cand = (nint)0;
+                int hr = NativeMemory.Invoke<int>(fnEnum, fac, i, ref cand);
+                if (hr < 0 || cand == (nint)0) { break; }
+                hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(cand, 10), cand, descBuf);
+                if (hr < 0) { D3d12Api.Release(ref cand); continue; }
+                if ((NativeMemory.Read<uint>(descBuf + (nint)304) & 2u) != 0u) {
+                    if (warp == (nint)0) { warp = cand; } else { D3d12Api.Release(ref cand); }
+                    continue;
+                }
+                string name = Marshal.PtrToStringUni(descBuf);
+                if (filter != "" && !name.ToLower().Contains(filter)) {
+                    D3d12Api.Release(ref cand);
+                    continue;
+                }
+                dev = TryCreateDevice(cand);
+                if (dev == (nint)0) { D3d12Api.Release(ref cand); continue; }
+                this.adapter = cand;
+                this.adapterName = name;
+                break;
             }
-            string name = Marshal.PtrToStringUni(descBuf);
-            if (filter != "" && !name.ToLower().Contains(filter)) {
-                D3d12Api.Release(ref cand);
-                continue;
-            }
-            dev = TryCreateDevice(cand);
-            if (dev == (nint)0) { D3d12Api.Release(ref cand); continue; }
-            this.adapter = cand;
-            this.adapterName = name;
-            break;
+            return dev;
+        } finally {
+            NativeMemory.Free(descBuf);
         }
-        NativeMemory.Free(descBuf);
-        return dev;
     }
 
     private bool CreateDeviceAndQueue() {
@@ -326,10 +330,15 @@ public class D3d12GpuDevice : IGpuDevice {
         if (dev == (nint)0) { this.lastError = "No compatible D3D12 adapter available."; return false; }
         this.device = dev;
 
-        nint qd = NativeMemory.Alloc(16); NativeMemory.Fill(qd, 0, 16);
+        nint qd = NativeMemory.Alloc(16);
+        if (qd == (nint)0) { this.lastError = "CreateCommandQueue alloc failed."; return false; }
         nint q = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(dev, 8), dev, qd, D3d12Api.IidD3D12CommandQueue, ref q);
-        NativeMemory.Free(qd);
+        try {
+            NativeMemory.Fill(qd, 0, 16);
+            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(dev, 8), dev, qd, D3d12Api.IidD3D12CommandQueue, ref q);
+        } finally {
+            NativeMemory.Free(qd);
+        }
         if (hr < 0 || q == (nint)0) { this.lastError = "CreateCommandQueue failed."; return false; }
         this.cmdQueue = q;
 
@@ -384,29 +393,33 @@ public class D3d12GpuDevice : IGpuDevice {
 
         // 预创建全部 6 种 (minFilter 0..2, magFilter 0..1) 采样器描述符
         nint sd = NativeMemory.Alloc(52);
-        for (int mn = 0; mn < 3; mn = mn + 1) {
-            for (int mg = 0; mg < 2; mg = mg + 1) {
-                NativeMemory.Fill(sd, 0, 52);
-                uint flt = 0x00u; // MIN_MAG_MIP_POINT
-                if (mn == GpuFilter.LinearMipmapLinear) {
-                    flt = mg == GpuFilter.Linear ? 0x15u : 0x11u;
-                } else if (mn == GpuFilter.Linear) {
-                    flt = mg == GpuFilter.Linear ? 0x14u : 0x10u;
-                } else {
-                    flt = mg == GpuFilter.Linear ? 0x04u : 0x00u;
+        if (sd == (nint)0) { this.lastError = "CreateSampler alloc failed."; return false; }
+        try {
+            for (int mn = 0; mn < 3; mn = mn + 1) {
+                for (int mg = 0; mg < 2; mg = mg + 1) {
+                    NativeMemory.Fill(sd, 0, 52);
+                    uint flt = 0x00u; // MIN_MAG_MIP_POINT
+                    if (mn == GpuFilter.LinearMipmapLinear) {
+                        flt = mg == GpuFilter.Linear ? 0x15u : 0x11u;
+                    } else if (mn == GpuFilter.Linear) {
+                        flt = mg == GpuFilter.Linear ? 0x14u : 0x10u;
+                    } else {
+                        flt = mg == GpuFilter.Linear ? 0x04u : 0x00u;
+                    }
+                    NativeMemory.Write<uint>(sd + (nint)0, flt);
+                    NativeMemory.Write<uint>(sd + (nint)4, 3u); // CLAMP
+                    NativeMemory.Write<uint>(sd + (nint)8, 3u);
+                    NativeMemory.Write<uint>(sd + (nint)12, 3u);
+                    NativeMemory.Write<uint>(sd + (nint)20, 1u);
+                    NativeMemory.Write<uint>(sd + (nint)24, 1u); // NEVER
+                    NativeMemory.Write<float>(sd + (nint)48, mn == GpuFilter.LinearMipmapLinear ? 3.4e38f : 0.0f);
+                    ulong h = this.cpuSampBase + (ulong)(mn * 2 + mg) * (ulong)this.sampInc;
+                    NativeMemory.InvokeVoid(D3d12Api.VtblSlot(dev, 22), dev, sd, h);
                 }
-                NativeMemory.Write<uint>(sd + (nint)0, flt);
-                NativeMemory.Write<uint>(sd + (nint)4, 3u); // CLAMP
-                NativeMemory.Write<uint>(sd + (nint)8, 3u);
-                NativeMemory.Write<uint>(sd + (nint)12, 3u);
-                NativeMemory.Write<uint>(sd + (nint)20, 1u);
-                NativeMemory.Write<uint>(sd + (nint)24, 1u); // NEVER
-                NativeMemory.Write<float>(sd + (nint)48, mn == GpuFilter.LinearMipmapLinear ? 3.4e38f : 0.0f);
-                ulong h = this.cpuSampBase + (ulong)(mn * 2 + mg) * (ulong)this.sampInc;
-                NativeMemory.InvokeVoid(D3d12Api.VtblSlot(dev, 22), dev, sd, h);
             }
+        } finally {
+            NativeMemory.Free(sd);
         }
-        NativeMemory.Free(sd);
         return true;
     }
 
@@ -415,56 +428,75 @@ public class D3d12GpuDevice : IGpuDevice {
         // Param 1: Root SRV (t5, VERTEX)
         // Param 2: DescTable 5 SRVs (t0..t4, PIXEL)
         // Param 3: DescTable 5 Samplers (s0..s4, PIXEL)
-        nint rngSrv = NativeMemory.Alloc(20); NativeMemory.Fill(rngSrv, 0, 20);
-        NativeMemory.Write<uint>(rngSrv + (nint)0, 0u); // SRV
-        NativeMemory.Write<uint>(rngSrv + (nint)4, 5u); // 5 descriptors
-        NativeMemory.Write<uint>(rngSrv + (nint)8, 0u); // t0
+        nint rngSrv = (nint)0;
+        nint rngSamp = (nint)0;
+        nint rps = (nint)0;
+        nint rsd = (nint)0;
+        nint blob = (nint)0;
+        nint err = (nint)0;
+        try {
+            rngSrv = NativeMemory.Alloc(20);
+            rngSamp = NativeMemory.Alloc(20);
+            rps = NativeMemory.Alloc(128);
+            rsd = NativeMemory.Alloc(40);
+            if (rngSrv == (nint)0 || rngSamp == (nint)0 || rps == (nint)0 || rsd == (nint)0) {
+                this.lastError = "RootSignature descriptor alloc failed.";
+                return false;
+            }
+            NativeMemory.Fill(rngSrv, 0, 20);
+            NativeMemory.Write<uint>(rngSrv + (nint)0, 0u); // SRV
+            NativeMemory.Write<uint>(rngSrv + (nint)4, 5u); // 5 descriptors
+            NativeMemory.Write<uint>(rngSrv + (nint)8, 0u); // t0
 
-        nint rngSamp = NativeMemory.Alloc(20); NativeMemory.Fill(rngSamp, 0, 20);
-        NativeMemory.Write<uint>(rngSamp + (nint)0, 3u); // SAMPLER
-        NativeMemory.Write<uint>(rngSamp + (nint)4, 5u); // 5 descriptors
-        NativeMemory.Write<uint>(rngSamp + (nint)8, 0u); // s0
+            NativeMemory.Fill(rngSamp, 0, 20);
+            NativeMemory.Write<uint>(rngSamp + (nint)0, 3u); // SAMPLER
+            NativeMemory.Write<uint>(rngSamp + (nint)4, 5u); // 5 descriptors
+            NativeMemory.Write<uint>(rngSamp + (nint)8, 0u); // s0
 
-        nint rps = NativeMemory.Alloc(128); NativeMemory.Fill(rps, 0, 128);
-        // [0] 32-bit constants (type=1): ShaderRegister=0, RegisterSpace=0, Num32BitValues=32, Vis=0(ALL)
-        NativeMemory.Write<uint>(rps + (nint)0, 1u);
-        NativeMemory.Write<uint>(rps + (nint)8, 0u);
-        NativeMemory.Write<uint>(rps + (nint)12, 0u);
-        NativeMemory.Write<uint>(rps + (nint)16, 32u);
-        NativeMemory.Write<uint>(rps + (nint)24, 0u);
-        // [1] Root SRV (type=3): ShaderRegister=5, RegisterSpace=0, Vis=1(VERTEX)
-        NativeMemory.Write<uint>(rps + (nint)32, 3u);
-        NativeMemory.Write<uint>(rps + (nint)40, 5u);
-        NativeMemory.Write<uint>(rps + (nint)44, 0u);
-        NativeMemory.Write<uint>(rps + (nint)56, 1u);
-        // [2] DescTable SRV (type=0): NumRanges=1, pRanges=rngSrv, Vis=5(PIXEL)
-        NativeMemory.Write<uint>(rps + (nint)64, 0u);
-        NativeMemory.Write<uint>(rps + (nint)72, 1u);
-        NativeMemory.Write<nint>(rps + (nint)80, rngSrv);
-        NativeMemory.Write<uint>(rps + (nint)88, 5u);
-        // [3] DescTable SAMPLER (type=0): NumRanges=1, pRanges=rngSamp, Vis=5(PIXEL)
-        NativeMemory.Write<uint>(rps + (nint)96, 0u);
-        NativeMemory.Write<uint>(rps + (nint)104, 1u);
-        NativeMemory.Write<nint>(rps + (nint)112, rngSamp);
-        NativeMemory.Write<uint>(rps + (nint)120, 5u);
+            NativeMemory.Fill(rps, 0, 128);
+            // [0] 32-bit constants (type=1): ShaderRegister=0, RegisterSpace=0, Num32BitValues=32, Vis=0(ALL)
+            NativeMemory.Write<uint>(rps + (nint)0, 1u);
+            NativeMemory.Write<uint>(rps + (nint)8, 0u);
+            NativeMemory.Write<uint>(rps + (nint)12, 0u);
+            NativeMemory.Write<uint>(rps + (nint)16, 32u);
+            NativeMemory.Write<uint>(rps + (nint)24, 0u);
+            // [1] Root SRV (type=3): ShaderRegister=5, RegisterSpace=0, Vis=1(VERTEX)
+            NativeMemory.Write<uint>(rps + (nint)32, 3u);
+            NativeMemory.Write<uint>(rps + (nint)40, 5u);
+            NativeMemory.Write<uint>(rps + (nint)44, 0u);
+            NativeMemory.Write<uint>(rps + (nint)56, 1u);
+            // [2] DescTable SRV (type=0): NumRanges=1, pRanges=rngSrv, Vis=5(PIXEL)
+            NativeMemory.Write<uint>(rps + (nint)64, 0u);
+            NativeMemory.Write<uint>(rps + (nint)72, 1u);
+            NativeMemory.Write<nint>(rps + (nint)80, rngSrv);
+            NativeMemory.Write<uint>(rps + (nint)88, 5u);
+            // [3] DescTable SAMPLER (type=0): NumRanges=1, pRanges=rngSamp, Vis=5(PIXEL)
+            NativeMemory.Write<uint>(rps + (nint)96, 0u);
+            NativeMemory.Write<uint>(rps + (nint)104, 1u);
+            NativeMemory.Write<nint>(rps + (nint)112, rngSamp);
+            NativeMemory.Write<uint>(rps + (nint)120, 5u);
 
-        nint rsd = NativeMemory.Alloc(40); NativeMemory.Fill(rsd, 0, 40);
-        NativeMemory.Write<uint>(rsd + (nint)0, 4u);
-        NativeMemory.Write<nint>(rsd + (nint)8, rps);
+            NativeMemory.Fill(rsd, 0, 40);
+            NativeMemory.Write<uint>(rsd + (nint)0, 4u);
+            NativeMemory.Write<nint>(rsd + (nint)8, rps);
 
-        nint blob = (nint)0; nint err = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3d12Api.FnD3D12SerializeRootSignature, rsd, 1u, ref blob, ref err);
-        NativeMemory.Free(rsd); NativeMemory.Free(rps); NativeMemory.Free(rngSamp); NativeMemory.Free(rngSrv);
-        if (err != (nint)0) { D3d12Api.Release(ref err); }
-        if (hr < 0 || blob == (nint)0) { this.lastError = "D3D12SerializeRootSignature failed."; return false; }
+            int hr = NativeMemory.Invoke<int>(D3d12Api.FnD3D12SerializeRootSignature, rsd, 1u, ref blob, ref err);
+            if (hr < 0 || blob == (nint)0) { this.lastError = "D3D12SerializeRootSignature failed."; return false; }
 
-        nint p = NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(blob, 3), blob);
-        ulong len = NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(blob, 4), blob);
-        nint rs = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.device, 16), this.device, 0u, p, len, D3d12Api.IidD3D12RootSignature, ref rs);
-        D3d12Api.Release(ref blob);
-        if (hr < 0 || rs == (nint)0) { this.lastError = "CreateRootSignature failed."; return false; }
-        this.rootSig = rs;
+            nint p = NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(blob, 3), blob);
+            ulong len = NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(blob, 4), blob);
+            nint rs = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.device, 16), this.device, 0u, p, len, D3d12Api.IidD3D12RootSignature, ref rs);
+            if (hr < 0 || rs == (nint)0) { this.lastError = "CreateRootSignature failed."; return false; }
+            this.rootSig = rs;
+        } finally {
+            if (err != (nint)0) { D3d12Api.Release(ref err); }
+            if (blob != (nint)0) { D3d12Api.Release(ref blob); }
+            if (rsd != (nint)0) { NativeMemory.Free(rsd); }
+            if (rps != (nint)0) { NativeMemory.Free(rps); }
+            if (rngSamp != (nint)0) { NativeMemory.Free(rngSamp); }
+            if (rngSrv != (nint)0) { NativeMemory.Free(rngSrv); }
+        }
 
         string src = D3d12Shaders.Source();
         string[] vsNames = new string[ProgCount];
@@ -525,51 +557,57 @@ public class D3d12GpuDevice : IGpuDevice {
         nint ps = this.psBlobs[prog];
         if (vs == (nint)0 || ps == (nint)0) { return (nint)0; }
 
-        nint desc = NativeMemory.Alloc(656); NativeMemory.Fill(desc, 0, 656);
-        NativeMemory.Write<nint>(desc + (nint)0, this.rootSig);
-        NativeMemory.Write<nint>(desc + (nint)8, NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(vs, 3), vs));
-        NativeMemory.Write<ulong>(desc + (nint)16, NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(vs, 4), vs));
-        NativeMemory.Write<nint>(desc + (nint)24, NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(ps, 3), ps));
-        NativeMemory.Write<ulong>(desc + (nint)32, NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(ps, 4), ps));
-
-        // BlendState.RenderTarget[0] @ 128
-        if (blend == GpuBlend.Premul || blend == GpuBlend.Max || blend == GpuBlend.SrcAlpha || blend == GpuBlend.PremulOver) {
-            NativeMemory.Write<int>(desc + (nint)128, 1); // BlendEnable
-            uint srcRgb = 2u; uint dstRgb = 2u; uint op = 1u;
-            uint srcA = 2u; uint dstA = 2u;
-            if (blend == GpuBlend.Premul) {
-                srcRgb = 16u; dstRgb = 17u; // SRC1_COLOR, INV_SRC1_COLOR
-                srcA = 2u;    dstA = 19u;   // ONE, INV_SRC1_ALPHA
-            } else if (blend == GpuBlend.Max) {
-                op = 5u; // D3D12_BLEND_OP_MAX
-            } else if (blend == GpuBlend.SrcAlpha) {
-                srcRgb = 5u; dstRgb = 6u; // SRC_ALPHA, INV_SRC_ALPHA
-                srcA = 2u;   dstA = 6u; // ONE, INV_SRC_ALPHA
-            } else if (blend == GpuBlend.PremulOver) {
-                srcRgb = 2u; dstRgb = 6u; // ONE, INV_SRC_ALPHA
-                srcA = 2u;   dstA = 6u;
-            }
-            NativeMemory.Write<uint>(desc + (nint)136, srcRgb);
-            NativeMemory.Write<uint>(desc + (nint)140, dstRgb);
-            NativeMemory.Write<uint>(desc + (nint)144, op);
-            NativeMemory.Write<uint>(desc + (nint)148, srcA);
-            NativeMemory.Write<uint>(desc + (nint)152, dstA);
-            NativeMemory.Write<uint>(desc + (nint)156, op);
-        }
-        NativeMemory.Write<byte>(desc + (nint)164, (byte)0x0F); // ColorWriteEnable = ALL
-        NativeMemory.Write<uint>(desc + (nint)448, 0xFFFFFFFFu); // SampleMask
-        NativeMemory.Write<uint>(desc + (nint)452, 3u); // SOLID
-        NativeMemory.Write<uint>(desc + (nint)456, 1u); // CULL_NONE
-        NativeMemory.Write<int>(desc + (nint)476, 1);   // DepthClipEnable
-        NativeMemory.Write<uint>(desc + (nint)572, 3u); // PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-        NativeMemory.Write<uint>(desc + (nint)576, 1u); // NumRenderTargets
-        NativeMemory.Write<uint>(desc + (nint)580, dxgiFmt);
-        NativeMemory.Write<uint>(desc + (nint)616, 1u); // SampleDesc.Count
-
+        nint desc = NativeMemory.Alloc(656);
+        if (desc == (nint)0) { return (nint)0; }
         nint pso = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.device, 10),
-            this.device, desc, D3d12Api.IidD3D12PipelineState, ref pso);
-        NativeMemory.Free(desc);
+        int hr = -1;
+        try {
+            NativeMemory.Fill(desc, 0, 656);
+            NativeMemory.Write<nint>(desc + (nint)0, this.rootSig);
+            NativeMemory.Write<nint>(desc + (nint)8, NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(vs, 3), vs));
+            NativeMemory.Write<ulong>(desc + (nint)16, NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(vs, 4), vs));
+            NativeMemory.Write<nint>(desc + (nint)24, NativeMemory.Invoke<nint>(D3d12Api.VtblSlot(ps, 3), ps));
+            NativeMemory.Write<ulong>(desc + (nint)32, NativeMemory.Invoke<ulong>(D3d12Api.VtblSlot(ps, 4), ps));
+
+            // BlendState.RenderTarget[0] @ 128
+            if (blend == GpuBlend.Premul || blend == GpuBlend.Max || blend == GpuBlend.SrcAlpha || blend == GpuBlend.PremulOver) {
+                NativeMemory.Write<int>(desc + (nint)128, 1); // BlendEnable
+                uint srcRgb = 2u; uint dstRgb = 2u; uint op = 1u;
+                uint srcA = 2u; uint dstA = 2u;
+                if (blend == GpuBlend.Premul) {
+                    srcRgb = 16u; dstRgb = 17u; // SRC1_COLOR, INV_SRC1_COLOR
+                    srcA = 2u;    dstA = 19u;   // ONE, INV_SRC1_ALPHA
+                } else if (blend == GpuBlend.Max) {
+                    op = 5u; // D3D12_BLEND_OP_MAX
+                } else if (blend == GpuBlend.SrcAlpha) {
+                    srcRgb = 5u; dstRgb = 6u; // SRC_ALPHA, INV_SRC_ALPHA
+                    srcA = 2u;   dstA = 6u; // ONE, INV_SRC_ALPHA
+                } else if (blend == GpuBlend.PremulOver) {
+                    srcRgb = 2u; dstRgb = 6u; // ONE, INV_SRC_ALPHA
+                    srcA = 2u;   dstA = 6u;
+                }
+                NativeMemory.Write<uint>(desc + (nint)136, srcRgb);
+                NativeMemory.Write<uint>(desc + (nint)140, dstRgb);
+                NativeMemory.Write<uint>(desc + (nint)144, op);
+                NativeMemory.Write<uint>(desc + (nint)148, srcA);
+                NativeMemory.Write<uint>(desc + (nint)152, dstA);
+                NativeMemory.Write<uint>(desc + (nint)156, op);
+            }
+            NativeMemory.Write<byte>(desc + (nint)164, (byte)0x0F); // ColorWriteEnable = ALL
+            NativeMemory.Write<uint>(desc + (nint)448, 0xFFFFFFFFu); // SampleMask
+            NativeMemory.Write<uint>(desc + (nint)452, 3u); // SOLID
+            NativeMemory.Write<uint>(desc + (nint)456, 1u); // CULL_NONE
+            NativeMemory.Write<int>(desc + (nint)476, 1);   // DepthClipEnable
+            NativeMemory.Write<uint>(desc + (nint)572, 3u); // PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            NativeMemory.Write<uint>(desc + (nint)576, 1u); // NumRenderTargets
+            NativeMemory.Write<uint>(desc + (nint)580, dxgiFmt);
+            NativeMemory.Write<uint>(desc + (nint)616, 1u); // SampleDesc.Count
+
+            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.device, 10),
+                this.device, desc, D3d12Api.IidD3D12PipelineState, ref pso);
+        } finally {
+            NativeMemory.Free(desc);
+        }
         if (hr < 0 || pso == (nint)0) { return (nint)0; }
         this.pipelines[key] = pso;
         if (fastSlot >= 0 && this.fastPipelines != null) { this.fastPipelines[fastSlot] = pso; }
@@ -1276,45 +1314,51 @@ public class D3d12GpuDevice : IGpuDevice {
                 this.readbackCapacity = capacity;
             }
         }
-        if (!this.EnsureCmdOpen()) {
-            if (!cache) { D3d12Api.Release(ref rb); }
-            return;
-        }
-        this.MaterializeClear(t);
-        this.Transition(t, StateCopySource);
+        bool mappedOk = false;
+        try {
+            if (!this.EnsureCmdOpen()) {
+                return;
+            }
+            this.MaterializeClear(t);
+            this.Transition(t, StateCopySource);
 
-        nint dstLoc = this.scratch + (nint)320; NativeMemory.Fill(dstLoc, 0, 48);
-        NativeMemory.Write<nint>(dstLoc + (nint)0, rb);
-        NativeMemory.Write<uint>(dstLoc + (nint)8, 1u); // PLACED_FOOTPRINT
-        NativeMemory.Write<uint>(dstLoc + (nint)24, t.DxgiFmt);
-        NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)w);
-        NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)h);
-        NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)pitch);
-        nint srcLoc = this.scratch + (nint)368; NativeMemory.Fill(srcLoc, 0, 48);
-        NativeMemory.Write<nint>(srcLoc + (nint)0, t.Res);
-        nint box = this.scratch + (nint)416;
-        NativeMemory.Write<uint>(box + (nint)0, (uint)x);
-        NativeMemory.Write<uint>(box + (nint)4, (uint)y);
-        NativeMemory.Write<uint>(box + (nint)8, 0u);
-        NativeMemory.Write<uint>(box + (nint)12, (uint)(x + w));
-        NativeMemory.Write<uint>(box + (nint)16, (uint)(y + h));
-        NativeMemory.Write<uint>(box + (nint)20, 1u);
-        NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 16), this.cmdList, dstLoc, 0u, 0u, 0u, srcLoc, box);
-        this.Transition(t, StatePixelShaderResource);
-        this.Submit(true);
+            nint dstLoc = this.scratch + (nint)320; NativeMemory.Fill(dstLoc, 0, 48);
+            NativeMemory.Write<nint>(dstLoc + (nint)0, rb);
+            NativeMemory.Write<uint>(dstLoc + (nint)8, 1u); // PLACED_FOOTPRINT
+            NativeMemory.Write<uint>(dstLoc + (nint)24, t.DxgiFmt);
+            NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)w);
+            NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)h);
+            NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)pitch);
+            nint srcLoc = this.scratch + (nint)368; NativeMemory.Fill(srcLoc, 0, 48);
+            NativeMemory.Write<nint>(srcLoc + (nint)0, t.Res);
+            nint box = this.scratch + (nint)416;
+            NativeMemory.Write<uint>(box + (nint)0, (uint)x);
+            NativeMemory.Write<uint>(box + (nint)4, (uint)y);
+            NativeMemory.Write<uint>(box + (nint)8, 0u);
+            NativeMemory.Write<uint>(box + (nint)12, (uint)(x + w));
+            NativeMemory.Write<uint>(box + (nint)16, (uint)(y + h));
+            NativeMemory.Write<uint>(box + (nint)20, 1u);
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 16), this.cmdList, dstLoc, 0u, 0u, 0u, srcLoc, box);
+            this.Transition(t, StatePixelShaderResource);
+            this.Submit(true);
 
-        nint range = this.scratch + (nint)16;
-        NativeMemory.Write<ulong>(range + (nint)0, 0UL);
-        NativeMemory.Write<ulong>(range + (nint)8, (ulong)totalBytes);
-        nint mapped = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(rb, 8), rb, 0u, range, ref mapped);
-        if (hr >= 0 && mapped != (nint)0) {
-            NativeMemory.Copy2D(dst, dstStride == 0 ? rowBytes : dstStride, mapped, pitch, rowBytes, h);
-            nint emptyW = this.scratch + (nint)32; NativeMemory.Fill(emptyW, 0, 16);
-            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(rb, 9), rb, 0u, emptyW);
+            nint range = this.scratch + (nint)16;
+            NativeMemory.Write<ulong>(range + (nint)0, 0UL);
+            NativeMemory.Write<ulong>(range + (nint)8, (ulong)totalBytes);
+            nint mapped = (nint)0;
+            int hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(rb, 8), rb, 0u, range, ref mapped);
+            if (hr >= 0 && mapped != (nint)0) {
+                mappedOk = true;
+                NativeMemory.Copy2D(dst, dstStride == 0 ? rowBytes : dstStride, mapped, pitch, rowBytes, h);
+            }
+        } finally {
+            if (mappedOk && rb != (nint)0) {
+                nint emptyW = this.scratch + (nint)32; NativeMemory.Fill(emptyW, 0, 16);
+                NativeMemory.InvokeVoid(D3d12Api.VtblSlot(rb, 9), rb, 0u, emptyW);
+            }
+            if (!cache && rb != (nint)0 && rb != this.readbackBuffer) { D3d12Api.Release(ref rb); }
         }
-        if (!cache) { D3d12Api.Release(ref rb); }
     }
 
     // ---- 绘制状态与绘制 ----
@@ -1648,25 +1692,31 @@ public class D3d12GpuDevice : IGpuDevice {
         }
 
         // DXGI_SWAP_CHAIN_DESC1 (48B): FLIP_SEQUENTIAL (3u) 原生支持 Present1 脏矩形
-        nint desc = NativeMemory.Alloc(48); NativeMemory.Fill(desc, 0, 48);
-        NativeMemory.Write<uint>(desc + (nint)0, (uint)width);
-        NativeMemory.Write<uint>(desc + (nint)4, (uint)height);
-        NativeMemory.Write<uint>(desc + (nint)8, DxgiBgra8);
-        NativeMemory.Write<uint>(desc + (nint)16, 1u);   // SampleDesc.Count
-        NativeMemory.Write<uint>(desc + (nint)24, 0x20u); // RENDER_TARGET_OUTPUT
-        NativeMemory.Write<uint>(desc + (nint)28, 2u);   // BufferCount
-        NativeMemory.Write<uint>(desc + (nint)32, 0u);   // SCALING_STRETCH
-        NativeMemory.Write<uint>(desc + (nint)36, 3u);   // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+        nint desc = (nint)0;
         nint sc1 = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.dxgiFactory4, 15),
-            this.dxgiFactory4, this.cmdQueue, s.Hwnd, desc, (nint)0, (nint)0, ref sc1);
-        NativeMemory.Free(desc);
-        if (hr < 0 || sc1 == (nint)0) { return false; }
-        NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.dxgiFactory4, 8), this.dxgiFactory4, s.Hwnd, 2u);
-
         nint sc3 = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(sc1, 0), sc1, D3d12Api.IidDxgiSwapChain3, ref sc3);
-        D3d12Api.Release(ref sc1);
+        int hr = -1;
+        try {
+            desc = NativeMemory.Alloc(48);
+            if (desc == (nint)0) { return false; }
+            NativeMemory.Fill(desc, 0, 48);
+            NativeMemory.Write<uint>(desc + (nint)0, (uint)width);
+            NativeMemory.Write<uint>(desc + (nint)4, (uint)height);
+            NativeMemory.Write<uint>(desc + (nint)8, DxgiBgra8);
+            NativeMemory.Write<uint>(desc + (nint)16, 1u);   // SampleDesc.Count
+            NativeMemory.Write<uint>(desc + (nint)24, 0x20u); // RENDER_TARGET_OUTPUT
+            NativeMemory.Write<uint>(desc + (nint)28, 2u);   // BufferCount
+            NativeMemory.Write<uint>(desc + (nint)32, 0u);   // SCALING_STRETCH
+            NativeMemory.Write<uint>(desc + (nint)36, 3u);   // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.dxgiFactory4, 15),
+                this.dxgiFactory4, this.cmdQueue, s.Hwnd, desc, (nint)0, (nint)0, ref sc1);
+            if (hr < 0 || sc1 == (nint)0) { return false; }
+            NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.dxgiFactory4, 8), this.dxgiFactory4, s.Hwnd, 2u);
+            hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(sc1, 0), sc1, D3d12Api.IidDxgiSwapChain3, ref sc3);
+        } finally {
+            if (sc1 != (nint)0) { D3d12Api.Release(ref sc1); }
+            if (desc != (nint)0) { NativeMemory.Free(desc); }
+        }
         if (hr < 0 || sc3 == (nint)0) { return false; }
         s.SwapChain3 = sc3;
         if (!this.AcquireSwapBackBuffers(s)) { this.ReleaseSlot(s); return false; }

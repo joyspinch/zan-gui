@@ -52,36 +52,47 @@ public partial class LinuxPlatform {
     // 懒建选区持有窗口与原子；只要 libX11 与显示可用即成功，不依赖应用是否已建窗口。
     private static bool EnsureClipWindow() {
         if (!LinuxPlatform.EnsureX11()) { return false; }
-        if (LinuxPlatform.clipWin != (nint)0) { return true; }
+        if (LinuxPlatform.clipWin != (nint)0 && LinuxPlatform.clipEvBuf != (nint)0) { return true; }
         if (LinuxPlatform.fnXCreateSimpleWindow == (nint)0 || LinuxPlatform.fnXSetSelectionOwner == (nint)0 ||
             LinuxPlatform.fnXConvertSelection == (nint)0 || LinuxPlatform.fnXGetWindowProperty == (nint)0) {
             return false;
         }
+        if (LinuxPlatform.clipEvBuf == (nint)0) {
+            LinuxPlatform.clipEvBuf = NativeMemory.Alloc(192);
+            if (LinuxPlatform.clipEvBuf == (nint)0) { return false; }
+        }
         nint w = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXCreateSimpleWindow,
             LinuxPlatform.dpy, LinuxPlatform.rootWin, -10, -10, 1U, 1U, 0U, 0L, 0L);
         if (w == (nint)0) { return false; }
-        if (LinuxPlatform.fnXSelectInput != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, w, LinuxPlatform.PropertyChangeMask);
+        bool adopted = false;
+        try {
+            if (LinuxPlatform.fnXSelectInput != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, w, LinuxPlatform.PropertyChangeMask);
+            }
+            LinuxPlatform.atomClipboard = LinuxPlatform.InternAtom("CLIPBOARD");
+            LinuxPlatform.atomTargets = LinuxPlatform.InternAtom("TARGETS");
+            LinuxPlatform.atomUtf8String = LinuxPlatform.InternAtom("UTF8_STRING");
+            LinuxPlatform.atomText = LinuxPlatform.InternAtom("TEXT");
+            LinuxPlatform.atomIncr = LinuxPlatform.InternAtom("INCR");
+            LinuxPlatform.atomClipProperty = LinuxPlatform.InternAtom("ZAN_GUI_CLIPBOARD");
+            long units = 0L;
+            if (LinuxPlatform.fnXExtendedMaxRequestSize != (nint)0) {
+                units = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXExtendedMaxRequestSize, LinuxPlatform.dpy);
+            }
+            if (units <= 0L && LinuxPlatform.fnXMaxRequestSize != (nint)0) {
+                units = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXMaxRequestSize, LinuxPlatform.dpy);
+            }
+            LinuxPlatform.clipChunk = X11Selection.ChunkBytes(units);
+            if (LinuxPlatform.clipTransfers == null) { LinuxPlatform.clipTransfers = new List<X11IncrTransfer>(); }
+            LinuxPlatform.clipWin = w;
+            adopted = true;
+            LinuxPlatform.Flush();
+            return true;
+        } finally {
+            if (!adopted && w != (nint)0 && LinuxPlatform.fnXDestroyWindow != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDestroyWindow, LinuxPlatform.dpy, w);
+            }
         }
-        LinuxPlatform.clipWin = w;
-        LinuxPlatform.atomClipboard = LinuxPlatform.InternAtom("CLIPBOARD");
-        LinuxPlatform.atomTargets = LinuxPlatform.InternAtom("TARGETS");
-        LinuxPlatform.atomUtf8String = LinuxPlatform.InternAtom("UTF8_STRING");
-        LinuxPlatform.atomText = LinuxPlatform.InternAtom("TEXT");
-        LinuxPlatform.atomIncr = LinuxPlatform.InternAtom("INCR");
-        LinuxPlatform.atomClipProperty = LinuxPlatform.InternAtom("ZAN_GUI_CLIPBOARD");
-        long units = 0L;
-        if (LinuxPlatform.fnXExtendedMaxRequestSize != (nint)0) {
-            units = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXExtendedMaxRequestSize, LinuxPlatform.dpy);
-        }
-        if (units <= 0L && LinuxPlatform.fnXMaxRequestSize != (nint)0) {
-            units = NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXMaxRequestSize, LinuxPlatform.dpy);
-        }
-        LinuxPlatform.clipChunk = X11Selection.ChunkBytes(units);
-        if (LinuxPlatform.clipTransfers == null) { LinuxPlatform.clipTransfers = new List<X11IncrTransfer>(); }
-        if (LinuxPlatform.clipEvBuf == (nint)0) { LinuxPlatform.clipEvBuf = NativeMemory.Alloc(192); }
-        LinuxPlatform.Flush();
-        return LinuxPlatform.clipEvBuf != (nint)0;
     }
 
     private static nint SelectionOwner(long selection) {
@@ -144,10 +155,13 @@ public partial class LinuxPlatform {
             if (buf == (nint)0) {
                 reply = X11Selection.ReplyRefuse;
             } else {
-                Marshal.Copy(offered, 0, buf, offered.Length);
-                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXChangeProperty, LinuxPlatform.dpy, requestor, property,
-                    X11Selection.AtomXaAtom, 32, 0, buf, offered.Length);
-                NativeMemory.Free(buf);
+                try {
+                    Marshal.Copy(offered, 0, buf, offered.Length);
+                    NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXChangeProperty, LinuxPlatform.dpy, requestor, property,
+                        X11Selection.AtomXaAtom, 32, 0, buf, offered.Length);
+                } finally {
+                    NativeMemory.Free(buf);
+                }
             }
         } else if (reply != X11Selection.ReplyRefuse) {
             byte[] data = X11Selection.EncodeText(LinuxPlatform.clipText, reply);
@@ -262,16 +276,17 @@ public partial class LinuxPlatform {
         int xfd = LinuxPlatform.fnXConnectionNumber != (nint)0
             ? NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXConnectionNumber, LinuxPlatform.dpy)
             : -1;
+        if (xfd < 0) { return; }
         nint pfd = NativeMemory.Alloc(8);
-        if (pfd == (nint)0 || xfd < 0) {
-            if (pfd != (nint)0) { NativeMemory.Free(pfd); }
-            return;
+        if (pfd == (nint)0) { return; }
+        try {
+            Marshal.WriteInt32(pfd, 0, xfd);
+            Marshal.WriteInt16(pfd, 4, (short)1);
+            Marshal.WriteInt16(pfd, 6, (short)0);
+            LinuxX11Native.PosixPoll(pfd, 1L, remain > 50L ? 50 : (int)remain);
+        } finally {
+            NativeMemory.Free(pfd);
         }
-        Marshal.WriteInt32(pfd, 0, xfd);
-        Marshal.WriteInt16(pfd, 4, (short)1);
-        Marshal.WriteInt16(pfd, 6, (short)0);
-        LinuxX11Native.PosixPoll(pfd, 1L, remain > 50L ? 50 : (int)remain);
-        NativeMemory.Free(pfd);
     }
 
     // 丢掉 clipWin 上已排队的 PropertyNotify：上一次读取的删除/写入、以及对方写 INCR 头时产生的
@@ -298,24 +313,27 @@ public partial class LinuxPlatform {
             long count = Marshal.ReadInt64(outs, 16);
             long after = Marshal.ReadInt64(outs, 24);
             nint data = Marshal.ReadIntPtr(outs, 32);
-            int verdict = X11Selection.TakeVerdict(rc, type, after, LinuxPlatform.atomIncr);
-            int result = verdict == X11Selection.TakeAbsent ? X11Selection.TakeAbsent : -1;
-            if (verdict == X11Selection.TakeIncrHeader || verdict == X11Selection.TakeData) {
-                outType = type;
-                if (verdict == X11Selection.TakeIncrHeader) {
-                    result = 0;
-                } else if (format == 8) {
-                    int n = (int)count;
-                    if (n > 0 && data != (nint)0) {
-                        byte[] b = new byte[n];
-                        Marshal.Copy(data, b, 0, n);
-                        chunks.Add(b);
+            try {
+                int verdict = X11Selection.TakeVerdict(rc, type, after, LinuxPlatform.atomIncr);
+                int result = verdict == X11Selection.TakeAbsent ? X11Selection.TakeAbsent : -1;
+                if (verdict == X11Selection.TakeIncrHeader || verdict == X11Selection.TakeData) {
+                    outType = type;
+                    if (verdict == X11Selection.TakeIncrHeader) {
+                        result = 0;
+                    } else if (format == 8) {
+                        int n = (int)count;
+                        if (n > 0 && data != (nint)0) {
+                            byte[] b = new byte[n];
+                            Marshal.Copy(data, b, 0, n);
+                            chunks.Add(b);
+                        }
+                        result = n > 0 ? n : 0;
                     }
-                    result = n > 0 ? n : 0;
                 }
+                return result;
+            } finally {
+                LinuxPlatform.XFreeIf(data);
             }
-            LinuxPlatform.XFreeIf(data);
-            return result;
         } finally {
             NativeMemory.Free(outs);
         }

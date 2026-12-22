@@ -62,7 +62,7 @@ internal class MtlRetiredPresent {
     public nint Fence;
 }
 
-public class MtlGpuDevice : IGpuDevice {
+public class MtlGpuDevice : IGpuDevice, IDisposable {
     private const int RingSlots = 3;
     private const long RingInitialBytes = 256L * 1024L;
     private const int BytesPerQuad = 38 * 4;
@@ -253,9 +253,13 @@ public class MtlGpuDevice : IGpuDevice {
             return false;
         }
         nint pool = MtlObjc.Push();
-        bool ok = this.InitializeIn();
-        MtlObjc.Pop(pool);
-        if (!ok) { this.ReleaseAll(); }
+        bool ok = false;
+        try {
+            ok = this.InitializeIn();
+        } finally {
+            MtlObjc.Pop(pool);
+            if (!ok) { this.ReleaseAll(); }
+        }
         return ok;
     }
 
@@ -271,22 +275,30 @@ public class MtlGpuDevice : IGpuDevice {
             return false;
         }
         nint opts = MtlObjc.Msg(MtlObjc.Msg(MtlObjc.Cls("MTLCompileOptions"), "alloc"), "init");
-        // 精确数学：MTLMathModeSafe（macOS 15+），老系统退回 fastMathEnabled = NO。
-        if ((NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, opts, MtlObjc.Sel("respondsToSelector:"), MtlObjc.Sel("setMathMode:")) & 255) != 0) {
-            MtlObjc.SetLong(opts, "setMathMode:", 0L);
-        } else {
-            NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, opts, MtlObjc.Sel("setFastMathEnabled:"), 0);
-        }
-        nint errBox = NativeMemory.Alloc(8);
-        Marshal.WriteIntPtr(errBox, 0, (nint)0);
-        this.library = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
-            MtlObjc.Sel("newLibraryWithSource:options:error:"), MtlObjc.NsString(MtlShaders.Source()), opts, errBox);
-        nint err = Marshal.ReadIntPtr(errBox, 0);
-        NativeMemory.Free(errBox);
-        MtlObjc.Release(opts);
-        if (this.library == (nint)0) {
-            this.lastError = "Metal shader compile failed: " + MtlObjc.ErrorText(err);
-            return false;
+        nint errBox = (nint)0;
+        try {
+            // 精确数学：MTLMathModeSafe（macOS 15+），老系统退回 fastMathEnabled = NO。
+            if ((NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, opts, MtlObjc.Sel("respondsToSelector:"), MtlObjc.Sel("setMathMode:")) & 255) != 0) {
+                MtlObjc.SetLong(opts, "setMathMode:", 0L);
+            } else {
+                NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, opts, MtlObjc.Sel("setFastMathEnabled:"), 0);
+            }
+            errBox = NativeMemory.Alloc(8);
+            if (errBox == (nint)0) {
+                this.lastError = "Metal errBox alloc failed.";
+                return false;
+            }
+            Marshal.WriteIntPtr(errBox, 0, (nint)0);
+            this.library = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
+                MtlObjc.Sel("newLibraryWithSource:options:error:"), MtlObjc.NsString(MtlShaders.Source()), opts, errBox);
+            nint err = Marshal.ReadIntPtr(errBox, 0);
+            if (this.library == (nint)0) {
+                this.lastError = "Metal shader compile failed: " + MtlObjc.ErrorText(err);
+                return false;
+            }
+        } finally {
+            if (errBox != (nint)0) { NativeMemory.Free(errBox); }
+            MtlObjc.Release(opts);
         }
         this.vfn[ProgShape] = this.Function("zshape_vs");
         this.ffn[ProgShape] = this.Function("zshape_fs");
@@ -400,54 +412,61 @@ public class MtlGpuDevice : IGpuDevice {
             return cached;
         }
         nint pool = MtlObjc.Push();
-        nint desc = MtlObjc.Msg(MtlObjc.Msg(MtlObjc.Cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
-        MtlObjc.Msg1(desc, "setVertexFunction:", this.vfn[prog]);
-        MtlObjc.Msg1(desc, "setFragmentFunction:", this.ffn[prog]);
-        nint ca = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, MtlObjc.Msg(desc, "colorAttachments"),
-                                                  MtlObjc.Sel("objectAtIndexedSubscript:"), 0L);
-        MtlObjc.SetLong(ca, "setPixelFormat:", pix);
-        if (blend == GpuBlend.Premul || blend == GpuBlend.Max || blend == GpuBlend.SrcAlpha || blend == GpuBlend.PremulOver) {
-            NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, ca, MtlObjc.Sel("setBlendingEnabled:"), 1);
-            long op = blend == GpuBlend.Max ? 4L : 0L;
-            long srcRgb = 1L;
-            long dstRgb = 1L;
-            long srcA = 1L;
-            long dstA = 1L;
-            if (blend == GpuBlend.Premul) {
-                // 双源：SRC1_COLOR / ONE_MINUS_SRC1_COLOR，alpha ONE / ONE_MINUS_SRC1_ALPHA（同 GL）。
-                srcRgb = 15L;
-                dstRgb = 16L;
-                srcA = 1L;
-                dstA = 18L;
-            } else if (blend == GpuBlend.SrcAlpha) {
-                srcRgb = 4L;
-                dstRgb = 5L;
-                srcA = 1L;
-                dstA = 5L;
-            } else if (blend == GpuBlend.PremulOver) {
-                // 预乘 Alpha Porter-Duff Over：ONE / ONE_MINUS_SRC_ALPHA（全端硬件直混，零快照 Blit）。
-                srcRgb = 1L;
-                dstRgb = 5L;
-                srcA = 1L;
-                dstA = 5L;
+        nint desc = (nint)0;
+        nint errBox = (nint)0;
+        nint ps = (nint)0;
+        try {
+            desc = MtlObjc.Msg(MtlObjc.Msg(MtlObjc.Cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+            MtlObjc.Msg1(desc, "setVertexFunction:", this.vfn[prog]);
+            MtlObjc.Msg1(desc, "setFragmentFunction:", this.ffn[prog]);
+            nint ca = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, MtlObjc.Msg(desc, "colorAttachments"),
+                                                      MtlObjc.Sel("objectAtIndexedSubscript:"), 0L);
+            MtlObjc.SetLong(ca, "setPixelFormat:", pix);
+            if (blend == GpuBlend.Premul || blend == GpuBlend.Max || blend == GpuBlend.SrcAlpha || blend == GpuBlend.PremulOver) {
+                NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, ca, MtlObjc.Sel("setBlendingEnabled:"), 1);
+                long op = blend == GpuBlend.Max ? 4L : 0L;
+                long srcRgb = 1L;
+                long dstRgb = 1L;
+                long srcA = 1L;
+                long dstA = 1L;
+                if (blend == GpuBlend.Premul) {
+                    // 双源：SRC1_COLOR / ONE_MINUS_SRC1_COLOR，alpha ONE / ONE_MINUS_SRC1_ALPHA（同 GL）。
+                    srcRgb = 15L;
+                    dstRgb = 16L;
+                    srcA = 1L;
+                    dstA = 18L;
+                } else if (blend == GpuBlend.SrcAlpha) {
+                    srcRgb = 4L;
+                    dstRgb = 5L;
+                    srcA = 1L;
+                    dstA = 5L;
+                } else if (blend == GpuBlend.PremulOver) {
+                    // 预乘 Alpha Porter-Duff Over：ONE / ONE_MINUS_SRC_ALPHA（全端硬件直混，零快照 Blit）。
+                    srcRgb = 1L;
+                    dstRgb = 5L;
+                    srcA = 1L;
+                    dstA = 5L;
+                }
+                MtlObjc.SetLong(ca, "setRgbBlendOperation:", op);
+                MtlObjc.SetLong(ca, "setAlphaBlendOperation:", op);
+                MtlObjc.SetLong(ca, "setSourceRGBBlendFactor:", srcRgb);
+                MtlObjc.SetLong(ca, "setDestinationRGBBlendFactor:", dstRgb);
+                MtlObjc.SetLong(ca, "setSourceAlphaBlendFactor:", srcA);
+                MtlObjc.SetLong(ca, "setDestinationAlphaBlendFactor:", dstA);
             }
-            MtlObjc.SetLong(ca, "setRgbBlendOperation:", op);
-            MtlObjc.SetLong(ca, "setAlphaBlendOperation:", op);
-            MtlObjc.SetLong(ca, "setSourceRGBBlendFactor:", srcRgb);
-            MtlObjc.SetLong(ca, "setDestinationRGBBlendFactor:", dstRgb);
-            MtlObjc.SetLong(ca, "setSourceAlphaBlendFactor:", srcA);
-            MtlObjc.SetLong(ca, "setDestinationAlphaBlendFactor:", dstA);
+            errBox = NativeMemory.Alloc(8);
+            if (errBox == (nint)0) { return (nint)0; }
+            Marshal.WriteIntPtr(errBox, 0, (nint)0);
+            ps = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
+                MtlObjc.Sel("newRenderPipelineStateWithDescriptor:error:"), desc, errBox);
+            if (ps == (nint)0) {
+                this.lastError = "Metal pipeline creation failed: " + MtlObjc.ErrorText(Marshal.ReadIntPtr(errBox, 0));
+            }
+        } finally {
+            if (errBox != (nint)0) { NativeMemory.Free(errBox); }
+            if (desc != (nint)0) { MtlObjc.Release(desc); }
+            MtlObjc.Pop(pool);
         }
-        nint errBox = NativeMemory.Alloc(8);
-        Marshal.WriteIntPtr(errBox, 0, (nint)0);
-        nint ps = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
-            MtlObjc.Sel("newRenderPipelineStateWithDescriptor:error:"), desc, errBox);
-        if (ps == (nint)0) {
-            this.lastError = "Metal pipeline creation failed: " + MtlObjc.ErrorText(Marshal.ReadIntPtr(errBox, 0));
-        }
-        NativeMemory.Free(errBox);
-        MtlObjc.Release(desc);
-        MtlObjc.Pop(pool);
         if (ps != (nint)0) {
             this.pipelines[key] = ps;
             if (slot >= 0) { this.fastPipelines[slot] = ps; }
@@ -951,22 +970,28 @@ public class MtlGpuDevice : IGpuDevice {
                 this.readbackCapacity = capacity;
             }
         }
-        this.Materialize(t, th);
-        nint enc = this.MainBlit();
-        NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, enc,
-            this.selCopyTexToBuf,
-            t.Obj, 0L, 0L, MtlObjc.Triple(0, (long)x, (long)y, 0L), MtlObjc.Triple(1, (long)w, (long)h, 1L),
-            buf, 0L, (long)(w * bpp), bytes);
-        t.UseSerial = this.cbSerial;
-        nint fence = this.CommitAll();
-        if (fence != (nint)0) {
-            MtlObjc.Msg(fence, MtlObjc.SelWaitCompleted);
-            MtlObjc.Release(fence);
+        nint fence = (nint)0;
+        try {
+            this.Materialize(t, th);
+            nint enc = this.MainBlit();
+            NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, enc,
+                this.selCopyTexToBuf,
+                t.Obj, 0L, 0L, MtlObjc.Triple(0, (long)x, (long)y, 0L), MtlObjc.Triple(1, (long)w, (long)h, 1L),
+                buf, 0L, (long)(w * bpp), bytes);
+            t.UseSerial = this.cbSerial;
+            fence = this.CommitAll();
+            if (fence != (nint)0) {
+                MtlObjc.Msg(fence, MtlObjc.SelWaitCompleted);
+                MtlObjc.Release(fence);
+                fence = (nint)0;
+            }
+            nint mapped = MtlObjc.Msg(buf, MtlObjc.SelContents);
+            if (dstStride == 0) { NativeMemory.Copy(dst, mapped, (int)bytes); }
+            else { NativeMemory.Copy2D(dst, dstStride, mapped, w * bpp, w * bpp, h); }
+        } finally {
+            if (fence != (nint)0) { MtlObjc.Release(fence); }
+            if (!cache && buf != (nint)0 && buf != this.readbackBuffer) { MtlObjc.Release(buf); }
         }
-        nint mapped = MtlObjc.Msg(buf, MtlObjc.SelContents);
-        if (dstStride == 0) { NativeMemory.Copy(dst, mapped, (int)bytes); }
-        else { NativeMemory.Copy2D(dst, dstStride, mapped, w * bpp, w * bpp, h); }
-        if (!cache) { MtlObjc.Release(buf); }
     }
 
     // ---- 绘制状态 ----

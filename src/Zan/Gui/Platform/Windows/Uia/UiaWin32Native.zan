@@ -44,52 +44,71 @@ public class UiaWin32Native : IUiaNative {
 
     public nint AllocBstr(string s) {
         nint w = Wide.Of(s != null ? s : "");
-        nint b = UiaWin32Native.SysAllocString(w);
-        Wide.Free(w);
-        return b;
+        if (w == (nint)0) { return (nint)0; }
+        try {
+            return UiaWin32Native.SysAllocString(w);
+        } finally {
+            Wide.Free(w);
+        }
     }
     public string ReadWide(nint p) { return p == (nint)0 ? "" : Wide.Read(p); }
     public nint IntArray(int[] values) {
-        nint sa = UiaWin32Native.SafeArrayCreateVector((ushort)UiaIds.VtI4, 0, (uint)values.Length);
-        if (sa == (nint)0) { return (nint)0; }
+        int len = values != null ? values.Length : 0;
+        nint sa = UiaWin32Native.SafeArrayCreateVector((ushort)UiaIds.VtI4, 0, (uint)len);
+        if (sa == (nint)0 || len == 0) { return sa; }
         nint buf = NativeMemory.Alloc(8);
-        for (int i = 0; i < values.Length; i = i + 1) {
-            Marshal.WriteInt32(buf, 0, i);
-            Marshal.WriteInt32(buf, 4, values[i]);
-            UiaWin32Native.SafeArrayPutElement(sa, buf, buf + 4);
+        if (buf == (nint)0) { return sa; }
+        try {
+            for (int i = 0; i < len; i = i + 1) {
+                Marshal.WriteInt32(buf, 0, i);
+                Marshal.WriteInt32(buf, 4, values[i]);
+                UiaWin32Native.SafeArrayPutElement(sa, buf, buf + 4);
+            }
+            return sa;
+        } finally {
+            NativeMemory.Free(buf);
         }
-        NativeMemory.Free(buf);
-        return sa;
     }
     public nint UnknownArray(nint[] items) {
-        nint sa = UiaWin32Native.SafeArrayCreateVector((ushort)13, 0, (uint)items.Length); // VT_UNKNOWN
-        if (sa == (nint)0) { return (nint)0; }
+        int len = items != null ? items.Length : 0;
+        nint sa = UiaWin32Native.SafeArrayCreateVector((ushort)13, 0, (uint)len); // VT_UNKNOWN
+        if (sa == (nint)0 || len == 0) { return sa; }
         nint idx = NativeMemory.Alloc(4);
-        for (int i = 0; i < items.Length; i = i + 1) {
-            Marshal.WriteInt32(idx, 0, i);
-            UiaWin32Native.SafeArrayPutElement(sa, idx, items[i]); // VT_UNKNOWN：传接口指针本身，数组 AddRef
+        if (idx == (nint)0) { return sa; }
+        try {
+            for (int i = 0; i < len; i = i + 1) {
+                Marshal.WriteInt32(idx, 0, i);
+                UiaWin32Native.SafeArrayPutElement(sa, idx, items[i]); // VT_UNKNOWN：传接口指针本身，数组 AddRef
+            }
+            return sa;
+        } finally {
+            NativeMemory.Free(idx);
         }
-        NativeMemory.Free(idx);
-        return sa;
     }
     int[] MapPoint(nint hwnd, int x, int y, bool toScreen) {
         nint pt = NativeMemory.Alloc(8);
-        Marshal.WriteInt32(pt, 0, x);
-        Marshal.WriteInt32(pt, 4, y);
-        if (toScreen) { UiaWin32Native.ClientToScreenW(hwnd, pt); } else { UiaWin32Native.ScreenToClientW(hwnd, pt); }
-        int[] r = new int[] { Marshal.ReadInt32(pt, 0), Marshal.ReadInt32(pt, 4) };
-        NativeMemory.Free(pt);
-        return r;
+        if (pt == (nint)0) { return new int[] { x, y }; }
+        try {
+            Marshal.WriteInt32(pt, 0, x);
+            Marshal.WriteInt32(pt, 4, y);
+            if (toScreen) { UiaWin32Native.ClientToScreenW(hwnd, pt); } else { UiaWin32Native.ScreenToClientW(hwnd, pt); }
+            return new int[] { Marshal.ReadInt32(pt, 0), Marshal.ReadInt32(pt, 4) };
+        } finally {
+            NativeMemory.Free(pt);
+        }
     }
     public int[] ClientToScreen(nint hwnd, int x, int y) { return this.MapPoint(hwnd, x, y, true); }
     public int[] ScreenToClient(nint hwnd, int x, int y) { return this.MapPoint(hwnd, x, y, false); }
     public nint HostProvider(nint hwnd) {
         nint pp = NativeMemory.Alloc(8);
-        Marshal.WriteInt64(pp, 0L);
-        int hr = this.fnHostFromHwnd != (nint)0 ? NativeMemory.Invoke<int>(this.fnHostFromHwnd, hwnd, pp) : 0 - 1;
-        nint p = hr >= 0 ? (nint)Marshal.ReadInt64(pp, 0) : (nint)0;
-        NativeMemory.Free(pp);
-        return p;
+        if (pp == (nint)0) { return (nint)0; }
+        try {
+            Marshal.WriteInt64(pp, 0L);
+            int hr = this.fnHostFromHwnd != (nint)0 ? NativeMemory.Invoke<int>(this.fnHostFromHwnd, hwnd, pp) : 0 - 1;
+            return hr >= 0 ? (nint)Marshal.ReadInt64(pp, 0) : (nint)0;
+        } finally {
+            NativeMemory.Free(pp);
+        }
     }
     public nint ReturnProvider(nint hwnd, nint wParam, nint lParam, nint provider) {
         if (this.fnReturnProvider == (nint)0) { return (nint)0; }
@@ -108,17 +127,24 @@ public class UiaWin32Native : IUiaNative {
         if (this.fnRaiseStructure != (nint)0) { NativeMemory.Invoke<int>(this.fnRaiseStructure, provider, changeType, (nint)0, 0); }
     }
     public void RaisePropertyChanged(nint provider, int propertyId, string newValue) {
-        nint oldV = NativeMemory.Alloc(24);
-        nint newV = NativeMemory.Alloc(24);
-        NativeMemory.Fill(oldV, 0, 24);
-        NativeMemory.Fill(newV, 0, 24);
-        nint b = this.AllocBstr(newValue);
-        Marshal.WriteInt16(newV, 0, (short)UiaIds.VtBstr);
-        Marshal.WriteInt64(newV, 8, (long)b);
-        if (this.fnRaiseProperty != (nint)0) { NativeMemory.Invoke<int>(this.fnRaiseProperty, provider, propertyId, oldV, newV); }
-        UiaWin32Native.SysFreeString(b);
-        NativeMemory.Free(oldV);
-        NativeMemory.Free(newV);
+        nint oldV = (nint)0;
+        nint newV = (nint)0;
+        nint b = (nint)0;
+        try {
+            oldV = NativeMemory.Alloc(24);
+            newV = NativeMemory.Alloc(24);
+            if (oldV == (nint)0 || newV == (nint)0) { return; }
+            NativeMemory.Fill(oldV, 0, 24);
+            NativeMemory.Fill(newV, 0, 24);
+            b = this.AllocBstr(newValue);
+            Marshal.WriteInt16(newV, 0, (short)UiaIds.VtBstr);
+            Marshal.WriteInt64(newV, 8, (long)b);
+            if (this.fnRaiseProperty != (nint)0) { NativeMemory.Invoke<int>(this.fnRaiseProperty, provider, propertyId, oldV, newV); }
+        } finally {
+            if (b != (nint)0) { UiaWin32Native.SysFreeString(b); }
+            if (newV != (nint)0) { NativeMemory.Free(newV); }
+            if (oldV != (nint)0) { NativeMemory.Free(oldV); }
+        }
     }
     public void AddRef(nint unknown) {
         if (unknown != (nint)0) { NativeMemory.Invoke<int>((nint)Marshal.ReadInt64((nint)Marshal.ReadInt64(unknown, 0), 8), unknown); }

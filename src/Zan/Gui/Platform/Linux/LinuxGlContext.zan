@@ -144,109 +144,119 @@ internal class LinuxGlContext : IGlContextPlatform {
             error = "XOpenDisplay returned null.";
             return false;
         }
-        int screen = this.fnXDefaultScreen != (nint)0
-            ? NativeMemory.Invoke<int>(this.fnXDefaultScreen, this.x11Display)
-            : 0;
-        this.presentScreen = screen;
-        this.argbProbed = false;
-        this.glxArgbFbConfig = (nint)0;
-        this.glxOpaqueFbConfig = (nint)0;
-        this.opaqueProbedDepth = 0;
-        // glXGetProcAddress 对未实现的 GLX 扩展也会返回桩函数；以扩展串为准，避免调用不支持的入口触发 X 错误。
-        this.hasSwapControlExt = false;
-        this.hasSwapControlMesa = false;
-        this.fnGlxGetSyncValuesOml = (nint)0;
-        if (this.fnGlxQueryExtensionsString != (nint)0) {
-            nint extPtr = NativeMemory.Invoke<nint>(this.fnGlxQueryExtensionsString, this.x11Display, screen);
-            string? extsRaw = extPtr != (nint)0 ? Marshal.PtrToStringUtf8(extPtr) : "";
-            string exts = extsRaw != null ? extsRaw : "";
-            this.hasSwapControlExt = this.fnGlxSwapIntervalExt != (nint)0 && X11Input.HasExtension(exts, "GLX_EXT_swap_control");
-            this.hasSwapControlMesa = this.fnGlxSwapIntervalMesa != (nint)0 && X11Input.HasExtension(exts, "GLX_MESA_swap_control");
-            if (X11Input.HasExtension(exts, "GLX_OML_sync_control")) {
-                this.fnGlxGetSyncValuesOml = GlLoader.GetProcAddress("glXGetSyncValuesOML");
-            }
-        }
-
-        int count = 0;
+        bool adopted = false;
         nint cfgs = (nint)0;
-        this.canPresent = false;
-        if (this.fnGlxGetVisualFromFbConfig != (nint)0 && this.fnGlxCreateWindow != (nint)0 &&
-            this.fnGlxSwapBuffers != (nint)0 && this.fnXCreateWindow != (nint)0 &&
-            this.fnXCreateColormap != (nint)0) {
-            int[] presentAttribs = new int[] {
-                GlxRenderType, GlxRgbaBit,
-                GlxDrawableType, GlxPbufferBit | GlxWindowBit,
-                GlxRedSize, 8, GlxGreenSize, 8, GlxBlueSize, 8, GlxAlphaSize, 8,
-                GlxDoubleBuffer, 1,
-                0
-            };
-            cfgs = NativeMemory.Invoke<nint>(
-                this.fnGlxChooseFbConfig, this.x11Display, screen, (nint)presentAttribs, ref count
-            );
-            if (cfgs != (nint)0 && count > 0) {
-                this.canPresent = true;
+        try {
+            int screen = this.fnXDefaultScreen != (nint)0
+                ? NativeMemory.Invoke<int>(this.fnXDefaultScreen, this.x11Display)
+                : 0;
+            this.presentScreen = screen;
+            this.argbProbed = false;
+            this.glxArgbFbConfig = (nint)0;
+            this.glxOpaqueFbConfig = (nint)0;
+            this.opaqueProbedDepth = 0;
+            // glXGetProcAddress 对未实现的 GLX 扩展也会返回桩函数；以扩展串为准，避免调用不支持的入口触发 X 错误。
+            this.hasSwapControlExt = false;
+            this.hasSwapControlMesa = false;
+            this.fnGlxGetSyncValuesOml = (nint)0;
+            if (this.fnGlxQueryExtensionsString != (nint)0) {
+                nint extPtr = NativeMemory.Invoke<nint>(this.fnGlxQueryExtensionsString, this.x11Display, screen);
+                string? extsRaw = extPtr != (nint)0 ? Marshal.PtrToStringUtf8(extPtr) : "";
+                string exts = extsRaw != null ? extsRaw : "";
+                this.hasSwapControlExt = this.fnGlxSwapIntervalExt != (nint)0 && X11Input.HasExtension(exts, "GLX_EXT_swap_control");
+                this.hasSwapControlMesa = this.fnGlxSwapIntervalMesa != (nint)0 && X11Input.HasExtension(exts, "GLX_MESA_swap_control");
+                if (X11Input.HasExtension(exts, "GLX_OML_sync_control")) {
+                    this.fnGlxGetSyncValuesOml = GlLoader.GetProcAddress("glXGetSyncValuesOML");
+                }
             }
-        }
-        if (!this.canPresent) {
-            if (cfgs != (nint)0 && this.fnXFree != (nint)0) {
+
+            int count = 0;
+            this.canPresent = false;
+            if (this.fnGlxGetVisualFromFbConfig != (nint)0 && this.fnGlxCreateWindow != (nint)0 &&
+                this.fnGlxSwapBuffers != (nint)0 && this.fnXCreateWindow != (nint)0 &&
+                this.fnXCreateColormap != (nint)0) {
+                int[] presentAttribs = new int[] {
+                    GlxRenderType, GlxRgbaBit,
+                    GlxDrawableType, GlxPbufferBit | GlxWindowBit,
+                    GlxRedSize, 8, GlxGreenSize, 8, GlxBlueSize, 8, GlxAlphaSize, 8,
+                    GlxDoubleBuffer, 1,
+                    0
+                };
+                cfgs = NativeMemory.Invoke<nint>(
+                    this.fnGlxChooseFbConfig, this.x11Display, screen, (nint)presentAttribs, ref count
+                );
+                if (cfgs != (nint)0 && count > 0) {
+                    this.canPresent = true;
+                }
+            }
+            if (!this.canPresent) {
+                if (cfgs != (nint)0 && this.fnXFree != (nint)0) {
+                    NativeMemory.Invoke<int>(this.fnXFree, cfgs);
+                    cfgs = (nint)0;
+                }
+                count = 0;
+                int[] offscreenAttribs = new int[] {
+                    GlxRenderType, GlxRgbaBit,
+                    GlxDrawableType, GlxPbufferBit,
+                    GlxRedSize, 8, GlxGreenSize, 8, GlxBlueSize, 8, GlxAlphaSize, 8,
+                    GlxDoubleBuffer, 0,
+                    0
+                };
+                cfgs = NativeMemory.Invoke<nint>(
+                    this.fnGlxChooseFbConfig, this.x11Display, screen, (nint)offscreenAttribs, ref count
+                );
+            }
+            if (cfgs == (nint)0 || count <= 0) {
+                error = "glXChooseFBConfig returned no configs.";
+                return false;
+            }
+            this.glxFbConfig = Marshal.ReadIntPtr(cfgs, 0);
+            if (this.fnXFree != (nint)0) {
                 NativeMemory.Invoke<int>(this.fnXFree, cfgs);
+                cfgs = (nint)0;
             }
-            count = 0;
-            int[] offscreenAttribs = new int[] {
-                GlxRenderType, GlxRgbaBit,
-                GlxDrawableType, GlxPbufferBit,
-                GlxRedSize, 8, GlxGreenSize, 8, GlxBlueSize, 8, GlxAlphaSize, 8,
-                GlxDoubleBuffer, 0,
-                0
-            };
-            cfgs = NativeMemory.Invoke<nint>(
-                this.fnGlxChooseFbConfig, this.x11Display, screen, (nint)offscreenAttribs, ref count
+            int[] pbAttribs = new int[] { GlxPbufferWidth, 16, GlxPbufferHeight, 16, 0 };
+            this.glxPbuffer = NativeMemory.Invoke<nint>(
+                this.fnGlxCreatePbuffer, this.x11Display, this.glxFbConfig, (nint)pbAttribs
             );
-        }
-        if (cfgs == (nint)0 || count <= 0) {
-            this.DestroyContext();
-            error = "glXChooseFBConfig returned no configs.";
-            return false;
-        }
-        this.glxFbConfig = Marshal.ReadIntPtr(cfgs, 0);
-        if (this.fnXFree != (nint)0) {
-            NativeMemory.Invoke<int>(this.fnXFree, cfgs);
-        }
-        int[] pbAttribs = new int[] { GlxPbufferWidth, 16, GlxPbufferHeight, 16, 0 };
-        this.glxPbuffer = NativeMemory.Invoke<nint>(
-            this.fnGlxCreatePbuffer, this.x11Display, this.glxFbConfig, (nint)pbAttribs
-        );
-        int[] ctxAttribs43 = new int[] {
-            GlxContextMajorVersionArb, 4,
-            GlxContextMinorVersionArb, 3,
-            GlxContextProfileMaskArb, GlxContextCoreProfileBitArb,
-            0
-        };
-        this.platformRc = NativeMemory.Invoke<nint>(
-            this.fnGlxCreateContextAttribs, this.x11Display, this.glxFbConfig, (nint)0, 1, (nint)ctxAttribs43
-        );
-        if (this.platformRc == (nint)0) {
-            int[] ctxAttribs33 = new int[] {
-                GlxContextMajorVersionArb, 3,
+            int[] ctxAttribs43 = new int[] {
+                GlxContextMajorVersionArb, 4,
                 GlxContextMinorVersionArb, 3,
                 GlxContextProfileMaskArb, GlxContextCoreProfileBitArb,
                 0
             };
             this.platformRc = NativeMemory.Invoke<nint>(
-                this.fnGlxCreateContextAttribs, this.x11Display, this.glxFbConfig, (nint)0, 1, (nint)ctxAttribs33
+                this.fnGlxCreateContextAttribs, this.x11Display, this.glxFbConfig, (nint)0, 1, (nint)ctxAttribs43
             );
+            if (this.platformRc == (nint)0) {
+                int[] ctxAttribs33 = new int[] {
+                    GlxContextMajorVersionArb, 3,
+                    GlxContextMinorVersionArb, 3,
+                    GlxContextProfileMaskArb, GlxContextCoreProfileBitArb,
+                    0
+                };
+                this.platformRc = NativeMemory.Invoke<nint>(
+                    this.fnGlxCreateContextAttribs, this.x11Display, this.glxFbConfig, (nint)0, 1, (nint)ctxAttribs33
+                );
+            }
+            if (this.glxPbuffer == (nint)0 || this.platformRc == (nint)0) {
+                error = "Failed to create GLX pbuffer or GL 3.3 Core context.";
+                return false;
+            }
+            if (!this.MakeCurrent()) {
+                error = "glXMakeContextCurrent failed.";
+                return false;
+            }
+            adopted = true;
+            return true;
+        } finally {
+            if (cfgs != (nint)0 && this.fnXFree != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnXFree, cfgs);
+            }
+            if (!adopted) {
+                this.DestroyContext();
+            }
         }
-        if (this.glxPbuffer == (nint)0 || this.platformRc == (nint)0) {
-            this.DestroyContext();
-            error = "Failed to create GLX pbuffer or GL 3.3 Core context.";
-            return false;
-        }
-        if (!this.MakeCurrent()) {
-            this.DestroyContext();
-            error = "glXMakeContextCurrent failed.";
-            return false;
-        }
-        return true;
     }
 
     public bool MakeCurrent() {

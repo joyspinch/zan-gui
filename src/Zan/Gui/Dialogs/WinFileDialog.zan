@@ -125,15 +125,19 @@ internal static class WinFileDialog {
     static string ItemPath(nint item) {
         if (item == (nint)0) { return null; }
         nint outp = NativeMemory.Alloc(8);
-        Marshal.WriteIntPtr(outp, 0, (nint)0);
-        string s = null;
-        if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(item, 5), item, WinFileDialog.SigdnFileSysPath, outp) == 0) {
-            nint w = Marshal.ReadIntPtr(outp, 0);
-            s = WinFileDialog.FromWide(w);
-            WinFileDialog.CoTaskMemFree(w);
+        if (outp == (nint)0) { return null; }
+        nint w = (nint)0;
+        try {
+            Marshal.WriteIntPtr(outp, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(item, 5), item, WinFileDialog.SigdnFileSysPath, outp) == 0) {
+                w = Marshal.ReadIntPtr(outp, 0);
+                return WinFileDialog.FromWide(w);
+            }
+            return null;
+        } finally {
+            if (w != (nint)0) { WinFileDialog.CoTaskMemFree(w); }
+            NativeMemory.Free(outp);
         }
-        NativeMemory.Free(outp);
-        return s;
     }
 
     internal static void Run(FileDialogRequest req) {
@@ -205,8 +209,11 @@ internal static class WinFileDialog {
                 string dir = o.InitialDirectory.Replace("/", "\\");
                 if (WinFileDialog.SHCreateItemFromParsingName(WinFileDialog.Keep(owned, WinFileDialog.Wide(dir)), (nint)0, iidItem, pp) == 0) {
                     nint folder = Marshal.ReadIntPtr(pp, 0);
-                    NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(dlg, 12), dlg, folder);
-                    WinFileDialog.Release(folder);
+                    try {
+                        NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(dlg, 12), dlg, folder);
+                    } finally {
+                        WinFileDialog.Release(folder);
+                    }
                 }
             }
             hr = NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(dlg, 3), dlg, o.Owner);
@@ -217,25 +224,34 @@ internal static class WinFileDialog {
             if (kind == FileDialogKind.Open && o.AllowMultiple) {
                 if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(dlg, 27), dlg, pp) == 0) {
                     nint arr = Marshal.ReadIntPtr(pp, 0);
-                    Marshal.WriteInt32(pp, 0, 0);
-                    NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(arr, 7), arr, pp);
-                    int count = Marshal.ReadInt32(pp, 0);
-                    for (int i = 0; i < count; i = i + 1) {
-                        Marshal.WriteIntPtr(pp, 0, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(arr, 8), arr, i, pp) == 0) {
-                            nint item = Marshal.ReadIntPtr(pp, 0);
-                            string p = WinFileDialog.ItemPath(item);
-                            if (p != null) { paths.Add(p); }
-                            WinFileDialog.Release(item);
+                    try {
+                        Marshal.WriteInt32(pp, 0, 0);
+                        NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(arr, 7), arr, pp);
+                        int count = Marshal.ReadInt32(pp, 0);
+                        for (int i = 0; i < count; i = i + 1) {
+                            Marshal.WriteIntPtr(pp, 0, (nint)0);
+                            if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(arr, 8), arr, i, pp) == 0) {
+                                nint item = Marshal.ReadIntPtr(pp, 0);
+                                try {
+                                    string p = WinFileDialog.ItemPath(item);
+                                    if (p != null) { paths.Add(p); }
+                                } finally {
+                                    WinFileDialog.Release(item);
+                                }
+                            }
                         }
+                    } finally {
+                        WinFileDialog.Release(arr);
                     }
-                    WinFileDialog.Release(arr);
                 }
             } else if (NativeMemory.InvokeWithCC<int>("c", WinFileDialog.Slot(dlg, 20), dlg, pp) == 0) {
                 nint item = Marshal.ReadIntPtr(pp, 0);
-                string p = WinFileDialog.ItemPath(item);
-                if (p != null) { paths.Add(p); }
-                WinFileDialog.Release(item);
+                try {
+                    string p = WinFileDialog.ItemPath(item);
+                    if (p != null) { paths.Add(p); }
+                } finally {
+                    WinFileDialog.Release(item);
+                }
             }
             return FileDialogResult.Of(paths);
         } finally {

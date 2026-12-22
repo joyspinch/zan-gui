@@ -321,46 +321,55 @@ internal static class D3d12Api {
             } catch (Exception) { /* best-effort: ignore non-fatal fallback/cleanup failure */ }
         }
 
-        nint srcPtr = Marshal.StringToHGlobalUtf8(src);
-        int srcLen = 0;
-        while (NativeMemory.Read<byte>(srcPtr + (nint)srcLen) != 0) { srcLen = srcLen + 1; }
-        nint entPtr = Marshal.StringToHGlobalUtf8(entry);
-        nint tgtPtr = Marshal.StringToHGlobalUtf8(target);
+        nint srcPtr = (nint)0;
+        nint entPtr = (nint)0;
+        nint tgtPtr = (nint)0;
         nint code = (nint)0;
         nint err = (nint)0;
-        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = 1 << 15 (0x8000u)
-        int hr = NativeMemory.Invoke<int>(D3d12Api.FnD3DCompile,
-            srcPtr, (ulong)srcLen, (nint)0, (nint)0, (nint)0,
-            entPtr, tgtPtr, 0x8000u, 0u, ref code, ref err);
-        Marshal.FreeHGlobal(tgtPtr);
-        Marshal.FreeHGlobal(entPtr);
-        Marshal.FreeHGlobal(srcPtr);
-        if (err != (nint)0) {
-            nint ep = NativeMemory.Invoke<nint>(VtblSlot(err, 3), err);
-            ulong el = NativeMemory.Invoke<ulong>(VtblSlot(err, 4), err);
-            if (ep != (nint)0 && el > 0UL) {
-                errOut = Marshal.PtrToStringUtf8(ep);
+        bool adopted = false;
+        try {
+            srcPtr = Marshal.StringToHGlobalUtf8(src);
+            entPtr = Marshal.StringToHGlobalUtf8(entry);
+            tgtPtr = Marshal.StringToHGlobalUtf8(target);
+            if (srcPtr == (nint)0 || entPtr == (nint)0 || tgtPtr == (nint)0) { return (nint)0; }
+            int srcLen = 0;
+            while (NativeMemory.Read<byte>(srcPtr + (nint)srcLen) != 0) { srcLen = srcLen + 1; }
+            // D3DCOMPILE_OPTIMIZATION_LEVEL3 = 1 << 15 (0x8000u)
+            int hr = NativeMemory.Invoke<int>(D3d12Api.FnD3DCompile,
+                srcPtr, (ulong)srcLen, (nint)0, (nint)0, (nint)0,
+                entPtr, tgtPtr, 0x8000u, 0u, ref code, ref err);
+            if (err != (nint)0) {
+                nint ep = NativeMemory.Invoke<nint>(VtblSlot(err, 3), err);
+                ulong el = NativeMemory.Invoke<ulong>(VtblSlot(err, 4), err);
+                if (ep != (nint)0 && el > 0UL) {
+                    errOut = Marshal.PtrToStringUtf8(ep);
+                }
             }
-            Release(ref err);
-        }
-        if (hr < 0 || code == (nint)0) {
-            if (code != (nint)0) { Release(ref code); }
-            return (nint)0;
-        }
-        nint ptr = NativeMemory.Invoke<nint>(VtblSlot(code, 3), code);
-        ulong len = NativeMemory.Invoke<ulong>(VtblSlot(code, 4), code);
-        if (ptr != (nint)0 && len > 0UL && len < 4194304UL) {
-            byte[] raw = new byte[(int)len];
-            for (int i = 0; i < (int)len; i = i + 1) { raw[i] = NativeMemory.Read<byte>(ptr + (nint)i); }
-            lock (D3d12Api.shaderCacheLock) {
-                if (D3d12Api.shaderMemCache == null) { D3d12Api.shaderMemCache = new Dictionary<string, byte[]>(); }
-                D3d12Api.shaderMemCache[key] = raw;
+            if (hr < 0 || code == (nint)0) {
+                return (nint)0;
             }
-            if (diskPath.Length > 0) {
-                try { File.WriteAllBytes(diskPath, raw); } catch (Exception) { /* best-effort: ignore non-fatal transport send/flush failure */ }
+            nint ptr = NativeMemory.Invoke<nint>(VtblSlot(code, 3), code);
+            ulong len = NativeMemory.Invoke<ulong>(VtblSlot(code, 4), code);
+            if (ptr != (nint)0 && len > 0UL && len < 4194304UL) {
+                byte[] raw = new byte[(int)len];
+                for (int i = 0; i < (int)len; i = i + 1) { raw[i] = NativeMemory.Read<byte>(ptr + (nint)i); }
+                lock (D3d12Api.shaderCacheLock) {
+                    if (D3d12Api.shaderMemCache == null) { D3d12Api.shaderMemCache = new Dictionary<string, byte[]>(); }
+                    D3d12Api.shaderMemCache[key] = raw;
+                }
+                if (diskPath.Length > 0) {
+                    try { File.WriteAllBytes(diskPath, raw); } catch (Exception) { /* best-effort: ignore non-fatal transport send/flush failure */ }
+                }
             }
+            adopted = true;
+            return code;
+        } finally {
+            if (err != (nint)0) { Release(ref err); }
+            if (!adopted && code != (nint)0) { Release(ref code); }
+            if (tgtPtr != (nint)0) { Marshal.FreeHGlobal(tgtPtr); }
+            if (entPtr != (nint)0) { Marshal.FreeHGlobal(entPtr); }
+            if (srcPtr != (nint)0) { Marshal.FreeHGlobal(srcPtr); }
         }
-        return code;
     }
 }
 #endif
