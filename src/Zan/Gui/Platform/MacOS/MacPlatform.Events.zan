@@ -227,8 +227,8 @@ public partial class MacPlatform {
             if (evObj == (nint)0) { break; }
 
             long evType = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, evObj, selType);
-            nint win = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selWindow);
-            if (win == (nint)0) { win = MacPlatform.primaryWin; }
+            nint evWin = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selWindow);
+            nint win = evWin != (nint)0 ? evWin : MacPlatform.primaryWin;
             MacWinRecord rec = MacPlatform.FindWin(win);
             long rawMods = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, evObj, selMods);
             int mods = MacPlatform.MapMacMods(rawMods);
@@ -238,12 +238,38 @@ public partial class MacPlatform {
             double lx = 0.0;
             double ly = 0.0;
             if (MacPlatform.ReadKvcPoint(evObj, "locationInWindow", out lx, out ly)) {
-                // locationInWindow 为左下原点的点坐标；折算为左上原点的物理像素。
+                if (rec != null && MacPlatform.RefreshGeometry(rec)) {
+                    MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, rec.NsWindow));
+                }
                 int scale = rec != null ? rec.Scale : MacPlatform.cachedScale;
-                px = MacPlatform.PointsToPixels(lx, scale);
-                int h = rec != null ? rec.Height : 0;
-                int pyUp = MacPlatform.PointsToPixels(ly, scale);
-                py = h > 0 ? (h - pyUp) : pyUp;
+                // AppKit 在 event.window == nil 时返回的 locationInWindow 实为屏幕坐标，须先减去窗口屏幕原点。
+                if (evWin == (nint)0 && rec != null && rec.NsWindow != (nint)0) {
+                    double wx = 0.0;
+                    double wy = 0.0;
+                    double ww = 0.0;
+                    double wh = 0.0;
+                    if (MacPlatform.ReadKvcRect(rec.NsWindow, "frame", out wx, out wy, out ww, out wh) && ww > 1.0 && wh > 1.0) {
+                        lx = lx - wx;
+                        ly = ly - wy;
+                    }
+                }
+                // 直接以 PresentLayer 所在的 ContentView 在窗口内的真实 frame 折算左上原点像素，消除系统装饰栏/标签栏偏移。
+                double vx = 0.0;
+                double vy = 0.0;
+                double vw = 0.0;
+                double vh = 0.0;
+                if (rec != null && rec.ContentView != (nint)0
+                    && MacPlatform.ReadKvcRect(rec.ContentView, "frame", out vx, out vy, out vw, out vh)
+                    && vw > 1.0 && vh > 1.0) {
+                    px = MacPlatform.PointsToPixels(lx - vx, scale);
+                    int vhPx = MacPlatform.PointsToPixels(vh, scale);
+                    py = vhPx - MacPlatform.PointsToPixels(ly - vy, scale);
+                } else {
+                    px = MacPlatform.PointsToPixels(lx, scale);
+                    int h = rec != null ? rec.Height : 0;
+                    int pyUp = MacPlatform.PointsToPixels(ly, scale);
+                    py = h > 0 ? (h - pyUp) : pyUp;
+                }
             }
 
             if (evType == 1L || evType == 3L || evType == 25L) {
