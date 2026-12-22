@@ -12,6 +12,13 @@ using Zan.Gui.Backend.Platform.Abstractions;
 //   候选窗锚在 ImeSetCaret 位置；ImeSetOpen(false) 时按键直接出字符。
 class FakeDrag {
     public static nint pasteboard;
+    public static nint fallbackUrls;
+    public static nint msgSend;
+    public static nint selCount;
+    public static nint selObjAt;
+    public static nint selIsFileUrl;
+    public static nint clsNsArray;
+    public static nint selArray;
     public static double lx;
     public static double ly;
     [UnmanagedCallersOnly]
@@ -24,6 +31,23 @@ class FakeDrag {
         p.X = lx;
         p.Y = ly;
         return p;
+    }
+    [UnmanagedCallersOnly]
+    public static int CanRead(nint self, nint cmd, nint classes, nint opts) {
+        if (fallbackUrls == (nint)0 || msgSend == (nint)0) { return 0; }
+        long n = NativeMemory.InvokeWithCC<long>("c", msgSend, fallbackUrls, selCount);
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint u = NativeMemory.InvokeWithCC<nint>("c", msgSend, fallbackUrls, selObjAt, i);
+            if (u != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", msgSend, u, selIsFileUrl) & 255) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    [UnmanagedCallersOnly]
+    public static nint ReadObjs(nint self, nint cmd, nint classes, nint opts) {
+        if (fallbackUrls != (nint)0) { return fallbackUrls; }
+        return NativeMemory.InvokeWithCC<nint>("c", msgSend, clsNsArray, selArray);
     }
 }
 
@@ -137,29 +161,62 @@ class MacInputTest {
         NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), fc);
         nint info = Send(Send(fc, "alloc"), "init");
         nint pb = Send(Cls("NSPasteboard"), "pasteboardWithUniqueName");
-        FakeDrag.pasteboard = pb;
         FakeDrag.lx = 40.0;
         FakeDrag.ly = 150.0;
         Send(pb, "clearContents");
         nint u1 = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"), Str("/tmp/zan drop a.txt"));
         nint u2 = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"), Str("/tmp/b.png"));
-        nint arr = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSMutableArray"), Sel("array"));
+        nint arr = Send(Send(Cls("NSMutableArray"), "alloc"), "init");
         NativeMemory.InvokeWithCC<int>("c", msg, arr, Sel("addObject:"), u1);
         NativeMemory.InvokeWithCC<int>("c", msg, arr, Sel("addObject:"), u2);
-        NativeMemory.InvokeWithCC<int>("c", msg, pb, Sel("writeObjects:"), arr);
+        bool wrotePb = (NativeMemory.InvokeWithCC<int>("c", msg, pb, Sel("writeObjects:"), arr) & 255) != 0;
+        bool fallbackPb = !wrotePb;
+        if (!fallbackPb) {
+            FakeDrag.pasteboard = pb;
+        } else {
+            Send(pb, "releaseGlobally");
+            FakeDrag.msgSend = msg;
+            FakeDrag.selCount = Sel("count");
+            FakeDrag.selObjAt = Sel("objectAtIndex:");
+            FakeDrag.selIsFileUrl = Sel("isFileURL");
+            FakeDrag.clsNsArray = Cls("NSArray");
+            FakeDrag.selArray = Sel("array");
+            nint pbcName = Marshal.StringToHGlobalUtf8("ZanFakeDragPasteboard");
+            nint pbc = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), Cls("NSObject"), pbcName, 0L);
+            NativeMemory.InvokeWithCC<int>("c", add, pbc, Sel("canReadObjectForClasses:options:"), NativeMemory.FunctionPointer(FakeDrag.CanRead), Marshal.StringToHGlobalUtf8("c@:@@"));
+            NativeMemory.InvokeWithCC<int>("c", add, pbc, Sel("readObjectsForClasses:options:"), NativeMemory.FunctionPointer(FakeDrag.ReadObjs), Marshal.StringToHGlobalUtf8("@@:@@"));
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), pbc);
+            pb = Send(Send(pbc, "alloc"), "init");
+            FakeDrag.pasteboard = pb;
+            FakeDrag.fallbackUrls = arr;
+        }
         long op = NativeMemory.InvokeWithCC<long>("c", msg, view, Sel("draggingEntered:"), info);
         Check("drag of file urls accepted as copy", op == 1L);
         int ok = NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("performDragOperation:"), info) & 255;
-        Check("drop performed", ok != 0 && w.DropPending());
-        got = Drain();
+        Check("drop performed", ok != 0 && !w.DropPending());
         int ex = 40 * scale / 100;
         int ey = 200 - 150 * scale / 100;
-        Check("drop event at client pixels", Has(got, "k9 x" + ex + " y" + ey));
-        List<string> files = w.TakeDroppedFiles();
+        bool sawDropAtPixels = false;
+        List<string> files = new List<string>();
+        IPlatformEventLoop loop = Platform.Loop();
+        for (int turn = 0; turn < 100; turn = turn + 1) {
+            if (loop.PollEvent() == 0 && loop.EventKind() == 9) {
+                sawDropAtPixels = loop.EventX() == ex && loop.EventY() == ey && w.DropPending();
+                files = w.TakeDroppedFiles();
+                break;
+            }
+        }
+        Drain();
+        Check("drop event at client pixels", sawDropAtPixels);
         Check("dropped paths", files.Count == 2 && files[0] == "/tmp/zan drop a.txt" && files[1] == "/tmp/b.png" && !w.DropPending());
-        Send(pb, "clearContents");
+        if (!fallbackPb) {
+            Send(pb, "clearContents");
+        } else {
+            FakeDrag.fallbackUrls = (nint)0;
+        }
+        Send(arr, "release");
         Check("non-file drag refused", NativeMemory.InvokeWithCC<long>("c", msg, view, Sel("draggingEntered:"), info) == 0L);
-        Send(pb, "releaseGlobally");
+        if (!fallbackPb) { Send(pb, "releaseGlobally"); } else { Send(pb, "release"); }
 
         // ---- IME：模拟输入法调用 NSTextInputClient ----
         IPlatformInputServices ime = Platform.Input();

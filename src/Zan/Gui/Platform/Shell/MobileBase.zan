@@ -21,6 +21,7 @@ internal struct MobileEventEntry {
     public int Mods;
     public int Flag;
     public nint Hwnd;
+    public List<string> Dropped;
 
     public MobileEventEntry(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd) {
         this.Kind = kind;
@@ -31,6 +32,19 @@ internal struct MobileEventEntry {
         this.Mods = mods;
         this.Flag = flag;
         this.Hwnd = hwnd;
+        this.Dropped = null;
+    }
+
+    public MobileEventEntry(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd, List<string> dropped) {
+        this.Kind = kind;
+        this.X = x;
+        this.Y = y;
+        this.Button = button;
+        this.KeyCode = keycode;
+        this.Mods = mods;
+        this.Flag = flag;
+        this.Hwnd = hwnd;
+        this.Dropped = dropped;
     }
 }
 
@@ -100,7 +114,7 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
         this.eventQueue = new List<MobileEventEntry>();
         this.eventHead = 0;
         this.injectQueue = new Queue<MobileEventEntry>();
-        this.dropFiles = new List<string>();
+        this.dropFiles = null;
         this.wakeSem = new Semaphore(0, 1024);
         this.sensorValues = new float[24];
         this.sensorPresent = new int[8];
@@ -165,6 +179,7 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
         this.curMods = e.Mods;
         this.curFlag = e.Flag;
         this.curHwnd = e.Hwnd;
+        this.dropFiles = e.Dropped;
     }
 
     public virtual nint CreateWindow(string title, int width, int height) {
@@ -253,6 +268,7 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
         this.curMods = 0;
         this.curFlag = 0;
         this.curHwnd = (nint)0;
+        this.dropFiles = null;
     }
 
     public virtual int WaitEvent() { return this.WaitEventTimeout(-1); }
@@ -297,23 +313,32 @@ public class MobileBase : IPlatformWindow, IPlatformShell {
         this.Wake();
     }
 
+    public void InjectFileDrop(nint hwnd, int x, int y, int mods, List<string> files) {
+        List<string> valid = BackendWindow.CopyValidDropPaths(files);
+        if (valid.Count == 0) { return; }
+        nint target = hwnd != (nint)0 ? hwnd : this.primaryWin;
+        lock (this.queueLock) {
+            this.injectQueue.Enqueue(new MobileEventEntry(9, x, y, 0, 0, mods, 0, target, valid));
+        }
+        this.Wake();
+    }
+
     public int InjectPending() {
         lock (this.queueLock) { return this.injectQueue.Count(); }
     }
 
+    public List<string> PeekDroppedFiles() {
+        return BackendWindow.CopyValidDropPaths(this.dropFiles);
+    }
+
     public List<string> TakeDroppedFiles() {
-        List<string> outList = new List<string>();
-        lock (this.queueLock) {
-            for (int i = 0; i < this.dropFiles.Count; i = i + 1) {
-                outList.Add(this.dropFiles[i]);
-            }
-            this.dropFiles.Clear();
-        }
-        return outList;
+        List<string> files = this.dropFiles;
+        this.dropFiles = null;
+        return files != null ? files : new List<string>();
     }
 
     public bool DropPending() {
-        lock (this.queueLock) { return this.dropFiles.Count > 0; }
+        return this.dropFiles != null && this.dropFiles.Count > 0;
     }
 
     public int RawTickMs() { return unchecked((int)Stopwatch.GetMilliseconds()); }

@@ -1,0 +1,318 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+class FileDropWitness {
+    public int hits;
+    public void Note() { this.hits = this.hits + 1; }
+}
+
+class FileDropZoneProbe : Control {
+    public List<string> trace;
+    public string tag;
+    public bool stopInVirtual;
+
+    public FileDropZoneProbe(string name, List<string> log) : base("file-drop-zone") {
+        this.tag = name;
+        this.trace = log;
+        this.stopInVirtual = false;
+    }
+
+    public override void OnFileDrop(RoutedEventArgs e) {
+        if (this.trace != null) {
+            int activeCount = this.App != null ? this.App.DroppedFiles().Count : -1;
+            this.trace.Add(this.tag + ":virtual:" + e.DroppedFileCount() + ":" + activeCount);
+        }
+        if (this.stopInVirtual) { e.Handle(); }
+    }
+}
+
+class UploadPreclaimProbe : AppLoopOwner, AppLoopParticipant, AppPreparationParticipant {
+    public bool enabled;
+    public int claimedCount;
+    public string firstClaimed;
+
+    public UploadPreclaimProbe() {
+        this.enabled = false;
+        this.claimedCount = 0;
+        this.firstClaimed = "";
+    }
+
+    public void Tick(App app, int now) { }
+    public int NextDeadline() { return -1; }
+    public void BeforePaint(App app, int frameSequence) { }
+
+    public void BeforeInput(App app, int kind) {
+        if (!this.enabled || kind != 9 || app == null || app.window == null) { return; }
+        if (!app.window.DropPending()) { return; }
+        List<string> taken = app.window.TakeDroppedFiles();
+        this.claimedCount = taken.Count;
+        this.firstClaimed = taken.Count > 0 ? taken[0] : "";
+    }
+}
+
+class FileDropRoutingTest {
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("file_drop_routing: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static string JoinLog(List<string> log) {
+        string s = "";
+        for (int i = 0; i < log.Count; i = i + 1) {
+            if (i > 0) { s = s + "|"; }
+            s = s + log[i];
+        }
+        return s;
+    }
+
+    static void TestTunnelBubbleAndWindowFallback() {
+        App app = App.CreateOffscreen("FileDrop routing", 400, 300);
+        List<string> log = new List<string>();
+        Panel root = new Panel();
+        Panel card = new Panel();
+        FileDropZoneProbe zone = new FileDropZoneProbe("zone", log);
+        card.Add(zone);
+        root.Add(card);
+        root.UseApp(app);
+        app.SetRootControl(root);
+        root.Arrange(0, 0, 400, 300);
+        card.Arrange(20, 20, 220, 180);
+        zone.Arrange(40, 50, 140, 100);
+
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Drop" && e.IsFileDrop()) {
+                log.Add("root:preview:" + e.DroppedFileCount() + ":" + app.DroppedFiles().Count);
+            }
+        });
+        card.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Drop" && e.IsFileDrop()) {
+                log.Add("card:preview:" + e.DroppedFileCount());
+            }
+        });
+
+        bool stopAtZoneHandler = false;
+        int seenX = -1;
+        int seenY = -1;
+        int seenMods = -1;
+        int seenTargetId = -1;
+        zone.OnFileDrop((FileDropEventArgs e) => {
+            seenX = e.x;
+            seenY = e.y;
+            seenMods = e.modifiers;
+            seenTargetId = e.target != null ? e.target.WidgetId() : -1;
+            log.Add("zone:fileDrop:" + e.Count() + ":" + e.FirstPath());
+            // 修改回调侧副本不应污染上游冒泡路径中的列表
+            e.files.Add("/mutated/by/child.tmp");
+            if (stopAtZoneHandler) { e.Handle(); }
+        });
+        zone.OnDrop((Control sender) => {
+            App owner = sender != null ? sender.App : null;
+            int cnt = owner != null ? owner.DroppedFiles().Count : -1;
+            log.Add("zone:uiDrop:" + cnt);
+        });
+        card.OnFileDrop((List<string> files) => {
+            log.Add("card:fileDrop:" + files.Count);
+        });
+        int winX = -1;
+        int winY = -1;
+        int winMods = -1;
+        bool winHasTarget = true;
+        app.OnFileDrop((FileDropEventArgs e) => {
+            winX = e.x;
+            winY = e.y;
+            winMods = e.modifiers;
+            winHasTarget = e.target != null;
+            log.Add("app:windowDrop:" + e.Count() + ":" + (e.target != null ? "hit" : "empty"));
+        });
+
+        List<string> batch = new List<string>();
+        batch.Add("/Users/demo/报告 2026.pdf");
+        batch.Add("/Users/demo/架构图.png");
+        app.ProcessOffscreenFileDrop(90, 100, batch, 3);
+
+        string expectedOrder = "root:preview:2:2|card:preview:2|zone:virtual:2:2|zone:fileDrop:2:/Users/demo/报告 2026.pdf|zone:uiDrop:2|card:fileDrop:2|app:windowDrop:2:hit";
+        Check("tunnel, bubble, defensive copy and window hook order",
+            JoinLog(log) == expectedOrder && seenX == 90 && seenY == 100 && seenMods == 3 && seenTargetId == zone.WidgetId());
+        Check("active DroppedFiles cleared after dispatch", app.DroppedFiles().Count == 0 && !app.window.DropPending());
+
+        // 子控件 e.Handle() 停止自身后续 UiEvent、父容器冒泡与窗口兜底回调
+        log.Clear();
+        stopAtZoneHandler = true;
+        app.ProcessOffscreenFileDrop(95, 105, batch, 2);
+        Check("FileDropEventArgs.Handle stops bubble and window hook",
+            JoinLog(log) == "root:preview:2:2|card:preview:2|zone:virtual:2:2|zone:fileDrop:2:/Users/demo/报告 2026.pdf");
+
+        // 隧道阶段 e.Handle() 拦截整条冒泡与窗口兜底
+        log.Clear();
+        stopAtZoneHandler = false;
+        root.OnPreviewRouted((Control sender, RoutedEventArgs e) => {
+            if (e.eventName == "Drop" && e.IsFileDrop()) {
+                log.Add("root:preview:intercept");
+                e.Handle();
+            }
+        });
+        app.ProcessOffscreenFileDrop(95, 105, batch, 1);
+        Check("preview tunnel Handle suppresses all bubble and window handlers",
+            JoinLog(log) == "root:preview:intercept");
+        root.OnPreviewRouted(null);
+        card.OnPreviewRouted(null);
+
+        // 拖入未命中子控件的空白区或根容器空白处，回退至 App.OnFileDrop
+        app.SetRootControl(card);
+        log.Clear();
+        List<string> single = new List<string>();
+        single.Add("/tmp/empty_area.csv");
+        app.ProcessOffscreenFileDrop(350, 260, single, 4);
+        Check("unhit client area falls back to App.OnFileDrop",
+            JoinLog(log) == "app:windowDrop:1:empty" && winX == 350 && winY == 260 && winMods == 4 && !winHasTarget);
+
+        // 禁用子控件跳过自身，禁用父容器跳过整棵子树
+        app.SetRootControl(root);
+        zone.Disabled = true;
+        log.Clear();
+        app.ProcessOffscreenFileDrop(90, 100, single, 0);
+        Check("disabled target skipped while enabled parent and app observe",
+            JoinLog(log) == "card:fileDrop:1|app:windowDrop:1:hit");
+
+        card.Disabled = true;
+        log.Clear();
+        app.ProcessOffscreenFileDrop(90, 100, single, 0);
+        Check("disabled ancestor skips subtree and falls back to window hook",
+            JoinLog(log) == "app:windowDrop:1:hit");
+        zone.Disabled = false;
+        card.Disabled = false;
+
+        // 非法路径（空串、null、含 NUL 字节）自动过滤，全非法时不误触发事件
+        log.Clear();
+        List<string> dirty = new List<string>();
+        dirty.Add("");
+        dirty.Add(null);
+        dirty.Add("bad" + Encoding.CharFromCode(0) + "path.txt");
+        app.ProcessOffscreenFileDrop(90, 100, dirty, 0);
+        Check("all-invalid drop paths ignored silently", log.Count == 0);
+        dirty.Add("/tmp/clean_唯一有效.txt");
+        stopAtZoneHandler = true;
+        app.ProcessOffscreenFileDrop(90, 100, dirty, 0);
+        Check("invalid drop entries filtered while valid Unicode path delivered",
+            JoinLog(log) == "zone:virtual:1:1|zone:fileDrop:1:/tmp/clean_唯一有效.txt");
+
+        app.OnFileDrop((FileDropHandler)null);
+        app.SetRootControl(null);
+        app.StopLoop();
+        app.DrainPosts();
+        app.canvas.Destroy();
+    }
+
+    static void TestModalIsolationFocusAndPreparation() {
+        App app = App.CreateOffscreen("FileDrop modal and focus", 400, 300);
+        Panel root = new Panel();
+        Button editorBtn = new Button("Editor");
+        Panel dropBox = new Panel();
+        root.Add(editorBtn);
+        root.Add(dropBox);
+        root.UseApp(app);
+        app.SetRootControl(root);
+        root.Arrange(0, 0, 400, 300);
+        editorBtn.Arrange(20, 20, 120, 36);
+        dropBox.Arrange(20, 80, 160, 120);
+
+        int pageDrops = 0;
+        int winDrops = 0;
+        int blurs = 0;
+        dropBox.OnFileDrop((List<string> files) => { pageDrops = pageDrops + files.Count; });
+        app.OnFileDrop((List<string> files) => { winDrops = winDrops + files.Count; });
+        app.OnWindowBlur(() => { blurs = blurs + 1; });
+
+        // 聚焦 + 指针捕获状态下拖入文件：取消悬空按压捕获，但严格保留键盘焦点且绝不误发 WindowBlur
+        editorBtn.Focus(app);
+        app.CapturePointer(editorBtn);
+        List<string> f1 = new List<string>();
+        f1.Add("/tmp/keep_focus.zan");
+        app.ProcessOffscreenFileDrop(80, 120, f1, 0);
+        Check("file drop cancels pointer capture while preserving focus and zero blur",
+            pageDrops == 1 && app.GetCapturedPointer() == null && editorBtn.HasFocus(app) && blurs == 0);
+
+        // 紧随其后的真实窗口失焦（kind 9 无拖放文件）正常清除焦点并触发一次 blur，不重放旧路径
+        app.ProcessOffscreenInput(9, 0, 0, 0, 0, 0, 0);
+        Check("subsequent real blur fires once without replaying dropped files",
+            blurs == 1 && !editorBtn.HasFocus(app) && pageDrops == 1);
+
+        // 模态层隔离：模态弹层打开时，落点在模态层外被拦截，落点在模态层内正常投递给模态子控件
+        Panel modalCard = new Panel();
+        modalCard.prefW = 160;
+        modalCard.prefH = 120;
+        modalCard.Arrange(200, 100, 160, 120);
+        int modalDrops = 0;
+        modalCard.OnFileDrop((FileDropEventArgs e) => {
+            modalDrops = modalDrops + e.Count();
+            e.Handle();
+        });
+        app.overlayHost.PushAt(app, null, modalCard, 200, 100, true);
+        pageDrops = 0;
+        winDrops = 0;
+        app.ProcessOffscreenFileDrop(80, 120, f1, 0);
+        Check("modal overlay blocks outside file drop from underlying page and window hook",
+            pageDrops == 0 && winDrops == 0 && modalDrops == 0);
+
+        app.ProcessOffscreenFileDrop(240, 150, f1, 0);
+        Check("modal overlay delivers inside file drop to modal target",
+            modalDrops == 1 && pageDrops == 0 && winDrops == 0);
+        app.overlayHost.DismissAll();
+
+        // Upload 兼容契约：AppPreparationParticipant 在 BeforeInput 提前认领 TakeDroppedFiles 时不触发下层重复消费与失焦
+        UploadPreclaimProbe uploader = new UploadPreclaimProbe();
+        uploader.enabled = true;
+        AppLoopRegistration reg = app.RegisterLoopParticipant(uploader, uploader);
+        editorBtn.Focus(app);
+        pageDrops = 0;
+        winDrops = 0;
+        int blursBefore = blurs;
+        List<string> uploadBatch = new List<string>();
+        uploadBatch.Add("/tmp/upload_preclaimed.png");
+        app.ProcessOffscreenFileDrop(80, 120, uploadBatch, 0);
+        Check("Upload preparation participant pre-claim honored without blur or double delivery",
+            uploader.claimedCount == 1 && uploader.firstClaimed == "/tmp/upload_preclaimed.png"
+            && pageDrops == 0 && winDrops == 0 && blurs == blursBefore && editorBtn.HasFocus(app));
+        reg.Invalidate();
+
+        app.OnFileDrop((FileDropHandler)null);
+        app.OnWindowBlur(null);
+        app.SetRootControl(null);
+        app.StopLoop();
+        app.DrainPosts();
+        app.canvas.Destroy();
+    }
+
+    static WeakReference<FileDropWitness> AllocateScopedDropTree() {
+        FileDropWitness witness = new FileDropWitness();
+        Panel box = new Panel();
+        box.OnFileDrop((FileDropEventArgs e) => {
+            witness.Note();
+            e.Handle();
+        });
+        RoutedEventArgs synthetic = new RoutedEventArgs("Drop", box, 10, 10, 0);
+        List<string> paths = new List<string>();
+        paths.Add("/tmp/arc_probe.txt");
+        synthetic.droppedFiles = paths;
+        Control.RouteEvent(box, synthetic);
+        if (witness.hits != 1) { throw new Exception("scoped drop did not run"); }
+        return new WeakReference<FileDropWitness>(witness);
+    }
+
+    static void TestArcLifetime() {
+        WeakReference<FileDropWitness> watch = AllocateScopedDropTree();
+        Check("OnFileDrop closure and ControlExtra release cleanly under ARC", !watch.IsAlive);
+    }
+
+    static void Main() {
+        Dispatcher.Init();
+        TestTunnelBubbleAndWindowFallback();
+        TestModalIsolationFocusAndPreparation();
+        TestArcLifetime();
+        Dispatcher.Clear();
+        Console.WriteLine("FILE_DROP_ROUTING_OK");
+    }
+}

@@ -1,0 +1,409 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+class CocoaMockDragInfo {
+    public static nint pasteboard;
+    public static nint fallbackUrls;
+    public static nint msgSend;
+    public static nint selCount;
+    public static nint selObjAt;
+    public static nint selIsFileUrl;
+    public static nint clsNsArray;
+    public static nint clsNsMutArray;
+    public static nint selArray;
+    public static nint selAddObj;
+    public static long opMask = 1L;
+    public static double lx;
+    public static double ly;
+
+    [UnmanagedCallersOnly]
+    public static nint Pb(nint self, nint cmd) { return pasteboard; }
+
+    [UnmanagedCallersOnly]
+    public static long Mask(nint self, nint cmd) { return opMask; }
+
+    [UnmanagedCallersOnly]
+    public static CocoaDropPoint Loc(nint self, nint cmd) {
+        CocoaDropPoint p;
+        p.X = lx;
+        p.Y = ly;
+        return p;
+    }
+
+    [UnmanagedCallersOnly]
+    public static int CanRead(nint self, nint cmd, nint classes, nint opts) {
+        if (fallbackUrls == (nint)0 || msgSend == (nint)0) { return 0; }
+        long n = NativeMemory.InvokeWithCC<long>("c", msgSend, fallbackUrls, selCount);
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint u = NativeMemory.InvokeWithCC<nint>("c", msgSend, fallbackUrls, selObjAt, i);
+            if (u != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", msgSend, u, selIsFileUrl) & 255) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    [UnmanagedCallersOnly]
+    public static nint ReadObjs(nint self, nint cmd, nint classes, nint opts) {
+        if (fallbackUrls == (nint)0 || msgSend == (nint)0) {
+            return NativeMemory.InvokeWithCC<nint>("c", msgSend, clsNsArray, selArray);
+        }
+        nint filtered = NativeMemory.InvokeWithCC<nint>("c", msgSend, clsNsMutArray, selArray);
+        long n = NativeMemory.InvokeWithCC<long>("c", msgSend, fallbackUrls, selCount);
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint u = NativeMemory.InvokeWithCC<nint>("c", msgSend, fallbackUrls, selObjAt, i);
+            if (u != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", msgSend, u, selIsFileUrl) & 255) != 0) {
+                NativeMemory.InvokeWithCC<int>("c", msgSend, filtered, selAddObj, u);
+            }
+        }
+        return filtered;
+    }
+}
+
+struct CocoaDropPoint {
+    public double X;
+    public double Y;
+}
+
+class MacFileDropTest {
+    static nint objc;
+    static nint msg;
+    static bool useFallbackPb;
+
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+
+    static nint Str(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSString"), Sel("stringWithUTF8String:"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+
+    static nint Send(nint o, string s) {
+        return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s));
+    }
+
+    static bool Responds(nint o, string s) {
+        return (NativeMemory.InvokeWithCC<int>("c", msg, o, Sel("respondsToSelector:"), Sel(s)) & 255) != 0;
+    }
+
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac_file_drop: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static nint BuildMockDragInfo() {
+        string clsName = "ZanMacFileDropProbeInfo";
+        nint existing = Cls(clsName);
+        if (existing == (nint)0) {
+            nint fpName = Marshal.StringToHGlobalUtf8(clsName);
+            nint fc = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), Cls("NSObject"), fpName, 0L);
+            nint add = Interop.Symbol(objc, "class_addMethod");
+            NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingPasteboard"),
+                NativeMemory.FunctionPointer(CocoaMockDragInfo.Pb), Marshal.StringToHGlobalUtf8("@@:"));
+            NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingSourceOperationMask"),
+                NativeMemory.FunctionPointer(CocoaMockDragInfo.Mask), Marshal.StringToHGlobalUtf8("Q@:"));
+            NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingLocation"),
+                NativeMemory.FunctionPointer(CocoaMockDragInfo.Loc), Marshal.StringToHGlobalUtf8("{CGPoint=dd}@:"));
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), fc);
+            existing = Cls(clsName);
+        }
+        return Send(Send(existing, "alloc"), "init");
+    }
+
+    static nint InitPasteboard() {
+        CocoaMockDragInfo.msgSend = msg;
+        CocoaMockDragInfo.selCount = Sel("count");
+        CocoaMockDragInfo.selObjAt = Sel("objectAtIndex:");
+        CocoaMockDragInfo.selIsFileUrl = Sel("isFileURL");
+        CocoaMockDragInfo.clsNsArray = Cls("NSArray");
+        CocoaMockDragInfo.clsNsMutArray = Cls("NSMutableArray");
+        CocoaMockDragInfo.selArray = Sel("array");
+        CocoaMockDragInfo.selAddObj = Sel("addObject:");
+
+        nint realPb = Send(Cls("NSPasteboard"), "pasteboardWithUniqueName");
+        if (realPb != (nint)0) {
+            Send(realPb, "clearContents");
+            nint probeUrl = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"), Str("/tmp/pbs_probe.txt"));
+            nint probeArr = Send(Cls("NSMutableArray"), "array");
+            NativeMemory.InvokeWithCC<int>("c", msg, probeArr, Sel("addObject:"), probeUrl);
+            bool wrote = (NativeMemory.InvokeWithCC<int>("c", msg, realPb, Sel("writeObjects:"), probeArr) & 255) != 0;
+            Send(realPb, "clearContents");
+            if (wrote) {
+                useFallbackPb = false;
+                return realPb;
+            }
+            Send(realPb, "releaseGlobally");
+        }
+        // 沙盒/CI 环境阻断 com.apple.hiservices-xpcservice (pbs) 时，用真实 ObjC 运行时对象承载 NSURL 数组驱动真实 ZanMacView。
+        useFallbackPb = true;
+        string pbClsName = "ZanMacSandboxDragPasteboard";
+        nint pbCls = Cls(pbClsName);
+        if (pbCls == (nint)0) {
+            nint nm = Marshal.StringToHGlobalUtf8(pbClsName);
+            nint c = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), Cls("NSObject"), nm, 0L);
+            nint add = Interop.Symbol(objc, "class_addMethod");
+            NativeMemory.InvokeWithCC<int>("c", add, c, Sel("canReadObjectForClasses:options:"),
+                NativeMemory.FunctionPointer(CocoaMockDragInfo.CanRead), Marshal.StringToHGlobalUtf8("c@:@@"));
+            NativeMemory.InvokeWithCC<int>("c", add, c, Sel("readObjectsForClasses:options:"),
+                NativeMemory.FunctionPointer(CocoaMockDragInfo.ReadObjs), Marshal.StringToHGlobalUtf8("@@:@@"));
+            NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), c);
+            pbCls = Cls(pbClsName);
+        }
+        return Send(Send(pbCls, "alloc"), "init");
+    }
+
+    static void WritePasteboardUrls(nint pb, List<nint> urls) {
+        if (!useFallbackPb) {
+            Send(pb, "clearContents");
+            nint arr = Send(Cls("NSMutableArray"), "array");
+            for (int i = 0; i < urls.Count; i = i + 1) {
+                if (urls[i] != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", msg, arr, Sel("addObject:"), urls[i]);
+                }
+            }
+            if (urls.Count > 0) {
+                NativeMemory.InvokeWithCC<int>("c", msg, pb, Sel("writeObjects:"), arr);
+            }
+            return;
+        }
+        if (CocoaMockDragInfo.fallbackUrls != (nint)0) {
+            Send(CocoaMockDragInfo.fallbackUrls, "release");
+            CocoaMockDragInfo.fallbackUrls = (nint)0;
+        }
+        nint retained = Send(Send(Cls("NSMutableArray"), "alloc"), "init");
+        for (int i = 0; i < urls.Count; i = i + 1) {
+            if (urls[i] != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", msg, retained, Sel("addObject:"), urls[i]);
+            }
+        }
+        CocoaMockDragInfo.fallbackUrls = retained;
+    }
+
+    static void ReleasePasteboard(nint pb) {
+        if (!useFallbackPb && pb != (nint)0) {
+            Send(pb, "releaseGlobally");
+            return;
+        }
+        if (CocoaMockDragInfo.fallbackUrls != (nint)0) {
+            Send(CocoaMockDragInfo.fallbackUrls, "release");
+            CocoaMockDragInfo.fallbackUrls = (nint)0;
+        }
+        if (pb != (nint)0) { Send(pb, "release"); }
+    }
+
+    static void PumpAppPair(App a, App b) {
+        for (int turn = 0; turn < 128; turn = turn + 1) {
+            int r = a.window.PollEvent();
+            if (r < 0 || r == 1) { break; }
+            nint target = BackendWindow.EventHwnd();
+            if (target == (nint)0) { continue; }
+            a.ApplyEvent(target);
+            b.ApplyEvent(target);
+        }
+    }
+
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+
+        App appA = new App("Cocoa FileDrop A", 320, 240);
+        App appB = new App("Cocoa FileDrop B", 320, 240);
+        appA.Show();
+        appB.Show();
+        PumpAppPair(appA, appB);
+
+        nint winA = appA.window.GetHandle();
+        nint winB = appB.window.GetHandle();
+        nint viewA = Send(winA, "contentView");
+        nint viewB = Send(winB, "contentView");
+
+        // 1. 验证 ZanMacView 完整实现 NSDraggingDestination 生命周期选择器
+        Check("ZanMacView implements full NSDraggingDestination lifecycle",
+            Responds(viewA, "draggingEntered:")
+            && Responds(viewA, "draggingUpdated:")
+            && Responds(viewA, "draggingExited:")
+            && Responds(viewA, "prepareForDragOperation:")
+            && Responds(viewA, "performDragOperation:")
+            && Responds(viewA, "concludeDragOperation:"));
+
+        // 挂载两个窗口的独立控件树
+        Panel rootA = new Panel();
+        Panel zoneA = new Panel();
+        Button focusBtnA = new Button("FocusA");
+        rootA.Add(focusBtnA);
+        rootA.Add(zoneA);
+        rootA.UseApp(appA);
+        appA.SetRootControl(rootA);
+        int cwA = appA.window.ClientWidth();
+        int chA = appA.window.ClientHeight();
+        rootA.Arrange(0, 0, cwA, chA);
+        focusBtnA.Arrange(10, 10, 100, 32);
+        zoneA.Arrange(20, 50, cwA - 40, chA - 70);
+        focusBtnA.Focus(appA);
+
+        Panel rootB = new Panel();
+        rootB.UseApp(appB);
+        appB.SetRootControl(rootB);
+        rootB.Arrange(0, 0, appB.window.ClientWidth(), appB.window.ClientHeight());
+
+        List<string> gotA = new List<string>();
+        List<string> gotB = new List<string>();
+        int dropAX = -1;
+        int dropAY = -1;
+        int dropAMods = -1;
+        int blursA = 0;
+        zoneA.OnFileDrop((FileDropEventArgs e) => {
+            dropAX = e.x;
+            dropAY = e.y;
+            dropAMods = e.modifiers;
+            for (int i = 0; i < e.files.Count; i = i + 1) { gotA.Add(e.files[i]); }
+            e.Handle();
+        });
+        appB.OnFileDrop((FileDropEventArgs e) => {
+            for (int i = 0; i < e.files.Count; i = i + 1) { gotB.Add(e.files[i]); }
+            e.Handle();
+        });
+        appA.OnWindowBlur(() => { blursA = blursA + 1; });
+
+        nint info = BuildMockDragInfo();
+        nint pb = InitPasteboard();
+        CocoaMockDragInfo.pasteboard = pb;
+        CocoaMockDragInfo.opMask = 1L;
+        int scaleA = appA.window.GetDpiScale();
+        CocoaMockDragInfo.lx = 60.0;
+        CocoaMockDragInfo.ly = 80.0;
+
+        // 2. 非文件 URL 与远程主机 file URL 均必须整批拒收
+        string remoteScheme = "file:" + "//remotehost/share/secret.txt";
+        nint remoteOnly = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("URLWithString:"),
+            Str(remoteScheme));
+        nint nonFileOnly = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("URLWithString:"),
+            Str("zan-doc:not_local_file"));
+        List<nint> nonFileBatch = new List<nint>();
+        nonFileBatch.Add(nonFileOnly);
+        WritePasteboardUrls(pb, nonFileBatch);
+        long nonFileEnter = NativeMemory.InvokeWithCC<long>("c", msg, viewA, Sel("draggingEntered:"), info);
+
+        List<nint> remoteBatch = new List<nint>();
+        remoteBatch.Add(remoteOnly);
+        WritePasteboardUrls(pb, remoteBatch);
+        int remoteOk = NativeMemory.InvokeWithCC<int>("c", msg, viewA, Sel("performDragOperation:"), info) & 255;
+        PumpAppPair(appA, appB);
+        Check("remote host file URL rejected by performDragOperation",
+            nonFileEnter == 0L && remoteOk == 0 && gotA.Count == 0 && gotB.Count == 0);
+
+        // 3. 混合批次：过滤远程主机，保留空格 + 中文 Unicode 路径与本地 localhost 文件路径，并精确路由至 zoneA
+        nint uCjk = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"),
+            Str("/tmp/zan 拖放 测试 2026.pdf"));
+        string localHostScheme = "file:" + "//localhost/tmp/local_table.xlsx";
+        nint uLocalHost = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("URLWithString:"),
+            Str(localHostScheme));
+        List<nint> mixedBatch = new List<nint>();
+        mixedBatch.Add(remoteOnly);
+        mixedBatch.Add(uCjk);
+        mixedBatch.Add(uLocalHost);
+        WritePasteboardUrls(pb, mixedBatch);
+
+        long enterOp = NativeMemory.InvokeWithCC<long>("c", msg, viewA, Sel("draggingEntered:"), info);
+        int prepOk = NativeMemory.InvokeWithCC<int>("c", msg, viewA, Sel("prepareForDragOperation:"), info) & 255;
+        int perfA = NativeMemory.InvokeWithCC<int>("c", msg, viewA, Sel("performDragOperation:"), info) & 255;
+        NativeMemory.InvokeWithCC<int>("c", msg, viewA, Sel("concludeDragOperation:"), info);
+        Check("Cocoa drag handshake accepts local file pasteboard",
+            enterOp == 1L && prepOk == 1 && perfA == 1);
+
+        // 4. 双窗口并发拖放隔离：在排空前同时向窗口 B 投递另一批文件，验证互不串台
+        nint uWinB = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"),
+            Str("/tmp/window_b_only.zan"));
+        List<nint> batchB = new List<nint>();
+        batchB.Add(uWinB);
+        WritePasteboardUrls(pb, batchB);
+        CocoaMockDragInfo.lx = 45.0;
+        CocoaMockDragInfo.ly = 60.0;
+        int perfB = NativeMemory.InvokeWithCC<int>("c", msg, viewB, Sel("performDragOperation:"), info) & 255;
+        Check("second live NSWindow accepts independent drop", perfB == 1);
+
+        PumpAppPair(appA, appB);
+        int expectedPx = (int)(60.0 * (double)scaleA / 100.0 + 0.5);
+        Check("two-window drops isolated and Unicode paths routed to hit control",
+            gotA.Count == 2
+            && gotA[0] == "/tmp/zan 拖放 测试 2026.pdf"
+            && gotA[1] == "/tmp/local_table.xlsx"
+            && gotB.Count == 1
+            && gotB[0] == "/tmp/window_b_only.zan"
+            && dropAX == expectedPx && dropAY > 0
+            && focusBtnA.HasFocus(appA) && blursA == 0);
+
+        // 5. 未消费的底层拖放在推进到下一事件（如失焦 k9）时自动过期，绝不吞掉随后的真实失焦事件
+        App rawApp = new App("Cocoa Raw Drop Expiry", 240, 180);
+        rawApp.Show();
+        for (int i = 0; i < 32; i = i + 1) { if (rawApp.window.PollEvent() == 1) { break; } }
+        nint viewRaw = Send(rawApp.window.GetHandle(), "contentView");
+        int rawBlurs = 0;
+        rawApp.OnWindowBlur(() => { rawBlurs = rawBlurs + 1; });
+        WritePasteboardUrls(pb, batchB);
+        int rawPerf = NativeMemory.InvokeWithCC<int>("c", msg, viewRaw, Sel("performDragOperation:"), info) & 255;
+        rawApp.window.InjectEvent(9, 0, 0, 0, 0, 0);
+        bool sawDropTurn = false;
+        for (int turn = 0; turn < 64; turn = turn + 1) {
+            int r = rawApp.window.PollEvent();
+            if (r < 0 || r == 1) { break; }
+            if (rawApp.window.EventKind() == 9 && rawApp.window.DropPending()) {
+                sawDropTurn = true;
+            } else if (BackendWindow.EventHwnd() == rawApp.window.GetHandle()) {
+                rawApp.ApplyEvent(rawApp.window.GetHandle());
+            }
+        }
+        Check("unconsumed drop expires on next dequeue without poisoning WindowBlur",
+            rawPerf == 1 && sawDropTurn && !rawApp.window.DropPending() && rawBlurs == 1);
+
+        // 6. 实机窗口 App.InjectFileDrop 注入带键盘修饰键（Ctrl|Shift = 3）端到端验证
+        gotA.Clear();
+        dropAMods = -1;
+        List<string> injected = new List<string>();
+        injected.Add("/tmp/injected_live_mac.json");
+        appA.InjectFileDrop(expectedPx, 120, injected, 3);
+        PumpAppPair(appA, appB);
+        Check("App.InjectFileDrop delivers modifiers and paths on live NSWindow",
+            gotA.Count == 1 && gotA[0] == "/tmp/injected_live_mac.json" && dropAMods == 3);
+
+        ReleasePasteboard(pb);
+        Send(info, "release");
+
+        rawApp.OnWindowBlur(null);
+        rawApp.SetRootControl(null);
+        rawApp.StopLoop();
+        rawApp.window.Destroy();
+        rawApp.canvas.Destroy();
+
+        appB.OnFileDrop((FileDropHandler)null);
+        appB.SetRootControl(null);
+        appB.StopLoop();
+        appB.window.Destroy();
+        appB.canvas.Destroy();
+
+        zoneA.OnFileDrop((FileDropHandler)null);
+        appA.OnWindowBlur(null);
+        appA.SetRootControl(null);
+        appA.StopLoop();
+        appA.window.Destroy();
+        appA.canvas.Destroy();
+        Console.WriteLine("MAC_FILE_DROP_OK");
+    }
+}

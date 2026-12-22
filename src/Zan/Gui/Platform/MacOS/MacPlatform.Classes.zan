@@ -164,8 +164,10 @@ public partial class MacPlatform {
             MacPlatform.AddMethod(vc, "doCommandBySelector:", NativeMemory.FunctionPointer(MacPlatform.ImpVoid1), "v@::");
             MacPlatform.AddMethod(vc, "draggingEntered:", NativeMemory.FunctionPointer(MacPlatform.ViewDraggingEntered), "Q@:@");
             MacPlatform.AddMethod(vc, "draggingUpdated:", NativeMemory.FunctionPointer(MacPlatform.ViewDraggingEntered), "Q@:@");
+            MacPlatform.AddMethod(vc, "draggingExited:", NativeMemory.FunctionPointer(MacPlatform.ImpVoid1), "v@:@");
             MacPlatform.AddMethod(vc, "prepareForDragOperation:", NativeMemory.FunctionPointer(MacPlatform.ViewPrepareDrag), "c@:@");
             MacPlatform.AddMethod(vc, "performDragOperation:", NativeMemory.FunctionPointer(MacPlatform.ViewPerformDrag), "c@:@");
+            MacPlatform.AddMethod(vc, "concludeDragOperation:", NativeMemory.FunctionPointer(MacPlatform.ImpVoid1), "v@:@");
             MacPlatform.AddMethod(vc, "wantsPeriodicDraggingUpdates", NativeMemory.FunctionPointer(MacPlatform.ImpNo), "c@:");
             MacPlatform.AddProtocol(vc, "NSTextInputClient");
             MacPlatform.AddProtocol(vc, "NSDraggingDestination");
@@ -431,17 +433,57 @@ public partial class MacPlatform {
         return MacPlatform.DragOperation(self, info);
     }
 
+    private static bool IsLocalUrlHost(string host) {
+        if (host == null || host.Length == 0) { return true; }
+        if (host.Length != 9) { return false; }
+        return ((host[0] & 255) | 32) == 108
+            && ((host[1] & 255) | 32) == 111
+            && ((host[2] & 255) | 32) == 99
+            && ((host[3] & 255) | 32) == 97
+            && ((host[4] & 255) | 32) == 108
+            && ((host[5] & 255) | 32) == 104
+            && ((host[6] & 255) | 32) == 111
+            && ((host[7] & 255) | 32) == 115
+            && ((host[8] & 255) | 32) == 116;
+    }
+
+    private static List<string> ExtractLocalDropPaths(nint pb) {
+        List<string> paths = new List<string>();
+        if (pb == (nint)0) { return paths; }
+        nint opts = MacPlatform.FileUrlReadOptions();
+        nint urls = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, pb, MacPlatform.MacSel("readObjectsForClasses:options:"), MacPlatform.UrlClassArray(), opts);
+        MacPlatform.ObjcRelease(opts);
+        long n = urls != (nint)0 ? NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, urls, MacPlatform.MacSel("count")) : 0L;
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint url = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, urls, MacPlatform.MacSel("objectAtIndex:"), i);
+            if (url == (nint)0 || !MacPlatform.ObjcBool(url, "isFileURL")) { continue; }
+            string host = MacPlatform.ReadNsString(MacPlatform.ObjcSend(url, "host"));
+            if (!MacPlatform.IsLocalUrlHost(host)) { continue; }
+            nint pathUrl = url;
+            if (MacPlatform.ObjcResponds(url, "filePathURL")) {
+                nint resolved = MacPlatform.ObjcSend(url, "filePathURL");
+                if (resolved != (nint)0) { pathUrl = resolved; }
+            }
+            string path = MacPlatform.ReadNsString(MacPlatform.ObjcSend(pathUrl, "path"));
+            if (BackendWindow.IsValidDropPath(path)) {
+                paths.Add(path);
+            }
+        }
+        return paths;
+    }
+
     private static long DragOperation(nint self, nint info) {
         MacWinRecord rec = MacPlatform.FindWinByView(self);
         if (rec == null || info == (nint)0) { return 0L; }
         long mask = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, info, MacPlatform.MacSel("draggingSourceOperationMask"));
-        if ((mask & 1L) == 0L) { return 0L; }
+        if ((mask & 21L) == 0L) { return 0L; }
         nint pb = MacPlatform.ObjcSend(info, "draggingPasteboard");
         if (pb == (nint)0) { return 0L; }
         nint opts = MacPlatform.FileUrlReadOptions();
         bool ok = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, pb, MacPlatform.MacSel("canReadObjectForClasses:options:"), MacPlatform.UrlClassArray(), opts) & 255) != 0;
         MacPlatform.ObjcRelease(opts);
-        return ok ? 1L : 0L; // NSDragOperationCopy
+        if (!ok) { return 0L; }
+        return (mask & 1L) != 0L ? 1L : 4L; // NSDragOperationCopy 优先，否则 NSDragOperationGeneric
     }
 
     [UnmanagedCallersOnly]
@@ -454,25 +496,38 @@ public partial class MacPlatform {
         MacWinRecord rec = MacPlatform.FindWinByView(self);
         if (rec == null || MacPlatform.DragOperation(self, info) == 0L) { return 0; }
         nint pb = MacPlatform.ObjcSend(info, "draggingPasteboard");
-        nint opts = MacPlatform.FileUrlReadOptions();
-        nint urls = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, pb, MacPlatform.MacSel("readObjectsForClasses:options:"), MacPlatform.UrlClassArray(), opts);
-        MacPlatform.ObjcRelease(opts);
-        long n = urls != (nint)0 ? NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, urls, MacPlatform.MacSel("count")) : 0L;
-        int added = 0;
-        for (long i = 0L; i < n; i = i + 1L) {
-            nint url = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, urls, MacPlatform.MacSel("objectAtIndex:"), i);
-            string path = MacPlatform.ReadNsString(MacPlatform.ObjcSend(url, "path"));
-            if (path.Length > 0) {
-                MacPlatform.dropFiles.Add(path);
-                added = added + 1;
-            }
+        List<string> paths = MacPlatform.ExtractLocalDropPaths(pb);
+        if (paths.Count == 0) { return 0; }
+        if (MacPlatform.RefreshGeometry(rec)) {
+            MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, rec.NsWindow));
         }
-        if (added == 0) { return 0; }
-        // draggingLocation：窗口坐标（点，左下原点）→ 客户区物理像素（左上原点）。
+        // draggingLocation：窗口坐标（点，左下原点）→ ContentView 客户区物理像素（左上原点，消除标题栏/标签栏偏移）。
         MacNsPoint p = NativeMemory.InvokeWithCC<MacNsPoint>("c", MacPlatform.fnObjcMsgSend, info, MacPlatform.MacSel("draggingLocation"));
-        int px = MacPlatform.PointsToPixels(p.X, rec.Scale);
-        int py = rec.Height - MacPlatform.PointsToPixels(p.Y, rec.Scale);
-        MacPlatform.eventQueue.Add(new MacEventEntry(9, px, py, 0, 0, 0, 0, rec.NsWindow));
+        int scale = rec.Scale > 0 ? rec.Scale : MacPlatform.cachedScale;
+        int px = 0;
+        int py = 0;
+        double vx = 0.0;
+        double vy = 0.0;
+        double vw = 0.0;
+        double vh = 0.0;
+        if (rec.ContentView != (nint)0
+            && MacPlatform.ReadKvcRect(rec.ContentView, "frame", out vx, out vy, out vw, out vh)
+            && vw > 1.0 && vh > 1.0) {
+            px = MacPlatform.PointsToPixels(p.X - vx, scale);
+            int vhPx = MacPlatform.PointsToPixels(vh, scale);
+            py = vhPx - MacPlatform.PointsToPixels(p.Y - vy, scale);
+        } else {
+            px = MacPlatform.PointsToPixels(p.X, scale);
+            int pyUp = MacPlatform.PointsToPixels(p.Y, scale);
+            py = rec.Height > 0 ? (rec.Height - pyUp) : pyUp;
+        }
+        int mods = 0;
+        nint evCls = MacPlatform.MacClass("NSEvent");
+        if (evCls != (nint)0) {
+            long rawMods = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, evCls, MacPlatform.MacSel("modifierFlags"));
+            mods = MacPlatform.MapMacMods(rawMods);
+        }
+        MacPlatform.eventQueue.Add(new MacEventEntry(9, px, py, 0, 0, mods, 0, rec.NsWindow, paths));
         return 1;
     }
 

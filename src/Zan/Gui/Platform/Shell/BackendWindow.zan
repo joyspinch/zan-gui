@@ -22,6 +22,7 @@ public class BackendWindow {
     int localKey;
     int localMods;
     int localFlag;
+    List<string> localDropped;
     long localSeq;
     bool toolWindow;
     BackendWindow(string title, int width, int height) : this(title, width, height, false) { }
@@ -45,6 +46,22 @@ public class BackendWindow {
         this.width = width;
         this.height = height;
     }
+    public static bool IsValidDropPath(string path) {
+        if (path == null || path.Length == 0) { return false; }
+        for (int i = 0; i < path.Length; i = i + 1) {
+            if ((path[i] & 65535) == 0) { return false; }
+        }
+        return true;
+    }
+    public static List<string> CopyValidDropPaths(List<string> files) {
+        List<string> outList = new List<string>();
+        if (files == null) { return outList; }
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string p = files[i];
+            if (BackendWindow.IsValidDropPath(p)) { outList.Add(p); }
+        }
+        return outList;
+    }
     void SetLocalEvent(int kind, int x, int y, int button, int key, int mods, int flag) {
         if (handle != 0) { return; }
         localKind = kind;
@@ -54,7 +71,24 @@ public class BackendWindow {
         localKey = key;
         localMods = mods;
         localFlag = flag;
+        localDropped = null;
         if (kind != 0) { localSeq = localSeq + 1; }
+    }
+    internal void SetLocalFileDrop(int x, int y, int mods, List<string> files) {
+        if (handle != 0) { return; }
+        localKind = 9;
+        localX = x;
+        localY = y;
+        localButton = 0;
+        localKey = 0;
+        localMods = mods;
+        localFlag = 0;
+        localDropped = files;
+        localSeq = localSeq + 1;
+    }
+    internal void ClearLocalDropped() {
+        if (handle != 0) { return; }
+        localDropped = null;
     }
     static void SetSizePaint(SizePaintBody body) { Platform.Loop().SetSizePaint(body); }
     static void SetResizeBackground(int color) { Platform.Loop().SetResizeBackground(color); }
@@ -127,13 +161,37 @@ public class BackendWindow {
         if (handle == 0) { return; }
         Platform.Loop().InjectEvent(handle, kind, x, y, button, keycode, mods);
     }
+    public void InjectFileDrop(int x, int y, int mods, List<string> files) {
+        List<string> valid = BackendWindow.CopyValidDropPaths(files);
+        if (valid.Count == 0) { return; }
+        if (handle == 0) {
+            this.SetLocalFileDrop(x, y, mods, valid);
+            return;
+        }
+        Platform.Loop().InjectFileDrop(handle, x, y, mods, valid);
+    }
     static int InjectPending() { return Platform.Loop().InjectPending(); }
+    List<string> PeekDroppedFiles() {
+        if (!this.DropPending()) { return new List<string>(); }
+        if (handle == 0) {
+            return BackendWindow.CopyValidDropPaths(localDropped);
+        }
+        return Platform.Loop().PeekDroppedFiles();
+    }
     List<string> TakeDroppedFiles() {
         if (!this.DropPending()) { return new List<string>(); }
+        if (handle == 0) {
+            List<string> res = localDropped;
+            localDropped = null;
+            return res != null ? res : new List<string>();
+        }
         return Platform.Loop().TakeDroppedFiles();
     }
     bool DropPending() {
-        return handle != 0 && !this.NativeClosed() && BackendWindow.EventHwnd() == handle
+        if (handle == 0) {
+            return localKind == 9 && localDropped != null && localDropped.Count > 0;
+        }
+        return !this.NativeClosed() && BackendWindow.EventHwnd() == handle
             && Platform.Loop().DropPending();
     }
     int EventKind() {

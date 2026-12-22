@@ -439,10 +439,11 @@ public partial class MacPlatform {
         MacPlatform.curMods = e.Mods;
         MacPlatform.curFlag = e.Flag;
         MacPlatform.curHwnd = e.Hwnd;
+        MacPlatform.curDropped = e.Dropped;
     }
 
     // 本轮开始先清空"当前事件"（与 Win32 ClearEvent / Linux ClearCurrentEvent 一致），
-    // 未取到事件时 EventKind() 为 0，不残留上一轮的事件。
+    // 未取到事件时 EventKind() 为 0，不残留上一轮的事件或未消费的拖放路径。
     private static void ClearCurrentEvent() {
         MacPlatform.curKind = 0;
         MacPlatform.curX = 0;
@@ -452,6 +453,7 @@ public partial class MacPlatform {
         MacPlatform.curMods = 0;
         MacPlatform.curFlag = 0;
         MacPlatform.curHwnd = (nint)0;
+        MacPlatform.curDropped = null;
     }
 
     private static bool AnyDisplayFrameReady() {
@@ -549,29 +551,39 @@ public partial class MacPlatform {
         this.Wake();
     }
 
+    public void InjectFileDrop(nint hwnd, int x, int y, int mods, List<string> files) {
+        List<string> valid = BackendWindow.CopyValidDropPaths(files);
+        if (valid.Count == 0) { return; }
+        nint target = hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin;
+        lock (MacPlatform.injectLock) {
+            if (MacPlatform.injectQueue == null) { MacPlatform.injectQueue = new Queue<MacEventEntry>(); }
+            MacPlatform.injectQueue.Enqueue(new MacEventEntry(9, x, y, 0, 0, mods, 0, target, valid));
+        }
+        this.Wake();
+    }
+
     public int InjectPending() {
         lock (MacPlatform.injectLock) {
             return MacPlatform.injectQueue != null ? MacPlatform.injectQueue.Count() : 0;
         }
     }
 
+    public List<string> PeekDroppedFiles() {
+        return BackendWindow.CopyValidDropPaths(MacPlatform.curDropped);
+    }
+
     public List<string> TakeDroppedFiles() {
-        List<string> outList = new List<string>();
-        if (MacPlatform.dropFiles != null && MacPlatform.dropFiles.Count > 0) {
-            for (int i = 0; i < MacPlatform.dropFiles.Count; i = i + 1) {
-                outList.Add(MacPlatform.dropFiles[i]);
-            }
-            MacPlatform.dropFiles.Clear();
-        }
-        return outList;
+        List<string> files = MacPlatform.curDropped;
+        MacPlatform.curDropped = null;
+        return files != null ? files : new List<string>();
     }
 
     public bool DropPending() {
-        return MacPlatform.dropFiles != null && MacPlatform.dropFiles.Count > 0;
+        return MacPlatform.curDropped != null && MacPlatform.curDropped.Count > 0;
     }
 
-    public int RawTickMs() { return (int)Stopwatch.GetMilliseconds(); }
-    public int GetTickUs() { return (int)(Stopwatch.GetMicroseconds() & 0x7FFFFFFFL); }
+    public int RawTickMs() { return unchecked((int)Stopwatch.GetMilliseconds()); }
+    public int GetTickUs() { return unchecked((int)Stopwatch.GetMicroseconds()); }
     public void SleepMs(int ms) { if (ms > 0) { Thread.Sleep(ms); } }
 
     public void SetCursor(int cursorType) {

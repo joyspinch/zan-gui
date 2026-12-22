@@ -13,27 +13,41 @@ namespace Zan.Gui.Platform.Linux;
 
 // Linux/X11 事件泵、键码映射、DPI/剪贴板与宿主能力实现（光标见 LinuxPlatform.Cursor.zan）。
 public partial class LinuxPlatform {
+    private static string queueLock = "Zan.Gui.Platform.Linux.queue";
+
     private static void PushEvent(int kind, int x, int y, int button, int keycode, int mods, nint hwnd) {
         LinuxPlatform.EnsureState();
         nint handle = LinuxPlatform.HandleOf(hwnd);
-        int n = LinuxPlatform.eventQueue.Count;
-        int live = n - LinuxPlatform.eventHead;
-        if (kind == 1 && live > 0) {
-            LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
-            if (last.Kind == 1 && last.Hwnd == handle && last.Mods == mods) {
-                LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle);
-                return;
+        lock (LinuxPlatform.queueLock) {
+            int n = LinuxPlatform.eventQueue.Count;
+            int live = n - LinuxPlatform.eventHead;
+            if (kind == 1 && live > 0) {
+                LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
+                if (last.Kind == 1 && last.Hwnd == handle && last.Mods == mods) {
+                    LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle);
+                    return;
+                }
             }
-        }
-        if (kind == 13 && live > 0) {
-            LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
-            if (last.Kind == 13 && last.Hwnd == handle && last.Mods == mods) {
-                LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, last.KeyCode + keycode, mods, 0, handle);
-                return;
+            if (kind == 13 && live > 0) {
+                LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
+                if (last.Kind == 13 && last.Hwnd == handle && last.Mods == mods) {
+                    LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, last.KeyCode + keycode, mods, 0, handle);
+                    return;
+                }
             }
+            if (kind == 1 && live >= 512) { return; }
+            LinuxPlatform.eventQueue.Add(new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle));
         }
-        if (kind == 1 && live >= 512) { return; }
-        LinuxPlatform.eventQueue.Add(new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle));
+    }
+
+    private static void PushDropEvent(int x, int y, int mods, nint hwnd, List<string> files) {
+        List<string> valid = BackendWindow.CopyValidDropPaths(files);
+        if (valid.Count == 0) { return; }
+        LinuxPlatform.EnsureState();
+        nint handle = hwnd != (nint)0 ? LinuxPlatform.HandleOf(hwnd) : LinuxPlatform.primaryWin;
+        lock (LinuxPlatform.queueLock) {
+            LinuxPlatform.eventQueue.Add(new LinuxEventEntry(9, x, y, 0, 0, mods, 0, handle, valid));
+        }
     }
 
     private static void PumpX11() {
@@ -201,26 +215,30 @@ public partial class LinuxPlatform {
 
     private static void ClearCurrentEvent() {
         LinuxPlatform.currentEvent = new LinuxEventEntry(0, 0, 0, 0, 0, 0, 0, (nint)0);
+        LinuxPlatform.droppedFiles = null;
     }
 
     private static bool PopEvent() {
         LinuxPlatform.EnsureState();
-        if (LinuxPlatform.eventHead >= LinuxPlatform.eventQueue.Count) { return false; }
-        LinuxPlatform.currentEvent = LinuxPlatform.eventQueue[LinuxPlatform.eventHead];
-        LinuxPlatform.eventHead = LinuxPlatform.eventHead + 1;
-        if (LinuxPlatform.eventHead >= LinuxPlatform.eventQueue.Count) {
-            LinuxPlatform.eventQueue.Clear();
-            LinuxPlatform.eventHead = 0;
-        } else if (LinuxPlatform.eventHead >= 64 && LinuxPlatform.eventHead * 2 >= LinuxPlatform.eventQueue.Count) {
-            List<LinuxEventEntry> compact = new List<LinuxEventEntry>();
-            for (int i = LinuxPlatform.eventHead; i < LinuxPlatform.eventQueue.Count; i = i + 1) {
-                compact.Add(LinuxPlatform.eventQueue[i]);
+        lock (LinuxPlatform.queueLock) {
+            if (LinuxPlatform.eventHead >= LinuxPlatform.eventQueue.Count) { return false; }
+            LinuxPlatform.currentEvent = LinuxPlatform.eventQueue[LinuxPlatform.eventHead];
+            LinuxPlatform.droppedFiles = LinuxPlatform.currentEvent.Dropped;
+            LinuxPlatform.eventHead = LinuxPlatform.eventHead + 1;
+            if (LinuxPlatform.eventHead >= LinuxPlatform.eventQueue.Count) {
+                LinuxPlatform.eventQueue.Clear();
+                LinuxPlatform.eventHead = 0;
+            } else if (LinuxPlatform.eventHead >= 64 && LinuxPlatform.eventHead * 2 >= LinuxPlatform.eventQueue.Count) {
+                List<LinuxEventEntry> compact = new List<LinuxEventEntry>();
+                for (int i = LinuxPlatform.eventHead; i < LinuxPlatform.eventQueue.Count; i = i + 1) {
+                    compact.Add(LinuxPlatform.eventQueue[i]);
+                }
+                LinuxPlatform.eventQueue = compact;
+                LinuxPlatform.eventHead = 0;
             }
-            LinuxPlatform.eventQueue = compact;
-            LinuxPlatform.eventHead = 0;
+            LinuxPlatform.eventSeq = LinuxPlatform.eventSeq + 1L;
+            return true;
         }
-        LinuxPlatform.eventSeq = LinuxPlatform.eventSeq + 1L;
-        return true;
     }
 
     private static bool DrainWakePipe() {
@@ -304,23 +322,30 @@ public partial class LinuxPlatform {
     public int WindowHeight() { return LinuxPlatform.lastWinH; }
 
     public void InjectEvent(nint hwnd, int kind, int x, int y, int button, int keycode, int mods) {
-        LinuxPlatform.PushEvent(kind, x, y, button, keycode, mods, hwnd);
+        nint target = hwnd != (nint)0 ? hwnd : LinuxPlatform.primaryWin;
+        LinuxPlatform.PushEvent(kind, x, y, button, keycode, mods, target);
+        this.Wake();
+    }
+
+    public void InjectFileDrop(nint hwnd, int x, int y, int mods, List<string> files) {
+        LinuxPlatform.PushDropEvent(x, y, mods, hwnd, files);
         this.Wake();
     }
 
     public int InjectPending() {
-        return LinuxPlatform.eventQueue != null ? (LinuxPlatform.eventQueue.Count - LinuxPlatform.eventHead) : 0;
+        lock (LinuxPlatform.queueLock) {
+            return LinuxPlatform.eventQueue != null ? (LinuxPlatform.eventQueue.Count - LinuxPlatform.eventHead) : 0;
+        }
+    }
+
+    public List<string> PeekDroppedFiles() {
+        return BackendWindow.CopyValidDropPaths(LinuxPlatform.droppedFiles);
     }
 
     public List<string> TakeDroppedFiles() {
-        List<string> outList = new List<string>();
-        if (LinuxPlatform.droppedFiles != null) {
-            for (int i = 0; i < LinuxPlatform.droppedFiles.Count; i = i + 1) {
-                outList.Add(LinuxPlatform.droppedFiles[i]);
-            }
-            LinuxPlatform.droppedFiles.Clear();
-        }
-        return outList;
+        List<string> files = LinuxPlatform.droppedFiles;
+        LinuxPlatform.droppedFiles = null;
+        return files != null ? files : new List<string>();
     }
 
     public bool DropPending() { return LinuxPlatform.droppedFiles != null && LinuxPlatform.droppedFiles.Count > 0; }

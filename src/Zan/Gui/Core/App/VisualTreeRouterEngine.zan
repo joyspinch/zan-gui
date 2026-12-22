@@ -645,12 +645,11 @@ public class VisualTreeRouterEngine {
             app.CancelRoutedPointer();
             app.overlayPressBlocked = false;
             if (fileDrop) {
-                Control dropRoot = app.KeyboardInputRoot();
-                Control dropTarget = dropRoot != null ? dropRoot.HitTest(x, y, pointerType) : null;
-                if (dropTarget != null) {
-                    RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
-                    dropEvt.modifiers = app.window.EventMods();
-                    Control.RouteEvent(dropTarget, dropEvt);
+                List<string> droppedPaths = app.window.PeekDroppedFiles();
+                if (droppedPaths != null && droppedPaths.Count > 0) {
+                    if (VisualTreeRouterEngine.DispatchFileDrop(app, droppedPaths, x, y, app.window.EventMods(), pointerType)) {
+                        app.window.TakeDroppedFiles();
+                    }
                 }
                 return true;
             }
@@ -839,5 +838,43 @@ public class VisualTreeRouterEngine {
             return true;
         }
         return e.handled;
+    }
+
+    private static bool DispatchFileDrop(Zan.Gui.App app, List<string> droppedPaths, int x, int y, int mods, int pointerType) {
+        List<string> prevDrop = app.BeginActiveDropFiles(droppedPaths);
+        try {
+            Control popup = app.overlayHost != null ? app.overlayHost.PointerRoot(app, x, y, pointerType) : null;
+            bool modalTop = app.overlayHost != null && app.overlayHost.TopIsModal();
+            if (modalTop && popup != null && popup.HitTest(x, y, pointerType) == null) {
+                // 模态对话框打开时，拖在模态框外部遮罩区域禁止穿透到底层页面或窗口级回调，并吞掉本次拖放。
+                return true;
+            }
+            Control inputRoot = popup != null ? popup : app.rootControl;
+            Control routeStop = popup != null ? popup.parent : null;
+            Control dropTarget = inputRoot != null ? inputRoot.HitTest(x, y, pointerType) : null;
+            bool handled = false;
+            bool observed = false;
+            if (dropTarget != null) {
+                RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
+                dropEvt.modifiers = mods;
+                dropEvt.droppedFiles = Zan.Gui.App.CopyDropPaths(droppedPaths);
+                Control.RouteEventTo(dropTarget, dropEvt, routeStop);
+                handled = dropEvt.handled;
+                observed = dropEvt.fileDropObserved;
+            }
+            bool windowHandled = false;
+            if (!handled && !modalTop) {
+                if (app.RaiseWindowFileDrop(droppedPaths, x, y, mods, dropTarget)) {
+                    windowHandled = true;
+                }
+            }
+            bool consumed = handled || observed || windowHandled;
+            if (consumed || dropTarget != null) {
+                app.needsRedraw = true;
+            }
+            return consumed;
+        } finally {
+            app.EndActiveDropFiles(prevDrop);
+        }
     }
 }

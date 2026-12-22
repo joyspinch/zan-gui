@@ -435,12 +435,16 @@ native UI behavior on that platform.
   synchronous resize event. Cocoa converts through the target window's backing
   scale. Mobile surfaces follow their host layout, so client resize and desktop
   window positioning do not resize or move the mobile host.
-- X11 Xdnd and Cocoa file-URL drops expose paths for the **current dequeued
-  event and window**. Check `DropPending()` and consume `TakeDroppedFiles()`
-  during that event; advancing to another event releases unconsumed paths.
-  Remote file hosts and invalid UTF-8 paths are rejected. X11 cancels an
-  unanswered selection request after one second and currently rejects
-  incremental (`INCR`) selection transfers.
+- Native file drops route through the visual tree (`Control.OnFileDrop`,
+  `virtual Control.OnFileDrop(RoutedEventArgs)`, `OnDrop` / `@drop` with
+  `app.DroppedFiles()`) and fall back to `App.OnFileDrop` when unhandled or
+  dropped on empty client space. Win32 (`WM_DROPFILES`, with UIPI message-filter
+  allowance for elevated windows), X11 Xdnd and Cocoa file-URL drops expose
+  paths for the **current dequeued event and window**. Check `DropPending()`
+  and consume `TakeDroppedFiles()` during that event; advancing to another
+  event releases unconsumed paths. Remote file hosts and invalid UTF-8 paths
+  are rejected. X11 cancels an unanswered selection request after one second
+  and currently rejects incremental (`INCR`) selection transfers.
 - Android, iOS and OHOS text-input sessions use `ImeSetOpen`, `ImeSetCaret` and
   `ImeComposing`. Text events carry Unicode scalar values; backspace uses text
   code 8. Desktop input methods own their composition UI and may return an
