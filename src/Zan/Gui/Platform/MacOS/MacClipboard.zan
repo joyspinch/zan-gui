@@ -3,13 +3,9 @@ using System;
 using System.Runtime.InteropServices;
 using Zan.Gui.Platform.Abstractions;
 using Zan.Gui.Platform.Common;
-using Zan.Desktop.Windows.Clipboard.Native;
 
 namespace Zan.Gui.Platform.MacOS;
 
-// macOS 原生富格式剪贴板：直接经 ObjC 运行时驱动 NSPasteboard（零外部进程 / 零 osascript 阻塞），
-// 支持 UTF-8 文本、HTML（public.html + 纯文本伴生）、CSV（public.comma-separated-values-text + 纯文本伴生）
-// 与 PNG（public.png 二进制 NSData），并支持命名粘贴板隔离测试作用域。
 internal class MacClipboard : INativeClipboardPlatform {
     public const string UtiText = "public.utf8-plain-text";
     public const string UtiHtml = "public.html";
@@ -17,12 +13,7 @@ internal class MacClipboard : INativeClipboardPlatform {
     public const string UtiCsvMime = "text/csv";
     public const string UtiPng = "public.png";
 
-    private static bool objcLoaded = false;
-    private static nint fnObjcGetClass = (nint)0;
-    private static nint fnSelRegisterName = (nint)0;
-    private static nint fnObjcMsgSend = (nint)0;
-    private static nint fnPoolPush = (nint)0;
-    private static nint fnPoolPop = (nint)0;
+    private static bool typesLoaded = false;
     private static nint typeText = (nint)0;
     private static nint typeHtml = (nint)0;
     private static nint typeCsv = (nint)0;
@@ -32,122 +23,54 @@ internal class MacClipboard : INativeClipboardPlatform {
     private static object pbLock = new object();
 
     private static bool EnsureObjcLoaded() {
-        if (MacClipboard.objcLoaded) { return MacClipboard.fnObjcMsgSend != (nint)0 && MacClipboard.typeText != (nint)0; }
-        MacClipboard.objcLoaded = true;
-        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
-        nint appKit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
-        if (objc == (nint)0 || appKit == (nint)0) { return false; }
-        MacClipboard.fnObjcGetClass = Interop.Symbol(objc, "objc_getClass");
-        MacClipboard.fnSelRegisterName = Interop.Symbol(objc, "sel_registerName");
-        MacClipboard.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
-        MacClipboard.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
-        MacClipboard.fnObjcMsgSend = Interop.Symbol(objc, "objc_msgSend");
-        if (MacClipboard.fnObjcGetClass == (nint)0 || MacClipboard.fnSelRegisterName == (nint)0 || MacClipboard.fnObjcMsgSend == (nint)0) {
-            return false;
+        if (!MacPlatform.EnsureObjcRuntime()) { return false; }
+        if (!MacClipboard.typesLoaded) {
+            MacClipboard.typesLoaded = true;
+            nint appKit = MacPlatform.appKitLib;
+            MacClipboard.typeText = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypeString", MacClipboard.UtiText);
+            MacClipboard.typeHtml = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypeHTML", MacClipboard.UtiHtml);
+            MacClipboard.typePng = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypePNG", MacClipboard.UtiPng);
+            MacClipboard.typeCsv = MacClipboard.RetainedNsString(MacClipboard.UtiCsv);
+            MacClipboard.typeCsvMime = MacClipboard.RetainedNsString(MacClipboard.UtiCsvMime);
         }
-        MacClipboard.typeText = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypeString", MacClipboard.UtiText);
-        MacClipboard.typeHtml = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypeHTML", MacClipboard.UtiHtml);
-        MacClipboard.typePng = MacClipboard.GlobalOrRetainedNsString(appKit, "NSPasteboardTypePNG", MacClipboard.UtiPng);
-        MacClipboard.typeCsv = MacClipboard.RetainedNsString(MacClipboard.UtiCsv);
-        MacClipboard.typeCsvMime = MacClipboard.RetainedNsString(MacClipboard.UtiCsvMime);
         return MacClipboard.typeText != (nint)0 && MacClipboard.typeHtml != (nint)0 && MacClipboard.typePng != (nint)0 && MacClipboard.typeCsv != (nint)0;
     }
 
     private static nint GlobalOrRetainedNsString(nint lib, string symbol, string fallback) {
         nint sym = lib != (nint)0 ? Interop.Symbol(lib, symbol) : (nint)0;
         nint val = sym != (nint)0 ? Marshal.ReadIntPtr(sym, 0) : (nint)0;
-        if (val != (nint)0) { return val; }
-        return MacClipboard.RetainedNsString(fallback);
+        return val != (nint)0 ? val : MacClipboard.RetainedNsString(fallback);
     }
 
     private static nint RetainedNsString(string text) {
-        nint pool = MacClipboard.PoolPush();
+        nint pool = MacPlatform.AutoreleasePush();
         try {
-            nint ns = MacClipboard.NsString(text);
-            return ns != (nint)0 ? MacClipboard.Send(ns, "retain") : (nint)0;
-        } finally { MacClipboard.PoolPop(pool); }
-    }
-
-    private static nint Cls(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnObjcGetClass, p);
-        } finally { Marshal.FreeHGlobal(p); }
-    }
-
-    private static nint Sel(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnSelRegisterName, p);
-        } finally { Marshal.FreeHGlobal(p); }
-    }
-
-    private static nint Send(nint obj, string sel) {
-        if (obj == (nint)0) { return (nint)0; }
-        return NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnObjcMsgSend, obj, MacClipboard.Sel(sel));
-    }
-
-    private static nint Send1(nint obj, string sel, nint a) {
-        if (obj == (nint)0) { return (nint)0; }
-        return NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnObjcMsgSend, obj, MacClipboard.Sel(sel), a);
-    }
-
-    private static long SendLong(nint obj, string sel) {
-        if (obj == (nint)0) { return 0L; }
-        return NativeMemory.InvokeWithCC<long>("c", MacClipboard.fnObjcMsgSend, obj, MacClipboard.Sel(sel));
+            nint ns = MacPlatform.MacNsString(text);
+            return ns != (nint)0 ? MacPlatform.ObjcSend(ns, "retain") : (nint)0;
+        } finally { MacPlatform.AutoreleasePop(pool); }
     }
 
     private static bool SendSetType(nint pb, string sel, nint payload, nint utiType) {
         if (pb == (nint)0 || payload == (nint)0 || utiType == (nint)0) { return false; }
-        int ok = NativeMemory.InvokeWithCC<int>("c", MacClipboard.fnObjcMsgSend, pb, MacClipboard.Sel(sel), payload, utiType);
+        int ok = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, pb, MacPlatform.MacSel(sel), payload, utiType);
         return (ok & 255) != 0;
     }
 
-    private static nint NsString(string text) {
-        nint cls = MacClipboard.Cls("NSString");
-        if (cls == (nint)0) { return (nint)0; }
-        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
-        if (utf8 == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnObjcMsgSend, cls, MacClipboard.Sel("stringWithUTF8String:"), utf8);
-        } finally { Marshal.FreeHGlobal(utf8); }
-    }
-
-    private static string ReadNsString(nint ns) {
-        if (ns == (nint)0) { return ""; }
-        nint c = MacClipboard.Send(ns, "UTF8String");
-        if (c == (nint)0) { return ""; }
-        string? s = Marshal.PtrToStringUtf8(c);
-        return s != null ? s : "";
-    }
-
-    private static nint PoolPush() {
-        return MacClipboard.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnPoolPush) : (nint)0;
-    }
-
-    private static void PoolPop(nint pool) {
-        if (pool != (nint)0 && MacClipboard.fnPoolPop != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", MacClipboard.fnPoolPop, pool);
-        }
-    }
-
     private static nint CurrentPasteboard() {
-        nint cls = MacClipboard.Cls("NSPasteboard");
+        nint cls = MacPlatform.MacClass("NSPasteboard");
         if (cls == (nint)0) { return (nint)0; }
         if (MacClipboard.activePasteboardName.Length > 0) {
-            nint nsName = MacClipboard.NsString(MacClipboard.activePasteboardName);
-            if (nsName != (nint)0) { return MacClipboard.Send1(cls, "pasteboardWithName:", nsName); }
+            nint nsName = MacPlatform.MacNsString(MacClipboard.activePasteboardName);
+            if (nsName != (nint)0) { return MacPlatform.ObjcSend1(cls, "pasteboardWithName:", nsName); }
         }
-        return MacClipboard.Send(cls, "generalPasteboard");
+        return MacPlatform.ObjcSend(cls, "generalPasteboard");
     }
 
     private static bool HasPasteboardType(nint pb, nint utiType) {
         if (pb == (nint)0 || utiType == (nint)0) { return false; }
-        nint arr = MacClipboard.Send1(MacClipboard.Cls("NSArray"), "arrayWithObject:", utiType);
+        nint arr = MacPlatform.ObjcSend1(MacPlatform.MacClass("NSArray"), "arrayWithObject:", utiType);
         if (arr == (nint)0) { return false; }
-        return MacClipboard.Send1(pb, "availableTypeFromArray:", arr) != (nint)0;
+        return MacPlatform.ObjcSend1(pb, "availableTypeFromArray:", arr) != (nint)0;
     }
 
     internal static bool UseNamedPasteboard(string name) {
@@ -156,13 +79,13 @@ internal class MacClipboard : INativeClipboardPlatform {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
             MacClipboard.ReleaseNamedPasteboardLocked();
             MacClipboard.activePasteboardName = name;
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 if (pb == (nint)0) { MacClipboard.activePasteboardName = ""; return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 return true;
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
@@ -173,80 +96,74 @@ internal class MacClipboard : INativeClipboardPlatform {
     private static void ReleaseNamedPasteboardLocked() {
         if (MacClipboard.activePasteboardName.Length == 0) { return; }
         if (MacClipboard.EnsureObjcLoaded()) {
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                if (pb != (nint)0) { MacClipboard.SendLong(pb, "clearContents"); MacClipboard.Send(pb, "releaseGlobally"); }
-            } finally { MacClipboard.PoolPop(pool); }
+                if (pb != (nint)0) { MacPlatform.ObjcSendLong(pb, "clearContents"); MacPlatform.ObjcSend(pb, "releaseGlobally"); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
         MacClipboard.activePasteboardName = "";
     }
 
     public bool HasText() {
         lock (MacClipboard.pbLock) {
-            if (MacClipboard.activePasteboardName.Length == 0) {
-                string s = MacPasteboard.GetText();
-                return s != null && s.Length > 0;
-            }
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 if (!MacClipboard.HasPasteboardType(pb, MacClipboard.typeText)) { return false; }
-                string text = MacClipboard.ReadNsString(MacClipboard.Send1(pb, "stringForType:", MacClipboard.typeText));
+                string text = MacPlatform.ReadNsString(MacPlatform.ObjcSend1(pb, "stringForType:", MacClipboard.typeText));
                 return text.Length > 0;
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public string GetText() {
         lock (MacClipboard.pbLock) {
-            if (MacClipboard.activePasteboardName.Length == 0) { return MacPasteboard.GetText(); }
             if (!MacClipboard.EnsureObjcLoaded()) { return ""; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                return MacClipboard.ReadNsString(MacClipboard.Send1(pb, "stringForType:", MacClipboard.typeText));
-            } finally { MacClipboard.PoolPop(pool); }
+                return MacPlatform.ReadNsString(MacPlatform.ObjcSend1(pb, "stringForType:", MacClipboard.typeText));
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public bool SetText(string safeText) {
         string text = safeText != null ? safeText : "";
         lock (MacClipboard.pbLock) {
-            if (MacClipboard.activePasteboardName.Length == 0) { return MacPasteboard.SetText(text); }
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                nint ns = MacClipboard.NsString(text);
+                nint ns = MacPlatform.MacNsString(text);
                 if (pb == (nint)0 || ns == (nint)0) { return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 return MacClipboard.SendSetType(pb, "setString:forType:", ns, MacClipboard.typeText);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public bool HasHtml() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 return MacClipboard.HasPasteboardType(MacClipboard.CurrentPasteboard(), MacClipboard.typeHtml);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public string GetHtml() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return ""; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 if (!MacClipboard.HasPasteboardType(pb, MacClipboard.typeHtml)) { return ""; }
-                string raw = MacClipboard.ReadNsString(MacClipboard.Send1(pb, "stringForType:", MacClipboard.typeHtml));
+                string raw = MacPlatform.ReadNsString(MacPlatform.ObjcSend1(pb, "stringForType:", MacClipboard.typeHtml));
                 return ClipboardRichFormats.ExtractCfHtml(raw);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
@@ -256,46 +173,46 @@ internal class MacClipboard : INativeClipboardPlatform {
         string plain = plainFallback != null ? plainFallback : "";
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                nint nsHtml = MacClipboard.NsString(html);
-                nint nsPlain = MacClipboard.NsString(plain);
+                nint nsHtml = MacPlatform.MacNsString(html);
+                nint nsPlain = MacPlatform.MacNsString(plain);
                 if (pb == (nint)0 || nsHtml == (nint)0 || nsPlain == (nint)0) { return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 bool okHtml = MacClipboard.SendSetType(pb, "setString:forType:", nsHtml, MacClipboard.typeHtml);
                 MacClipboard.SendSetType(pb, "setString:forType:", nsPlain, MacClipboard.typeText);
                 return okHtml;
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public bool HasCsv() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 return MacClipboard.HasPasteboardType(pb, MacClipboard.typeCsv)
                     || MacClipboard.HasPasteboardType(pb, MacClipboard.typeCsvMime);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public string GetCsv() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return ""; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 string csv = "";
                 if (MacClipboard.HasPasteboardType(pb, MacClipboard.typeCsv)) {
-                    csv = MacClipboard.ReadNsString(MacClipboard.Send1(pb, "stringForType:", MacClipboard.typeCsv));
+                    csv = MacPlatform.ReadNsString(MacPlatform.ObjcSend1(pb, "stringForType:", MacClipboard.typeCsv));
                 } else if (MacClipboard.HasPasteboardType(pb, MacClipboard.typeCsvMime)) {
-                    csv = MacClipboard.ReadNsString(MacClipboard.Send1(pb, "stringForType:", MacClipboard.typeCsvMime));
+                    csv = MacPlatform.ReadNsString(MacPlatform.ObjcSend1(pb, "stringForType:", MacClipboard.typeCsvMime));
                 }
                 return ClipboardRichFormats.StripUtf8Bom(ClipboardRichFormats.StripTrailingNuls(csv));
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
@@ -304,47 +221,47 @@ internal class MacClipboard : INativeClipboardPlatform {
         if (csv.Length == 0) { return false; }
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                nint nsCsv = MacClipboard.NsString(csv);
+                nint nsCsv = MacPlatform.MacNsString(csv);
                 if (pb == (nint)0 || nsCsv == (nint)0) { return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 bool okCsv = MacClipboard.SendSetType(pb, "setString:forType:", nsCsv, MacClipboard.typeCsv);
                 MacClipboard.SendSetType(pb, "setString:forType:", nsCsv, MacClipboard.typeText);
                 return okCsv;
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public bool HasPng() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 return MacClipboard.HasPasteboardType(MacClipboard.CurrentPasteboard(), MacClipboard.typePng);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public byte[] GetPng() {
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return new byte[0]; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 if (!MacClipboard.HasPasteboardType(pb, MacClipboard.typePng)) { return new byte[0]; }
-                nint nsData = MacClipboard.Send1(pb, "dataForType:", MacClipboard.typePng);
+                nint nsData = MacPlatform.ObjcSend1(pb, "dataForType:", MacClipboard.typePng);
                 if (nsData == (nint)0) { return new byte[0]; }
-                long len = MacClipboard.SendLong(nsData, "length");
+                long len = MacPlatform.ObjcSendLong(nsData, "length");
                 if (len < 45L || len > (long)ClipboardRichFormats.MaxPngBytes) { return new byte[0]; }
-                nint bytesPtr = MacClipboard.Send(nsData, "bytes");
+                nint bytesPtr = MacPlatform.ObjcSend(nsData, "bytes");
                 if (bytesPtr == (nint)0) { return new byte[0]; }
                 int count = (int)len;
                 byte[] raw = new byte[count];
                 Marshal.Copy(bytesPtr, raw, 0, count);
                 return ClipboardRichFormats.TrimPngBuffer(raw, count);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
@@ -352,37 +269,36 @@ internal class MacClipboard : INativeClipboardPlatform {
         if (!ClipboardRichFormats.IsValidPng(pngBytes)) { return false; }
         lock (MacClipboard.pbLock) {
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
-                nint dataCls = MacClipboard.Cls("NSData");
+                nint dataCls = MacPlatform.MacClass("NSData");
                 if (pb == (nint)0 || dataCls == (nint)0) { return false; }
                 nint rawBuf = NativeMemory.Alloc(pngBytes.Length);
                 if (rawBuf == (nint)0) { return false; }
                 nint nsData = (nint)0;
                 try {
                     Marshal.Copy(pngBytes, 0, rawBuf, pngBytes.Length);
-                    nsData = NativeMemory.InvokeWithCC<nint>("c", MacClipboard.fnObjcMsgSend,
-                        dataCls, MacClipboard.Sel("dataWithBytes:length:"), rawBuf, (long)pngBytes.Length);
+                    nsData = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend,
+                        dataCls, MacPlatform.MacSel("dataWithBytes:length:"), rawBuf, (long)pngBytes.Length);
                 } finally { NativeMemory.Free(rawBuf); }
                 if (nsData == (nint)0) { return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 return MacClipboard.SendSetType(pb, "setData:forType:", nsData, MacClipboard.typePng);
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 
     public bool Clear() {
         lock (MacClipboard.pbLock) {
-            if (MacClipboard.activePasteboardName.Length == 0) { return MacPasteboard.Clear(); }
             if (!MacClipboard.EnsureObjcLoaded()) { return false; }
-            nint pool = MacClipboard.PoolPush();
+            nint pool = MacPlatform.AutoreleasePush();
             try {
                 nint pb = MacClipboard.CurrentPasteboard();
                 if (pb == (nint)0) { return false; }
-                MacClipboard.SendLong(pb, "clearContents");
+                MacPlatform.ObjcSendLong(pb, "clearContents");
                 return true;
-            } finally { MacClipboard.PoolPop(pool); }
+            } finally { MacPlatform.AutoreleasePop(pool); }
         }
     }
 }

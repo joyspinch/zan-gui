@@ -2,6 +2,7 @@
 // CpuGuiBackend.zan: Complete pure-Zan CPU 2D software rasterizer implementing IGuiBackend.
 
 using System;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Interop;
 using System.Runtime.Intrinsics;
@@ -788,6 +789,44 @@ public partial class CpuGuiBackend : IGuiBackend {
         vLastOut = Vector128.Create(lastSolidOut);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BlendEdgeColPx(
+        nint rowPtr, int i, int io, int py, bool inSolid, nint eyPtr, nint eaPtr,
+        int sA, int solidColI, int fullOpaqueI, uint solidCol, uint rgb, uint srcRb, uint sg, uint sAu,
+        ref uint lastD, ref int lastSolidOut, ref bool haveLastSolid, ref long pairD, ref Vector128 vLastOut
+    ) {
+        if (inSolid) {
+            nint dp = rowPtr + (nint)io;
+            if (sA == 255) {
+                Marshal.WriteInt32(dp, solidColI);
+            } else {
+                uint d = unchecked((uint)Marshal.ReadInt32(dp));
+                if (!haveLastSolid || d != lastD) {
+                    lastD = d;
+                    lastSolidOut = unchecked((int)((d >>> 24) == 255U
+                        ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sAu)
+                        : GuiColorOps.BlendOver(d, solidCol)));
+                    haveLastSolid = true;
+                    pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
+                    vLastOut = Vector128.Create(lastSolidOut);
+                }
+                Marshal.WriteInt32(dp, lastSolidOut);
+            }
+        } else if (py == Marshal.ReadInt32(eyPtr, io)) {
+            nint dp = rowPtr + (nint)io;
+            uint ea = (uint)Marshal.ReadByte(eaPtr, i);
+            if (ea == 255U) {
+                Marshal.WriteInt32(dp, fullOpaqueI);
+            } else {
+                uint d = unchecked((uint)Marshal.ReadInt32(dp));
+                uint outPx = (d >>> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, ea)
+                    : GuiColorOps.BlendOver(d, (ea << 24) | rgb);
+                Marshal.WriteInt32(dp, unchecked((int)outPx));
+            }
+        }
+    }
+
     private static void FillColumnsEdgeUpper(
         nint dstBase, int stride, int cx0, int c0, int c1, int yStart, int yEnd,
         nint sy0Ptr, nint eyPtr, nint eaPtr,
@@ -835,70 +874,12 @@ public partial class CpuGuiBackend : IGuiBackend {
                 }
                 for (int i = baseC; i < baseC + 4; i = i + 1) {
                     int io = i * 4;
-                    if (py >= Marshal.ReadInt32(sy0Ptr, io)) {
-                        nint dp = rowPtr + (nint)io;
-                        if (sA == 255) {
-                            Marshal.WriteInt32(dp, solidColI);
-                        } else {
-                            uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                            if (!haveLastSolid || d != lastD) {
-                                lastD = d;
-                                lastSolidOut = unchecked((int)((d >>> 24) == 255U
-                                    ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sAu)
-                                    : GuiColorOps.BlendOver(d, solidCol)));
-                                haveLastSolid = true;
-                                pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
-                                vLastOut = Vector128.Create(lastSolidOut);
-                            }
-                            Marshal.WriteInt32(dp, lastSolidOut);
-                        }
-                    } else if (py == Marshal.ReadInt32(eyPtr, io)) {
-                        nint dp = rowPtr + (nint)io;
-                        uint ea = (uint)Marshal.ReadByte(eaPtr, i);
-                        if (ea == 255U) {
-                            Marshal.WriteInt32(dp, fullOpaqueI);
-                        } else {
-                            uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                            uint outPx = (d >>> 24) == 255U
-                                ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, ea)
-                                : GuiColorOps.BlendOver(d, (ea << 24) | rgb);
-                            Marshal.WriteInt32(dp, unchecked((int)outPx));
-                        }
-                    }
+                    CpuGuiBackend.BlendEdgeColPx(rowPtr, i, io, py, py >= Marshal.ReadInt32(sy0Ptr, io), eyPtr, eaPtr, sA, solidColI, fullOpaqueI, solidCol, rgb, srcRb, sg, sAu, ref lastD, ref lastSolidOut, ref haveLastSolid, ref pairD, ref vLastOut);
                 }
             }
             for (int i = qEndCol; i < c1; i = i + 1) {
                 int io = i * 4;
-                if (py >= Marshal.ReadInt32(sy0Ptr, io)) {
-                    nint dp = rowPtr + (nint)io;
-                    if (sA == 255) {
-                        Marshal.WriteInt32(dp, solidColI);
-                    } else {
-                        uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                        if (!haveLastSolid || d != lastD) {
-                            lastD = d;
-                            lastSolidOut = unchecked((int)((d >>> 24) == 255U
-                                ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sAu)
-                                : GuiColorOps.BlendOver(d, solidCol)));
-                            haveLastSolid = true;
-                            pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
-                            vLastOut = Vector128.Create(lastSolidOut);
-                        }
-                        Marshal.WriteInt32(dp, lastSolidOut);
-                    }
-                } else if (py == Marshal.ReadInt32(eyPtr, io)) {
-                    nint dp = rowPtr + (nint)io;
-                    uint ea = (uint)Marshal.ReadByte(eaPtr, i);
-                    if (ea == 255U) {
-                        Marshal.WriteInt32(dp, fullOpaqueI);
-                    } else {
-                        uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                        uint outPx = (d >>> 24) == 255U
-                            ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, ea)
-                            : GuiColorOps.BlendOver(d, (ea << 24) | rgb);
-                        Marshal.WriteInt32(dp, unchecked((int)outPx));
-                    }
-                }
+                CpuGuiBackend.BlendEdgeColPx(rowPtr, i, io, py, py >= Marshal.ReadInt32(sy0Ptr, io), eyPtr, eaPtr, sA, solidColI, fullOpaqueI, solidCol, rgb, srcRb, sg, sAu, ref lastD, ref lastSolidOut, ref haveLastSolid, ref pairD, ref vLastOut);
             }
         }
     }
@@ -950,70 +931,12 @@ public partial class CpuGuiBackend : IGuiBackend {
                 }
                 for (int i = baseC; i < baseC + 4; i = i + 1) {
                     int io = i * 4;
-                    if (py < Marshal.ReadInt32(sy1Ptr, io)) {
-                        nint dp = rowPtr + (nint)io;
-                        if (sA == 255) {
-                            Marshal.WriteInt32(dp, solidColI);
-                        } else {
-                            uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                            if (!haveLastSolid || d != lastD) {
-                                lastD = d;
-                                lastSolidOut = unchecked((int)((d >>> 24) == 255U
-                                    ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sAu)
-                                    : GuiColorOps.BlendOver(d, solidCol)));
-                                haveLastSolid = true;
-                                pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
-                                vLastOut = Vector128.Create(lastSolidOut);
-                            }
-                            Marshal.WriteInt32(dp, lastSolidOut);
-                        }
-                    } else if (py == Marshal.ReadInt32(eyPtr, io)) {
-                        nint dp = rowPtr + (nint)io;
-                        uint ea = (uint)Marshal.ReadByte(eaPtr, i);
-                        if (ea == 255U) {
-                            Marshal.WriteInt32(dp, fullOpaqueI);
-                        } else {
-                            uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                            uint outPx = (d >>> 24) == 255U
-                                ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, ea)
-                                : GuiColorOps.BlendOver(d, (ea << 24) | rgb);
-                            Marshal.WriteInt32(dp, unchecked((int)outPx));
-                        }
-                    }
+                    CpuGuiBackend.BlendEdgeColPx(rowPtr, i, io, py, py < Marshal.ReadInt32(sy1Ptr, io), eyPtr, eaPtr, sA, solidColI, fullOpaqueI, solidCol, rgb, srcRb, sg, sAu, ref lastD, ref lastSolidOut, ref haveLastSolid, ref pairD, ref vLastOut);
                 }
             }
             for (int i = qEndCol; i < c1; i = i + 1) {
                 int io = i * 4;
-                if (py < Marshal.ReadInt32(sy1Ptr, io)) {
-                    nint dp = rowPtr + (nint)io;
-                    if (sA == 255) {
-                        Marshal.WriteInt32(dp, solidColI);
-                    } else {
-                        uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                        if (!haveLastSolid || d != lastD) {
-                            lastD = d;
-                            lastSolidOut = unchecked((int)((d >>> 24) == 255U
-                                ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, sAu)
-                                : GuiColorOps.BlendOver(d, solidCol)));
-                            haveLastSolid = true;
-                            pairD = unchecked((long)(((ulong)lastD << 32) | (ulong)lastD));
-                            vLastOut = Vector128.Create(lastSolidOut);
-                        }
-                        Marshal.WriteInt32(dp, lastSolidOut);
-                    }
-                } else if (py == Marshal.ReadInt32(eyPtr, io)) {
-                    nint dp = rowPtr + (nint)io;
-                    uint ea = (uint)Marshal.ReadByte(eaPtr, i);
-                    if (ea == 255U) {
-                        Marshal.WriteInt32(dp, fullOpaqueI);
-                    } else {
-                        uint d = unchecked((uint)Marshal.ReadInt32(dp));
-                        uint outPx = (d >>> 24) == 255U
-                            ? GuiColorOps.BlendOverOpaqueRbG(d, srcRb, sg, ea)
-                            : GuiColorOps.BlendOver(d, (ea << 24) | rgb);
-                        Marshal.WriteInt32(dp, unchecked((int)outPx));
-                    }
-                }
+                CpuGuiBackend.BlendEdgeColPx(rowPtr, i, io, py, py < Marshal.ReadInt32(sy1Ptr, io), eyPtr, eaPtr, sA, solidColI, fullOpaqueI, solidCol, rgb, srcRb, sg, sAu, ref lastD, ref lastSolidOut, ref haveLastSolid, ref pairD, ref vLastOut);
             }
         }
     }

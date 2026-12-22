@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using Zan.Drawing.Imaging;
+using Zan.Drawing.Imaging.Codecs;
 using Zan.Gui.Backend;
 using Zan.Gui.Graphics;
 using Zan.Gui.Graphics.Vector;
@@ -277,29 +277,29 @@ public partial class Canvas {
     }
     void DrawGlyphIn(string name, int rx, int ry, int rw, int rh,
     int size, int color) { this.DrawGlyph(name, rx + (rw - size) / 2, ry + (rh - size) / 2, size, color); }
-    static int ImageWidth(string path) { return ImageCodec.Width(path); }
-    static int ImageHeight(string path) { return ImageCodec.Height(path); }
-    static int MemImageWidth(string key) { return ImageCodec.WidthMem(key); }
+    static int ImageWidth(string path) { return ImageCacheEngine.Width(path); }
+    static int ImageHeight(string path) { return ImageCacheEngine.Height(path); }
+    static int MemImageWidth(string key) { return ImageCacheEngine.WidthMem(key); }
     static int BasicImageWidth(string path) {
 #if !ZAN_GUI_NO_AUTO_IMAGES && !ZAN_GUI_LEAN
-        return ImageCodec.WidthBasic(path);
+        return ImageCacheEngine.WidthBasic(path);
 #else
-        return (path != null && path.StartsWith("mem:")) ? ImageCodec.WidthMem(path) : 0;
+        return (path != null && path.StartsWith("mem:")) ? ImageCacheEngine.WidthMem(path) : 0;
 #endif
     }
     static int BasicImageHeight(string path) {
 #if !ZAN_GUI_NO_AUTO_IMAGES && !ZAN_GUI_LEAN
-        return ImageCodec.HeightBasic(path);
+        return ImageCacheEngine.HeightBasic(path);
 #else
         return 0;
 #endif
     }
-    static void EvictImage(string path) { ImageCodec.Evict(path); }
+    static void EvictImage(string path) { ImageCacheEngine.Evict(path); }
     static void EvictYuvStream(ulong streamId) { GuiRuntime.EvictYuvStream(streamId); }
-    static int ImageLoadMem(string key, string data, int len) { return ImageCodec.LoadMem(key, data, len); }
-    static int ImageLoadMem(string key, byte[] data, int len) { return ImageCodec.LoadMem(key, data, len); }
+    static int ImageLoadMem(string key, string data, int len) { return ImageCacheEngine.LoadMemString(key, data, len); }
+    static int ImageLoadMem(string key, byte[] data, int len) { return ImageCacheEngine.LoadMemMax(key, data, len, 0); }
     static int ImageLoadSvg(string key, string svg, int rasterW, int rasterH) {
-        return ImageCodec.LoadSvg(key, svg, rasterW, rasterH);
+        return ImageCacheEngine.LoadSvgText(key, svg, rasterW, rasterH);
     }
     static int ImageRegisterArgb(string key, int[] pixels, int width, int height) {
         if (key == null || !key.StartsWith("mem:")) { return 0; }
@@ -311,11 +311,11 @@ public partial class Canvas {
         try {
             Span<int> view = new Span<int>(buf, (int)count);
             for (int i = 0; i < (int)count; i = i + 1) { view[i] = pixels[i]; }
-            return ImageCodec.RegisterArgb(key, buf, width, height, width);
+            return ImageCacheEngine.RegisterArgb(key, buf, width, height, width);
         } finally { NativeMemory.Free(buf); }
     }
     static int ImageLoadSvg(string key, byte[] svg, int len, int rasterW,
-    int rasterH) { return ImageCodec.LoadSvg(key, svg, len, rasterW, rasterH); }
+    int rasterH) { return ImageCacheEngine.LoadSvgBytes(key, svg, len, rasterW, rasterH); }
     int GetPixel(int x, int y) { return GuiRuntime.ReadPixel(surfaceId, x, y); }
     bool SnapshotWindowShape(string key, WindowShapeMask mask,
     List<WindowShapeRegion> regions, int dpiScale) { return this.SnapshotWindowShape(key, mask, regions, dpiScale, 100); }
@@ -325,8 +325,7 @@ public partial class Canvas {
         bool shaped = regions != null && regions.Count > 0;
         if (key == null || mask == null || (!shaped && opacityPercent >= 100)
         || !key.StartsWith("mem:")) { return false; }
-        if (opacityPercent < 10) { opacityPercent = 10; }
-        if (opacityPercent > 100) { opacityPercent = 100; }
+        opacityPercent = Math.Clamp(opacityPercent, 10, 100);
         int opacity = opacityPercent * 255 / 100;
         int width = this.Width();
         int height = this.Height();
@@ -363,7 +362,7 @@ public partial class Canvas {
                     pixels[i] = (alpha << 24) | (pixel & 0x00FFFFFF);
                 }
             }
-            return ImageCodec.RegisterArgb(key, copy, width, height, width) == width;
+            return ImageCacheEngine.RegisterArgb(key, copy, width, height, width) == width;
         } finally { NativeMemory.Free(copy); }
     }
     static float[] s_singleTintQuad;
@@ -374,7 +373,7 @@ public partial class Canvas {
             else { if (this.XfBegin(dx, dy, dw, dh, 1)) { try { this.BlitMemImage(key, dx - xfOx, dy - xfOy, dw, dh, sx, sy, sw, sh); } finally { this.XfEnd(); } } return; }
         }
         if (key == null || key == "") { return; }
-        GuiRuntime.BlitPixels(surfaceId, ImageCodec.ViewMem(key),
+        GuiRuntime.BlitPixels(surfaceId, ImageCacheEngine.GetMem(key),
         dx, dy, dw, dh, sx, sy, sw, sh);
     }
     internal void BlitMemImageAlpha(string key, int dx, int dy, int dw, int dh, int alpha255) {
@@ -390,7 +389,7 @@ public partial class Canvas {
                 return;
             }
         }
-        nint view = ImageCodec.ViewMem(key);
+        nint view = ImageCacheEngine.GetMem(key);
         if (view == 0) { return; }
         float[] q = Canvas.s_singleTintQuad;
         if (q == null) { q = new float[10]; Canvas.s_singleTintQuad = q; }
@@ -403,12 +402,12 @@ public partial class Canvas {
     }
     bool TryBlitMemImage(string key, int dx, int dy, int dw, int dh) {
         if (vecTransform != null) {
-            if (key == null || key == "" || ImageCodec.ViewMem(key) == 0) { return false; }
+            if (key == null || key == "" || ImageCacheEngine.GetMem(key) == 0) { return false; }
             this.BlitMemImage(key, dx, dy, dw, dh, 0, 0, 0, 0);
             return true;
         }
         if (key == null || key == "") { return false; }
-        nint view = ImageCodec.ViewMem(key);
+        nint view = ImageCacheEngine.GetMem(key);
         if (view == 0) { return false; }
         GuiRuntime.BlitPixels(surfaceId, view, dx, dy, dw, dh, 0, 0, 0, 0);
         return true;
@@ -421,12 +420,12 @@ public partial class Canvas {
         }
         if (path == null || path == "") { return; }
         if (path.StartsWith("mem:")) {
-            GuiRuntime.BlitPixels(surfaceId, ImageCodec.ViewMem(path),
+            GuiRuntime.BlitPixels(surfaceId, ImageCacheEngine.GetMem(path),
             dx, dy, dw, dh, sx, sy, sw, sh);
             return;
         }
 #if !ZAN_GUI_NO_AUTO_IMAGES && !ZAN_GUI_LEAN
-        GuiRuntime.BlitPixels(surfaceId, ImageCodec.ViewBasic(path),
+        GuiRuntime.BlitPixels(surfaceId, ImageCacheEngine.GetBasic(path),
         dx, dy, dw, dh, sx, sy, sw, sh);
 #endif
     }
@@ -437,17 +436,17 @@ public partial class Canvas {
             else { if (this.XfBegin(dx, dy, dw, dh, 1)) { try { this.BlitImage(path, dx - xfOx, dy - xfOy, dw, dh, sx, sy, sw, sh); } finally { this.XfEnd(); } } return; }
         }
         if (path == null || path == "") { return; }
-        GuiRuntime.BlitPixels(surfaceId, ImageCodec.View(path),
+        GuiRuntime.BlitPixels(surfaceId, ImageCacheEngine.Get(path),
         dx, dy, dw, dh, sx, sy, sw, sh);
     }
     bool TryBlitImage(string path, int dx, int dy, int dw, int dh) {
         if (vecTransform != null) {
-            if (path == null || path == "" || ImageCodec.View(path) == 0) { return false; }
+            if (path == null || path == "" || ImageCacheEngine.Get(path) == 0) { return false; }
             this.BlitImage(path, dx, dy, dw, dh, 0, 0, 0, 0);
             return true;
         }
         if (path == null || path == "") { return false; }
-        nint view = ImageCodec.View(path);
+        nint view = ImageCacheEngine.Get(path);
         if (view == 0) { return false; }
         GuiRuntime.BlitPixels(surfaceId, view, dx, dy, dw, dh, 0, 0, 0, 0);
         return true;
