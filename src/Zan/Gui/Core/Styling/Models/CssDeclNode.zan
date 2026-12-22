@@ -3,10 +3,9 @@ using System.Collections.Generic;
 using System.Text;
 namespace Zan.Gui.Core.Styling.Models;
 
-// CSS 规则/声明/变量专用轻量节点，替代通用 System.Json.JsonValue，
-// 避免未做 JSON 绑定的 GUI 应用因 CSS 引擎整包拉入 System.Json。
+// 轻量无反射 JSON/CSS 声明节点（0=null, 1=bool, 2=int, 3=string, 4=array, 5=object），
+// 统一支撑 CSS 声明、图标包、IconFont 与 Keymap 配置读取，避免基础 GUI 静态拉入 Zan.Json。
 public class CssDeclNode {
-    // 1 = bool, 2 = int, 3 = string, 5 = object
     public int kind;
     public bool boolVal;
     public int intVal;
@@ -15,10 +14,13 @@ public class CssDeclNode {
     public List<CssDeclNode> vals;
     private Dictionary<string, int> keyIndex;
 
-    public CssDeclNode() {
-        this.kind = 0;
-    }
+    public CssDeclNode() { this.kind = 0; }
 
+    public static CssDeclNode NewNull() { return new CssDeclNode(); }
+    public static CssDeclNode NewBool(bool b) { CssDeclNode n = new CssDeclNode(); n.kind = 1; n.boolVal = b; return n; }
+    public static CssDeclNode NewInt(int v) { CssDeclNode n = new CssDeclNode(); n.kind = 2; n.intVal = v; return n; }
+    public static CssDeclNode NewStr(string s) { CssDeclNode n = new CssDeclNode(); n.kind = 3; n.strVal = s != null ? s : ""; return n; }
+    public static CssDeclNode NewArray() { CssDeclNode n = new CssDeclNode(); n.kind = 4; n.vals = new List<CssDeclNode>(); return n; }
     public static CssDeclNode NewObject() {
         CssDeclNode n = new CssDeclNode();
         n.kind = 5;
@@ -27,54 +29,37 @@ public class CssDeclNode {
         return n;
     }
 
-    public static CssDeclNode NewStr(string s) {
-        CssDeclNode n = new CssDeclNode();
-        n.kind = 3;
-        n.strVal = s != null ? s : "";
-        return n;
-    }
-
-    public static CssDeclNode NewBool(bool b) {
-        CssDeclNode n = new CssDeclNode();
-        n.kind = 1;
-        n.boolVal = b;
-        return n;
-    }
-
-    public static CssDeclNode NewInt(int v) {
-        CssDeclNode n = new CssDeclNode();
-        n.kind = 2;
-        n.intVal = v;
-        return n;
-    }
-
-    public bool IsObject() { return this.kind == 5; }
-    public bool IsString() { return this.kind == 3; }
-    public bool IsNumber() { return this.kind == 2; }
+    public bool IsNull() { return this.kind == 0; }
     public bool IsBool() { return this.kind == 1; }
+    public bool IsNumber() { return this.kind == 2; }
+    public bool IsString() { return this.kind == 3; }
+    public bool IsArray() { return this.kind == 4; }
+    public bool IsObject() { return this.kind == 5; }
 
     public int Count() {
-        return this.kind == 5 && this.keys != null ? this.keys.Count : 0;
+        if (this.kind == 5 && this.keys != null) { return this.keys.Count; }
+        if (this.kind == 4 && this.vals != null) { return this.vals.Count; }
+        return 0;
     }
 
     public string KeyAt(int idx) {
-        if (this.kind != 5 || this.keys == null || idx < 0 || idx >= this.keys.Count) { return ""; }
-        return this.keys[idx];
+        return (this.kind == 5 && this.keys != null && idx >= 0 && idx < this.keys.Count) ? this.keys[idx] : "";
     }
 
     public CssDeclNode ValAt(int idx) {
-        if (this.kind != 5 || this.vals == null || idx < 0 || idx >= this.vals.Count) { return null; }
-        return this.vals[idx];
+        return ((this.kind == 5 || this.kind == 4) && this.vals != null && idx >= 0 && idx < this.vals.Count) ? this.vals[idx] : null;
+    }
+
+    public void Append(CssDeclNode item) {
+        if (this.kind != 4) { return; }
+        if (this.vals == null) { this.vals = new List<CssDeclNode>(); }
+        this.vals.Add(item != null ? item : CssDeclNode.NewNull());
     }
 
     public CssDeclNode Get(string key) {
         if (this.kind != 5 || key == null || this.keys == null) { return null; }
-        if (this.keyIndex != null) {
-            int pos = -1;
-            return this.keyIndex.TryGetValue(key, out pos) ? this.vals[pos] : null;
-        }
-        int n = this.keys.Count;
-        for (int i = 0; i < n; i = i + 1) {
+        if (this.keyIndex != null) { int pos = -1; return this.keyIndex.TryGetValue(key, out pos) ? this.vals[pos] : null; }
+        for (int i = 0; i < this.keys.Count; i = i + 1) {
             if (this.keys[i] == key) { return this.vals[i]; }
         }
         return null;
@@ -82,35 +67,23 @@ public class CssDeclNode {
 
     public void Set(string key, CssDeclNode val) {
         if (this.kind != 5 || key == null) { return; }
-        if (this.keys == null) {
-            this.keys = new List<string>();
-            this.vals = new List<CssDeclNode>();
-        }
+        if (this.keys == null) { this.keys = new List<string>(); this.vals = new List<CssDeclNode>(); }
         if (this.keyIndex != null) {
             int pos = -1;
-            if (this.keyIndex.TryGetValue(key, out pos)) {
-                this.vals[pos] = val;
-                return;
-            }
+            if (this.keyIndex.TryGetValue(key, out pos)) { this.vals[pos] = val; return; }
             this.keyIndex[key] = this.keys.Count;
             this.keys.Add(key);
             this.vals.Add(val);
             return;
         }
-        int n = this.keys.Count;
-        for (int i = 0; i < n; i = i + 1) {
-            if (this.keys[i] == key) {
-                this.vals[i] = val;
-                return;
-            }
+        for (int i = 0; i < this.keys.Count; i = i + 1) {
+            if (this.keys[i] == key) { this.vals[i] = val; return; }
         }
         this.keys.Add(key);
         this.vals.Add(val);
         if (this.keys.Count >= 12) {
             Dictionary<string, int> idx = new Dictionary<string, int>();
-            for (int i = 0; i < this.keys.Count; i = i + 1) {
-                idx[this.keys[i]] = i;
-            }
+            for (int i = 0; i < this.keys.Count; i = i + 1) { idx[this.keys[i]] = i; }
             this.keyIndex = idx;
         }
     }
@@ -135,20 +108,20 @@ public class CssDeclNode {
     public int AsInt(int dflt) {
         if (this.kind == 2) { return this.intVal; }
         if (this.kind == 1) { return this.boolVal ? 1 : 0; }
-        if (this.kind == 3) {
-            if (this.strVal == null) { return dflt; }
-            return CssDeclNode.ParseLeadingInt(this.strVal);
-        }
+        if (this.kind == 3 && this.strVal != null) { return CssDeclNode.ParseLeadingInt(this.strVal); }
         return dflt;
     }
+
+    public string Str(string key, string dflt) { CssDeclNode v = this.Get(key); return v != null ? v.AsString(dflt) : dflt; }
+
+    public int Int(string key, int dflt) { CssDeclNode v = this.Get(key); return v != null ? v.AsInt(dflt) : dflt; }
+
+    public bool Bool(string key, bool dflt) { CssDeclNode v = this.Get(key); return v != null ? v.AsBool(dflt) : dflt; }
 
     private static int ParseLeadingInt(string s) {
         int n = s.Length;
         int i = 0;
-        while (i < n) {
-            int c = s[i] & 255;
-            if (c == 32 || c == 9 || c == 10 || c == 13) { i = i + 1; } else { break; }
-        }
+        while (i < n && ((s[i] & 255) == 32 || (s[i] & 255) == 9 || (s[i] & 255) == 10 || (s[i] & 255) == 13)) { i = i + 1; }
         if (i >= n) { return 0; }
         bool neg = false;
         int c0 = s[i] & 255;
@@ -169,10 +142,17 @@ public class CssDeclNode {
         if (this.kind == 3) { return CssDeclNode.NewStr(this.strVal); }
         if (this.kind == 1) { return CssDeclNode.NewBool(this.boolVal); }
         if (this.kind == 2) { return CssDeclNode.NewInt(this.intVal); }
+        if (this.kind == 4) {
+            CssDeclNode arr = CssDeclNode.NewArray();
+            for (int i = 0; i < this.Count(); i = i + 1) {
+                CssDeclNode ch = this.vals[i];
+                arr.Append(ch != null ? ch.Clone() : null);
+            }
+            return arr;
+        }
         if (this.kind == 5) {
             CssDeclNode copy = CssDeclNode.NewObject();
-            int n = this.Count();
-            for (int i = 0; i < n; i = i + 1) {
+            for (int i = 0; i < this.Count(); i = i + 1) {
                 CssDeclNode child = this.vals[i];
                 copy.Set(this.keys[i], child != null ? child.Clone() : null);
             }
@@ -181,10 +161,70 @@ public class CssDeclNode {
         return new CssDeclNode();
     }
 
+    public string ToJson() {
+        StringBuilder sb = new StringBuilder();
+        this.WriteJson(sb);
+        return sb.ToString();
+    }
+
+    private void WriteJson(StringBuilder sb) {
+        if (this.kind == 0) { sb.Append("null"); return; }
+        if (this.kind == 1) { sb.Append(this.boolVal ? "true" : "false"); return; }
+        if (this.kind == 2) { sb.Append(Convert.ToString(this.intVal)); return; }
+        if (this.kind == 3) {
+            sb.Append("\"");
+            string s = this.strVal != null ? this.strVal : "";
+            for (int i = 0; i < s.Length; i = i + 1) {
+                int c = s[i] & 255;
+                if (c == 34) { sb.Append("\\\""); }
+                else if (c == 92) { sb.Append("\\\\"); }
+                else if (c == 10) { sb.Append("\\n"); }
+                else if (c == 13) { sb.Append("\\r"); }
+                else if (c == 9) { sb.Append("\\t"); }
+                else { sb.Append((byte)c); }
+            }
+            sb.Append("\"");
+            return;
+        }
+        if (this.kind == 4) {
+            sb.Append("[");
+            for (int i = 0; i < this.Count(); i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                CssDeclNode item = this.vals[i];
+                if (item != null) { item.WriteJson(sb); } else { sb.Append("null"); }
+            }
+            sb.Append("]");
+            return;
+        }
+        if (this.kind == 5) {
+            sb.Append("{");
+            for (int i = 0; i < this.Count(); i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                CssDeclNode.NewStr(this.keys[i]).WriteJson(sb);
+                sb.Append(":");
+                CssDeclNode v = this.vals[i];
+                if (v != null) { v.WriteJson(sb); } else { sb.Append("null"); }
+            }
+            sb.Append("}");
+        }
+    }
+
     public static CssDeclNode ParseLenient(string src) {
         if (src == null || src.Length == 0) { return null; }
         int pos = 0;
-        return CssDeclNode.ParseNode(src, ref pos, src.Length, 0);
+        string err = "";
+        return CssDeclNode.ParseNode(src, ref pos, src.Length, 0, false, ref err);
+    }
+
+    public static CssDeclNode ParseStrict(string src, out string error) {
+        error = "";
+        if (src == null || src.Length == 0) { error = "empty json"; return null; }
+        int pos = 0;
+        CssDeclNode node = CssDeclNode.ParseNode(src, ref pos, src.Length, 0, true, ref error);
+        if (error != "") { return null; }
+        CssDeclNode.SkipWs(src, ref pos, src.Length);
+        if (pos < src.Length) { error = "unexpected trailing token"; return null; }
+        return node;
     }
 
     private static void SkipWs(string s, ref int pos, int n) {
@@ -228,33 +268,64 @@ public class CssDeclNode {
         return null;
     }
 
-    private static CssDeclNode ParseNode(string s, ref int pos, int n, int depth) {
-        if (depth > 16) { return null; }
+    private static CssDeclNode ParseNode(string s, ref int pos, int n, int depth, bool strict, ref string err) {
+        if (depth > 32) { if (strict) { err = "max depth exceeded"; } return null; }
         CssDeclNode.SkipWs(s, ref pos, n);
-        if (pos >= n) { return null; }
+        if (pos >= n) { if (strict) { err = "unexpected end of json"; } return null; }
         int c = s[pos] & 255;
         if (c == 123) {
             pos = pos + 1;
             CssDeclNode obj = CssDeclNode.NewObject();
+            bool first = true;
             while (pos < n) {
                 CssDeclNode.SkipWs(s, ref pos, n);
-                if (pos >= n) { return obj; }
+                if (pos >= n) { break; }
                 int ch = s[pos] & 255;
                 if (ch == 125) { pos = pos + 1; return obj; }
-                if (ch == 44) { pos = pos + 1; continue; }
+                if (!first) {
+                    if (ch == 44) { pos = pos + 1; CssDeclNode.SkipWs(s, ref pos, n); }
+                    else if (strict) { err = "expected ',' or '}'"; return null; }
+                }
+                first = false;
+                if (pos < n && !strict && (s[pos] & 255) == 125) { pos = pos + 1; return obj; }
                 string key = CssDeclNode.ParseStr(s, ref pos, n);
-                if (key == null) { return obj; }
+                if (key == null) { if (strict) { err = "expected property name"; return null; } return obj; }
                 CssDeclNode.SkipWs(s, ref pos, n);
-                if (pos >= n || (s[pos] & 255) != 58) { return obj; }
+                if (pos >= n || (s[pos] & 255) != 58) { if (strict) { err = "expected ':'"; return null; } return obj; }
                 pos = pos + 1;
-                CssDeclNode val = CssDeclNode.ParseNode(s, ref pos, n, depth + 1);
-                if (val != null) { obj.Set(key, val); }
+                CssDeclNode val = CssDeclNode.ParseNode(s, ref pos, n, depth + 1, strict, ref err);
+                if (strict && err != "") { return null; }
+                if (val != null || strict) { obj.Set(key, val != null ? val : CssDeclNode.NewNull()); }
             }
+            if (strict) { err = "unterminated object"; return null; }
             return obj;
+        }
+        if (c == 91) {
+            pos = pos + 1;
+            CssDeclNode arr = CssDeclNode.NewArray();
+            bool first = true;
+            while (pos < n) {
+                CssDeclNode.SkipWs(s, ref pos, n);
+                if (pos >= n) { break; }
+                int ch = s[pos] & 255;
+                if (ch == 93) { pos = pos + 1; return arr; }
+                if (!first) {
+                    if (ch == 44) { pos = pos + 1; CssDeclNode.SkipWs(s, ref pos, n); }
+                    else if (strict) { err = "expected ',' or ']'"; return null; }
+                }
+                first = false;
+                if (pos < n && !strict && (s[pos] & 255) == 93) { pos = pos + 1; return arr; }
+                CssDeclNode item = CssDeclNode.ParseNode(s, ref pos, n, depth + 1, strict, ref err);
+                if (strict && err != "") { return null; }
+                arr.Append(item);
+            }
+            if (strict) { err = "unterminated array"; return null; }
+            return arr;
         }
         if (c == 34) {
             string sv = CssDeclNode.ParseStr(s, ref pos, n);
-            return sv != null ? CssDeclNode.NewStr(sv) : null;
+            if (sv == null) { if (strict) { err = "unterminated string"; } return null; }
+            return CssDeclNode.NewStr(sv);
         }
         int tokStart = pos;
         while (pos < n) {
@@ -265,7 +336,19 @@ public class CssDeclNode {
         string tok = s.Substring(tokStart, pos - tokStart);
         if (tok == "true") { return CssDeclNode.NewBool(true); }
         if (tok == "false") { return CssDeclNode.NewBool(false); }
-        if (tok == "null" || tok.Length == 0) { return null; }
+        if (tok == "null") { return strict ? CssDeclNode.NewNull() : null; }
+        if (tok.Length == 0) { if (strict) { err = "unexpected token"; } return null; }
+        if (strict) {
+            int i0 = ((tok[0] & 255) == 45 || (tok[0] & 255) == 43) ? 1 : 0;
+            if (i0 >= tok.Length) { err = "invalid number"; return null; }
+            for (int k = i0; k < tok.Length; k = k + 1) {
+                int ch = tok[k] & 255;
+                if ((ch < 48 || ch > 57) && ch != 46 && ch != 101 && ch != 69 && ch != 43 && ch != 45) {
+                    err = "invalid token '" + tok + "'";
+                    return null;
+                }
+            }
+        }
         return CssDeclNode.NewInt(CssDeclNode.ParseLeadingInt(tok));
     }
 }

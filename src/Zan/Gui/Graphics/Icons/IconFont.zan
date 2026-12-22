@@ -2,12 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Zan.Gui;
-using Zan.Gui.Engine.Font;
-using Zan.Json;
+using Zan.Gui.Core.Styling.Models;
+using Zan.Gui.Graphics.Font;
 
 namespace Zan.Gui.Graphics.Icons;
 
-// 在 UI 线程注册。每个前缀独立持有字面与名称映射，绝不参与正文的字体回退。
 public sealed class IconFont {
     private static Dictionary<string, IconFont> faces = new Dictionary<string, IconFont>();
     private TrueTypeFont font;
@@ -26,7 +25,6 @@ public sealed class IconFont {
         return true;
     }
 
-    // 只有加载成功才替换同名前缀。替换后重新添加映射，避免复用旧字面的字形编号。
     public static bool Register(string prefix, string path) {
         if (!IconFont.ValidPart(prefix) || path == null || path == "" || !File.Exists(path)) { return false; }
         try { return IconFont.Install(prefix, TrueTypeFont.LoadFromFile(path, 0)); }
@@ -75,32 +73,27 @@ public sealed class IconFont {
         return cp;
     }
 
-    // 读取阿里 Iconfont 的 iconfont.json 文本，返回成功绑定的条数。
     public static int AddJson(string prefix, string json) {
         IconFont face = null;
         if (prefix == null || !IconFont.faces.TryGetValue(prefix, out face) || json == null) { return 0; }
-        try {
-            return JsonDoc.ParseScoped<int>(json, (JsonDoc doc) => {
-                if (doc == null || doc.KindAt(doc.root) != 5) { return 0; }
-                int entries = doc.Get(doc.root, "glyphs");
-                if (entries < 0 || doc.KindAt(entries) != 4) { return 0; }
-                int count = 0;
-                int itemCount = doc.Count(entries);
-                int item = doc.FirstChild(entries);
-                for (int i = 0; i < itemCount && item >= 0; i = i + 1) {
-                    if (doc.KindAt(item) == 5) {
-                        string hex = doc.Str(item, "unicode", "");
-                        int decSlot = doc.Get(item, "unicode_decimal");
-                        int cp = hex == "" ? (decSlot >= 0 ? doc.IntAt(decSlot, -1) : -1) : IconFont.ParseUnicode(hex);
-                        if (face.Bind(doc.Str(item, "font_class", ""), cp)) { count = count + 1; }
-                    }
-                    item = doc.NextSibling(item);
-                }
-                return count;
-            });
-        } catch (Exception ex) {
-            return 0;
+        string err = "";
+        CssDeclNode root = CssDeclNode.ParseStrict(json, out err);
+        if (root == null || !root.IsObject()) { return 0; }
+        CssDeclNode entries = root.Get("glyphs");
+        if (entries == null || !entries.IsArray()) { return 0; }
+        int count = 0;
+        for (int i = 0; i < entries.Count(); i = i + 1) {
+            CssDeclNode item = entries.ValAt(i);
+            if (item == null || !item.IsObject()) { continue; }
+            CssDeclNode hexNode = item.Get("unicode");
+            string hex = (hexNode != null && hexNode.IsString()) ? hexNode.AsString("") : "";
+            CssDeclNode decNode = item.Get("unicode_decimal");
+            int cp = hex == "" ? (decNode != null && decNode.IsNumber() ? decNode.AsInt(-1) : -1) : IconFont.ParseUnicode(hex);
+            CssDeclNode fcNode = item.Get("font_class");
+            string fc = (fcNode != null && fcNode.IsString()) ? fcNode.AsString("") : "";
+            if (face.Bind(fc, cp)) { count = count + 1; }
         }
+        return count;
     }
 
     private static bool TryDraw(Canvas canvas, string name, int x, int y, int box, int color) {
@@ -111,7 +104,6 @@ public sealed class IconFont {
         if (!face.glyphs.TryGetValue(name.Substring(sep + 1), out id)) { return false; }
         int alpha = (color >> 24) & 255;
         if (alpha == 0 || box <= 0) { return true; }
-        // 与 SVG 共用有界内存图像缓存。按字面和字形编号区分重注册、重映射和别名。
         string key = "mem:ifont/" + face.font.FontId + "/" + id + "/" + box + "/" + color;
         if (canvas.TryBlitMemImage(key, x, y, box, box)) { return true; }
         byte[] mask = GlyphRasterizer.RasterizeIcon(face.font, id, box);
@@ -121,9 +113,7 @@ public sealed class IconFont {
             int a = ((int)mask[i] * alpha + 127) / 255;
             pixels[i] = (a << 24) | (color & 0xFFFFFF);
         }
-        if (Canvas.ImageRegisterArgb(key, pixels, box, box) == box) {
-            canvas.BlitMemImage(key, x, y, box, box, 0, 0, 0, 0);
-        }
+        if (Canvas.ImageRegisterArgb(key, pixels, box, box) == box) { canvas.BlitMemImage(key, x, y, box, box, 0, 0, 0, 0); }
         return true;
     }
 }

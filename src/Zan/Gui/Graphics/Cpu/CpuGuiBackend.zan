@@ -1,3 +1,4 @@
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
 // CpuGuiBackend.zan: Complete pure-Zan CPU 2D software rasterizer implementing IGuiBackend.
 
 using System;
@@ -6,6 +7,7 @@ using System.Interop;
 using System.Runtime.Intrinsics;
 using System.Threading;
 using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics;
 using Zan.Gui.Graphics.Font;
 
 namespace Zan.Gui.Graphics.Cpu;
@@ -193,10 +195,7 @@ public partial class CpuGuiBackend : IGuiBackend {
     private static long[] statPx = null;
 
     private static void EnsureStats() {
-        if (CpuGuiBackend.statCalls == null) {
-            CpuGuiBackend.statCalls = new long[13];
-            CpuGuiBackend.statPx = new long[13];
-        }
+        if (CpuGuiBackend.statCalls == null) { CpuGuiBackend.statCalls = new long[13]; CpuGuiBackend.statPx = new long[13]; }
     }
 
     public static void RecordStat(int idx, long px) {
@@ -215,19 +214,23 @@ public partial class CpuGuiBackend : IGuiBackend {
             CpuGuiBackend.statPx[idx] = 0L;
             return kpx2;
         }
-        if (kind == 0) {
-            return (int)CpuGuiBackend.statCalls[idx];
-        }
-        if (kind == 2) {
-            return (int)(CpuGuiBackend.statPx[idx] / 1000L);
-        }
+        if (kind == 0) { return (int)CpuGuiBackend.statCalls[idx]; }
+        if (kind == 2) { return (int)(CpuGuiBackend.statPx[idx] / 1000L); }
         int kpx = (int)(CpuGuiBackend.statPx[idx] / 1000L);
         CpuGuiBackend.statCalls[idx] = 0L;
         CpuGuiBackend.statPx[idx] = 0L;
         return kpx;
     }
 
+    public static int TakeBlurPartialMisses() {
+        int n = CpuGuiBackend.BlurPartialMisses;
+        CpuGuiBackend.BlurPartialMisses = 0;
+        return n;
+    }
+
     public CpuGuiBackend() {
+        GuiHost.RegisterCpuFactory(() => new CpuGuiBackend());
+        GuiRuntime.RegisterCpuHooks(CpuGuiBackend.ReadStat, CpuGuiBackend.TakeBlurPartialMisses);
         this.blurCache = new Dictionary<int, GuiBlurCacheSlot>();
         this.glassCache = new Dictionary<int, GuiStaticGlassSlot>();
         this.polyCov = new byte[0];
@@ -290,10 +293,7 @@ public partial class CpuGuiBackend : IGuiBackend {
                 CpuGuiBackend.parActive = this;
                 CpuGuiBackend.parActiveOp = opKind;
                 Parallel.ForRange(start, end, CpuGuiBackend.parStaticAction);
-            } finally {
-                CpuGuiBackend.parActive = null;
-                Atomic.Store(ref CpuGuiBackend.parActiveLock, 0, MemoryOrder.Release);
-            }
+            } finally { CpuGuiBackend.parActive = null; Atomic.Store(ref CpuGuiBackend.parActiveLock, 0, MemoryOrder.Release); }
         } else {
             int op = opKind;
             Parallel.ForRange(start, end, (int a, int b) => { this.RunParOp(op, a, b); });
@@ -321,9 +321,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         int x0 = this.parInt1;
         int rw = this.parInt2;
         uint col = this.parU0;
-        for (int py = ya; py < yb; py = py + 1) {
-            CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, col);
-        }
+        for (int py = ya; py < yb; py = py + 1) { CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, col); }
     }
 
     private void RunParBlendConst(int ya, int yb) {
@@ -332,9 +330,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         int x0 = this.parInt1;
         int rw = this.parInt2;
         uint col = this.parU0;
-        for (int py = ya; py < yb; py = py + 1) {
-            CpuGuiBackend.BlendRunConst(px, py * stride + x0, rw, col);
-        }
+        for (int py = ya; py < yb; py = py + 1) { CpuGuiBackend.BlendRunConst(px, py * stride + x0, rw, col); }
     }
 
     private void RunParFillCols(int saScaled, int sbScaled) {
@@ -401,10 +397,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         nint cur = (nint)pixels + (nint)offset * 4;
         nint end = cur + (nint)count * 4;
         int colI = unchecked((int)color);
-        while (cur < end) {
-            Marshal.WriteInt32(cur, colI);
-            cur = cur + 4;
-        }
+        while (cur < end) { Marshal.WriteInt32(cur, colI); cur = cur + 4; }
     }
 
     private static void FillRunQuad4(uint[] pixels, int offset, int count, int phase, uint p0, uint p1, uint p2, uint p3) {
@@ -433,10 +426,7 @@ public partial class CpuGuiBackend : IGuiBackend {
                 p = p + 64;
             }
             nint end16 = end - 16;
-            while (p <= end16) {
-                Vector128.Store(p, vQuad);
-                p = p + 16;
-            }
+            while (p <= end16) { Vector128.Store(p, vQuad); p = p + 16; }
             int rem = (int)((end - p) >> 2);
             if (rem >= 1) { Marshal.WriteInt32(p, unchecked((int)c0)); }
             if (rem >= 2) { Marshal.WriteInt32(p + 4, unchecked((int)c1)); }
@@ -548,10 +538,7 @@ public partial class CpuGuiBackend : IGuiBackend {
             }
             if (cur + (nint)16 <= end) {
                 Vector128 v0 = Vector128.Load(cur);
-                if (v0.Low == pairD && v0.High == pairD) {
-                    Vector128.Store(cur, vOut);
-                    cur = cur + (nint)16;
-                }
+                if (v0.Low == pairD && v0.High == pairD) { Vector128.Store(cur, vOut); cur = cur + (nint)16; }
             }
         }
         while (cur + (nint)8 <= end) {
@@ -614,10 +601,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         for (int y = top; y < bottom; y++) {
             int index = y * stride + x;
             uint dst = pixels[index];
-            if (dst != previous) {
-                previous = dst;
-                blended = GuiColorOps.BlendOver(dst, color);
-            }
+            if (dst != previous) { previous = dst; blended = GuiColorOps.BlendOver(dst, color); }
             pixels[index] = blended;
         }
     }
@@ -648,9 +632,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         int idx = y * s.Stride + x;
         if (a == 255U || ((s.CpuPixels[idx] >> 24) & 255U) == 0U) {
             s.CpuPixels[idx] = c;
-        } else {
-            s.CpuPixels[idx] = GuiColorOps.BlendOver(s.CpuPixels[idx], c);
-        }
+        } else { s.CpuPixels[idx] = GuiColorOps.BlendOver(s.CpuPixels[idx], c); }
     }
 
     private static void InitialFillRect(GuiSurface s, int x, int y, int w, int h, uint color) {
@@ -663,9 +645,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         s.MarkDirty(x0, y0, x1, y1);
         if (sa == 255U) {
             int rw = x1 - x0;
-            for (int py = y0; py < y1; py = py + 1) {
-                CpuGuiBackend.FillRunConst(s.CpuPixels, py * s.Stride + x0, rw, color);
-            }
+            for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.FillRunConst(s.CpuPixels, py * s.Stride + x0, rw, color); }
             CpuGuiBackend.RecordStat(0, (long)rw * (long)(y1 - y0));
             return;
         }
@@ -678,9 +658,7 @@ public partial class CpuGuiBackend : IGuiBackend {
                 int start = px;
                 bool replace = sa == 255U || ((s.CpuPixels[row + px] >> 24) & 255U) == 0U;
                 px = px + 1;
-                while (px < x1 && (sa == 255U || ((s.CpuPixels[row + px] >> 24) & 255U) == 0U) == replace) {
-                    px = px + 1;
-                }
+                while (px < x1 && (sa == 255U || ((s.CpuPixels[row + px] >> 24) & 255U) == 0U) == replace) { px = px + 1; }
                 int runLen = px - start;
                 if (replace) {
                     CpuGuiBackend.FillRunConst(s.CpuPixels, row + start, runLen, color);
@@ -708,9 +686,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         int y1 = ry1 > s.ClipY1 ? s.ClipY1 : ry1;
         int rw = x1 - x0;
         if (rw <= 0 || y1 <= y0) { return; }
-        for (int py = y0; py < y1; py = py + 1) {
-            CpuGuiBackend.BlendRunConst(s.CpuPixels, py * s.Stride + x0, rw, color);
-        }
+        for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.BlendRunConst(s.CpuPixels, py * s.Stride + x0, rw, color); }
     }
 
     private static void CopyRows(uint[] src, int srcOff, int srcStride, uint[] dst, int dstOff, int dstStride, int w, int h) {
@@ -740,9 +716,7 @@ public partial class CpuGuiBackend : IGuiBackend {
             this.DispatchPar(y0, y1, CpuGuiBackend.ParOpFillConst);
             this.parPxA = null;
         } else {
-            for (int py = y0; py < y1; py = py + 1) {
-                CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color);
-            }
+            for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.FillRunConst(px, py * stride + x0, rw, color); }
         }
     }
 
@@ -795,15 +769,9 @@ public partial class CpuGuiBackend : IGuiBackend {
         nint dp, int sA, Vector128 vSolidCol, uint solidCol, uint srcRb, uint sg, uint sAu,
         ref uint lastD, ref int lastSolidOut, ref bool haveLastSolid, ref long pairD, ref Vector128 vLastOut
     ) {
-        if (sA == 255) {
-            Vector128.Store(dp, vSolidCol);
-            return;
-        }
+        if (sA == 255) { Vector128.Store(dp, vSolidCol); return; }
         Vector128 vd = Vector128.Load(dp);
-        if (haveLastSolid && vd.Low == pairD && vd.High == pairD) {
-            Vector128.Store(dp, vLastOut);
-            return;
-        }
+        if (haveLastSolid && vd.Low == pairD && vd.High == pairD) { Vector128.Store(dp, vLastOut); return; }
         for (int k = 0; k < 4; k = k + 1) {
             nint p = dp + (nint)(k * 4);
             uint d = unchecked((uint)Marshal.ReadInt32(p));
@@ -1143,9 +1111,7 @@ public partial class CpuGuiBackend : IGuiBackend {
         uint[] dst = surface.CpuPixels;
         int stride = surface.Stride;
         if (dst == null || cx0 + dirtyI0 < 0 || dirtyY0 < 0
-            || (long)(dirtyY1 - 1) * (long)stride + (long)(cx0 + dirtyI1) > (long)dst.Length) {
-            return;
-        }
+            || (long)(dirtyY1 - 1) * (long)stride + (long)(cx0 + dirtyI1) > (long)dst.Length) { return; }
         uint rgb = color & 0x00FFFFFFU;
         uint sr = (color >> 16) & 255U;
         uint sg = (color >> 8) & 255U;
@@ -1223,10 +1189,7 @@ public partial class CpuGuiBackend : IGuiBackend {
                         allAbove = false;
                         if (s1 < coreBot) { coreBot = s1; }
                     }
-                } else {
-                    allAbove = false;
-                    allBelow = false;
-                }
+                } else { allAbove = false; allBelow = false; }
                 int ey = Marshal.ReadInt32(eyPtr, io);
                 if (ey >= 0) {
                     if (ey < slabY0) { slabY0 = ey; }
@@ -1280,7 +1243,6 @@ public partial class CpuGuiBackend : IGuiBackend {
         }
     }
 
-
     public void BlitPixels(GuiSurface surface, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
         CpuGuiBlitOps.BlitPixelsFiltered(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, false, 0xFFFFFFFFU);
     }
@@ -1292,9 +1254,12 @@ public partial class CpuGuiBackend : IGuiBackend {
     public bool BlitNativePixels(
         GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
         int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh
-    ) {
-        return CpuGuiBlitOps.BlitNativePixels(s, pixelsPtr, width, height, stridePx, dx, dy, dw, dh, sx, sy, sw, sh);
-    }
+    ) { return CpuGuiBlitOps.BlitNativePixels(s, pixelsPtr, width, height, stridePx, dx, dy, dw, dh, sx, sy, sw, sh); }
+
+    public bool BlitNativePixels(
+        GuiSurface s, nint pixelsPtr, int width, int height, int stridePx, ulong serial,
+        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh
+    ) { return CpuGuiBlitOps.BlitNativePixels(s, pixelsPtr, width, height, stridePx, dx, dy, dw, dh, sx, sy, sw, sh); }
 
     public bool BlitYuv(
         GuiSurface s, int format, int colorSpace,
@@ -1304,11 +1269,19 @@ public partial class CpuGuiBackend : IGuiBackend {
         return CpuGuiBlitOps.BlitYuv(s, format, colorSpace, yPtr, yStride, uPtr, uStride, vPtr, vStride, width, height, dx, dy, dw, dh, sx, sy, sw, sh);
     }
 
+    public bool BlitYuvRounded(
+        GuiSurface s, int format, int colorSpace,
+        nint yPtr, int yStride, nint uPtr, int uStride, nint vPtr, int vStride,
+        int width, int height, ulong streamId, ulong serial,
+        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh,
+        int radius, int cornerMask
+    ) {
+        return CpuGuiBlitOps.BlitYuv(s, format, colorSpace, yPtr, yStride, uPtr, uStride, vPtr, vStride, width, height, dx, dy, dw, dh, sx, sy, sw, sh);
+    }
+
     public void BlitPixelsFiltered(
         GuiSurface s, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, bool bilinear, uint tint
-    ) {
-        CpuGuiBlitOps.BlitPixelsFiltered(s, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, bilinear, tint);
-    }
+    ) { CpuGuiBlitOps.BlitPixelsFiltered(s, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, bilinear, tint); }
 
     public void BlitPixelsBatch(GuiSurface surface, GuiBitmap bitmap, float[] quads, int count) {
         CpuGuiBlitOps.BlitPixelsBatch(surface, bitmap, quads, count);
@@ -1322,13 +1295,9 @@ public partial class CpuGuiBackend : IGuiBackend {
         CpuGuiBlitOps.BlendTileNative(s, pixelsPtr, x, y, w, h);
     }
 
-    public GuiSavedRegion SaveRegion(GuiSurface s, int x, int y, int w, int h) {
-        return CpuGuiBlitOps.SaveRegion(s, x, y, w, h);
-    }
+    public GuiSavedRegion SaveRegion(GuiSurface s, int x, int y, int w, int h) { return CpuGuiBlitOps.SaveRegion(s, x, y, w, h); }
 
-    public uint[] ReadRegion(GuiSurface s, int x, int y, int w, int h) {
-        return CpuGuiBlitOps.ReadRegion(s, x, y, w, h);
-    }
+    public uint[] ReadRegion(GuiSurface s, int x, int y, int w, int h) { return CpuGuiBlitOps.ReadRegion(s, x, y, w, h); }
 
     public void RestoreMasked(GuiSurface s, GuiSavedRegion region, byte[] mask, int x, int y, int w, int h) {
         if (region != null) { CpuGuiBlitOps.RestoreMasked(s, region.Pixels, mask, x, y, w, h); }
@@ -1399,3 +1368,5 @@ public partial class CpuGuiBackend : IGuiBackend {
         this.blurColBScratch = new int[0];
     }
 }
+
+#endif

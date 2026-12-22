@@ -1,4 +1,4 @@
-// IGuiBackend.zan: Pure-Zan 2D GUI rendering backend contract mirroring zan_gui_backend in gui_backend.h.
+// IGuiBackend.zan: Pure-Zan 2D GUI rendering backend contract.
 
 namespace Zan.Gui.Engine.Core;
 
@@ -8,6 +8,7 @@ public interface IGuiBackend {
     void ClearRect(GuiSurface surface, int x, int y, int w, int h, uint color);
     void FillRect(GuiSurface surface, int x, int y, int w, int h, uint color);
     void FillRound(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color);
+    void FillInitialShape(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color);
     void DrawRound(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color, int thickness);
     void SurfaceRound(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint fill, uint border, int thickness);
     void FillVGrad(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint top, uint bottom);
@@ -22,51 +23,46 @@ public interface IGuiBackend {
     void FillRadial(GuiSurface surface, int cx, int cy, int radius, uint color, int innerAlpha);
     void FillSector(GuiSurface surface, int cx, int cy, int rInner, int rOuter, int a0Deg, int a1Deg, uint color);
     void FillConvexPoly(GuiSurface surface, int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3, int vertCount, uint color);
+    void FillColumnsAA(GuiSurface surface, int x0, nint yyFPtr, int count, int baseY, uint color, int solidA);
 
     void DrawLine(GuiSurface surface, int x0, int y0, int x1, int y1, uint color, int thickness);
     void Polyline(GuiSurface surface, int[] pts, int count, uint color, int thickness, int fx);
+    void PolylineNative(GuiSurface surface, nint ptsPtr, int count, uint color, int thickness, int fx);
     void Polybatch(GuiSurface surface, int[] pts, int[] counts, int pathCount, uint color, int thickness, int fx);
+    void PolybatchNative(GuiSurface surface, nint ptsPtr, nint countsPtr, int pathCount, int maxInts, uint color, int thickness, int fx);
 
     void Blur(GuiSurface surface, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask);
     // CSS filter 颜色矩阵：区域内每个直通 alpha 像素过 GuiColorOps.ColorMatrix（m 为 20 个 float）。
-    // 不受裁剪限制（只用于离屏图层），两端差 ≤1。
     void ColorMatrix(GuiSurface surface, int x, int y, int w, int h, float[] m);
     void Snapshot(GuiSurface surface, int x, int y, int w, int h, int slot);
     void SnapshotPatch(GuiSurface surface, int x, int y, int w, int h, int slot);
     bool Restore(GuiSurface surface, int x, int y, int w, int h, int slot, bool subRect);
-    // 静态毛玻璃终帧缓存：命中时贴回终帧返回 true；否则可能挂起采集，合成完由 End 收下终帧。
     bool BeginStaticGlass(GuiSurface surface, int slot, int x, int y, int w, int h, int[] key, bool dirty);
     void EndStaticGlass(GuiSurface surface, int slot);
 
     void GlyphRun(GuiSurface surface, GuiGlyphRun run);
     void BlitPixels(GuiSurface surface, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh);
     void BlitPixelsBatch(GuiSurface surface, GuiBitmap bitmap, float[] quads, int count);
+    bool BlitNativePixels(GuiSurface surface, nint pixelsPtr, int width, int height, int stridePixels, ulong serial,
+                          int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh);
+    bool BlitYuvRounded(GuiSurface surface, int format, int colorSpace,
+                        nint yPtr, int yStride, nint uPtr, int uStride, nint vPtr, int vStride,
+                        int width, int height, ulong streamId, ulong serial,
+                        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh,
+                        int radius, int cornerMask);
     void CompositeSurface(GuiSurface dst, GuiSurface src, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm);
     void CompositeSurfaceMatrix(
         GuiSurface dst, GuiSurface src, int srcW, int srcH,
         double dstCx, double dstCy, double outX0, double outY0, double outX1, double outY1,
         double invA, double invC, double invB, double invD, int opacityPm
     );
-    // 把一块已着色的直通 alpha ARGB 图块（w×h，行优先，0 像素不写）按 Source-Over 叠到 (x, y)。
-    // 矢量路径/渐变/路径裁剪的结果都走这里；两个后端必须与 GuiColorOps.BlendOver 逐位一致。
     void BlendTile(GuiSurface surface, uint[] pixels, int x, int y, int w, int h);
-    // 路径裁剪：压栈时保存区域像素（CPU 存数组、GL 存显存纹理，均不回读），出栈时按遮罩覆盖率
-    // 把区域外的部分还原（预乘空间整数插值，两端逐位一致）。RestoreMasked 之后 saved 归还后端。
+    void BlendTileNative(GuiSurface surface, nint pixelsPtr, int x, int y, int w, int h);
     GuiSavedRegion SaveRegion(GuiSurface surface, int x, int y, int w, int h);
     void RestoreMasked(GuiSurface surface, GuiSavedRegion saved, byte[] mask, int x, int y, int w, int h);
 
     void SetClip(GuiSurface surface, int x0, int y0, int x1, int y1);
     void Flush(GuiSurface surface);
-}
-
-// SaveRegion 的结果：CPU 后端填 Pixels；GL 后端填 Texture/Fbo（上半 h 行存像素、下半 h 行存遮罩）。
-public class GuiSavedRegion {
-    public uint[] Pixels;
-    public uint Texture;
-    public uint Fbo;
-    public int TexW;
-    public int TexH;
-    public int MaskSlot = -1;
-    public int MaskW;
-    public int MaskY;
+    void DropBackdropCaches(int surfaceId);
+    void TrimIdleMemory();
 }

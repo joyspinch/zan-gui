@@ -9,6 +9,50 @@ namespace Zan.Gui.Widget;
 // ListView<T> 与 TreeView 共享虚拟行列表基类：
 // 统一行宿主生命周期、滚动画布同步、视口裁剪、命中测试、多选索引与键盘步进。
 public class RowListBase : Control {
+    internal override string A11yDefaultRole() { return AccessibilityRole.List; }
+    internal override void A11yDescribe(AccessibilityNode n, ref string name) {
+        if (this.IsMultiSelect) { n.States = n.States | AccessibilityRole.StateMultiSelectable; }
+    }
+    internal override bool A11yWalkCustom(AccessibilityTree tree, AccessibilityNode node) {
+        if (node.Role != AccessibilityRole.List) { return false; }
+        int count = this.RowCount();
+        Rect body = this.ScrollViewport();
+        int top = 0;
+        int first = this.RowAtOffset(this.ScrollTop(), out top);
+        int y = body.y + top - this.ScrollTop();
+        for (int r = first; r >= 0 && r < count && y < body.y + body.height; r = this.NextShownRow(r)) {
+            Rect rr = this.RowBounds(r, body, y);
+            y = y + rr.height;
+            if (rr.height <= 0) { continue; }
+            Control rowCtl = this.RowControl(r);
+            int id = tree.VirtualId(this.CommonId(), r);
+            AccessibilityNode item = new AccessibilityNode(id, AccessibilityRole.ListItem);
+            item.Source = this;
+            item.ItemIndex = r;
+            item.Bounds(rr.x, rr.y, rr.width, rr.height);
+            string text = this.RowAccessibleText(r);
+            if (text.Length == 0 && rowCtl != null) { text = AccessibilityTree.CollectText(rowCtl); }
+            item.Name = text;
+            item.States = AccessibilityRole.StateSelectable;
+            if (this.IsRowSelected(r)) { item.States = item.States | AccessibilityRole.StateSelected; }
+            item.Actions.Add(AccessibilityRole.ActionSelect);
+            item.Actions.Add(AccessibilityRole.ActionPress);
+            tree.AddNode(item, node);
+            if (rowCtl != null) { tree.WalkChildNodes(rowCtl, item); }
+        }
+        return true;
+    }
+    internal override bool A11yPerform(App app, AccessibilityNode n, string action, out bool handled) {
+        if (n.Role == AccessibilityRole.ListItem) {
+            handled = true;
+            if (action == AccessibilityRole.ActionPress || action == AccessibilityRole.ActionSelect) {
+                return this.SelectRowForAccessibility(n.ItemIndex);
+            }
+            return false;
+        }
+        handled = false;
+        return false;
+    }
     public override string Kind() { return "RowListBase"; }
     // 无障碍默认开启：界面里有标准控件，首次被辅助技术查询时由它提名无障碍树（见 App.AxActivate）。
     public override IAccessibilitySource AccessibilitySourceHint(App app) { return AccessibilityTree.Activate(app); }
@@ -70,10 +114,7 @@ public class RowListBase : Control {
         set { Empty = value != null ? value : ""; }
     }
 
-    public void WithFixedRowHeight(int height) {
-        fixedRowHeight = height > 0 ? height : 0;
-        this.RetireRows();
-    }
+    public void WithFixedRowHeight(int height) { fixedRowHeight = height > 0 ? height : 0; this.RetireRows(); }
 
     protected void RetireRows() {
         this.ResetRange();
@@ -143,9 +184,7 @@ public class RowListBase : Control {
         int y = body.y - rowsBody.ScrollTop();
         if (this.UniformList()) { y = y + row * this.RowHeight(); }
         else {
-            for (int i = this.NextShownRow(-1); i < row; i = this.NextShownRow(i)) {
-                y = y + this.RowPixels(i);
-            }
+            for (int i = this.NextShownRow(-1); i < row; i = this.NextShownRow(i)) { y = y + this.RowPixels(i); }
         }
         return new Rect(body.x, y, body.width, this.RowPixels(row));
     }
@@ -198,18 +237,13 @@ public class RowListBase : Control {
             Control ownerParent = parent;
             Control root = host != null ? host.rootControl : null;
             int expectedRevision = rowsRevision;
-            if (rowsStale || builtFor != n) {
-                expectedRevision = expectedRevision + 1;
-                this.RetireRows();
-            }
+            if (rowsStale || builtFor != n) { expectedRevision = expectedRevision + 1; this.RetireRows(); }
             if (rowsRevision != expectedRevision || this.FindApp() != host || parent != ownerParent
                 || (host != null && host.rootControl != root)) { return; }
             int ticket = rowsRevision;
             n = this.RowCount();
             List<int> wanted = new List<int>();
-            if (this.Templated()) {
-                this.CollectWantedRows(app, wanted);
-            }
+            if (this.Templated()) { this.CollectWantedRows(app, wanted); }
             if (!rowHost.Reconcile(wanted, this.CreateRowControl, app) || ticket != rowsRevision) { return; }
             rowsStale = false;
             builtFor = n;
@@ -361,10 +395,7 @@ public class RowListBase : Control {
         base.CollectInputFocus(app, controls);
     }
 
-    public override Control FindInputFocus(App app) {
-        this.Arrange(bx, by, bw, bh);
-        return base.FindInputFocus(app);
-    }
+    public override Control FindInputFocus(App app) { this.Arrange(bx, by, bw, bh); return base.FindInputFocus(app); }
 
     public override int MinContentMain(bool row) {
         if (!row) { return 0; }
@@ -379,9 +410,7 @@ public class RowListBase : Control {
         prefH = extent > int.MaxValue ? int.MaxValue : (int)extent;
     }
 
-    protected int PageSize() {
-        return Math.Max(1, this.ScrollViewport().height / Math.Max(1, this.RowHeight()));
-    }
+    protected int PageSize() { return Math.Max(1, this.ScrollViewport().height / Math.Max(1, this.RowHeight())); }
     protected int ResolveNavKeyTarget(int keyCode, int cur, int count, Predicate<int> allowed) {
         if (keyCode == 38) { return IndexSelection.StepIndex(cur, 0 - 1, count, allowed); }
         if (keyCode == 40) { return IndexSelection.StepIndex(cur, 1, count, allowed); }
