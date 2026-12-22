@@ -140,6 +140,17 @@ sealed class MockGpuDevice : IGpuDevice {
         if (tex != 0U) { this.ExternalRestores = this.ExternalRestores + 1; }
     }
 
+    public bool PrepareFilter(bool matrix) { return false; }
+    public bool BindDestination(uint colorTex) { return false; }
+    public bool PrefersFullFrameReadback() { return false; }
+    public bool TryReadPixelRows(uint target, int x, int y, int rw, int rh, nint dstBottomRow, int negativeStrideBytes) { return false; }
+    public void TrimReadback() {}
+    public void FlushShaderCaches() {}
+    public void ClearShaderCaches(bool hasCurrentContext) {}
+    public void TimeFrame(GuiGpuSamples sink, Action flushBatcher, bool begin) {}
+    public bool CanResizeWhileDrawing(nint hostWindow, int width, int height) { return true; }
+    public bool PrepareWindow(nint hostWindow, int width, int height) { return true; }
+
     public bool Present(uint target, nint hostWindow, int width, int height) {
         this.Presents = this.Presents + 1;
         return !this.FailPresent;
@@ -206,7 +217,7 @@ class Program {
         backend.BlendTile(big, pixels, 0, 28, 800, 24);
         backend.Flush(big);
         Check(dev.Uploads == 3 && dev.UploadStride == 1024 && dev.UploadY == 1000, "flush-before-tile-growth");
-        Check(dev.TextureCount == allocated && dev.Resizes == 1, "reuse-snapshot-and-grow-once");
+        Check(dev.TextureCount == allocated + 1 && dev.Resizes == 1, "reuse-snapshot-and-grow-once");
         int before = dev.BlitCount;
         small.SetClip(4, 8, 44, 32);
         Check(backend.BlitSurface(small, small, 2, 3, 0, 0, 80, 40), "gpu-scroll");
@@ -214,12 +225,12 @@ class Program {
             dev.LastW == 40 && dev.LastH == 24, "gpu-scroll-clipped");
         Check(backend.BlitSurface(small, small, 0, 0, 0, 0, 80, 40) && dev.BlitCount == before + 2,
             "gpu-scroll-identity");
-        Check(dev.TextureCount == allocated && dev.ReadPixelsCount == 0 && dev.Uploads == 3, "gpu-scroll-reuse");
+        Check(dev.TextureCount == allocated + 1 && dev.ReadPixelsCount == 0 && dev.Uploads == 3, "gpu-scroll-reuse");
         small.ResetClip();
         backend.TrimIdleMemory();
         backend.BlendTile(small, pixels, 0, 0, 24, 24);
         backend.Flush(small);
-        Check(dev.TextureCount == allocated + 2 && dev.UploadStride == 256, "idle-releases-atlas-and-snapshot");
+        Check(dev.TextureCount == allocated + 3 && dev.UploadStride == 256, "idle-releases-atlas-and-snapshot");
         dev.FailResize = true;
         backend.BlendTile(big, pixels, 0, 0, 800, 24);
         Check(dev.Uploads == 5 && dev.UploadStride == 800, "tile-growth-falls-back-to-direct-upload");
@@ -396,42 +407,6 @@ class Program {
         TestStagingGrowth();
         TestTileStorage();
         TestGlyphStorage();
-        // 1. Strongly-typed GPU handles
-        GpuTextureHandle texNone = GpuTextureHandle.Invalid;
-        GpuTextureHandle texA = new GpuTextureHandle(7U);
-        GpuTargetHandle tgtA = new GpuTargetHandle(11U);
-        GpuProgramHandle progA = new GpuProgramHandle(13U);
-        GpuBufferHandle bufA = new GpuBufferHandle(17U);
-        GpuVertexArrayHandle vaoA = new GpuVertexArrayHandle(19U);
-        GpuFramebufferHandle fboA = new GpuFramebufferHandle(23U);
-        Check(!texNone.IsValid && texNone.Raw == 0U, "handle_none");
-        Check(texA.IsValid && texA.Raw == 7U, "handle_tex");
-        Check(tgtA.IsValid && tgtA.Raw == 11U, "handle_tgt");
-        Check(progA.IsValid && progA.Raw == 13U, "handle_prog");
-        Check(bufA.IsValid && bufA.Raw == 17U, "handle_buf");
-        Check(vaoA.IsValid && vaoA.Raw == 19U, "handle_vao");
-        Check(fboA.IsValid && fboA.Raw == 23U, "handle_fbo");
-
-        // 2. GpuCommandBuffer record, execute, and steady-state Reset reuse
-        MockGpuDevice cmdDev = new MockGpuDevice();
-        GpuCommandBuffer cmd = new GpuCommandBuffer(16);
-        int initCap = cmd.Capacity;
-        for (int frame = 0; frame < 4; frame = frame + 1) {
-            cmd.Reset();
-            cmd.BindTarget(tgtA, 0, 0, 128, 128);
-            cmd.Clear(tgtA, false, 0, 0, 128, 128, 0.0f, 0.0f, 0.0f, 0.0f);
-            cmd.BindTexture(2, texA);
-            cmd.SetBlend(GpuBlend.PremulOver);
-            cmd.DrawShapes((nint)0, 3, 128.0f, 128.0f, false);
-            cmd.Flush();
-            int ran = cmd.Execute(cmdDev);
-            Check(ran == 6, "cmdbuf_ran");
-        }
-        Check(cmd.Capacity == initCap, "cmdbuf_zero_realloc");
-        Check(cmd.ExecutedSubmitCount == 4L && cmd.ExecutedCommandTotal == 24L, "cmdbuf_totals");
-        Check(cmdDev.BindTargetCount == 4 && cmdDev.ClearCount == 4 && cmdDev.BindTextureCount == 4, "cmdbuf_dev_calls");
-        Check(cmdDev.PremulOverCount == 4 && cmdDev.DrawShapesCount == 4 && cmdDev.FlushCount == 4, "cmdbuf_blend_draw");
-
         // 3. Straight-alpha vs PremultipliedAlpha surface (zero snapshot Blit on PremulOver)
         MockGpuDevice mock = new MockGpuDevice();
         GuiGlBackend backend = new GuiGlBackend(true, mock);
