@@ -1,0 +1,116 @@
+using System;
+using Zan.Gui.Backend;
+using Zan.Gui.Platform.Common;
+
+// 跨应用富格式剪贴板（HTML / CSV / PNG）编解码与原生往返测试：
+// 1. CF_HTML UTF-8 多字节（中文 + Emoji）精确偏移封装、解包与幂等防重包；
+// 2. HTML 纯文本伴生自动提取、PNG 8 字节魔数门禁与 Win32 GlobalSize 尾部填充字节剥离；
+// 3. macOS 实机 NSPasteboard（独立命名粘贴板真实 pboard IPC，零污染用户系统剪贴板）
+//    HTML / CSV / PNG / 双参 Office 兼容门面与 Clear 全链路往返断言。
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Program.failures = Program.failures + 1;
+            Console.WriteLine("FAIL: " + label);
+        }
+    }
+
+    // 标准 1x1 RGBA 纯红有效 PNG（67 字节，含 IHDR + IDAT + IEND 与标准 CRC）。
+    static byte[] SampleValidPng() {
+        int[] raw = new int[] {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54,
+            0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F,
+            0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE, 0x42, 0x60, 0x82
+        };
+        byte[] buf = new byte[raw.Length];
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            buf[i] = (byte)raw[i];
+        }
+        return buf;
+    }
+
+    static bool BytesEqual(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    static int Main() {
+        // 1. 纯逻辑跨平台 CF_HTML 与 PNG 块定界测试
+        string frag = "<table><tr><td>爆款毛利 &amp; ROI 🚀</td><td>¥199.00</td></tr></table>";
+        string cf = ClipboardRichFormats.BuildCfHtml(frag);
+        Program.Check(ClipboardRichFormats.IsCfHtml(cf), "cf_html header recognized");
+        Program.Check(ClipboardRichFormats.BuildCfHtml(cf) == cf, "cf_html build is idempotent");
+        string extracted = ClipboardRichFormats.ExtractCfHtml(cf + "\0\0");
+        Program.Check(extracted == frag, "cf_html UTF-8 multibyte offset roundtrip exact");
+        string fallbackPlain = ClipboardRichFormats.HtmlToPlainFallback(cf);
+        Program.Check(fallbackPlain.IndexOf("爆款毛利 & ROI 🚀") >= 0 && fallbackPlain.IndexOf("¥199.00") >= 0,
+            "html plain fallback unescapes entities and preserves cells");
+
+        byte[] png = Program.SampleValidPng();
+        Program.Check(ClipboardRichFormats.IsValidPng(png), "valid 1x1 RGBA PNG accepted");
+        Program.Check(!ClipboardRichFormats.IsValidPng(new byte[] { 1, 2, 3, 4 }), "invalid PNG rejected");
+        byte[] padded = new byte[png.Length + 15];
+        for (int i = 0; i < png.Length; i = i + 1) { padded[i] = png[i]; }
+        byte[] trimmed = ClipboardRichFormats.TrimPngBuffer(padded, padded.Length);
+        Program.Check(Program.BytesEqual(trimmed, png), "TrimPngBuffer strips trailing Win32 GlobalSize padding");
+        Console.WriteLine("formats=ok");
+
+        // 2. 原生平台往返（macOS 使用独立命名 NSPasteboard 走真实 pboard 守护进程 IPC）
+        string scopeName = "zan.gui.rich_clipboard.test." + Convert.ToString(Environment.ProcessId);
+        bool isolated = NativeClipboard.BeginIsolatedScope(scopeName);
+        try {
+            #if MACOS
+            Program.Check(isolated, "macOS isolated NSPasteboard created");
+            #endif
+
+            // 2a. HTML 单参写入 + 自动纯文本伴生
+            Program.Check(NativeClipboard.SetHtml(frag), "NativeClipboard.SetHtml succeeded");
+            Program.Check(NativeClipboard.HasHtml(), "NativeClipboard.HasHtml true");
+            Program.Check(NativeClipboard.GetHtml() == frag, "NativeClipboard.GetHtml matches fragment");
+            Program.Check(NativeClipboard.HasText() && NativeClipboard.GetText().IndexOf("¥199.00") >= 0,
+                "NativeClipboard.SetHtml writes companion plain text");
+
+            // 2b. Zan.Gui.Backend.Clipboard 双参 CF_HTML 兼容写入（ZanOffice 契约）
+            string officeHtml = "<p><b>ZanOffice</b> 跨应用表格粘贴 ✓</p>";
+            string officeCf = ClipboardRichFormats.BuildCfHtml(officeHtml);
+            Program.Check(Clipboard.SetHtml("ZanOffice 跨应用表格粘贴 ✓", officeCf), "Clipboard.SetHtml(plain, cf) succeeded");
+            Program.Check(Clipboard.HasHtml() && Clipboard.GetHtml() == officeHtml, "Clipboard.GetHtml unwraps CF_HTML cleanly");
+            Program.Check(Clipboard.GetText() == "ZanOffice 跨应用表格粘贴 ✓", "Clipboard.GetText returns explicit plain companion");
+
+            // 2c. CSV 读写 + 纯文本伴生
+            string csvSample = "sku,title,price_yuan\nSKU-001,\"旗舰保温杯,316钢\",89.90\nSKU-002,便携茶具,129.00";
+            Program.Check(Clipboard.SetCsv(csvSample), "Clipboard.SetCsv succeeded");
+            Program.Check(Clipboard.HasCsv(), "Clipboard.HasCsv true");
+            Program.Check(Clipboard.GetCsv() == csvSample, "Clipboard.GetCsv exact match");
+            Program.Check(Clipboard.HasText() && Clipboard.GetText() == csvSample, "Clipboard.SetCsv writes plain text companion");
+
+            // 2d. PNG 二进制读写 + 非法字节拦截
+            Program.Check(!Clipboard.SetPng(new byte[] { 0x89, 0x50, 0x4E, 0x47 }), "Clipboard.SetPng rejects truncated PNG");
+            Program.Check(Clipboard.SetPng(png), "Clipboard.SetPng valid PNG succeeded");
+            Program.Check(Clipboard.HasPng(), "Clipboard.HasPng true");
+            byte[] gotPng = Clipboard.GetPng();
+            Program.Check(Program.BytesEqual(gotPng, png), "Clipboard.GetPng byte-for-byte exact match");
+
+            // 2e. Clear 清空全部格式状态
+            Program.Check(Clipboard.Clear(), "Clipboard.Clear succeeded");
+            Program.Check(!Clipboard.HasText() && !Clipboard.HasHtml() && !Clipboard.HasCsv() && !Clipboard.HasPng(),
+                "Clipboard.Clear resets Text/Html/Csv/Png flags");
+        } finally {
+            NativeClipboard.EndIsolatedScope();
+        }
+
+        Console.WriteLine(Program.failures == 0 ? "rich_clipboard=ok" : "rich_clipboard=FAIL");
+        return Program.failures == 0 ? 0 : 1;
+    }
+}

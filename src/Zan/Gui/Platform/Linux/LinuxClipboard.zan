@@ -1,11 +1,23 @@
 #if LINUX && !ANDROID && !OHOS
 using System;
 using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
 
 namespace Zan.Gui.Platform.Linux;
 
-// Linux/X11 原生剪贴板：选区持有与读取全在 LinuxPlatform.Clipboard.zan（纯 Xlib，零外部进程）。
+// Linux/X11 原生剪贴板：选区持有与读取在 LinuxPlatform.Clipboard.zan（纯 Xlib，零外部进程），
+// 富格式提供本进程无损槽位并同步写入 X11 UTF-8 纯文本伴生选区。
 internal class LinuxClipboard : INativeClipboardPlatform {
+    private string htmlSlot = "";
+    private string csvSlot = "";
+    private byte[] pngSlot = new byte[0];
+
+    private void ResetRichSlots() {
+        this.htmlSlot = "";
+        this.csvSlot = "";
+        this.pngSlot = new byte[0];
+    }
+
     public bool HasText() {
         string s = this.GetText();
         return s != null && s.Length > 0;
@@ -13,8 +25,44 @@ internal class LinuxClipboard : INativeClipboardPlatform {
 
     public string GetText() { return LinuxPlatform.ClipboardGetText(); }
 
-    public bool SetText(string safeText) { return LinuxPlatform.ClipboardSetText(safeText != null ? safeText : ""); }
+    public bool SetText(string safeText) {
+        this.ResetRichSlots();
+        return LinuxPlatform.ClipboardSetText(safeText != null ? safeText : "");
+    }
 
-    public bool Clear() { return LinuxPlatform.ClipboardSetText(""); }
+    public bool HasHtml() { return this.htmlSlot.Length > 0; }
+    public string GetHtml() { return this.htmlSlot; }
+    public bool SetHtml(string safeHtml, string plainFallback) {
+        string clean = ClipboardRichFormats.ExtractCfHtml(safeHtml);
+        if (clean.Length == 0) { return this.SetText(plainFallback); }
+        this.ResetRichSlots();
+        this.htmlSlot = clean;
+        LinuxPlatform.ClipboardSetText(plainFallback != null ? plainFallback : "");
+        return true;
+    }
+
+    public bool HasCsv() { return this.csvSlot.Length > 0; }
+    public string GetCsv() { return this.csvSlot; }
+    public bool SetCsv(string safeCsv) {
+        if (safeCsv == null || safeCsv.Length == 0) { return false; }
+        this.ResetRichSlots();
+        this.csvSlot = safeCsv;
+        LinuxPlatform.ClipboardSetText(safeCsv);
+        return true;
+    }
+
+    public bool HasPng() { return this.pngSlot.Length >= 45; }
+    public byte[] GetPng() { return ClipboardRichFormats.CloneBytes(this.pngSlot); }
+    public bool SetPng(byte[] pngBytes) {
+        if (!ClipboardRichFormats.IsValidPng(pngBytes)) { return false; }
+        this.ResetRichSlots();
+        this.pngSlot = ClipboardRichFormats.CloneBytes(pngBytes);
+        return true;
+    }
+
+    public bool Clear() {
+        this.ResetRichSlots();
+        return LinuxPlatform.ClipboardSetText("");
+    }
 }
 #endif

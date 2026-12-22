@@ -1,0 +1,104 @@
+using System;
+using System.Text;
+using Zan.Gui.Platform.Common;
+
+// 跨平台富格式剪贴板协议与边界校验一致性测试（全平台无头可跑，--check-leaks --arc-guard）：
+// 1. Win32 CF_HTML (Version:0.9) UTF-8 多字节精确偏移计算、幂等防重包、零偏移注释标记回退与尾部 NUL 剥离；
+// 2. HTML 纯文本伴生降级提取（分块游标切片、表格 \t/\n 保留与 HTML 实体解转义）与 CSV UTF-8 BOM 剥离；
+// 3. PNG 8 字节魔数校验、损坏块/缺 IEND 拒绝（fail-closed）与 Win32 GlobalSize 尾部对齐填充字节精确裁剪。
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Program.failures = Program.failures + 1;
+            Console.WriteLine("FAIL: " + label);
+        }
+    }
+
+    static byte[] SampleValidPng() {
+        int[] raw = new int[] {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54,
+            0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F,
+            0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE, 0x42, 0x60, 0x82
+        };
+        byte[] buf = new byte[raw.Length];
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            buf[i] = (byte)raw[i];
+        }
+        return buf;
+    }
+
+    static bool BytesEqual(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    static int Main() {
+        // 1. CF_HTML UTF-8 多字节偏移精确核验
+        string frag = "<table><tr><th>品名 &amp; 规格</th><th>售价</th></tr><tr><td>旗舰保温杯 &lt;316钢&gt; 🚀</td><td>¥199.00</td></tr></table>";
+        string cf = ClipboardRichFormats.BuildCfHtml(frag);
+        Program.Check(ClipboardRichFormats.IsCfHtml(cf), "IsCfHtml detects framed payload");
+        Program.Check(!ClipboardRichFormats.IsCfHtml(frag), "IsCfHtml rejects raw HTML fragment");
+        Program.Check(ClipboardRichFormats.BuildCfHtml(cf) == cf, "BuildCfHtml is idempotent on pre-framed CF_HTML");
+
+        byte[] cfBytes = Encoding.UTF8.GetBytes(cf);
+        byte[] fragBytes = Encoding.UTF8.GetBytes(frag);
+        Program.Check(cf.IndexOf("StartHTML:0000000105\r\n") > 0, "StartHTML header offset == 105");
+        int expectedStartFrag = 105 + "<html><body>\r\n<!--StartFragment-->".Length;
+        int expectedEndFrag = expectedStartFrag + fragBytes.Length;
+        Program.Check(cfBytes.ToStr(expectedStartFrag, expectedEndFrag - expectedStartFrag) == frag,
+            "UTF-8 byte slice at [StartFragment..EndFragment] equals original CJK+Emoji fragment");
+        Program.Check(ClipboardRichFormats.ExtractCfHtml(cf + "\0\0\0") == frag,
+            "ExtractCfHtml unwraps multibyte fragment and strips trailing NULs");
+
+        // 零偏移头部回退到 <!--StartFragment--> 注释定界
+        string markerOnlyCf = "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
+            + "<html><body><!--StartFragment--><b>MarkerFallback ✓</b><!--EndFragment--></body></html>";
+        Program.Check(ClipboardRichFormats.ExtractCfHtml(markerOnlyCf) == "<b>MarkerFallback ✓</b>",
+            "ExtractCfHtml falls back to StartFragment/EndFragment comment markers");
+
+        // 2. HTML 纯文本伴生提取与 CSV UTF-8 BOM 剥离
+        string plain = ClipboardRichFormats.HtmlToPlainFallback(cf);
+        Program.Check(plain.IndexOf("品名 & 规格\t售价") >= 0, "HtmlToPlainFallback separates table headers with tab");
+        Program.Check(plain.IndexOf("旗舰保温杯 <316钢> 🚀\t¥199.00") >= 0, "HtmlToPlainFallback unescapes entities & preserves UTF-8");
+
+        byte[] bomCsvBytes = new byte[] { 0xEF, 0xBB, 0xBF, 0x61, 0x2C, 0x62, 0x00 };
+        string bomCsv = bomCsvBytes.ToStr(0, bomCsvBytes.Length);
+        string cleanCsv = ClipboardRichFormats.StripUtf8Bom(ClipboardRichFormats.StripTrailingNuls(bomCsv));
+        Program.Check(cleanCsv == "a,b", "StripUtf8Bom + StripTrailingNuls normalizes Excel CSV bytes");
+
+        // 3. PNG 签名与 IEND 边界裁剪校验
+        byte[] validPng = Program.SampleValidPng();
+        Program.Check(ClipboardRichFormats.IsValidPng(validPng), "IsValidPng accepts valid 67-byte 1x1 RGBA PNG");
+        Program.Check(!ClipboardRichFormats.IsValidPng(null), "IsValidPng rejects null");
+        Program.Check(!ClipboardRichFormats.IsValidPng(new byte[0]), "IsValidPng rejects empty");
+        Program.Check(!ClipboardRichFormats.IsValidPng(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }),
+            "IsValidPng rejects header-only truncated PNG");
+
+        byte[] truncatedIend = new byte[validPng.Length - 4];
+        for (int i = 0; i < truncatedIend.Length; i = i + 1) { truncatedIend[i] = validPng[i]; }
+        Program.Check(!ClipboardRichFormats.IsValidPng(truncatedIend), "IsValidPng rejects PNG missing IEND CRC");
+
+        byte[] paddedPng = new byte[validPng.Length + 13];
+        for (int i = 0; i < validPng.Length; i = i + 1) { paddedPng[i] = validPng[i]; }
+        paddedPng[validPng.Length] = (byte)0xCC;
+        paddedPng[validPng.Length + 1] = (byte)0x00;
+        Program.Check(ClipboardRichFormats.IsValidPng(paddedPng), "IsValidPng accepts GlobalSize-padded PNG with valid IEND");
+        byte[] trimmed = ClipboardRichFormats.TrimPngBuffer(paddedPng, paddedPng.Length);
+        Program.Check(trimmed.Length == validPng.Length && Program.BytesEqual(trimmed, validPng),
+            "TrimPngBuffer trims trailing GlobalSize padding to exact IEND boundary");
+
+        Console.WriteLine(Program.failures == 0 ? "rich_clipboard_formats=ok" : "rich_clipboard_formats=FAIL");
+        return Program.failures == 0 ? 0 : 1;
+    }
+}

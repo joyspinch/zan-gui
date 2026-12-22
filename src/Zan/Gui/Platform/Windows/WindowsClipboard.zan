@@ -1,14 +1,21 @@
 #if WINDOWS
 using System;
+using System.Runtime.InteropServices;
+using System.Text;
 using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
 
 namespace Zan.Gui.Platform.Windows;
 
 internal class WindowsClipboard : INativeClipboardPlatform {
-    private const int CfUnicodeText = 13;
+    private const uint CfUnicodeText = 13U;
     private const uint GmemMoveable = 0x0002U;
     private const int OpenRetryCount = 12;
     private const int OpenRetryDelayMs = 5;
+
+    private static uint fmtHtml = 0U;
+    private static uint fmtCsv = 0U;
+    private static uint fmtPng = 0U;
 
     [DllImport("user32", EntryPoint = "OpenClipboard")]
     private static extern int WinOpenClipboard(nint hwnd);
@@ -28,6 +35,9 @@ internal class WindowsClipboard : INativeClipboardPlatform {
     [DllImport("user32", EntryPoint = "IsClipboardFormatAvailable")]
     private static extern int WinIsClipboardFormatAvailable(uint format);
 
+    [DllImport("user32", EntryPoint = "RegisterClipboardFormatW")]
+    private static extern uint WinRegisterClipboardFormatW(nint lpszFormat);
+
     [DllImport("kernel32", EntryPoint = "GlobalAlloc")]
     private static extern nint WinGlobalAlloc(uint flags, long bytes);
 
@@ -40,8 +50,42 @@ internal class WindowsClipboard : INativeClipboardPlatform {
     [DllImport("kernel32", EntryPoint = "GlobalFree")]
     private static extern nint WinGlobalFree(nint hMem);
 
+    [DllImport("kernel32", EntryPoint = "GlobalSize")]
+    private static extern long WinGlobalSize(nint hMem);
+
     [DllImport("kernel32", EntryPoint = "Sleep")]
     private static extern void WinSleep(int ms);
+
+    private static uint RegisterFormat(string name) {
+        nint wide = Wide.Of(name);
+        if (wide == (nint)0) { return 0U; }
+        try {
+            return WindowsClipboard.WinRegisterClipboardFormatW(wide);
+        } finally {
+            Wide.Free(wide);
+        }
+    }
+
+    private static uint HtmlFormatId() {
+        if (WindowsClipboard.fmtHtml == 0U) {
+            WindowsClipboard.fmtHtml = WindowsClipboard.RegisterFormat("HTML Format");
+        }
+        return WindowsClipboard.fmtHtml;
+    }
+
+    private static uint CsvFormatId() {
+        if (WindowsClipboard.fmtCsv == 0U) {
+            WindowsClipboard.fmtCsv = WindowsClipboard.RegisterFormat("CSV");
+        }
+        return WindowsClipboard.fmtCsv;
+    }
+
+    private static uint PngFormatId() {
+        if (WindowsClipboard.fmtPng == 0U) {
+            WindowsClipboard.fmtPng = WindowsClipboard.RegisterFormat("PNG");
+        }
+        return WindowsClipboard.fmtPng;
+    }
 
     private static bool OpenClipboardWithRetry(nint ownerHwnd) {
         for (int attempt = 0; attempt < WindowsClipboard.OpenRetryCount; attempt++) {
@@ -53,19 +97,89 @@ internal class WindowsClipboard : INativeClipboardPlatform {
         return false;
     }
 
-    public bool HasText() {
-        return WindowsClipboard.WinIsClipboardFormatAvailable((uint)WindowsClipboard.CfUnicodeText) != 0;
+    private static nint AllocWideGlobal(string text) {
+        nint wide = Wide.Of(text != null ? text : "");
+        if (wide == (nint)0) { return (nint)0; }
+        int units = Wide.Length(wide);
+        int byteCount = (units + 1) * 2;
+        nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)byteCount);
+        if (hGlobal == (nint)0) {
+            Wide.Free(wide);
+            return (nint)0;
+        }
+        nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
+        if (dst == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hGlobal);
+            Wide.Free(wide);
+            return (nint)0;
+        }
+        NativeMemory.Copy(dst, wide, byteCount);
+        WindowsClipboard.WinGlobalUnlock(hGlobal);
+        Wide.Free(wide);
+        return hGlobal;
     }
 
-    public string GetText() {
-        if (WindowsClipboard.WinIsClipboardFormatAvailable((uint)WindowsClipboard.CfUnicodeText) == 0) {
+    private static nint AllocBytesGlobal(byte[] data, bool nulTerminate) {
+        int len = data != null ? data.Length : 0;
+        int allocLen = nulTerminate ? (len + 1) : (len > 0 ? len : 1);
+        nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)allocLen);
+        if (hGlobal == (nint)0) { return (nint)0; }
+        nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
+        if (dst == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hGlobal);
+            return (nint)0;
+        }
+        if (len > 0) {
+            Marshal.Copy(data, 0, dst, len);
+        }
+        if (nulTerminate) {
+            NativeMemory.Fill(dst + (nint)len, 0, 1);
+        }
+        WindowsClipboard.WinGlobalUnlock(hGlobal);
+        return hGlobal;
+    }
+
+    private static string ReadUtf8Format(uint format, int maxBytes) {
+        if (format == 0U || WindowsClipboard.WinIsClipboardFormatAvailable(format) == 0) {
             return "";
         }
         if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
             return "";
         }
         try {
-            nint hData = WindowsClipboard.WinGetClipboardData((uint)WindowsClipboard.CfUnicodeText);
+            nint hData = WindowsClipboard.WinGetClipboardData(format);
+            if (hData == (nint)0) { return ""; }
+            long gsz = WindowsClipboard.WinGlobalSize(hData);
+            if (gsz <= 0L || gsz > (long)maxBytes) { return ""; }
+            nint ptr = WindowsClipboard.WinGlobalLock(hData);
+            if (ptr == (nint)0) { return ""; }
+            try {
+                int cap = (int)gsz;
+                int nul = NativeMemory.Find(ptr, 0, 0, cap);
+                int len = nul >= 0 ? nul : cap;
+                if (len <= 0) { return ""; }
+                return NativeMemory.GetString(ptr, 0, len);
+            } finally {
+                WindowsClipboard.WinGlobalUnlock(hData);
+            }
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+    }
+
+    public bool HasText() {
+        return WindowsClipboard.WinIsClipboardFormatAvailable(WindowsClipboard.CfUnicodeText) != 0;
+    }
+
+    public string GetText() {
+        if (WindowsClipboard.WinIsClipboardFormatAvailable(WindowsClipboard.CfUnicodeText) == 0) {
+            return "";
+        }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            return "";
+        }
+        try {
+            nint hData = WindowsClipboard.WinGetClipboardData(WindowsClipboard.CfUnicodeText);
             if (hData == (nint)0) {
                 return "";
             }
@@ -85,27 +199,10 @@ internal class WindowsClipboard : INativeClipboardPlatform {
     }
 
     public bool SetText(string safeText) {
-        nint wide = Wide.Of(safeText);
-        if (wide == (nint)0) {
-            return false;
-        }
-        int units = Wide.Length(wide);
-        int byteCount = (units + 1) * 2;
-        nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable, (long)byteCount);
+        nint hGlobal = WindowsClipboard.AllocWideGlobal(safeText);
         if (hGlobal == (nint)0) {
-            Wide.Free(wide);
             return false;
         }
-        nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
-        if (dst == (nint)0) {
-            WindowsClipboard.WinGlobalFree(hGlobal);
-            Wide.Free(wide);
-            return false;
-        }
-        NativeMemory.Copy(dst, wide, byteCount);
-        WindowsClipboard.WinGlobalUnlock(hGlobal);
-        Wide.Free(wide);
-
         if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
             WindowsClipboard.WinGlobalFree(hGlobal);
             return false;
@@ -113,12 +210,156 @@ internal class WindowsClipboard : INativeClipboardPlatform {
         nint result = (nint)0;
         try {
             WindowsClipboard.WinEmptyClipboard();
-            result = WindowsClipboard.WinSetClipboardData((uint)WindowsClipboard.CfUnicodeText, hGlobal);
+            result = WindowsClipboard.WinSetClipboardData(WindowsClipboard.CfUnicodeText, hGlobal);
         } finally {
             WindowsClipboard.WinCloseClipboard();
         }
         if (result == (nint)0) {
             WindowsClipboard.WinGlobalFree(hGlobal);
+            return false;
+        }
+        return true;
+    }
+
+    public bool HasHtml() {
+        uint fmt = WindowsClipboard.HtmlFormatId();
+        return fmt != 0U && WindowsClipboard.WinIsClipboardFormatAvailable(fmt) != 0;
+    }
+
+    public string GetHtml() {
+        string raw = WindowsClipboard.ReadUtf8Format(WindowsClipboard.HtmlFormatId(), ClipboardRichFormats.MaxHtmlBytes);
+        return ClipboardRichFormats.ExtractCfHtml(raw);
+    }
+
+    public bool SetHtml(string safeHtml, string plainFallback) {
+        string cfPayload = ClipboardRichFormats.BuildCfHtml(safeHtml);
+        if (cfPayload.Length == 0) {
+            return this.SetText(plainFallback);
+        }
+        uint fmt = WindowsClipboard.HtmlFormatId();
+        if (fmt == 0U) {
+            return false;
+        }
+        byte[] utf8Html = Encoding.UTF8.GetBytes(cfPayload);
+        nint hHtml = WindowsClipboard.AllocBytesGlobal(utf8Html, true);
+        if (hHtml == (nint)0) { return false; }
+        nint hText = WindowsClipboard.AllocWideGlobal(plainFallback);
+        if (hText == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hHtml);
+            return false;
+        }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            WindowsClipboard.WinGlobalFree(hHtml);
+            WindowsClipboard.WinGlobalFree(hText);
+            return false;
+        }
+        nint okHtml = (nint)0;
+        nint okText = (nint)0;
+        try {
+            WindowsClipboard.WinEmptyClipboard();
+            okHtml = WindowsClipboard.WinSetClipboardData(fmt, hHtml);
+            okText = WindowsClipboard.WinSetClipboardData(WindowsClipboard.CfUnicodeText, hText);
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+        if (okHtml == (nint)0) { WindowsClipboard.WinGlobalFree(hHtml); }
+        if (okText == (nint)0) { WindowsClipboard.WinGlobalFree(hText); }
+        return okHtml != (nint)0;
+    }
+
+    public bool HasCsv() {
+        uint fmt = WindowsClipboard.CsvFormatId();
+        return fmt != 0U && WindowsClipboard.WinIsClipboardFormatAvailable(fmt) != 0;
+    }
+
+    public string GetCsv() {
+        string raw = WindowsClipboard.ReadUtf8Format(WindowsClipboard.CsvFormatId(), ClipboardRichFormats.MaxHtmlBytes);
+        return ClipboardRichFormats.StripUtf8Bom(ClipboardRichFormats.StripTrailingNuls(raw));
+    }
+
+    public bool SetCsv(string safeCsv) {
+        if (safeCsv == null || safeCsv.Length == 0) { return false; }
+        uint fmt = WindowsClipboard.CsvFormatId();
+        if (fmt == 0U) { return false; }
+        byte[] utf8Csv = Encoding.UTF8.GetBytes(safeCsv);
+        nint hCsv = WindowsClipboard.AllocBytesGlobal(utf8Csv, true);
+        if (hCsv == (nint)0) { return false; }
+        nint hText = WindowsClipboard.AllocWideGlobal(safeCsv);
+        if (hText == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hCsv);
+            return false;
+        }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            WindowsClipboard.WinGlobalFree(hCsv);
+            WindowsClipboard.WinGlobalFree(hText);
+            return false;
+        }
+        nint okCsv = (nint)0;
+        nint okText = (nint)0;
+        try {
+            WindowsClipboard.WinEmptyClipboard();
+            okCsv = WindowsClipboard.WinSetClipboardData(fmt, hCsv);
+            okText = WindowsClipboard.WinSetClipboardData(WindowsClipboard.CfUnicodeText, hText);
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+        if (okCsv == (nint)0) { WindowsClipboard.WinGlobalFree(hCsv); }
+        if (okText == (nint)0) { WindowsClipboard.WinGlobalFree(hText); }
+        return okCsv != (nint)0;
+    }
+
+    public bool HasPng() {
+        uint fmt = WindowsClipboard.PngFormatId();
+        return fmt != 0U && WindowsClipboard.WinIsClipboardFormatAvailable(fmt) != 0;
+    }
+
+    public byte[] GetPng() {
+        uint fmt = WindowsClipboard.PngFormatId();
+        if (fmt == 0U || WindowsClipboard.WinIsClipboardFormatAvailable(fmt) == 0) {
+            return new byte[0];
+        }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            return new byte[0];
+        }
+        try {
+            nint hData = WindowsClipboard.WinGetClipboardData(fmt);
+            if (hData == (nint)0) { return new byte[0]; }
+            long gsz = WindowsClipboard.WinGlobalSize(hData);
+            if (gsz < 45L || gsz > (long)ClipboardRichFormats.MaxPngBytes) { return new byte[0]; }
+            nint ptr = WindowsClipboard.WinGlobalLock(hData);
+            if (ptr == (nint)0) { return new byte[0]; }
+            try {
+                int count = (int)gsz;
+                byte[] raw = new byte[count];
+                Marshal.Copy(ptr, raw, 0, count);
+                return ClipboardRichFormats.TrimPngBuffer(raw, count);
+            } finally {
+                WindowsClipboard.WinGlobalUnlock(hData);
+            }
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+    }
+
+    public bool SetPng(byte[] pngBytes) {
+        if (!ClipboardRichFormats.IsValidPng(pngBytes)) { return false; }
+        uint fmt = WindowsClipboard.PngFormatId();
+        if (fmt == 0U) { return false; }
+        nint hPng = WindowsClipboard.AllocBytesGlobal(pngBytes, false);
+        if (hPng == (nint)0) { return false; }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            WindowsClipboard.WinGlobalFree(hPng);
+            return false;
+        }
+        nint okPng = (nint)0;
+        try {
+            WindowsClipboard.WinEmptyClipboard();
+            okPng = WindowsClipboard.WinSetClipboardData(fmt, hPng);
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+        if (okPng == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hPng);
             return false;
         }
         return true;

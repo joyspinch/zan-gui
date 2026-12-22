@@ -1,0 +1,229 @@
+using System;
+using System.Text;
+
+namespace Zan.Gui.Platform.Common;
+
+// 跨平台富格式剪贴板编解码与校验原语（无平台宏分支，供全端测试与复用）：
+// 1. Win32 HTML Format (CF_HTML Version:0.9) UTF-8 字节偏移封装与解包；
+// 2. HTML 纯文本伴生降级提取（分块游标切片，零逐字符拼接分配）；
+// 3. PNG 8 字节魔数校验与 IEND 精确块定界（剥离 Win32 GlobalSize 尾部对齐填充字节）。
+public static class ClipboardRichFormats {
+    public const int MaxHtmlBytes = 33554432;
+    public const int MaxPngBytes = 67108864;
+
+    public static bool IsCfHtml(string text) {
+        if (text == null || text.Length < 40) { return false; }
+        return text.StartsWith("Version:") && text.IndexOf("StartHTML:") > 0;
+    }
+
+    private static string Pad10(int v) {
+        int safe = v >= 0 ? v : 0;
+        string digits = Convert.ToString(safe);
+        if (digits.Length >= 10) { return digits; }
+        return "0000000000".Substring(0, 10 - digits.Length) + digits;
+    }
+
+    public static string BuildCfHtml(string htmlOrCfHtml) {
+        if (htmlOrCfHtml == null || htmlOrCfHtml.Length == 0) { return ""; }
+        if (ClipboardRichFormats.IsCfHtml(htmlOrCfHtml)) { return htmlOrCfHtml; }
+        string pre = "<html><body>\r\n<!--StartFragment-->";
+        string post = "<!--EndFragment-->\r\n</body></html>";
+        byte[] fragBytes = Encoding.UTF8.GetBytes(htmlOrCfHtml);
+        int hdrLen = 105;
+        int startHtml = hdrLen;
+        int startFrag = startHtml + pre.Length;
+        int endFrag = startFrag + fragBytes.Length;
+        int endHtml = endFrag + post.Length;
+        return "Version:0.9\r\n"
+            + "StartHTML:" + ClipboardRichFormats.Pad10(startHtml) + "\r\n"
+            + "EndHTML:" + ClipboardRichFormats.Pad10(endHtml) + "\r\n"
+            + "StartFragment:" + ClipboardRichFormats.Pad10(startFrag) + "\r\n"
+            + "EndFragment:" + ClipboardRichFormats.Pad10(endFrag) + "\r\n"
+            + pre + htmlOrCfHtml + post;
+    }
+
+    private static int ParseHeaderOffset(string raw, string key) {
+        int idx = raw.IndexOf(key);
+        if (idx < 0) { return -1; }
+        int pos = idx + key.Length;
+        int limit = raw.Length < pos + 16 ? raw.Length : pos + 16;
+        int end = pos;
+        while (end < limit) {
+            int b = raw[end] & 255;
+            if (b < 48 || b > 57) { break; }
+            end = end + 1;
+        }
+        if (end <= pos) { return -1; }
+        int parsed = 0;
+        if (int.TryParse(raw.Substring(pos, end - pos), out parsed)) { return parsed; }
+        return -1;
+    }
+
+    public static string StripTrailingNuls(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        int end = s.Length;
+        while (end > 0 && (s[end - 1] & 255) == 0) {
+            end = end - 1;
+        }
+        return end == s.Length ? s : s.Substring(0, end);
+    }
+
+    public static string StripUtf8Bom(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        if (s.Length >= 3 && (s[0] & 255) == 0xEF && (s[1] & 255) == 0xBB && (s[2] & 255) == 0xBF) {
+            return s.Substring(3);
+        }
+        return s;
+    }
+
+    public static string ExtractCfHtml(string raw) {
+        string clean = ClipboardRichFormats.StripTrailingNuls(raw);
+        if (clean.Length == 0) { return ""; }
+        if (!ClipboardRichFormats.IsCfHtml(clean)) { return clean; }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(clean);
+        int sf = ClipboardRichFormats.ParseHeaderOffset(clean, "StartFragment:");
+        int ef = ClipboardRichFormats.ParseHeaderOffset(clean, "EndFragment:");
+        if (sf >= 0 && ef > sf && ef <= utf8.Length) {
+            return utf8.ToStr(sf, ef - sf);
+        }
+
+        string mk0 = "<!--StartFragment-->";
+        string mk1 = "<!--EndFragment-->";
+        int p0 = clean.IndexOf(mk0);
+        if (p0 >= 0) {
+            int s0 = p0 + mk0.Length;
+            int p1 = clean.IndexOf(mk1, s0);
+            if (p1 >= s0) { return clean.Substring(s0, p1 - s0); }
+        }
+
+        int sh = ClipboardRichFormats.ParseHeaderOffset(clean, "StartHTML:");
+        int eh = ClipboardRichFormats.ParseHeaderOffset(clean, "EndHTML:");
+        if (sh >= 0 && eh > sh && eh <= utf8.Length) {
+            return utf8.ToStr(sh, eh - sh);
+        }
+        if (sh >= 0 && sh < utf8.Length) {
+            return utf8.ToStr(sh, utf8.Length - sh);
+        }
+        return clean;
+    }
+
+    public static string HtmlToPlainFallback(string htmlOrCfHtml) {
+        string html = ClipboardRichFormats.ExtractCfHtml(htmlOrCfHtml);
+        if (html.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int n = html.Length;
+        int i = 0;
+        while (i < n) {
+            int lt = html.IndexOf("<", i);
+            int segEnd = lt >= 0 ? lt : n;
+            if (segEnd > i) {
+                ClipboardRichFormats.AppendUnescapedHtmlText(sb, html, i, segEnd);
+            }
+            if (lt < 0) { break; }
+            int gt = html.IndexOf(">", lt + 1);
+            if (gt < 0) { break; }
+            string tag = html.Substring(lt + 1, gt - lt - 1).Trim().ToLower();
+            if (tag == "br" || tag == "br/" || tag == "br /"
+                || tag == "/p" || tag == "/div" || tag == "/tr" || tag == "/li"
+                || tag == "/h1" || tag == "/h2" || tag == "/h3" || tag == "/h4") {
+                sb.Append("\n");
+            } else if (tag == "/td" || tag == "/th") {
+                sb.Append("\t");
+            }
+            i = gt + 1;
+        }
+        return sb.ToString().Trim();
+    }
+
+    private static void AppendUnescapedHtmlText(StringBuilder sb, string src, int start, int end) {
+        int cur = start;
+        while (cur < end) {
+            int amp = src.IndexOf("&", cur);
+            if (amp < 0 || amp >= end) {
+                sb.Append(src.Substring(cur, end - cur));
+                return;
+            }
+            if (amp > cur) {
+                sb.Append(src.Substring(cur, amp - cur));
+            }
+            int semi = src.IndexOf(";", amp + 1);
+            if (semi > amp + 1 && semi < end && semi - amp <= 10) {
+                string ent = src.Substring(amp + 1, semi - amp - 1).ToLower();
+                if (ent == "amp") { sb.Append("&"); cur = semi + 1; continue; }
+                if (ent == "lt") { sb.Append("<"); cur = semi + 1; continue; }
+                if (ent == "gt") { sb.Append(">"); cur = semi + 1; continue; }
+                if (ent == "quot") { sb.Append("\""); cur = semi + 1; continue; }
+                if (ent == "apos" || ent == "#39") { sb.Append("'"); cur = semi + 1; continue; }
+                if (ent == "nbsp") { sb.Append(" "); cur = semi + 1; continue; }
+            }
+            sb.Append("&");
+            cur = amp + 1;
+        }
+    }
+
+    public static bool HasPngSignature(byte[] data, int len) {
+        if (data == null || len < 33 || data.Length < len) { return false; }
+        return (data[0] & 255) == 0x89
+            && (data[1] & 255) == 0x50
+            && (data[2] & 255) == 0x4E
+            && (data[3] & 255) == 0x47
+            && (data[4] & 255) == 0x0D
+            && (data[5] & 255) == 0x0A
+            && (data[6] & 255) == 0x1A
+            && (data[7] & 255) == 0x0A;
+    }
+
+    public static bool IsValidPng(byte[] data) {
+        if (data == null || data.Length < 45 || data.Length > ClipboardRichFormats.MaxPngBytes) {
+            return false;
+        }
+        if (!ClipboardRichFormats.HasPngSignature(data, data.Length)) { return false; }
+        int exactEnd = ClipboardRichFormats.FindPngIendEnd(data, data.Length);
+        return exactEnd >= 45 && exactEnd <= data.Length;
+    }
+
+    public static int FindPngIendEnd(byte[] data, int maxLen) {
+        if (!ClipboardRichFormats.HasPngSignature(data, maxLen)) { return -1; }
+        int pos = 8;
+        while (pos + 12 <= maxLen) {
+            int b0 = data[pos] & 255;
+            int b1 = data[pos + 1] & 255;
+            int b2 = data[pos + 2] & 255;
+            int b3 = data[pos + 3] & 255;
+            if (b0 >= 128) { return -1; }
+            int chunkLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+            if (chunkLen < 0 || pos + 12 + chunkLen > maxLen) { return -1; }
+            bool isIend = (data[pos + 4] & 255) == 0x49
+                && (data[pos + 5] & 255) == 0x45
+                && (data[pos + 6] & 255) == 0x4E
+                && (data[pos + 7] & 255) == 0x44;
+            int nextPos = pos + 12 + chunkLen;
+            if (isIend) { return chunkLen == 0 ? nextPos : -1; }
+            pos = nextPos;
+        }
+        return -1;
+    }
+
+    public static byte[] TrimPngBuffer(byte[] raw, int maxLen) {
+        if (raw == null || maxLen <= 0) { return new byte[0]; }
+        int bound = maxLen <= raw.Length ? maxLen : raw.Length;
+        int exactEnd = ClipboardRichFormats.FindPngIendEnd(raw, bound);
+        if (exactEnd < 45) { return new byte[0]; }
+        if (exactEnd == raw.Length) { return raw; }
+        byte[] trimmed = new byte[exactEnd];
+        for (int i = 0; i < exactEnd; i = i + 1) {
+            trimmed[i] = raw[i];
+        }
+        return trimmed;
+    }
+
+    public static byte[] CloneBytes(byte[] src) {
+        if (src == null || src.Length == 0) { return new byte[0]; }
+        byte[] dst = new byte[src.Length];
+        for (int i = 0; i < src.Length; i = i + 1) {
+            dst[i] = src[i];
+        }
+        return dst;
+    }
+}
