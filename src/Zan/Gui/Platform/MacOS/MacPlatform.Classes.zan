@@ -46,11 +46,28 @@ public partial class MacPlatform {
     private static nint delegateObj = (nint)0;
     private static nint fnClassAddMethod = (nint)0;
 
-    // IME 状态：组字串（空 = 未组字）、宿主视图、上报的光标位置（客户区物理像素，y 为光标底边）、是否启用。
+    // IME 状态：组字串（空 = 未组字）、宿主视图、上报的光标位置（客户区物理像素，y 为光标底边，w/h 为排除框宽高）、是否启用。
     private static string imeMarked = "";
     private static int imeCaretX = 0;
     private static int imeCaretY = 0;
+    private static int imeCaretW = 0;
+    private static int imeCaretH = 0;
     private static bool imeOpen = true;
+
+    internal static void InvalidateActiveInputCoordinates() {
+        if (!MacPlatform.imeOpen || MacPlatform.nsApp == (nint)0) { return; }
+        nint win = MacPlatform.ObjcSend(MacPlatform.nsApp, "keyWindow");
+        if (win == (nint)0) { win = MacPlatform.primaryWin; }
+        if (win == (nint)0) { return; }
+        nint responder = MacPlatform.ObjcSend(win, "firstResponder");
+        if (responder == (nint)0) {
+            MacWinRecord rec = MacPlatform.FindWin(win);
+            if (rec != null) { responder = rec.ContentView; }
+        }
+        if (responder == (nint)0) { return; }
+        nint ic = MacPlatform.ObjcSend(responder, "inputContext");
+        if (ic != (nint)0) { MacPlatform.ObjcSend(ic, "invalidateCharacterCoordinates"); }
+    }
     private static nint sizePaintHwnd = (nint)0;
     private static int sendEventDepth = 0;
 
@@ -179,7 +196,9 @@ public partial class MacPlatform {
         if (dc != (nint)0) {
             MacPlatform.AddMethod(dc, "windowShouldClose:", NativeMemory.FunctionPointer(MacPlatform.DelegateShouldClose), "c@:@");
             MacPlatform.AddMethod(dc, "windowDidResize:", NativeMemory.FunctionPointer(MacPlatform.DelegateDidResize), "v@:@");
+            MacPlatform.AddMethod(dc, "windowDidMove:", NativeMemory.FunctionPointer(MacPlatform.DelegateDidMove), "v@:@");
             MacPlatform.AddMethod(dc, "windowDidChangeBackingProperties:", NativeMemory.FunctionPointer(MacPlatform.DelegateDidChangeBacking), "v@:@");
+            MacPlatform.AddMethod(dc, "applicationDidChangeScreenParameters:", NativeMemory.FunctionPointer(MacPlatform.DelegateDidChangeScreenParameters), "v@:@");
             MacPlatform.AddMethod(dc, "applicationShouldTerminate:", NativeMemory.FunctionPointer(MacPlatform.DelegateShouldTerminate), "Q@:@");
             MacPlatform.AddMethod(dc, "window:willUseFullScreenPresentationOptions:", NativeMemory.FunctionPointer(MacPlatform.DelegateFullScreenOptions), "Q@:@Q");
             MacPlatform.AddMethod(dc, "zanDisplayTick:", NativeMemory.FunctionPointer(MacPlatform.DelegateDisplayTick), "v@:@");
@@ -384,11 +403,21 @@ public partial class MacPlatform {
         if (rec == null) { return r; }
         int scale = rec.Scale > 0 ? rec.Scale : 100;
         double hPt = MacPlatform.PixelsToPoints(rec.Height, scale);
-        double lineH = 16.0;
+        double bx = 0.0;
+        double by = 0.0;
+        double bw = 0.0;
+        double bh = 0.0;
+        if (view != (nint)0 && MacPlatform.ReadKvcRect(view, "bounds", out bx, out by, out bw, out bh) && bh > 1.0) {
+            hPt = bh;
+        }
+        double wPt = MacPlatform.imeCaretW > 0 ? MacPlatform.PixelsToPoints(MacPlatform.imeCaretW, scale) : 1.0;
+        double lineHPt = MacPlatform.imeCaretH > 0 ? MacPlatform.PixelsToPoints(MacPlatform.imeCaretH, scale) : 16.0;
+        if (wPt < 1.0) { wPt = 1.0; }
+        if (lineHPt < 1.0) { lineHPt = 16.0; }
         r.X = MacPlatform.PixelsToPoints(MacPlatform.imeCaretX, scale);
         r.Y = hPt - MacPlatform.PixelsToPoints(MacPlatform.imeCaretY, scale);
-        r.W = 1.0;
-        r.H = lineH;
+        r.W = wPt;
+        r.H = lineHPt;
         MacNsRect inWin = NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, view, MacPlatform.MacSel("convertRect:toView:"), r, (nint)0);
         return NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, rec.NsWindow, MacPlatform.MacSel("convertRectToScreen:"), inWin);
     }
@@ -562,13 +591,49 @@ public partial class MacPlatform {
     }
 
     [UnmanagedCallersOnly]
+    private static void DelegateDidMove(nint self, nint cmd, nint note) {
+        nint win = MacPlatform.ObjcSend(note, "object");
+        MacWinRecord rec = MacPlatform.FindWin(win);
+        if (rec != null) {
+            MacPlatform.CaptureNormalBounds(rec);
+            MacPlatform.InvalidateActiveInputCoordinates();
+        }
+    }
+
+    [UnmanagedCallersOnly]
     private static void DelegateDidChangeBacking(nint self, nint cmd, nint note) {
         nint win = MacPlatform.ObjcSend(note, "object");
         MacWinRecord rec = MacPlatform.FindWin(win);
         if (rec == null) { return; }
+        MacPlatform.cachedScale = MacPlatform.QueryDisplayScale();
         if (MacPlatform.RefreshGeometry(rec)) {
             MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, win));
+            MacPlatform.InvalidateActiveInputCoordinates();
+            if (MacPlatform.sizePaint != null && (MacPlatform.sendEventDepth > 0 || MacPlatform.ObjcBool(win, "inLiveResize"))) {
+                nint prev = MacPlatform.sizePaintHwnd;
+                MacPlatform.sizePaintHwnd = win;
+                SizePaintBody body = MacPlatform.sizePaint;
+                body();
+                MacPlatform.sizePaintHwnd = prev;
+            }
+            MacPlatform.PostWake();
         }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void DelegateDidChangeScreenParameters(nint self, nint cmd, nint note) {
+        MacPlatform.cachedScale = MacPlatform.QueryDisplayScale();
+        if (MacPlatform.windows == null) { return; }
+        for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
+            MacWinRecord rec = MacPlatform.windows[i];
+            if (rec == null || rec.NsWindow == (nint)0) { continue; }
+            if (MacPlatform.RefreshGeometry(rec)) {
+                MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, rec.NsWindow));
+            }
+            MacPlatform.eventQueue.Add(new MacEventEntry(14, rec.Width, rec.Height, 0, 0, 0, 0, rec.NsWindow));
+        }
+        MacPlatform.InvalidateActiveInputCoordinates();
+        MacPlatform.PostWake();
     }
 
     // 显示链路回调（主线程 run loop）：被请求过则置就绪并唤醒事件等待；连续空转 4 帧后暂停链路。

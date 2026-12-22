@@ -60,10 +60,127 @@ public partial class LinuxPlatform {
     public void SetCloseIntercept(nint hwnd, bool on) { }
 
     public void SetPosition(nint hwnd, int x, int y) {
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        if (rec != null) {
+            rec.PosX = x;
+            rec.PosY = y;
+            rec.HasPos = true;
+            if (!rec.Maximized && !rec.Unmapped) {
+                rec.NormalX = x;
+                rec.NormalY = y;
+            }
+        }
         if (LinuxPlatform.dpy == (nint)0 || hwnd == (nint)0 || LinuxPlatform.fnXMoveWindow == (nint)0) { return; }
         NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXMoveWindow, LinuxPlatform.dpy, LinuxPlatform.XWin(hwnd), x, y);
         LinuxPlatform.Flush();
     }
+
+    public bool GetWindowPosition(nint hwnd, out int x, out int y) {
+        x = 0;
+        y = 0;
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        if (LinuxPlatform.dpy != (nint)0 && hwnd != (nint)0 && LinuxPlatform.rootWin != (nint)0
+            && LinuxPlatform.fnXTranslateCoords != (nint)0) {
+            nint buf = NativeMemory.Alloc(24);
+            if (buf != (nint)0) {
+                try {
+                    NativeMemory.Fill(buf, 0, 24);
+                    int ok = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXTranslateCoords,
+                        LinuxPlatform.dpy, LinuxPlatform.XWin(hwnd), LinuxPlatform.rootWin,
+                        0, 0, buf, buf + (nint)4, buf + (nint)8);
+                    if (ok != 0) {
+                        x = Marshal.ReadInt32(buf, 0);
+                        y = Marshal.ReadInt32(buf, 4);
+                        if (rec != null) { rec.PosX = x; rec.PosY = y; rec.HasPos = true; }
+                        return true;
+                    }
+                } finally { NativeMemory.Free(buf); }
+            }
+        }
+        if (rec != null && rec.HasPos) {
+            x = rec.PosX;
+            y = rec.PosY;
+            return true;
+        }
+        return false;
+    }
+
+    public bool GetNormalWindowBounds(nint hwnd, out int x, out int y, out int clientWDev, out int clientHDev) {
+        x = 0;
+        y = 0;
+        clientWDev = 0;
+        clientHDev = 0;
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        if (rec == null) { return false; }
+        if (!rec.Maximized && !rec.Unmapped) {
+            int curX = 0;
+            int curY = 0;
+            if (this.GetWindowPosition(hwnd, out curX, out curY)) {
+                rec.NormalX = curX;
+                rec.NormalY = curY;
+            }
+            if (rec.Width > 0 && rec.Height > 0) {
+                rec.NormalWidth = rec.Width;
+                rec.NormalHeight = rec.Height;
+            }
+        }
+        clientWDev = rec.NormalWidth > 0 ? rec.NormalWidth : rec.Width;
+        clientHDev = rec.NormalHeight > 0 ? rec.NormalHeight : rec.Height;
+        if (rec.HasPos) {
+            x = rec.NormalX;
+            y = rec.NormalY;
+            return true;
+        }
+        return this.GetWindowPosition(hwnd, out x, out y);
+    }
+
+    public List<MonitorWorkArea> GetMonitors(nint hwnd) {
+        List<MonitorWorkArea> list = new List<MonitorWorkArea>();
+        int scale = this.DpiScale();
+        if (scale <= 0) { scale = 100; }
+        if (LinuxPlatform.dpy != (nint)0 && LinuxPlatform.rootWin != (nint)0) {
+            long workAtom = LinuxPlatform.ExistingAtom("_NET_WORKAREA");
+            if (workAtom != 0L && LinuxPlatform.fnXGetWorkAreaProp != (nint)0) {
+                nint scratch = NativeMemory.Alloc(48);
+                if (scratch != (nint)0) {
+                    nint propPtr = (nint)0;
+                    try {
+                        NativeMemory.Fill(scratch, 0, 48);
+                        int st = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXGetWorkAreaProp,
+                            LinuxPlatform.dpy, LinuxPlatform.rootWin, workAtom, 0L, 4L, 0,
+                            LinuxPlatform.atomCardinal, scratch, scratch + (nint)8,
+                            scratch + (nint)16, scratch + (nint)24, scratch + (nint)32);
+                        propPtr = Marshal.ReadIntPtr(scratch, 32);
+                        long nitems = Marshal.ReadInt64(scratch, 16);
+                        int fmt = Marshal.ReadInt32(scratch, 8);
+                        if (st == 0 && propPtr != (nint)0 && fmt == 32 && nitems >= 4L) {
+                            int wx = (int)Marshal.ReadInt64(propPtr, 0);
+                            int wy = (int)Marshal.ReadInt64(propPtr, 8);
+                            int ww = (int)Marshal.ReadInt64(propPtr, 16);
+                            int wh = (int)Marshal.ReadInt64(propPtr, 24);
+                            if (ww > 0 && wh > 0) {
+                                list.Add(new MonitorWorkArea(wx, wy, ww, wh, scale, true));
+                            }
+                        }
+                    } finally {
+                        if (propPtr != (nint)0) { LinuxPlatform.XFreeIf(propPtr); }
+                        NativeMemory.Free(scratch);
+                    }
+                }
+            }
+            if (list.Count == 0 && LinuxPlatform.fnXDisplayWidth != (nint)0 && LinuxPlatform.fnXDisplayHeight != (nint)0) {
+                int sw = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDisplayWidth, LinuxPlatform.dpy, LinuxPlatform.screen);
+                int sh = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDisplayHeight, LinuxPlatform.dpy, LinuxPlatform.screen);
+                if (sw > 0 && sh > 0) { list.Add(new MonitorWorkArea(0, 0, sw, sh, scale, true)); }
+            }
+        }
+        if (list.Count == 0) {
+            list.Add(new MonitorWorkArea(0, 0, 1920, 1080, scale, true));
+        }
+        return list;
+    }
+
+    public bool ScreenCoordsArePhysical() { return true; }
 
     public int DpiScale(nint hwnd) { return this.DpiScale(); }
     public int DpiRevision(nint hwnd) { return 0; }
@@ -77,7 +194,11 @@ public partial class LinuxPlatform {
         if (LinuxPlatform.dpy == (nint)0 || hwnd == (nint)0 || w <= 0 || h <= 0 || LinuxPlatform.fnXResizeWindow == (nint)0) { return; }
         NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXResizeWindow, LinuxPlatform.dpy, LinuxPlatform.XWin(hwnd), (uint)w, (uint)h);
         LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
-        if (rec != null) { rec.Width = w; rec.Height = h; }
+        if (rec != null) {
+            rec.Width = w;
+            rec.Height = h;
+            if (!rec.Maximized && !rec.Unmapped) { rec.NormalWidth = w; rec.NormalHeight = h; }
+        }
         LinuxPlatform.Flush();
     }
     public void ResizeClientExact(nint hwnd, int wDev, int hDev) { this.ResizeClient(hwnd, wDev, hDev); }

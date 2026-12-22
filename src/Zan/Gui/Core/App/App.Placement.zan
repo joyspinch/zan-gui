@@ -1,0 +1,474 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Backend;
+using Zan.Gui.Graphics;
+using Zan.Gui.Math;
+
+namespace Zan.Gui;
+
+// 桌面窗口几何状态持久化、多屏热拔插越界自愈、跨显示器动态 DPI 比例重排与 IME 视口夹紧。
+public partial class App {
+    private string windowStatePath = "";
+    private bool windowStateEnabled;
+    private bool windowStateRestored;
+    private bool windowStateRestoredPosition;
+    private bool windowStatePendingMaximize;
+    private bool windowStatePendingFullScreen;
+    private bool windowStateDirty;
+    private int windowStateSaveDueMs = 0 - 1;
+    private int minWindowLogicalW = 320;
+    private int minWindowLogicalH = 240;
+    private WindowPlacement lastKnownPlacement = new WindowPlacement();
+    private bool hasLastKnownPlacement;
+    private List<MonitorWorkArea> testMonitorsOverride = new List<MonitorWorkArea>();
+    private bool hasTestMonitorsOverride;
+    private bool testMonitorsPhysical;
+    private Action<int, int>? dpiChangedHook;
+
+    public void OnDpiChanged(Action<int, int>? handler) {
+        this.dpiChangedHook = handler;
+    }
+
+    public int DpiScalePercent() {
+        return this.dpiScale > 0 ? this.dpiScale : 100;
+    }
+
+    public void SimulateDpiChange(int newScale) {
+        if (newScale < 50) { newScale = 50; }
+        if (newScale > 400) { newScale = 400; }
+        if (window != null && window.GetHandle() == 0) {
+            this.SetOffscreenViewport(this.designW, this.designH, newScale);
+            return;
+        }
+        int oldScale = this.dpiScale > 0 ? this.dpiScale : 100;
+        if (oldScale == newScale) { return; }
+        this.dpiScale = newScale;
+        this.scrollSpeed = 40 * newScale / 100;
+        this.ApplyDpiScaleTransition(oldScale, newScale);
+    }
+
+    internal void ApplyDpiScaleTransition(int oldScale, int newScale) {
+        if (oldScale <= 0) { oldScale = 100; }
+        if (newScale <= 0) { newScale = 100; }
+        if (oldScale == newScale) { return; }
+        Canvas.InvalidateTextMetrics();
+        if (this.styleCache != null) { this.styleCache.Clear(); }
+        this.styleCacheGen = this.styleCacheGen + 1;
+        this.ScaleThemeMetrics();
+        this.bgThemeGen = this.bgThemeGen + 1;
+        if (this.rootControl != null) {
+            App.RescaleControlScrollTree(this.rootControl, oldScale, newScale);
+            this.rootControl.MarkLayoutDirty(true);
+        }
+        if (this.overlayHost != null) {
+            Control? activeOverlay = this.overlayHost.ActiveRoot();
+            if (activeOverlay != null) {
+                App.RescaleControlScrollTree(activeOverlay, oldScale, newScale);
+                activeOverlay.MarkLayoutDirty(true);
+            }
+        }
+        this.layoutCacheSerial = this.layoutCacheSerial + 1;
+        this.InvalidateHostLayoutRecord();
+        this.backdropDirty = true;
+        this.Damage.partialPending = false;
+        this.Damage.forceFullNext = true;
+        this.needsRedraw = true;
+        Action<int, int>? hook = this.dpiChangedHook;
+        if (hook != null) {
+            GuiHostState.EnterUserHandler();
+            try { hook(oldScale, newScale); }
+            finally { GuiHostState.ExitUserHandler(); }
+        }
+    }
+
+    private static int RescaleScrollPx(int px, int oldScale, int newScale) {
+        if (px <= 0 || oldScale <= 0 || oldScale == newScale) { return px; }
+        long scaled = ((long)px * (long)newScale + (long)(oldScale / 2)) / (long)oldScale;
+        if (scaled < 0L) { return 0; }
+        if (scaled > 2147483647L) { return 2147483647; }
+        return (int)scaled;
+    }
+
+    private static void RescaleControlScrollTree(Control? node, int oldScale, int newScale) {
+        if (node == null) { return; }
+        if (node.scroll != null) { node.scroll.StopMotion(); }
+        if (node.scrollX > 0) { node.scrollX = App.RescaleScrollPx(node.scrollX, oldScale, newScale); }
+        if (node.scrollY > 0) { node.scrollY = App.RescaleScrollPx(node.scrollY, oldScale, newScale); }
+        if (node.scrollExtent > 0) { node.scrollExtent = App.RescaleScrollPx(node.scrollExtent, oldScale, newScale); }
+        if (node.scrollExtentX > 0) { node.scrollExtentX = App.RescaleScrollPx(node.scrollExtentX, oldScale, newScale); }
+        node.scrollTailArranged = false;
+        List<Control> children = node.RawChildNodes();
+        for (int i = 0; i < children.Count; i = i + 1) {
+            App.RescaleControlScrollTree(children[i], oldScale, newScale);
+        }
+    }
+
+    public List<MonitorWorkArea> GetMonitors() {
+        if (this.hasTestMonitorsOverride && this.testMonitorsOverride.Count > 0) {
+            List<MonitorWorkArea> copy = new List<MonitorWorkArea>();
+            for (int i = 0; i < this.testMonitorsOverride.Count; i = i + 1) {
+                copy.Add(this.testMonitorsOverride[i].Clone());
+            }
+            return copy;
+        }
+        return this.window != null ? this.window.GetMonitors() : new List<MonitorWorkArea>();
+    }
+
+    private bool EffectiveScreenCoordsArePhysical() {
+        if (this.hasTestMonitorsOverride && this.testMonitorsOverride.Count > 0) {
+            return this.testMonitorsPhysical;
+        }
+        return this.window != null && this.window.ScreenCoordsArePhysical();
+    }
+
+    public void SetMonitorsOverrideForTesting(List<MonitorWorkArea>? monitors, bool screenCoordsArePhysical = false) {
+        this.testMonitorsOverride.Clear();
+        if (monitors != null && monitors.Count > 0) {
+            for (int i = 0; i < monitors.Count; i = i + 1) {
+                this.testMonitorsOverride.Add(monitors[i].Clone());
+            }
+            this.hasTestMonitorsOverride = true;
+            this.testMonitorsPhysical = screenCoordsArePhysical;
+        } else {
+            this.hasTestMonitorsOverride = false;
+            this.testMonitorsPhysical = false;
+        }
+    }
+
+    public void ClearMonitorsOverrideForTesting() {
+        this.testMonitorsOverride.Clear();
+        this.hasTestMonitorsOverride = false;
+        this.testMonitorsPhysical = false;
+    }
+
+    public bool GetWindowPosition(out int x, out int y) {
+        x = 0;
+        y = 0;
+        return this.window != null && this.window.GetPosition(out x, out y);
+    }
+
+    public string WindowStateFilePath() { return this.windowStatePath; }
+    public bool HasRestoredWindowPlacement() { return this.windowStateRestoredPosition; }
+
+    public bool EnableWindowStatePersistence(string appIdOrPath) {
+        if (this.isChildWindow || Platform.Host().IsMobileHost()) { return false; }
+        string resolved = WindowPlacement.ResolveStateFilePath(appIdOrPath);
+        if (resolved.Length == 0) { return false; }
+        this.windowStatePath = resolved;
+        this.windowStateEnabled = true;
+        this.windowStateRestored = false;
+        return this.RestoreSavedWindowPlacement();
+    }
+
+    public WindowPlacement CaptureWindowPlacement() {
+        BackendWindow? win = this.window;
+        int scale = this.dpiScale > 0 ? this.dpiScale : (win != null ? win.GetDpiScale() : 100);
+        if (scale <= 0) { scale = 100; }
+        bool maxed = win != null && win.IsMaximized();
+        bool full = win != null && win.IsFullScreen();
+        int nx = 0;
+        int ny = 0;
+        int cwDev = 0;
+        int chDev = 0;
+        bool hasPos = win != null && win.GetNormalBounds(out nx, out ny, out cwDev, out chDev);
+        int lw = this.designW > 0 ? this.designW : 800;
+        int lh = this.designH > 0 ? this.designH : 600;
+        WindowPlacement prev = this.lastKnownPlacement;
+        if (win != null && win.GetHandle() == 0) {
+            lw = this.designW > 0 ? this.designW : ((cwDev * 100 + scale / 2) / scale);
+            lh = this.designH > 0 ? this.designH : ((chDev * 100 + scale / 2) / scale);
+        } else if (cwDev > 0 && chDev > 0) {
+            lw = (cwDev * 100 + scale / 2) / scale;
+            lh = (chDev * 100 + scale / 2) / scale;
+        } else if (this.hasLastKnownPlacement && prev.width > 0 && prev.height > 0) {
+            lw = prev.width;
+            lh = prev.height;
+        }
+        if ((maxed || full) && this.hasLastKnownPlacement) {
+            if (!hasPos && prev.hasPosition) {
+                nx = prev.x;
+                ny = prev.y;
+                hasPos = true;
+            }
+            if (prev.width > 0 && prev.height > 0 && win != null
+                && cwDev == win.ClientWidth() && chDev == win.ClientHeight()) {
+                lw = prev.width;
+                lh = prev.height;
+            }
+        }
+        WindowPlacement snap = new WindowPlacement(nx, ny, lw, lh, scale, maxed, full, hasPos);
+        this.lastKnownPlacement = snap.Clone();
+        this.hasLastKnownPlacement = true;
+        return snap;
+    }
+
+    public bool ApplyWindowPlacement(WindowPlacement? candidate, out bool wasHealed) {
+        wasHealed = false;
+        BackendWindow? win = this.window;
+        if (candidate == null || win == null) { return false; }
+        WindowPlacement healed = WindowPlacement.HealToMonitors(
+            candidate,
+            this.GetMonitors(),
+            this.EffectiveScreenCoordsArePhysical(),
+            this.minWindowLogicalW,
+            this.minWindowLogicalH,
+            this.designW > 0 ? this.designW : 800,
+            this.designH > 0 ? this.designH : 600,
+            32,
+            out wasHealed);
+
+        this.designW = healed.width;
+        this.designH = healed.height;
+        this.lastKnownPlacement = healed.Clone();
+        this.hasLastKnownPlacement = true;
+
+        if (win.GetHandle() == 0) {
+            int targetScale = healed.dpiScale > 0 ? healed.dpiScale : (this.dpiScale > 0 ? this.dpiScale : 100);
+            this.SetOffscreenViewport(healed.width, healed.height, targetScale);
+            if (healed.hasPosition) { win.SetPosition(healed.x, healed.y); }
+            this.windowStateRestoredPosition = healed.hasPosition;
+            return true;
+        }
+
+        if (this.windowResizable) {
+            if (this.physicalStage) {
+                int s = win.GetDpiScale();
+                if (s <= 0) { s = 100; }
+                win.SetClientSizeDev(healed.width * s / 100, healed.height * s / 100);
+            } else {
+                win.SetClientSize(healed.width, healed.height);
+            }
+        }
+        if (healed.hasPosition) {
+            win.SetPosition(healed.x, healed.y);
+            this.windowStateRestoredPosition = true;
+            // 跨屏定位后窗口可能已落入不同 DPI 的副屏，按新位置再校准一次客户区物理尺寸。
+            if (this.windowResizable) {
+                if (this.physicalStage) {
+                    int s2 = win.GetDpiScale();
+                    if (s2 <= 0) { s2 = 100; }
+                    win.SetClientSizeDev(healed.width * s2 / 100, healed.height * s2 / 100);
+                } else {
+                    win.SetClientSize(healed.width, healed.height);
+                }
+            }
+        }
+        if (win.IsVisible()) {
+            if (healed.fullScreen && !win.IsFullScreen()) {
+                win.ToggleFullScreen();
+            } else if (healed.maximized && !win.IsMaximized() && this.showMaximizeButton && this.windowResizable) {
+                win.ToggleMaximize();
+            }
+            this.windowStatePendingMaximize = false;
+            this.windowStatePendingFullScreen = false;
+        } else {
+            this.windowStatePendingFullScreen = healed.fullScreen;
+            this.windowStatePendingMaximize = !healed.fullScreen && healed.maximized && this.showMaximizeButton && this.windowResizable;
+        }
+        this.needsRedraw = true;
+        return true;
+    }
+
+    internal bool RestoreSavedWindowPlacement() {
+        if (!this.windowStateEnabled || this.windowStateRestored || this.windowStatePath.Length == 0) {
+            return this.windowStateRestoredPosition;
+        }
+        this.windowStateRestored = true;
+        WindowPlacement? loaded = WindowPlacement.LoadFile(this.windowStatePath);
+        if (loaded == null) { return false; }
+        bool wasHealed = false;
+        bool ok = this.ApplyWindowPlacement(loaded, out wasHealed);
+        if (ok && wasHealed) {
+            this.NoteWindowGeometryChanged();
+        }
+        return ok;
+    }
+
+    internal void ApplyPendingWindowShowStates() {
+        BackendWindow? win = this.window;
+        if (win == null || win.GetHandle() == 0) { return; }
+        if (this.windowStatePendingFullScreen) {
+            this.windowStatePendingFullScreen = false;
+            if (!win.IsFullScreen()) { win.ToggleFullScreen(); }
+        } else if (this.windowStatePendingMaximize) {
+            this.windowStatePendingMaximize = false;
+            if (!win.IsMaximized() && this.showMaximizeButton && this.windowResizable) {
+                win.ToggleMaximize();
+            }
+        }
+    }
+
+    public bool HealWindowPlacementToMonitors() {
+        BackendWindow? win = this.window;
+        if (win == null || this.isChildWindow || Platform.Host().IsMobileHost()) { return false; }
+        WindowPlacement current = this.CaptureWindowPlacement();
+        bool wasHealed = false;
+        WindowPlacement healed = WindowPlacement.HealToMonitors(
+            current,
+            this.GetMonitors(),
+            this.EffectiveScreenCoordsArePhysical(),
+            this.minWindowLogicalW,
+            this.minWindowLogicalH,
+            this.designW > 0 ? this.designW : 800,
+            this.designH > 0 ? this.designH : 600,
+            32,
+            out wasHealed);
+        this.lastKnownPlacement = healed.Clone();
+        this.hasLastKnownPlacement = true;
+        if (!wasHealed) { return false; }
+
+        if (!current.maximized && !current.fullScreen) {
+            this.designW = healed.width;
+            this.designH = healed.height;
+            if (win.GetHandle() == 0) {
+                int targetScale = healed.dpiScale > 0 ? healed.dpiScale : (this.dpiScale > 0 ? this.dpiScale : 100);
+                this.SetOffscreenViewport(healed.width, healed.height, targetScale);
+                if (healed.hasPosition) { win.SetPosition(healed.x, healed.y); }
+            } else {
+                if (this.windowResizable) {
+                    if (this.physicalStage) {
+                        int s = win.GetDpiScale();
+                        if (s <= 0) { s = 100; }
+                        win.SetClientSizeDev(healed.width * s / 100, healed.height * s / 100);
+                    } else {
+                        win.SetClientSize(healed.width, healed.height);
+                    }
+                }
+                if (healed.hasPosition) { win.SetPosition(healed.x, healed.y); }
+            }
+            this.RequestRedraw();
+        }
+        this.NoteWindowGeometryChanged();
+        return true;
+    }
+
+    internal void NoteWindowGeometryChanged() {
+        if (!this.windowStateEnabled || this.isChildWindow || this.ToolWindow()) { return; }
+        this.CaptureWindowPlacement();
+        this.windowStateDirty = true;
+        long due = (long)BackendWindow.GetTickMs() + 400L;
+        this.windowStateSaveDueMs = due > 2147483647L ? 2147483647 : (due < 0L ? 0 : (int)due);
+    }
+
+    internal void FlushPendingWindowStateSave(int currentTickMs, bool force) {
+        if (!this.windowStateEnabled || this.windowStatePath.Length == 0 || this.isChildWindow || this.ToolWindow()) {
+            this.windowStateDirty = false;
+            this.windowStateSaveDueMs = 0 - 1;
+            return;
+        }
+        if (!force) {
+            if (!this.windowStateDirty || this.windowStateSaveDueMs < 0 || currentTickMs < this.windowStateSaveDueMs) {
+                return;
+            }
+        }
+        this.SaveWindowPlacementNow();
+    }
+
+    public bool SaveWindowPlacementNow() {
+        if (!this.windowStateEnabled || this.windowStatePath.Length == 0 || this.isChildWindow || this.ToolWindow()) {
+            return false;
+        }
+        WindowPlacement snap = this.CaptureWindowPlacement();
+        this.windowStateDirty = false;
+        this.windowStateSaveDueMs = 0 - 1;
+        return snap.SaveFileAtomic(this.windowStatePath);
+    }
+
+    public void SetImeCaretRect(int x, int y, int w, int h) {
+        int nw = w > 0 ? w : 0;
+        int nh = h > 0 ? h : 0;
+        BackendWindow? win = this.window;
+        if (win == null || win.GetHandle() == 0) {
+            Ime.RecordCaretState(x, y, nw, nh);
+            return;
+        }
+        Ime.SetCaretRect(x, y, nw, nh);
+    }
+
+    internal void SetControlImeCaretRect(Control? owner, int x, int y, int w, int h,
+                                         int viewX, int viewY, int viewW, int viewH) {
+        bool hasClipX = viewW > 0;
+        bool hasClipY = viewH > 0;
+        int clipX = hasClipX ? viewX : 0;
+        int clipR = hasClipX ? (viewX + viewW) : 0;
+        int clipY = hasClipY ? viewY : 0;
+        int clipB = hasClipY ? (viewY + viewH) : 0;
+
+        Control? anc = owner != null ? owner.parent : null;
+        int depth = 0;
+        while (anc != null && depth < 128) {
+            Control cur = anc;
+            if (cur.IsScrollContainer()) {
+                Rect sv = cur.ScrollViewport();
+                if (sv.width > 0 && sv.height > 0) {
+                    int svr = sv.x + sv.width;
+                    int svb = sv.y + sv.height;
+                    if (!hasClipX) {
+                        clipX = sv.x;
+                        clipR = svr;
+                        hasClipX = true;
+                    } else {
+                        if (sv.x > clipX) { clipX = sv.x; }
+                        if (svr < clipR) { clipR = svr; }
+                    }
+                    if (!hasClipY) {
+                        clipY = sv.y;
+                        clipB = svb;
+                        hasClipY = true;
+                    } else {
+                        if (sv.y > clipY) { clipY = sv.y; }
+                        if (svb < clipB) { clipB = svb; }
+                    }
+                }
+            }
+            anc = cur.parent;
+            depth = depth + 1;
+        }
+
+        int cx = 0;
+        int cy = 0;
+        int cw = 0;
+        int ch = 0;
+        this.ContentBounds(out cx, out cy, out cw, out ch);
+        if (cw > 0 && ch > 0) {
+            int cr = cx + cw;
+            int cb = cy + ch;
+            if (!hasClipX) {
+                clipX = cx;
+                clipR = cr;
+                hasClipX = true;
+            } else {
+                if (cx > clipX) { clipX = cx; }
+                if (cr < clipR) { clipR = cr; }
+            }
+            if (!hasClipY) {
+                clipY = cy;
+                clipB = cb;
+                hasClipY = true;
+            } else {
+                if (cy > clipY) { clipY = cy; }
+                if (cb < clipB) { clipB = cb; }
+            }
+        }
+
+        int nw = w > 0 ? w : Math.Max(1, this.Scale(2));
+        int nh = h > 0 ? h : Math.Max(1, this.Scale(16));
+        if (hasClipX && clipR > clipX) {
+            int availW = clipR - clipX;
+            if (nw > availW) { nw = availW; }
+            int maxX = clipR - nw;
+            if (maxX < clipX) { maxX = clipX; }
+            if (x < clipX) { x = clipX; }
+            else if (x > maxX) { x = maxX; }
+        }
+        if (hasClipY && clipB > clipY) {
+            int availH = clipB - clipY;
+            int clampH = nh < availH ? nh : availH;
+            int maxY = clipB - clampH;
+            if (maxY < clipY) { maxY = clipY; }
+            if (y < clipY) { y = clipY; }
+            else if (y > maxY) { y = maxY; }
+        }
+        this.SetImeCaretRect(x, y, nw, nh);
+    }
+}

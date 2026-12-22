@@ -1,0 +1,373 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+class DpiHookWitness {
+    public int Count;
+    public int LastOld;
+    public int LastNew;
+    public void Record(int oldScale, int newScale) {
+        this.Count = this.Count + 1;
+        this.LastOld = oldScale;
+        this.LastNew = newScale;
+    }
+}
+
+class WindowDpiImeP22Test {
+    static void Check(string label, bool ok) {
+        if (!ok) {
+            throw new Exception("p2-2 check failed: " + label);
+        }
+    }
+
+    static int Abs(int v) { return v < 0 ? (0 - v) : v; }
+
+    static void TestWindowPlacementAndSelfHealing() {
+        string tmpDir = Path.Combine("/tmp", "zan_p22_state_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        Directory.CreateDirectoryRecursive(tmpDir);
+        try {
+            string iniPath = Path.Combine(tmpDir, "window_state.ini");
+            WindowPlacement src = new WindowPlacement(0 - 1240, 84, 1080, 720, 200, true, false, true);
+            Check("atomic save succeeds", src.SaveFileAtomic(iniPath) && File.Exists(iniPath));
+            WindowPlacement? loaded = WindowPlacement.LoadFile(iniPath);
+            Check("ini round-trip values", loaded != null
+                && loaded.x == (0 - 1240) && loaded.y == 84
+                && loaded.width == 1080 && loaded.height == 720
+                && loaded.dpiScale == 200 && loaded.maximized && !loaded.fullScreen && loaded.hasPosition);
+
+            Check("corrupt ini rejected", WindowPlacement.ParseIni("garbage_without_keys\nfoo=bar") == null);
+
+            #if !WINDOWS
+            string secretPath = Path.Combine(tmpDir, "secret_target.ini");
+            File.WriteAllText(secretPath, "x=10\ny=20\nwidth=500\nheight=400\n");
+            string linkPath = Path.Combine(tmpDir, "symlink_state.ini");
+            List<string> lnArgs = new List<string>();
+            lnArgs.Add("-s");
+            lnArgs.Add(secretPath);
+            lnArgs.Add(linkPath);
+            ProcessResult lnr = Process.CaptureSafe("/bin/ln", lnArgs);
+            if (lnr.exitCode == 0) {
+                Check("symlink load rejected", WindowPlacement.LoadFile(linkPath) == null);
+                Check("symlink save rejected", !src.SaveFileAtomic(linkPath));
+                Check("symlink target untouched", File.ReadAllText(secretPath).IndexOf("width=500") >= 0);
+            }
+            #endif
+
+            // 1. 双屏（主屏 + 左侧负坐标 Retina 副屏）连接时：完整保留负坐标位置与逻辑宽高。
+            List<MonitorWorkArea> dualMons = new List<MonitorWorkArea>();
+            dualMons.Add(new MonitorWorkArea(0, 25, 1920, 1015, 100, true));
+            dualMons.Add(new MonitorWorkArea(0 - 1600, 0, 1600, 900, 200, false));
+
+            bool healed = false;
+            WindowPlacement dualKept = WindowPlacement.HealToMonitors(
+                new WindowPlacement(0 - 1240, 80, 1040, 680, 200, false, false, true),
+                dualMons, false, 320, 240, 900, 600, 32, out healed);
+            Check("negative-coord secondary monitor preserved", !healed
+                && dualKept.x == (0 - 1240) && dualKept.y == 80
+                && dualKept.width == 1040 && dualKept.height == 680 && dualKept.dpiScale == 200);
+
+            // 2. 拔掉左侧副屏后仅剩主屏：启动恢复与热拔插 DisplayChange(kind==14) 自动拉回主屏可用工作区中心。
+            List<MonitorWorkArea> singleMon = new List<MonitorWorkArea>();
+            singleMon.Add(new MonitorWorkArea(0, 25, 1920, 1015, 100, true));
+
+            WindowPlacement unpluggedHeal = WindowPlacement.HealToMonitors(
+                new WindowPlacement(0 - 1240, 80, 1040, 680, 200, false, false, true),
+                singleMon, false, 320, 240, 900, 600, 32, out healed);
+            Check("unplugged monitor self-heals to primary work area", healed
+                && unpluggedHeal.x >= 0 && unpluggedHeal.y >= 25
+                && unpluggedHeal.x + unpluggedHeal.width <= 1920
+                && unpluggedHeal.y + unpluggedHeal.height <= 1040
+                && unpluggedHeal.width == 1040 && unpluggedHeal.height == 680);
+
+            // 3. 标题栏越过 macOS 顶部菜单栏或沉入底部任务栏时：自动夹紧回可拖拽区域。
+            WindowPlacement buriedTop = WindowPlacement.HealToMonitors(
+                new WindowPlacement(200, 0 - 10, 900, 600, 100, false, false, true),
+                singleMon, false, 320, 240, 900, 600, 32, out healed);
+            Check("titlebar above menu bar clamped", healed && buriedTop.y == 25);
+
+            WindowPlacement buriedBottom = WindowPlacement.HealToMonitors(
+                new WindowPlacement(200, 1025, 900, 600, 100, false, false, true),
+                singleMon, false, 320, 240, 900, 600, 32, out healed);
+            Check("window mostly below taskbar clamped inside work area", healed
+                && buriedBottom.y >= 25 && buriedBottom.y + buriedBottom.height <= 1040);
+
+            // 4. 分辨率缩小 / 低于最小尺寸夹紧 + Windows/Linux 物理屏幕坐标模型防二次缩放。
+            List<MonitorWorkArea> smallLaptopPhys = new List<MonitorWorkArea>();
+            smallLaptopPhys.Add(new MonitorWorkArea(0, 0, 2049, 1092, 150, true)); // 1366x728 @ 150%
+            WindowPlacement oversized = WindowPlacement.HealToMonitors(
+                new WindowPlacement(100, 100, 2200, 1400, 200, false, false, true),
+                smallLaptopPhys, true, 480, 360, 1000, 700, 32, out healed);
+            Check("oversized logical size clamped to 150%-DPI physical work area without double-scaling",
+                healed && oversized.width == 1366 && oversized.height == 728
+                && oversized.x == 0 && oversized.y == 0 && oversized.dpiScale == 150);
+
+            WindowPlacement tiny = WindowPlacement.HealToMonitors(
+                new WindowPlacement(120, 90, 140, 90, 150, false, false, true),
+                smallLaptopPhys, true, 480, 360, 1000, 700, 32, out healed);
+            Check("undersized window clamped to min logical size", healed && tiny.width == 480 && tiny.height == 360);
+
+            // 5. App 级完整闭环：双屏落盘 -> 副屏热拔插事件(kind == 14)实时自愈 -> 重启恢复。
+            string appStateFile = Path.Combine(tmpDir, "app_persist.ini");
+            WindowPlacement seedOnLeft = new WindowPlacement(0 - 1100, 90, 920, 620, 100, false, false, true);
+            seedOnLeft.SaveFileAtomic(appStateFile);
+
+            App app1 = App.CreateOffscreen("persist-1", 800, 500);
+            app1.SetMinSize(400, 300);
+            app1.SetMonitorsOverrideForTesting(dualMons, false);
+            Check("app restores dual-monitor saved placement", app1.EnableWindowStatePersistence(appStateFile)
+                && app1.HasRestoredWindowPlacement());
+            int px = 0;
+            int py = 0;
+            Check("restored offscreen position on left monitor", app1.GetWindowPosition(out px, out py)
+                && px == (0 - 1100) && py == 90);
+
+            // 模拟运行期拔掉副屏并收到系统 DisplayChange (kind == 14)
+            app1.SetMonitorsOverrideForTesting(singleMon, false);
+            app1.ProcessOffscreenInput(14, 0, 0, 0, 0, 0, 0);
+            Check("live DisplayChange heals window onto primary monitor", app1.GetWindowPosition(out px, out py)
+                && px >= 0 && py >= 25 && px + 920 <= 1920 && py + 620 <= 1040);
+            Check("SaveWindowPlacementNow persists healed coordinates", app1.SaveWindowPlacementNow());
+            app1.ClearMonitorsOverrideForTesting();
+            app1.canvas.Destroy();
+
+            WindowPlacement? afterUnplug = WindowPlacement.LoadFile(appStateFile);
+            Check("persisted state after unplug is on primary monitor", afterUnplug != null
+                && afterUnplug.x == px && afterUnplug.y == py
+                && afterUnplug.width == 920 && afterUnplug.height == 620);
+        } finally {
+            try {
+                if (Directory.Exists(tmpDir)) {
+                    string f1 = Path.Combine(tmpDir, "window_state.ini");
+                    string f2 = Path.Combine(tmpDir, "secret_target.ini");
+                    string f3 = Path.Combine(tmpDir, "symlink_state.ini");
+                    string f4 = Path.Combine(tmpDir, "app_persist.ini");
+                    if (File.Exists(f3)) { File.Delete(f3); }
+                    if (File.Exists(f1)) { File.Delete(f1); }
+                    if (File.Exists(f2)) { File.Delete(f2); }
+                    if (File.Exists(f4)) { File.Delete(f4); }
+                    Directory.Delete(tmpDir);
+                }
+            } catch { }
+        }
+        Console.WriteLine("P22_WINDOW_PLACEMENT_OK");
+    }
+
+    static string BuildLongDoc(int lineCount) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lineCount; i = i + 1) {
+            sb.Append("第");
+            sb.Append(Convert.ToString(i));
+            sb.Append("行 Zan 跨显示器动态 DPI 缩放与长文档输入法候选框精确跟随测试内容 AlphaBeta123\n");
+        }
+        return sb.ToString();
+    }
+
+    static void LayoutAndPaint(App app, Control root) {
+        int cw = app.canvas.Width();
+        int ch = app.canvas.Height();
+        root.MeasureTree(app, cw);
+        root.Arrange(0, 0, cw, ch);
+        app.BeginOffscreenFrame();
+        root.RenderTree(app);
+        app.EndOffscreenFrame();
+    }
+
+    static void TestDynamicDpiReflowAndScrollPreservation() {
+        App app = App.CreateOffscreen("dpi-reflow", 720, 520);
+        DpiHookWitness witness = new DpiHookWitness();
+        app.OnDpiChanged(witness.Record);
+
+        ScrollColumn page = new ScrollColumn();
+        page.InlineStyle("padding:12px;gap:10px");
+        Input titleInput = new Input("文档标题");
+        titleInput.SetText("Zan 商业桌面版多屏动态缩放设计规范");
+        TextArea editor = new TextArea("正文");
+        editor.InlineStyle("height:280px;font-size:15px;padding:8px;overflow-x:hidden;overflow-y:auto");
+        editor.SetText(BuildLongDoc(900));
+        Control tailSpacer = new Panel();
+        tailSpacer.InlineStyle("height:600px");
+        page.Add(titleInput);
+        page.Add(editor);
+        page.Add(tailSpacer);
+        page.UseApp(app);
+        app.SetRootControl(page);
+
+        LayoutAndPaint(app, page);
+        int lh100 = TextArea.LineHeight(app);
+        Check("100% baseline metrics", app.DpiScalePercent() == 100 && lh100 > 0 && editor.rows.Count >= 900);
+
+        int targetAnchorRow = 420;
+        editor.SetScrollTop(targetAnchorRow * lh100);
+        page.SetScrollTop(40);
+        LayoutAndPaint(app, page);
+        int rowAt100 = editor.ScrollTop() / lh100;
+        Check("100% initial scroll row anchored", Abs(rowAt100 - targetAnchorRow) <= 1);
+
+        int[] scales = new int[4];
+        scales[0] = 125;
+        scales[1] = 150;
+        scales[2] = 200;
+        scales[3] = 100;
+        int prevScale = 100;
+        for (int i = 0; i < 4; i = i + 1) {
+            int sc = scales[i];
+            app.SimulateDpiChange(sc);
+            Check("OnDpiChanged fired for " + Convert.ToString(sc),
+                witness.Count == i + 1 && witness.LastOld == prevScale && witness.LastNew == sc);
+            Check("canvas physical size scaled to " + Convert.ToString(sc),
+                app.canvas.Width() == 720 * sc / 100 && app.canvas.Height() == 520 * sc / 100);
+
+            LayoutAndPaint(app, page);
+            int lhNow = TextArea.LineHeight(app);
+            int expectedOuterScroll = (40 * sc + 50) / 100;
+            Check("outer ScrollColumn scrollY scaled proportionally at " + Convert.ToString(sc),
+                Abs(page.ScrollTop() - expectedOuterScroll) <= 2);
+
+            int topRowNow = lhNow > 0 ? (editor.ScrollTop() + lhNow / 2) / lhNow : 0;
+            Check("long-doc scroll position preserved across DPI " + Convert.ToString(sc),
+                editor.ScrollTop() > 0 && Abs(topRowNow - rowAt100) <= 25);
+            prevScale = sc;
+        }
+
+        app.OnDpiChanged(null);
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+        Console.WriteLine("P22_DYNAMIC_DPI_OK");
+    }
+
+    static void TestLongDocumentImeFollowing() {
+        Ime.SetTestComposing("");
+        App app = App.CreateOffscreen("ime-follow", 640, 480);
+
+        ScrollColumn outer = new ScrollColumn();
+        outer.InlineStyle("padding:16px;gap:16px");
+        Input headerInput = new Input("标题");
+        headerInput.InlineStyle("height:36px");
+        headerInput.SetText("章节一：");
+        TextArea doc = new TextArea("长文档");
+        doc.InlineStyle("height:240px;font-size:16px;padding:8px;overflow-x:hidden;overflow-y:auto");
+        doc.SetText(BuildLongDoc(1000));
+        Control spacer = new Panel();
+        spacer.InlineStyle("height:500px");
+        outer.Add(headerInput);
+        outer.Add(doc);
+        outer.Add(spacer);
+        outer.UseApp(app);
+        app.SetRootControl(outer);
+
+        LayoutAndPaint(app, outer);
+
+        // 1. 单行 Input 聚焦 + 组字 + 外层 ScrollColumn 滚动跟随。
+        headerInput.Focus();
+        headerInput.cursorPos = headerInput.GetText().Length;
+        LayoutAndPaint(app, outer);
+        int inX0 = Ime.LastX();
+        int inY0 = Ime.LastY();
+        int inW0 = Ime.LastWidth();
+        int inH0 = Ime.LastHeight();
+        Check("Input reports non-zero IME exclusion rect", inX0 > 0 && inY0 > 0 && inW0 >= 2 && inH0 >= 12);
+
+        Ime.SetTestComposing("shurufa");
+        LayoutAndPaint(app, outer);
+        int inWComp = Ime.LastWidth();
+        Check("Input IME exclusion width expands with preedit text", inWComp > inW0);
+
+        outer.SetScrollTop(24);
+        LayoutAndPaint(app, outer);
+        Check("Input IME Y tracks outer ScrollColumn ShiftTree", Ime.LastY() < inY0);
+        Ime.SetTestComposing("");
+        outer.SetScrollTop(0);
+
+        // 2. 1000 行长文档 TextArea 聚焦到第 500 行：自动滚入视口并精确上报光标矩形。
+        doc.Focus();
+        LayoutAndPaint(app, outer);
+        Check("doc has >= 1000 wrapped rows", doc.rows.Count >= 1000);
+        int targetRow = 500;
+        doc.cursorPos = doc.rows[targetRow].start + "第500行 ".Length;
+        doc.cursorPos = Zan.Gui.Text.ClampCharStart(doc.GetText(), doc.cursorPos);
+        LayoutAndPaint(app, outer);
+
+        Rect view = doc.ScrollViewport();
+        int baseImeX = Ime.LastX();
+        int baseImeY = Ime.LastY();
+        int baseImeW = Ime.LastWidth();
+        int baseImeH = Ime.LastHeight();
+        Check("TextArea line-500 caret inside viewport",
+            doc.ScrollTop() > 0
+            && baseImeX > view.x && baseImeX < view.x + view.width
+            && baseImeY >= view.y && baseImeY + baseImeH <= view.y + view.height
+            && baseImeH >= TextArea.LineHeight(app) - 2);
+
+        // 3. 组字预编辑增长与跨行折行：IME 锚点宽度扩张，超宽折入下一视觉行时 Y 下移一行、X 回到行首。
+        Ime.SetTestComposing("nihao");
+        doc.UpdateImeCaret(app);
+        int shortCompW = Ime.LastWidth();
+        int shortCompY = Ime.LastY();
+        Check("short preedit widens exclusion rect on same line", shortCompW > baseImeW && shortCompY == baseImeY);
+
+        string longPreedit = "changwendangshurufayubianjikuahangzhehangceshiABCD1234567890changwendangshurufa";
+        Ime.SetTestComposing(longPreedit);
+        LayoutAndPaint(app, outer);
+        Check("wrapped preedit advances IME anchor Y to wrapped line and resets X to innerX",
+            Ime.LastY() >= baseImeY + TextArea.LineHeight(app) && Ime.LastX() == view.x);
+        Check("preedit rendering does not mutate committed document text",
+            doc.GetText().IndexOf(longPreedit) < 0);
+
+        // 4. 内部滚轮滚动与编程滚动（不按键）：OnScrollChanged 实时驱动 IME 候选框纵向同步位移。
+        Ime.SetTestComposing("zhong");
+        LayoutAndPaint(app, outer);
+        int scrollBeforeWheel = doc.ScrollTop();
+        int imeYBeforeWheel = Ime.LastY();
+        app.ProcessOffscreenInput(13, view.x + 20, view.y + 20, 0, 120, 0, 0);
+        int scrollDelta = scrollBeforeWheel - doc.ScrollTop();
+        Check("mouse wheel scroll immediately shifts IME Y without repaint",
+            scrollDelta > 0 && Abs((Ime.LastY() - imeYBeforeWheel) - scrollDelta) <= 2);
+
+        // 5. 光标滚出视口顶边 / 底边时：SetControlImeCaretRect 将候选框严格夹紧在编辑器视口内，绝不漂移到顶部工具栏或窗口外。
+        doc.SetScrollTop(doc.ScrollExtent());
+        Check("caret scrolled above top is clamped to viewport top",
+            Ime.LastY() >= view.y && Ime.LastY() <= view.y + 4);
+        doc.SetScrollTop(0);
+        Check("caret scrolled below bottom is clamped to viewport bottom",
+            Ime.LastY() + Ime.LastHeight() <= view.y + view.height
+            && Ime.LastY() >= view.y + view.height - Ime.LastHeight() - 4);
+
+        // 6. 外层 ScrollColumn 滚动与动态 DPI 200% 切换时：IME 坐标同步缩放与重锚定。
+        doc.RevealCaret(app);
+        LayoutAndPaint(app, outer);
+        int yAt100 = Ime.LastY();
+        int hAt100 = Ime.LastHeight();
+        outer.SetScrollTop(60);
+        LayoutAndPaint(app, outer);
+        Check("outer ScrollColumn scroll shifts TextArea IME Y", Abs((yAt100 - Ime.LastY()) - 60) <= 2);
+
+        outer.SetScrollTop(0);
+        LayoutAndPaint(app, outer);
+        int xBefore200 = Ime.LastX();
+        app.SimulateDpiChange(200);
+        LayoutAndPaint(app, outer);
+        Check("200% dynamic DPI rescales IME caret rect",
+            Ime.LastHeight() >= hAt100 * 2 - 4 && Ime.LastX() >= xBefore200 * 2 - 8);
+
+        Ime.SetTestComposing("");
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+        Console.WriteLine("P22_LONGDOC_IME_OK");
+    }
+
+    static void Main() {
+        try {
+            TestWindowPlacementAndSelfHealing();
+            TestDynamicDpiReflowAndScrollPreservation();
+            TestLongDocumentImeFollowing();
+            Console.WriteLine("P22_ALL_PASS");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL: " + ex.Message);
+        }
+    }
+}

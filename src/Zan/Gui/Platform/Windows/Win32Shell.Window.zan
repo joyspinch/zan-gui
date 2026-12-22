@@ -163,9 +163,145 @@ public partial class Win32Shell {
         Win32Shell.SetForegroundWindow(hwnd);
         Win32Shell.SetFocus(hwnd);
     }
+    static List<MonitorWorkArea> enumMonitorsScratch;
+
+    [UnmanagedCallersOnly]
+    private static int OnEnumMonitor(nint monitor, nint hdc, nint clipRect, nint data) {
+        if (monitor == 0 || Win32Shell.enumMonitorsScratch == null) { return 1; }
+        nint mi = NativeMemory.Alloc(40);
+        if (mi == 0) { return 1; }
+        try {
+            NativeMemory.Fill(mi, 0, 40);
+            new Span<int>(mi, 1)[0] = 40;
+            if (Win32Shell.GetMonitorInfoW(monitor, mi) != 0) {
+                int waL = Win32Shell.S32(mi, 20);
+                int waT = Win32Shell.S32(mi, 24);
+                int waR = Win32Shell.S32(mi, 28);
+                int waB = Win32Shell.S32(mi, 32);
+                bool primary = (Win32Shell.S32(mi, 36) & 1) != 0;
+                int scale = Win32Shell.QueryMonitorScalePercent(monitor);
+                if (waR > waL && waB > waT) {
+                    Win32Shell.enumMonitorsScratch.Add(new MonitorWorkArea(waL, waT, waR - waL, waB - waT, scale, primary));
+                }
+            }
+        } finally { NativeMemory.Free(mi); }
+        return 1;
+    }
+
+    static int QueryMonitorScalePercent(nint monitor) {
+        if (monitor != 0) {
+            nint fn = Interop.Entry("Shcore.dll", "GetDpiForMonitor");
+            if (fn != 0) {
+                GetDpiForMonitorFn getMonitorDpi = (GetDpiForMonitorFn)fn;
+                nint values = NativeMemory.Alloc(8);
+                if (values != 0) {
+                    try {
+                        NativeMemory.Fill(values, 0, 8);
+                        int ok = getMonitorDpi(monitor, 0, values, values + 4);
+                        int dpiVal = Win32Shell.S32(values, 0);
+                        if (ok == 0 && dpiVal > 0) { return Win32Shell.DpiPercent(dpiVal); }
+                    } finally { NativeMemory.Free(values); }
+                }
+            }
+        }
+        int fallback = Win32Shell.DpiScale();
+        return fallback > 0 ? fallback : 100;
+    }
+
+    static void CaptureNormalBounds(nint hwnd) {
+        if (hwnd == 0 || Win32Shell.IsMaximized(hwnd) || Win32Shell.IsIconic(hwnd) != 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        nint wr = NativeMemory.Alloc(16);
+        if (wr != 0) {
+            try {
+                if (Win32Shell.GetWindowRect(hwnd, wr) != 0) {
+                    cfg.normalX = Win32Shell.S32(wr, 0);
+                    cfg.normalY = Win32Shell.S32(wr, 4);
+                    cfg.hasNormalPos = true;
+                }
+            } finally { NativeMemory.Free(wr); }
+        }
+        int cw = Win32Shell.ClientWidth(hwnd);
+        int ch = Win32Shell.ClientHeight(hwnd);
+        if (cw > 0 && ch > 0) {
+            cfg.normalClientW = cw;
+            cfg.normalClientH = ch;
+        }
+    }
+
     static void SetWindowPosition(nint hwnd, int x, int y) {
         if (hwnd == 0) { return; }
         Win32Shell.SetWindowPos(hwnd, 0, x, y, 0, 0, 1 | 4 | 16);
+        Win32Shell.CaptureNormalBounds(hwnd);
+    }
+
+    static bool GetWindowPosition(nint hwnd, out int x, out int y) {
+        x = 0;
+        y = 0;
+        if (hwnd == 0) { return false; }
+        nint wr = NativeMemory.Alloc(16);
+        if (wr == 0) { return false; }
+        try {
+            if (Win32Shell.GetWindowRect(hwnd, wr) == 0) { return false; }
+            x = Win32Shell.S32(wr, 0);
+            y = Win32Shell.S32(wr, 4);
+            return true;
+        } finally { NativeMemory.Free(wr); }
+    }
+
+    static bool GetNormalWindowBounds(nint hwnd, out int x, out int y, out int clientWDev, out int clientHDev) {
+        x = 0;
+        y = 0;
+        clientWDev = 0;
+        clientHDev = 0;
+        if (hwnd == 0) { return false; }
+        Win32Shell.CaptureNormalBounds(hwnd);
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        clientWDev = cfg.normalClientW > 0 ? cfg.normalClientW : Win32Shell.ClientWidth(hwnd);
+        clientHDev = cfg.normalClientH > 0 ? cfg.normalClientH : Win32Shell.ClientHeight(hwnd);
+        if (cfg.hasNormalPos) {
+            x = cfg.normalX;
+            y = cfg.normalY;
+            return true;
+        }
+        nint wp = NativeMemory.Alloc(44);
+        if (wp != 0) {
+            try {
+                NativeMemory.Fill(wp, 0, 44);
+                new Span<int>(wp, 1)[0] = 44;
+                if (Win32Shell.GetWindowPlacement(hwnd, wp) != 0) {
+                    int nl = Win32Shell.S32(wp, 28);
+                    int nt = Win32Shell.S32(wp, 32);
+                    int nr = Win32Shell.S32(wp, 36);
+                    int nb = Win32Shell.S32(wp, 40);
+                    x = nl;
+                    y = nt;
+                    if (clientWDev <= 0 && nr > nl) { clientWDev = nr - nl; }
+                    if (clientHDev <= 0 && nb > nt) { clientHDev = nb - nt; }
+                    return true;
+                }
+            } finally { NativeMemory.Free(wp); }
+        }
+        return Win32Shell.GetWindowPosition(hwnd, out x, out y);
+    }
+
+    static List<MonitorWorkArea> GetMonitors(nint hwnd) {
+        Win32Shell.Init();
+        List<MonitorWorkArea> list = new List<MonitorWorkArea>();
+        Win32Shell.enumMonitorsScratch = list;
+        try {
+            Win32Shell.EnumDisplayMonitors(0, 0, NativeMemory.FunctionPointer(Win32Shell.OnEnumMonitor), 0);
+        } finally {
+            Win32Shell.enumMonitorsScratch = null;
+        }
+        if (list.Count == 0 && Win32Shell.WorkArea(hwnd, 1)) {
+            int waL = Win32Shell.S32(Win32Shell.scratchRect, 0);
+            int waT = Win32Shell.S32(Win32Shell.scratchRect, 4);
+            int waR = Win32Shell.S32(Win32Shell.scratchRect, 8);
+            int waB = Win32Shell.S32(Win32Shell.scratchRect, 12);
+            list.Add(new MonitorWorkArea(waL, waT, waR - waL, waB - waT, Win32Shell.DpiScale(hwnd), true));
+        }
+        return list;
     }
     static void ResizeClient(nint hwnd, int scaledW, int scaledH) { Win32Shell.ResizeClientExact(hwnd, scaledW, scaledH); }
     static void ResizeClientExact(nint hwnd, int scaledW, int scaledH) {

@@ -7,12 +7,15 @@ using Zan.Gui.Platform.Common;
 namespace Zan.Gui;
 public partial class App {
     public void Show() {
+        this.RestoreSavedWindowPlacement();
         window.Show();
+        this.ApplyPendingWindowShowStates();
         if (!this.accessibilityOptOut) { PlatformAccessibility.Offer(window.GetHandle(), this); }
         this.PrepareWindowMetrics();
         this.AutomationShown();
     }
     void PrepareWindowMetrics() {
+        this.RestoreSavedWindowPlacement();
         int realW = window.ClientWidth();
         int realH = window.ClientHeight();
         if (realW != canvas.Width() || realH != canvas.Height()) { this.SwapCanvas(realW, realH); }
@@ -44,8 +47,14 @@ public partial class App {
         window.SetCaptionButtons(nCap);
     }
     void ShowPreparedWindow() {
+        this.RestoreSavedWindowPlacement();
         window.Show();
+        this.ApplyPendingWindowShowStates();
         if (!this.accessibilityOptOut) { PlatformAccessibility.Offer(window.GetHandle(), this); }
+        int postW = window.ClientWidth();
+        int postH = window.ClientHeight();
+        if (postW > 0 && postH > 0 && (postW != canvas.Width() || postH != canvas.Height())) { this.SwapCanvas(postW, postH); }
+        this.SyncNativeDpi();
         this.AutomationShown();
     }
     public void Run(string title) {
@@ -60,7 +69,8 @@ public partial class App {
         int bar = window.GetTitlebarHeight();
         int button = window.GetCaptionButtonWidth();
         int revision = window.DpiRevision();
-        bool metricsChanged = dpiScale != scale;
+        int oldScale = dpiScale > 0 ? dpiScale : 100;
+        bool metricsChanged = oldScale != scale;
         if (!metricsChanged && nativeDpiRevision == revision && titlebarH == bar && captionBtnW == button) { return; }
         nativeDpiRevision = revision;
         dpiScale = scale;
@@ -68,14 +78,14 @@ public partial class App {
         captionBtnW = button;
         scrollSpeed = 40 * scale / 100;
         if (metricsChanged) {
-            Canvas.InvalidateTextMetrics();
-            this.ScaleThemeMetrics();
-            bgThemeGen = bgThemeGen + 1;
+            this.ApplyDpiScaleTransition(oldScale, scale);
+            this.NoteWindowGeometryChanged();
+        } else {
+            backdropDirty = true;
+            Damage.partialPending = false;
+            Damage.forceFullNext = true;
+            needsRedraw = true;
         }
-        backdropDirty = true;
-        Damage.partialPending = false;
-        Damage.forceFullNext = true;
-        needsRedraw = true;
     }
     void SyncSurface() {
         if (window.GetHandle() != 0 && !window.IsVisible()) { return; }
@@ -494,8 +504,11 @@ public partial class App {
         target.lastNew = frameCount;
         return slot;
     }
-    void SetImeCaret(int x, int y) {
-        if (window.GetHandle() == 0) { return; }
+    public void SetImeCaret(int x, int y) {
+        if (window == null || window.GetHandle() == 0) {
+            Ime.RecordCaretState(x, y, 0, 0);
+            return;
+        }
         Ime.SetCaret(x, y);
     }
     [UiDispatch]
@@ -547,6 +560,7 @@ public partial class App {
         if (run && handler != null) { this.RunPostedHandler(handler); needsRedraw = true; }
     }
     public void StopLoop() {
+        this.FlushPendingWindowStateSave(BackendWindow.GetTickMs(), true);
         lock (this) { isRunning = false; }
         closeRequest = null;
         closeGuard = null;
@@ -578,6 +592,7 @@ public partial class App {
         if (handler != null) { this.window.SetCloseIntercept(true); }
     }
     bool HandleCloseRequest() {
+        this.FlushPendingWindowStateSave(BackendWindow.GetTickMs(), true);
         Func<bool> guard = closeGuard;
         if (guard != null) {
             if (!guard()) { return true; }

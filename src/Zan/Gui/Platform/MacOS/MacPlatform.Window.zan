@@ -69,10 +69,152 @@ public partial class MacPlatform {
         if (rec != null) { rec.CloseIntercept = on; }
     }
 
+    private static int RoundPt(double v) {
+        return v >= 0.0 ? (int)(v + 0.5) : (0 - (int)((0.0 - v) + 0.5));
+    }
+
+    private static double PrimaryScreenHeightPt() {
+        nint screenCls = MacPlatform.MacClass("NSScreen");
+        if (screenCls == (nint)0) { return 0.0; }
+        nint screens = MacPlatform.ObjcSend(screenCls, "screens");
+        if (screens != (nint)0) {
+            long count = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, screens, MacPlatform.MacSel("count"));
+            if (count > 0L) {
+                nint primary = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, screens, MacPlatform.MacSel("objectAtIndex:"), 0L);
+                double fx = 0.0;
+                double fy = 0.0;
+                double fw = 0.0;
+                double fh = 0.0;
+                if (primary != (nint)0 && MacPlatform.ReadKvcRect(primary, "frame", out fx, out fy, out fw, out fh) && fh > 0.0) {
+                    return fh;
+                }
+            }
+        }
+        return 0.0;
+    }
+
+    private static bool WindowIsFullScreenMask(nint hwnd) {
+        if (hwnd == (nint)0 || MacPlatform.fnObjcMsgSend == (nint)0) { return false; }
+        long mask = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("styleMask"));
+        return (mask & 16384L) != 0L;
+    }
+
+    internal static void CaptureNormalBounds(MacWinRecord rec) {
+        if (rec == null || rec.NsWindow == (nint)0) { return; }
+        bool zoomed = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.NsWindow, MacPlatform.MacSel("isZoomed")) & 255) != 0;
+        bool mini = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.NsWindow, MacPlatform.MacSel("isMiniaturized")) & 255) != 0;
+        if (zoomed || rec.Maximized || mini || MacPlatform.WindowIsFullScreenMask(rec.NsWindow)) { return; }
+        if (rec.Width > 1 && rec.Height > 1) {
+            rec.NormalWidth = rec.Width;
+            rec.NormalHeight = rec.Height;
+        }
+        int wx = 0;
+        int wy = 0;
+        if (MacPlatform.QueryWindowTopLeftPt(rec.NsWindow, out wx, out wy)) {
+            rec.NormalX = wx;
+            rec.NormalY = wy;
+            rec.HasNormalPos = true;
+        }
+    }
+
+    private static bool QueryWindowTopLeftPt(nint hwnd, out int x, out int y) {
+        x = 0;
+        y = 0;
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return false; }
+        double fx = 0.0;
+        double fy = 0.0;
+        double fw = 0.0;
+        double fh = 0.0;
+        if (!MacPlatform.ReadKvcRect(hwnd, "frame", out fx, out fy, out fw, out fh)) { return false; }
+        double primaryH = MacPlatform.PrimaryScreenHeightPt();
+        x = MacPlatform.RoundPt(fx);
+        y = primaryH > 0.0 ? MacPlatform.RoundPt(primaryH - (fy + fh)) : MacPlatform.RoundPt(fy);
+        return true;
+    }
+
     public void SetPosition(nint hwnd, int x, int y) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
-        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setFrameTopLeftPoint:"), (double)x, (double)y);
+        double primaryH = MacPlatform.PrimaryScreenHeightPt();
+        double cocoaTopY = primaryH > 0.0 ? (primaryH - (double)y) : (double)y;
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setFrameTopLeftPoint:"), (double)x, cocoaTopY);
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null && !rec.Maximized && !MacPlatform.WindowIsFullScreenMask(hwnd)) {
+            rec.NormalX = x;
+            rec.NormalY = y;
+            rec.HasNormalPos = true;
+        }
     }
+
+    public bool GetWindowPosition(nint hwnd, out int x, out int y) {
+        if (MacPlatform.QueryWindowTopLeftPt(hwnd, out x, out y)) { return true; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null && rec.HasNormalPos) {
+            x = rec.NormalX;
+            y = rec.NormalY;
+            return true;
+        }
+        return false;
+    }
+
+    public bool GetNormalWindowBounds(nint hwnd, out int x, out int y, out int clientWDev, out int clientHDev) {
+        x = 0;
+        y = 0;
+        clientWDev = 0;
+        clientHDev = 0;
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null) { return false; }
+        MacPlatform.CaptureNormalBounds(rec);
+        clientWDev = rec.NormalWidth > 0 ? rec.NormalWidth : rec.Width;
+        clientHDev = rec.NormalHeight > 0 ? rec.NormalHeight : rec.Height;
+        if (rec.HasNormalPos) {
+            x = rec.NormalX;
+            y = rec.NormalY;
+            return true;
+        }
+        return MacPlatform.QueryWindowTopLeftPt(hwnd, out x, out y);
+    }
+
+    public List<MonitorWorkArea> GetMonitors(nint hwnd) {
+        List<MonitorWorkArea> list = new List<MonitorWorkArea>();
+        if (MacPlatform.EnsureInit()) {
+            nint screenCls = MacPlatform.MacClass("NSScreen");
+            nint screens = screenCls != (nint)0 ? MacPlatform.ObjcSend(screenCls, "screens") : (nint)0;
+            long count = screens != (nint)0
+                ? NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, screens, MacPlatform.MacSel("count"))
+                : 0L;
+            double primaryH = 0.0;
+            for (long i = 0L; i < count; i = i + 1L) {
+                nint sc = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, screens, MacPlatform.MacSel("objectAtIndex:"), i);
+                if (sc == (nint)0) { continue; }
+                double fx = 0.0;
+                double fy = 0.0;
+                double fw = 0.0;
+                double fh = 0.0;
+                if (!MacPlatform.ReadKvcRect(sc, "frame", out fx, out fy, out fw, out fh) || fw <= 0.0 || fh <= 0.0) { continue; }
+                if (i == 0L) { primaryH = fh; }
+                double vx = fx;
+                double vy = fy;
+                double vw = fw;
+                double vh = fh;
+                if (!MacPlatform.ReadKvcRect(sc, "visibleFrame", out vx, out vy, out vw, out vh) || vw <= 0.0 || vh <= 0.0) {
+                    vx = fx; vy = fy; vw = fw; vh = fh;
+                }
+                int s = MacPlatform.ScaleFromFactor(NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, sc, MacPlatform.MacSel("backingScaleFactor")));
+                if (s <= 0) { s = MacPlatform.cachedScale > 0 ? MacPlatform.cachedScale : 100; }
+                int mx = MacPlatform.RoundPt(vx);
+                int my = primaryH > 0.0 ? MacPlatform.RoundPt(primaryH - (vy + vh)) : MacPlatform.RoundPt(vy);
+                int mw = MacPlatform.RoundPt(vw);
+                int mh = MacPlatform.RoundPt(vh);
+                list.Add(new MonitorWorkArea(mx, my, mw, mh, s, i == 0L));
+            }
+        }
+        if (list.Count == 0) {
+            list.Add(new MonitorWorkArea(0, 0, 1440, 900, MacPlatform.cachedScale > 0 ? MacPlatform.cachedScale : 100, true));
+        }
+        return list;
+    }
+
+    public bool ScreenCoordsArePhysical() { return false; }
 
     public int DpiScale(nint hwnd) {
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
@@ -109,6 +251,8 @@ public partial class MacPlatform {
     public void Center(nint hwnd) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
         NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("center"));
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { MacPlatform.CaptureNormalBounds(rec); }
     }
 
     public double RefreshRate(nint hwnd) {

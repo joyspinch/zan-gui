@@ -15,6 +15,7 @@ public class TextArea : TextInputBase {
     public string wrapTxt;
     public int wrapW;
     public int wrapFs;
+    private int wrapMetricsRev = -1;
     public bool readOnly;
     public bool autoHeight;
     private string preparedStatus;
@@ -28,6 +29,7 @@ public class TextArea : TextInputBase {
         wrapTxt = "";
         wrapW = 0;
         wrapFs = 0;
+        wrapMetricsRev = -1;
         readOnly = false;
         autoHeight = false;
     }
@@ -102,8 +104,116 @@ public class TextArea : TextInputBase {
     bool preparedFocused;
     protected override bool UsesBaseScrollViewport() { return false; }
     public override Rect ScrollViewport() { return new Rect(pointerInnerX, pointerInnerY, pointerInnerW, pointerInnerH); }
+    public override void ShiftTree(int dx, int dy) {
+        base.ShiftTree(dx, dy);
+        pointerInnerX = pointerInnerX + dx;
+        pointerInnerY = pointerInnerY + dy;
+        App host = this.FindApp();
+        if (host != null && this.IsFocused(host) && !this.IsDisabled() && !readOnly) {
+            this.UpdateImeCaret(host);
+        }
+    }
+    public override void OnScrollChanged() {
+        base.OnScrollChanged();
+        App host = this.FindApp();
+        if (host != null && this.IsFocused(host) && !this.IsDisabled() && !readOnly) {
+            this.UpdateImeCaret(host);
+        }
+    }
+    private void RevealCaretInViewport(App app) {
+        if (pointerLineH <= 0 || rows == null || rows.Count == 0) { return; }
+        int caretRow = this.RowOfPos(cursorPos);
+        if (caretRow < 0) { caretRow = 0; }
+        if (caretRow >= rows.Count) { caretRow = rows.Count - 1; }
+        int caretTop = caretRow * pointerLineH;
+        string comp = Ime.Composing();
+        int extraRows = 0;
+        if (comp != "" && pointerInnerW > 0) {
+            int ax = 0;
+            int ay = 0;
+            int aw = 0;
+            int ah = 0;
+            this.ComputeImeAnchor(app, comp, out ax, out ay, out aw, out ah);
+            int baseY = pointerInnerY + caretRow * pointerLineH - scrollY;
+            if (ay > baseY && pointerLineH > 0) { extraRows = (ay - baseY) / pointerLineH; }
+        }
+        int caretBottom = caretTop + (1 + extraRows) * pointerLineH;
+        if (caretTop < scrollY) { scrollY = caretTop; }
+        if (pointerInnerH > 0 && caretBottom > scrollY + pointerInnerH) {
+            scrollY = caretBottom - pointerInnerH;
+        }
+        scrollY = Math.Min(Math.Max(0, scrollY), Math.Max(0, scrollExtent - pointerInnerH));
+    }
+    public void RevealCaret(App app) {
+        if (app == null) { return; }
+        this.RevealCaretInViewport(app);
+        this.UpdateImeCaret(app);
+    }
+    private void ComputeImeAnchor(App app, string composing, out int anchorX, out int anchorY, out int exclW, out int exclH) {
+        int fs = pointerFont > 0 ? pointerFont : Style.FontFallback(app, "medium");
+        int lineH = pointerLineH > 0 ? pointerLineH : TextArea.LineHeight(app);
+        int fh = Canvas.FontHeight(fs);
+        exclH = lineH > fh ? lineH : fh;
+        if (rows == null || rows.Count == 0) {
+            anchorX = pointerInnerX;
+            anchorY = pointerInnerY;
+            exclW = Math.Max(2, app.Scale(2));
+            return;
+        }
+        int row = this.RowOfPos(cursorPos);
+        if (row < 0) { row = 0; }
+        if (row >= rows.Count) { row = rows.Count - 1; }
+        int col = Math.Min(Math.Max(0, cursorPos - rows[row].start), rows[row].len);
+        string rowTxt = this.RowText(row);
+        if (col > rowTxt.Length) { col = rowTxt.Length; }
+        int baseX = pointerInnerX + Canvas.MeasureText(rowTxt.Substring(0, col), fs);
+        int baseY = pointerInnerY + row * lineH - scrollY;
+        if (composing == null || composing.Length == 0) {
+            anchorX = baseX;
+            anchorY = baseY;
+            exclW = Math.Max(2, app.Scale(2));
+            return;
+        }
+        int maxInnerRight = pointerInnerW > 0 ? (pointerInnerX + pointerInnerW) : 2147483647;
+        int segStartX = baseX;
+        int curX = baseX;
+        int curY = baseY;
+        int idx = 0;
+        while (idx < composing.Length) {
+            int next = Zan.Gui.Text.NextCharEnd(composing, idx);
+            if (next <= idx) { break; }
+            string glyph = composing.Substring(idx, next - idx);
+            int gw = Canvas.MeasureText(glyph, fs);
+            if (pointerInnerW > 0 && curX > pointerInnerX && curX + gw > maxInnerRight) {
+                curX = pointerInnerX;
+                curY = curY + lineH;
+                segStartX = pointerInnerX;
+            }
+            curX = curX + gw;
+            idx = next;
+        }
+        anchorX = segStartX;
+        anchorY = curY;
+        exclW = Math.Max(curX - segStartX, Math.Max(2, app.Scale(2)));
+    }
+    public void UpdateImeCaret(App app) {
+        if (app == null || !this.IsFocused(app) || this.IsDisabled() || readOnly) { return; }
+        if (rows == null || rows.Count == 0) { return; }
+        int ax = 0;
+        int ay = 0;
+        int aw = 0;
+        int ah = 0;
+        this.ComputeImeAnchor(app, Ime.Composing(), out ax, out ay, out aw, out ah);
+        app.SetControlImeCaretRect(this, ax, ay, aw, ah,
+            pointerInnerX, pointerInnerY, pointerInnerW, pointerInnerH);
+    }
     public override void Arrange(int x, int y, int width, int height) {
+        int savedScrollX = scrollX;
+        int savedScrollY = scrollY;
         base.Arrange(x, y, width, height);
+        scrollX = savedScrollX;
+        scrollY = savedScrollY;
+        scrollTailArranged = false;
         App app = this.FindApp();
         if (app == null) { return; }
         StyleBox style = this.ResolveStyleCached(app, "textarea", Class, Style.SNormal());
@@ -127,24 +237,14 @@ public class TextArea : TextInputBase {
         scrollExtentX = pointerInnerW;
         bool focused = this.IsFocused(app) && !this.IsDisabled();
         if (focused && (!preparedFocused || preparedCaretPos != cursorPos)) {
-            int caretTop = this.RowOfPos(cursorPos) * pointerLineH;
-            if (caretTop < scrollY) { scrollY = caretTop; }
-            if (caretTop + pointerLineH > scrollY + pointerInnerH) { scrollY = caretTop + pointerLineH - pointerInnerH; }
+            this.RevealCaretInViewport(app);
         }
         scrollY = Math.Min(Math.Max(0, scrollY), Math.Max(0, scrollExtent - pointerInnerH));
         preparedFocused = focused;
         preparedCaretPos = cursorPos;
         if (!focused && selAnchor >= 0) { selAnchor = 0 - 1; }
         if (focused && !readOnly && rows != null && rows.Count > 0) {
-            int row = this.RowOfPos(cursorPos);
-            if (row < 0) { row = 0; }
-            if (row >= rows.Count) { row = rows.Count - 1; }
-            int col = Math.Min(Math.Max(0, cursorPos - rows[row].start), rows[row].len);
-            string rowTxt = this.RowText(row);
-            if (col > rowTxt.Length) { col = rowTxt.Length; }
-            int caretX = pointerInnerX + Canvas.MeasureText(rowTxt.Substring(0, col), pointerFont);
-            int caretY = pointerInnerY + row * pointerLineH - scrollY;
-            app.SetImeCaret(caretX, caretY + Canvas.FontHeight(pointerFont));
+            this.UpdateImeCaret(app);
         }
     }
     public override void OnPointerDown(RoutedEventArgs e) {
@@ -183,11 +283,13 @@ public class TextArea : TextInputBase {
     }
     public void Wrap(int maxW, int fs) {
         string txt = editText;
+        int mRev = Canvas.TextMetricsRev();
         if (wrapTxt == txt && wrapW == maxW && wrapFs == fs
-            && rows.Count > 0) { return; }
+            && wrapMetricsRev == mRev && rows.Count > 0) { return; }
         wrapTxt = txt;
         wrapW = maxW;
         wrapFs = fs;
+        wrapMetricsRev = mRev;
         rows = new List<TextAreaRow>();
         List<string> lines = this.Lines();
         int abs = 0;
@@ -306,6 +408,30 @@ public class TextArea : TextInputBase {
         if (skipKeys) { skipKeys = false; return false; }
         return true;
     }
+    protected override void AfterRoutedKey(App app) {
+        if (app != null && this.IsFocused(app) && !this.IsDisabled() && !readOnly) {
+            int wrapWidth = pointerInnerW - app.Scale(10);
+            if (wrapWidth < app.Scale(24)) { wrapWidth = pointerInnerW; }
+            int fs = pointerFont > 0 ? pointerFont : Style.FontFallback(app, "medium");
+            if (wrapWidth > 0) { this.Wrap(wrapWidth, fs); }
+            this.ClampCursor();
+            scrollExtent = rows.Count * (pointerLineH > 0 ? pointerLineH : TextArea.LineHeight(app));
+            this.RevealCaretInViewport(app);
+            this.RevealInScrollAncestors();
+            this.UpdateImeCaret(app);
+            app.RequestRedraw();
+        }
+    }
+    public override void TriggerEvent(string evt) {
+        if (evt == "Focus") {
+            App host = this.FindApp();
+            if (host != null) {
+                this.UpdateImeCaret(host);
+                host.RequestRedraw();
+            }
+        }
+        base.TriggerEvent(evt);
+    }
     public int PosFromMouse(App app, int innerX, int innerY, int lineH, int fs) {
         if (lineH <= 0 || rows == null || rows.Count == 0) { return 0; }
         int row = (app.mouseY - innerY + scrollY) / lineH;
@@ -404,14 +530,46 @@ public class TextArea : TextInputBase {
             if (focused && !readOnly && hasRows) {
                 StyleBox caretStyle = this.ResolvePartRefAs(
                     app, "textarea", "caret", "", Class, Style.SNormal());
+                int caretColor = caretStyle.BgOr(caretStyle.FgOr(s.accent));
+                int caretW = caretStyle.WidthOr(1);
                 string caretRowText = this.RowText(caretRow);
                 if (caretCol > caretRowText.Length) { caretCol = caretRowText.Length; }
                 int caretX = innerX + Canvas.MeasureText(
                     caretRowText.Substring(0, caretCol), fs);
                 int caretY = innerY + caretRow * lineH - scrollY;
                 int fh = Canvas.FontHeight(fs);
-                c.FillRect(caretX, caretY, caretStyle.WidthOr(1), fh,
-                           caretStyle.BgOr(caretStyle.FgOr(s.accent)));
+                string composing = Ime.Composing();
+                if (composing != "") {
+                    int maxInnerRight = innerW > 0 ? (innerX + innerW) : 2147483647;
+                    int curX = caretX;
+                    int curY = caretY;
+                    int ulH = Math.Max(1, app.Scale(1));
+                    int bgCol = ColorMath.WithAlpha(s.accent, 34);
+                    int idx = 0;
+                    while (idx < composing.Length) {
+                        int next = Zan.Gui.Text.NextCharEnd(composing, idx);
+                        if (next <= idx) { break; }
+                        string glyph = composing.Substring(idx, next - idx);
+                        int gw = Canvas.MeasureText(glyph, fs);
+                        if (innerW > 0 && curX > innerX && curX + gw > maxInnerRight) {
+                            curX = innerX;
+                            curY = curY + lineH;
+                        }
+                        if (curY + lineH > innerY && curY < innerY + innerH) {
+                            c.FillRect(curX, curY, gw, fh, bgCol);
+                            c.DrawText(curX, curY, glyph, s.fg, fs);
+                            c.FillRect(curX, curY + fh - ulH, gw, ulH, caretColor);
+                        }
+                        curX = curX + gw;
+                        idx = next;
+                    }
+                    if (curY + lineH > innerY && curY < innerY + innerH) {
+                        c.FillRect(curX, curY, caretW, fh, caretColor);
+                    }
+                } else {
+                    c.FillRect(caretX, caretY, caretW, fh, caretColor);
+                }
+                this.UpdateImeCaret(app);
             }
         }
         c.PopClip();
