@@ -23,9 +23,6 @@ internal class GlTexInfo {
 
 public class GlGpuDevice : IGpuDevice {
 #if ZAN_FRAME_TRACE
-    internal static bool TraceFlushOnly;
-    internal static bool TraceFences;
-    internal static bool TracePreflush;
     private GuiGlFrameFence traceFence;
     private GuiGlFrameTimer blitTimer;
 #endif
@@ -118,7 +115,9 @@ public class GlGpuDevice : IGpuDevice {
 
     public string Name() { return "gl"; }
     public bool IsGles() { return this.isGles; }
-    public string LastError() { return this.lastError; }
+    public string LastError() {
+        return (this.lastError != null && this.lastError.Length > 0) ? this.lastError : GuiGlShaders.LastError;
+    }
     public bool SupportsBlit() { return GuiGlBindings.HasBlitFramebuffer; }
     public bool SupportsTextureBarrier() { return this.textureBarrier != (nint)0; }
     public bool SupportsMaxBlend() { return GuiGlBindings.HasBlendEquation; }
@@ -127,7 +126,7 @@ public class GlGpuDevice : IGpuDevice {
     }
 
     // Called with the device current. Cache a failed link for this context only.
-    internal bool PrepareFilter(bool matrix) {
+    public bool PrepareFilter(bool matrix) {
         if (!this.ready) { return false; }
         if (this.blurVao == 0U) {
             this.blurVao = GuiGlBindings.GenVertexArray();
@@ -156,15 +155,21 @@ public class GlGpuDevice : IGpuDevice {
         return this.maxTextureSize;
     }
 
+    public bool CanResizeWhileDrawing(nint hwnd, int width, int height) {
 #if WINDOWS
-    internal bool CanResizeWhileDrawing(nint hwnd, int width, int height) {
         return this.platform != null && this.platform.CanResizeWhileDrawing(hwnd, width, height);
+#else
+        return false;
+#endif
     }
 
-    internal bool PrepareWindow(nint hwnd, int width, int height) {
+    public bool PrepareWindow(nint hwnd, int width, int height) {
+#if WINDOWS
         return this.platform != null && this.platform.PrepareWindow(hwnd, width, height);
-    }
+#else
+        return true;
 #endif
+    }
 
     public bool MakeCurrent() {
         return this.platform != null && this.platform.MakeCurrent();
@@ -700,7 +705,7 @@ public class GlGpuDevice : IGpuDevice {
     }
 
     // GL 4.5 / ARB_texture_barrier 允许屏障后对同一像素做一次读改写。
-    internal bool BindDestination(uint colorTex) {
+    public bool BindDestination(uint colorTex) {
         if (this.textureBarrier == (nint)0) { return false; }
         this.BindTexture(1, colorTex);
         NativeMemory.InvokeVoid(this.textureBarrier);
@@ -788,13 +793,33 @@ public class GlGpuDevice : IGpuDevice {
         this.stUnpackRowLen = -1;
     }
 
+    public bool PrefersFullFrameReadback() { return !this.isGles; }
+
+    public bool TryReadPixelRows(uint target, int x, int y, int rw, int rh, nint dstBottomRow, int negativeStrideBytes) {
+        return false;
+    }
+
+    public void TrimReadback() { }
+
+    public void FlushShaderCaches() {
+        if (GuiGlShaders.HasPendingBinaries && this.MakeCurrent()) {
+            GuiGlShaders.FlushBinaries();
+        }
+    }
+
+    public void ClearShaderCaches(bool hasCurrentContext) {
+        GuiGlShaders.ClearCache(hasCurrentContext);
+    }
+
+    public override string ToString() { return "GlGpuDevice"; }
+
     private GuiGlFrameTimer frameTimer;
-    internal void TimeFrame(GuiGpuSamples sink, GuiGlBatcher batcher, bool begin) {
+    public void TimeFrame(GuiGpuSamples sink, Action flushBatcher, bool begin) {
         if (begin) {
             if (this.frameTimer == null) { this.frameTimer = new GuiGlFrameTimer(); }
             this.frameTimer.Begin(sink);
         } else if (this.frameTimer != null) {
-            this.frameTimer.End(sink, batcher);
+            this.frameTimer.End(sink, flushBatcher);
         }
     }
 
@@ -841,19 +866,19 @@ public class GlGpuDevice : IGpuDevice {
         if (trace != null) {
             trace[at + 4] = Stopwatch.GetMicroseconds();
             if (blit != null) { this.blitTimer.End(blit, null); }
-            if (TraceFences) {
+            if (GuiFrameTrace.TraceFences) {
                 if (traceFence == null) {
                     traceFence = new GuiGlFrameFence();
-                    GuiFrameTrace.ActiveFence = traceFence;
+                    GuiFrameTrace.ActiveFenceStatus = () => this.traceFence.Status();
                 }
                 trace[at + 5] = traceFence.Advance();
             }
-            if (TracePreflush) { GuiGlBindings.Flush(); }
+            if (GuiFrameTrace.TracePreflush) { GuiGlBindings.Flush(); }
             cycles = GuiFrameTrace.ThreadCycles();
             trace[at + 2] = Stopwatch.GetMicroseconds();
         }
         // 独立桌面对照：保留相同的绘制和窗口 Blit，只提交命令，不交换前后缓冲。
-        if (trace != null && TraceFlushOnly) { GuiGlBindings.Flush(); }
+        if (trace != null && GuiFrameTrace.TraceFlushOnly) { GuiGlBindings.Flush(); }
         else { this.platform.PresentEnd(hostWindow); }
 #else
         this.platform.PresentEnd(hostWindow);
@@ -865,7 +890,7 @@ public class GlGpuDevice : IGpuDevice {
                 long endCycles = GuiFrameTrace.ThreadCycles();
                 if (endCycles >= cycles) { trace[at + 25] = endCycles - cycles; }
             }
-            if (TraceFences) { trace[at + 6] = traceFence.Status(); }
+            if (GuiFrameTrace.TraceFences) { trace[at + 6] = traceFence.Status(); }
         }
 #endif
         return true;

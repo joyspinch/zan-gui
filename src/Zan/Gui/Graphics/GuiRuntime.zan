@@ -973,15 +973,15 @@ public partial class GuiRuntime {
     }
 
     internal static void TimeGpuFrame(GuiGpuSamples sink, bool begin) {
-#if !ZAN_GUI_CPU_ONLY && !(WINDOWS && ZAN_GUI_D3D12_ONLY)
+#if !ZAN_GUI_CPU_ONLY
         GuiRuntime.AcquireLock();
         try {
             GuiHost h = GuiRuntime.host;
             if (h == null || !h.IsGpuActive || h.GpuBackend == null) { return; }
             GuiGlBackend gpu = h.GpuBackend;
-            GlGpuDevice device = gpu.Context.Device as GlGpuDevice;
+            IGpuDevice device = gpu.Context.Device;
             if (device != null && gpu.Context.MakeCurrent()) {
-                device.TimeFrame(sink, gpu.Batcher, begin);
+                device.TimeFrame(sink, () => { gpu.Batcher.Flush(); }, begin);
             }
         } finally {
             GuiRuntime.ReleaseLock();
@@ -1052,14 +1052,13 @@ public partial class GuiRuntime {
     // Loop exit can precede native window destruction. Synchronize with the render
     // thread before exporting, without creating a host for a headless application.
     internal static void FlushProgramCache() {
-#if !ZAN_GUI_CPU_ONLY && !(WINDOWS && ZAN_GUI_D3D12_ONLY)
+#if !ZAN_GUI_CPU_ONLY
         GuiRuntime.AcquireLock();
         try {
             if (GuiRuntime.host == null || GuiRuntime.host.IsDisposed || !GuiRuntime.host.IsGpuActive) { return; }
             GuiHost h = GuiRuntime.EnsureHostLocked();
-            if (h != null && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.IsGlDevice
-                && GuiGlShaders.HasPendingBinaries && h.GpuBackend.Context.MakeCurrent()) {
-                GuiGlShaders.FlushBinaries();
+            if (h != null && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null && h.GpuBackend.Context.Device != null) {
+                h.GpuBackend.Context.Device.FlushShaderCaches();
             }
         } finally { GuiRuntime.ReleaseLock(); }
 #endif
@@ -1121,7 +1120,10 @@ public partial class GuiRuntime {
 
     public static bool GpuIsGles() {
 #if !ZAN_GUI_CPU_ONLY
-        return GuiGlBindings.IsGles;
+        GuiHost h = GuiRuntime.host;
+        return (h != null && !h.IsDisposed && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null)
+            ? h.GpuBackend.Context.IsGles
+            : false;
 #else
         return false;
 #endif

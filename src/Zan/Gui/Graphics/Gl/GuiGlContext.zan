@@ -440,26 +440,24 @@ public class GuiGlContext : IDisposable {
     public GuiGlContext() : this(GuiGlContext.CreateDefaultDevice()) {
     }
 
-    // 设备选择：ZAN_GUI_BACKEND=metal / d3d12 / gl 点名；否则 macOS arm64 默认 Metal，其余平台 GL。
-    // Windows 上 D3D12 与 iOS 上 Metal 均按点名启用，待全套 GUI 视觉回归验证后再改默认。
-    // （cpu / gpu / auto 由 App 层决定要不要 GPU，这里只在要 GPU 时挑设备。）
+    // 设备按目标平台单轨收敛：Apple Silicon (macOS/iOS arm64) 默认单收敛 Metal，Windows 默认单收敛 D3D12，
+    // 其余平台（Linux / Android / OHOS / WASM / Intel Mac）单收敛 OpenGL/GLES/WebGL2。
+    // 仅显式传入 -DZAN_GUI_WITH_GL 时才把双后端同时编入二进制并允许 ZAN_GUI_BACKEND=gl 切换。
     public static IGpuDevice CreateDefaultDevice() {
-#if WINDOWS && ZAN_GUI_D3D12_ONLY
+#if (MACOS || IOS) && ARM64 && !ZAN_GUI_GL_ONLY && !ZAN_GUI_WITH_GL
+        return new MtlGpuDevice();
+#elif WINDOWS && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12 && !ZAN_GUI_WITH_GL
         return new D3d12GpuDevice();
 #else
 #if (MACOS || IOS) && ARM64 && !ZAN_GUI_GL_ONLY
         string env = Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND");
         string lower = env != null ? env.ToLower() : "";
-#if MACOS
         if (lower != "gl") { return new MtlGpuDevice(); }
-#else
-        if (lower == "metal") { return new MtlGpuDevice(); }
-#endif
 #endif
 #if WINDOWS && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
         string winEnv = Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND");
         string winLower = winEnv != null ? winEnv.ToLower() : "";
-        if (winLower == "d3d12") { return new D3d12GpuDevice(); }
+        if (winLower != "gl") { return new D3d12GpuDevice(); }
 #endif
         return new GlGpuDevice();
 #endif
@@ -603,13 +601,10 @@ public class GuiGlContext : IDisposable {
         }
         if (!this.device.Initialize()) {
             this.lastError = this.device.LastError();
-#if WINDOWS && ZAN_GUI_D3D12_ONLY
-            return false;
-#else
-            if (this.device is GlGpuDevice) {
+#if ZAN_GUI_WITH_GL && !ZAN_GUI_D3D12_ONLY && !ZAN_GUI_METAL_ONLY
+            if (this.device.NativeBackendKind() == GpuExternalBackend.OpenGl) {
                 return false;
             }
-            // 原生设备起不来（无 Metal、着色器/管线编译失败）：自动退回 GL，原因留在 stderr 一行。
             Console.ErrorWriteLine("[gui] " + this.device.Name() + " device unavailable, falling back to GL: " + this.lastError);
             this.device.Dispose();
             this.device = new GlGpuDevice();
@@ -617,6 +612,8 @@ public class GuiGlContext : IDisposable {
                 this.lastError = this.device.LastError();
                 return false;
             }
+#else
+            return false;
 #endif
         }
         this.isGles = this.device.IsGles();
@@ -1212,14 +1209,7 @@ public class GuiGlContext : IDisposable {
                 this.transientBitmapTex = 0U;
             }
         }
-#if WINDOWS && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
-        D3d12GpuDevice d3d = this.device as D3d12GpuDevice;
-        if (d3d != null) { d3d.TrimReadback(); }
-#endif
-#if (MACOS || IOS) && ARM64 && !ZAN_GUI_GL_ONLY
-        MtlGpuDevice metal = this.device as MtlGpuDevice;
-        if (metal != null) { metal.TrimReadback(); }
-#endif
+        if (this.device != null) { this.device.TrimReadback(); }
         if (this.readbackScratch != null && this.readbackScratch.Length > 0) {
             this.readbackScratch = new uint[0];
         }
@@ -1621,20 +1611,9 @@ public class GuiGlContext : IDisposable {
 
     private void ReadTargetRows(uint target, int x, int y, int rw, int rh, uint[] dst, int first, int stride) {
         // 已有设备暂存的后端按负步长拷入目标，翻转与去行尾填充一次完成。
-#if WINDOWS && !ZAN_GUI_GL_ONLY && !ZAN_GUI_NO_D3D12
-        D3d12GpuDevice d3d = this.device as D3d12GpuDevice;
-        if (d3d != null) {
-            d3d.ReadPixelRows(target, x, y, rw, rh, (nint)dst + (nint)(first + (rh - 1) * stride) * 4, -stride * 4);
+        if (this.device.TryReadPixelRows(target, x, y, rw, rh, (nint)dst + (nint)(first + (rh - 1) * stride) * 4, -stride * 4)) {
             return;
         }
-#endif
-#if (MACOS || IOS) && ARM64 && !ZAN_GUI_GL_ONLY
-        MtlGpuDevice metal = this.device as MtlGpuDevice;
-        if (metal != null) {
-            metal.ReadPixelRows(target, x, y, rw, rh, (nint)dst + (nint)(first + (rh - 1) * stride) * 4, -stride * 4);
-            return;
-        }
-#endif
         bool swapRb = this.device.SwapsRedBlue(GpuFormat.Target);
         // 非整行读取必须保留两侧像素和外部数组的行尾填充。
         if (rw != stride) {
@@ -1692,17 +1671,15 @@ public class GuiGlContext : IDisposable {
             ry0 = t.GpuDirtyY0;
             rx1 = t.GpuDirtyX1;
             ry1 = t.GpuDirtyY1;
-#if !(WINDOWS && ZAN_GUI_D3D12_ONLY)
             // 桌面 GL 读取接近整幅的子矩形可能比整幅读取慢一倍。只在清屏后、
             // 覆盖至少 3/4 的情况下恢复原有整幅路径，避免给小范围更新增加传输。
-            if (t.HasReadbackClear && !this.isGles && (rx1 - rx0) * (ry1 - ry0) * 4 >= surface.Width * surface.Height * 3 &&
-                this.device is GlGpuDevice) {
+            if (t.HasReadbackClear && this.device.PrefersFullFrameReadback() &&
+                (rx1 - rx0) * (ry1 - ry0) * 4 >= surface.Width * surface.Height * 3) {
                 rx0 = 0;
                 ry0 = 0;
                 rx1 = surface.Width;
                 ry1 = surface.Height;
             }
-#endif
         }
         bool read = rx1 > rx0 && ry1 > ry0;
         if (read && !this.MakeCurrent()) { return; }
@@ -1950,9 +1927,7 @@ public class GuiGlContext : IDisposable {
                 this.device.DestroyTexture(this.atlasMsdf.TextureId);
                 this.atlasMsdf.TextureId = 0U;
             }
-#if !(WINDOWS && ZAN_GUI_D3D12_ONLY)
-            if (this.device is GlGpuDevice) { GuiGlShaders.ClearCache(current); }
-#endif
+            this.device.ClearShaderCaches(current);
             this.device.Dispose();
             this.initialized = false;
         }
