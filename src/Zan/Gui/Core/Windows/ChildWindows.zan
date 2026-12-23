@@ -64,25 +64,54 @@ public class ChildWindows {
             if (w.host != null) { w.host.SetWindowTitle(w.Title()); }
         }
     }
+    public static void RegisterPicker(IModalWindow p) { ChildWindows.RegisterComponentPicker(p); }
+    public static bool RegisterComponentPicker(IModalWindow p) {
+        if (p == null) { return false; }
+        ChildWindowManager m = ChildWindows.Mgr();
+        if (m.pickers == null) { m.pickers = new List<IModalWindow>(); }
+        if (m.pickers.Contains(p)) { return false; }
+        m.pickers.Add(p);
+        return true;
+    }
     static void Prune() {
-        List<ChildWindowBase> all = ChildWindows.All();
+        ChildWindowManager m = ChildWindows.Mgr();
         List<ChildWindowBase> keep = new List<ChildWindowBase>();
-        foreach (ChildWindowBase w in all) {
+        foreach (ChildWindowBase w in ChildWindows.All()) {
             if (w == null) { continue; }
             if (w.IsOpen()) { keep.Add(w); }
             else { w.Teardown(); }
         }
-        ChildWindows.Mgr().wins = keep;
+        m.wins = keep;
+        if (m.pickers != null) {
+            int write = 0;
+            for (int i = 0; i < m.pickers.Count; i = i + 1) {
+                IModalWindow p = m.pickers[i];
+                if (p != null && p.IsOpen()) { m.pickers[write] = p; write = write + 1; }
+            }
+            while (m.pickers.Count > write) { m.pickers.RemoveAt(m.pickers.Count - 1); }
+        }
     }
     static bool AnyOpen() {
         foreach (ChildWindowBase w in ChildWindows.All()) {
             if (w.IsOpen()) { return true; }
+        }
+        List<IModalWindow> ps = ChildWindows.Mgr().pickers;
+        if (ps != null) {
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                if (ps[i] != null && ps[i].IsOpen()) { return true; }
+            }
         }
         return false;
     }
     static bool Wants() {
         foreach (ChildWindowBase w in ChildWindows.All()) {
             if (w.NeedsRedraw()) { return true; }
+        }
+        List<IModalWindow> ps = ChildWindows.Mgr().pickers;
+        if (ps != null) {
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                if (ps[i] != null && ps[i].IsOpen() && ps[i].NeedsRedraw()) { return true; }
+            }
         }
         return false;
     }
@@ -162,6 +191,17 @@ public class ChildWindows {
                 return true;
             }
         }
+        if (m.pickers != null) {
+            for (int i = 0; i < m.pickers.Count; i = i + 1) {
+                IModalWindow p = m.pickers[i];
+                if (p != null && p.OwnsWindow(hwnd)) {
+                    p.ApplyEvent(hwnd);
+                    m.routedHandled = true;
+                    if (p.NeedsRedraw()) { p.RenderWindow(); }
+                    return true;
+                }
+            }
+        }
         return false;
     }
     static bool PaintForResize(nint hwnd) {
@@ -179,6 +219,12 @@ public class ChildWindows {
         int now = BackendWindow.GetTickMs();
         ChildWindows.TickDue(now);
         ChildWindows.PumpChildren();
+        if (m.pickers != null) {
+            for (int i = 0; i < m.pickers.Count; i = i + 1) {
+                IModalWindow p = m.pickers[i];
+                if (p != null && p.IsOpen()) { p.RenderWindow(); }
+            }
+        }
         ChildWindows.Prune();
     }
     static void PumpChildren() {
@@ -242,6 +288,7 @@ public class ChildWindows {
 
 internal class ChildWindowManager {
     internal List<ChildWindowBase> wins;
+    internal List<IModalWindow> pickers;
     internal long routedSeq;
     internal bool routedHandled;
     internal int renderBudgetMs = 50;
