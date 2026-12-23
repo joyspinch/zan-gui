@@ -72,14 +72,6 @@ public partial class Canvas {
         if (text == null || text == "" || fontSize <= 0) { return 0; }
         return GuiRuntime.MeasureTextEx(text, fontSize, fontFamily, bold, italic);
     }
-    static int FontHeightStyled(int fontSize, string fontFamily, bool bold, bool italic) {
-        if (fontSize <= 0) { return 0; }
-        return GuiRuntime.FontHeightEx(fontSize, fontFamily, bold, italic);
-    }
-    static int FontAscentStyled(int fontSize, string fontFamily, bool bold, bool italic) {
-        if (fontSize <= 0) { return 0; }
-        return GuiRuntime.FontAscentEx(fontSize, fontFamily, bold, italic);
-    }
     void DrawTextCentered(int rx, int ry, int rw, int rh, string text, int color, int fontSize) {
         if (text == null || text == "" || rw <= 0 || rh <= 0 || fontSize <= 0 || color == 0 || (color & 0xFF000000) == 0) { return; }
         int tw = Canvas.MeasureText(text, fontSize);
@@ -243,11 +235,6 @@ public partial class Canvas {
         if (a2 <= 0 || a2 > fh2) { return fh2; }
         return a2;
     }
-    static int FontPadTop(int fontSize) {
-        int pad = Canvas.FontHeight(fontSize) - fontSize;
-        if (pad < 0) { pad = 0; }
-        return pad;
-    }
     // Optical centering for a single line. Round a fifth of the extra line height
     // to the nearest pixel so large fonts do not drift upward at fractional scales.
     private static int OpticalLead(int height, int fontSize) { return height > fontSize ? (height - fontSize + 2) / 5 : 0; }
@@ -257,7 +244,6 @@ public partial class Canvas {
     static int CenterTextY(int rectY, int rectH, int fontSize) {
         return Canvas.CenterMeasuredTextY(rectY, rectH, fontSize, Canvas.FontHeight(fontSize));
     }
-    static int FontLeadTop(int fontSize) { return Canvas.OpticalLead(Canvas.FontHeight(fontSize), fontSize); }
     static int CenterTextYAt(int centerY, int fontSize) {
         int height = Canvas.FontHeight(fontSize);
         return centerY - ((height + Canvas.OpticalLead(height, fontSize)) >> 1);
@@ -439,51 +425,6 @@ public partial class Canvas {
         GuiRuntime.BlitPixels(surfaceId, ImageCacheEngine.Get(path),
         dx, dy, dw, dh, sx, sy, sw, sh);
     }
-    bool TryBlitImage(string path, int dx, int dy, int dw, int dh) {
-        if (vecTransform != null) {
-            if (path == null || path == "" || ImageCacheEngine.Get(path) == 0) { return false; }
-            this.BlitImage(path, dx, dy, dw, dh, 0, 0, 0, 0);
-            return true;
-        }
-        if (path == null || path == "") { return false; }
-        nint view = ImageCacheEngine.Get(path);
-        if (view == 0) { return false; }
-        GuiRuntime.BlitPixels(surfaceId, view, dx, dy, dw, dh, 0, 0, 0, 0);
-        return true;
-    }
-    // 零拷贝 GPU 平面 YUV420P 渲染（Y/U/V 直接上传 R8 纹理并在着色器完成色域转换，省去 CPU YUV→RGBA 与 62.5% 带宽）。
-    // colorSpace: 0=BT.601 Limited, 1=BT.601 Full(JPEG), 2=BT.709 Limited, 3=BT.709 Full。
-    bool BlitYuv420(
-        nint yPtr, int yStride,
-        nint uPtr, int uStride,
-        nint vPtr, int vStride,
-        int width, int height,
-        int colorSpace,
-        ulong streamId, ulong serial,
-        int dx, int dy, int dw, int dh,
-        int sx, int sy, int sw, int sh
-    ) {
-        if (vecTransform != null) {
-            if (xfKind == 1) { dx = dx + xfDx; dy = dy + xfDy; }
-            else {
-                bool ok = false;
-                if (this.XfBegin(dx, dy, dw, dh, 1)) {
-                    try {
-                        ok = this.BlitYuv420(yPtr, yStride, uPtr, uStride, vPtr, vStride,
-                            width, height, colorSpace, streamId, serial,
-                            dx - xfOx, dy - xfOy, dw, dh, sx, sy, sw, sh);
-                    } finally { this.XfEnd(); }
-                }
-                return ok;
-            }
-        }
-        return GuiRuntime.BlitYuvRounded(
-            surfaceId, 1, colorSpace,
-            yPtr, yStride, uPtr, uStride, vPtr, vStride,
-            width, height, streamId, serial,
-            dx, dy, dw, dh, sx, sy, sw, sh, 0, 15
-        );
-    }
     bool BlitYuv420Rounded(
         nint yPtr, int yStride,
         nint uPtr, int uStride,
@@ -516,21 +457,6 @@ public partial class Canvas {
             dx, dy, dw, dh, sx, sy, sw, sh, radius, 15
         );
     }
-    // 零拷贝 GPU 平面 NV12 渲染（Y=R8 + 交错 UV=RG8，直接对接硬件解码器如 Windows Media Foundation / VideoToolbox）。
-    bool BlitNv12(
-        nint yPtr, int yStride,
-        nint uvPtr, int uvStride,
-        int width, int height,
-        int colorSpace,
-        ulong streamId, ulong serial,
-        int dx, int dy, int dw, int dh,
-        int sx, int sy, int sw, int sh
-    ) {
-        return this.BlitNv12Rounded(
-            yPtr, yStride, uvPtr, uvStride, width, height, colorSpace,
-            streamId, serial, dx, dy, dw, dh, sx, sy, sw, sh, 0
-        );
-    }
     bool BlitNv12Rounded(
         nint yPtr, int yStride,
         nint uvPtr, int uvStride,
@@ -561,22 +487,6 @@ public partial class Canvas {
             width, height, streamId, serial,
             dx, dy, dw, dh, sx, sy, sw, sh, radius, 15
         );
-    }
-    void DrawImage(string path, int x, int y) {
-        if (path == null || path == "") { return; }
-        int w = Canvas.ImageWidth(path);
-        int h = Canvas.ImageHeight(path);
-        if (w <= 0 || h <= 0) { return; }
-        this.BlitImage(path, x, y, w, h, 0, 0, 0, 0);
-    }
-    void DrawDivider(int x, int y, int width, int color) {
-        if (vecTransform != null) {
-            if (xfKind == 1) { x = x + xfDx; y = y + xfDy; }
-            else { if (this.XfBegin(x, y, width, 1, 1)) { try { this.DrawDivider(x - xfOx, y - xfOy, width, color); } finally { this.XfEnd(); } } return; }
-        }
-        color = this.ApplyOpacity(color);
-        if (width <= 0 || color == 0 || (color & 0xFF000000) == 0) { return; }
-        GuiRuntime.FillRect(surfaceId, x, y, width, 1, color);
     }
     void FillRects(nint data, int count) {
         if (count <= 0 || data == 0) { return; }
