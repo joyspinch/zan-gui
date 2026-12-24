@@ -53,7 +53,24 @@ public partial class Control {
     internal virtual bool KeyboardPressActive() { return false; }
     internal virtual void ReleaseKeyboardPress(int key) { }
     public virtual int InputFocusCapabilities() { return 0; }
-    public virtual int PointerCursor() { return (!this.IsDisabled() && this.HasInputClick()) ? 0 : -1; }
+    public Control LabelTarget() { return this.extra != null ? this.extra.labelTarget : null; }
+    public void SetLabelTarget(Control target) {
+        if (target == null && this.extra == null) { return; }
+        this.EnsureExtra().labelTarget = target;
+    }
+    public string LabelForId() { return this.extra != null ? this.extra.labelForId : ""; }
+    public void SetLabelForId(string id) {
+        string safe = id != null ? id : "";
+        if (safe == "" && this.extra == null) { return; }
+        this.EnsureExtra().labelForId = safe;
+    }
+    public virtual int PointerCursor() {
+        if (this.IsDisabled()) { return -1; }
+        if (this.HasInputClick()) { return 0; }
+        Control lt = this.LabelTarget();
+        if (lt != null && lt != this && lt.StyleVisible() && !lt.IsDisabled()) { return lt.PointerCursor(); }
+        return -1;
+    }
     // Intersect the endpoint itself with every scrollport. A tall card can remain
     // visible long after the field that opened its popup has scrolled away.
     internal bool IntersectsScrollAncestors() {
@@ -213,22 +230,26 @@ public partial class Control {
         app = this.ResolveApp(app);
         if (app != null && !app.IsPointerEligible(this)) { return false; }
         if (this.isHovered) { return true; }
-        if (app == null || app.focus == null) { return false; }
-        int id = this.WidgetId();
-        if (id > 0 && app.focus.IsHovered(id)) { return true; }
-        if (commonId > 0 && app.focus.IsHovered(commonId)) { return true; }
-        return false;
+        if (app == null) { return false; }
+        if (app.focus != null) {
+            int id = this.WidgetId();
+            if (id > 0 && app.focus.IsHovered(id)) { return true; }
+            if (commonId > 0 && app.focus.IsHovered(commonId)) { return true; }
+        }
+        return (app.RetainedSurfaceState(this) & Style.SHover()) != 0;
     }
     public bool IsPressed() { return this.IsPressed(this.App); }
     public bool IsPressed(App app) {
         app = this.ResolveApp(app);
         if (app != null && !app.IsPointerEligible(this)) { return false; }
         if (this.isPressed) { return true; }
-        if (app == null || app.focus == null) { return false; }
-        int id = this.WidgetId();
-        if (id > 0 && app.focus.IsPressed(id)) { return true; }
-        if (commonId > 0 && app.focus.IsPressed(commonId)) { return true; }
-        return false;
+        if (app == null) { return false; }
+        if (app.focus != null) {
+            int id = this.WidgetId();
+            if (id > 0 && app.focus.IsPressed(id)) { return true; }
+            if (commonId > 0 && app.focus.IsPressed(commonId)) { return true; }
+        }
+        return !this.KeyboardPressActive() && (app.RetainedSurfaceState(this) & Style.SActive()) != 0;
     }
     public bool IsFocused() { return this.IsFocused(this.App); }
     public bool IsFocused(App app) {
@@ -241,13 +262,72 @@ public partial class Control {
         }
         return false;
     }
-    public virtual void OnPointerEnter(RoutedEventArgs e) { this.isHovered = true; }
-    public virtual void OnPointerLeave(RoutedEventArgs e) { this.isHovered = false; this.isPressed = false; }
-    public virtual void OnPointerDown(RoutedEventArgs e) { this.isPressed = true; }
-    public virtual void OnPointerUp(RoutedEventArgs e) { this.isPressed = false; }
+    private void InvalidateLabelTarget() {
+        Control lt = this.LabelTarget();
+        if (lt != null && lt != this) { lt.Invalidate(); this.RequestRedraw(); }
+    }
+    private void ActivateLabelTarget(RoutedEventArgs e) {
+        Control target = this.LabelTarget();
+        if (target == null || target == this || this.IsDisabled()) { return; }
+        if (e != null && e.originalSource != null && target.ContainsInputControl(e.originalSource)) { return; }
+        App host = this.ResolveApp(e != null ? e.gestureApp : null);
+        Control root = host != null ? host.KeyboardInputRoot() : null;
+        if (!target.StyleVisible() || target.IsDisabled()
+            || (root != null && App.DisabledInChain(target, root))) { return; }
+        if (host != null && host.focus != null && root != null
+            && target.InputFocusEligible(host, root) && (target.InputFocusCapabilities() & 1) != 0) {
+            host.focus.SetFocused(target.WidgetId(), target);
+        }
+        if (target is Zan.Gui.Widget.InteractiveControl) {
+            int tx = target.bx + target.bw / 2;
+            int ty = target.by + target.bh / 2;
+            int pt = e != null ? e.pointerType : 0;
+            RoutedEventArgs forwarded = new RoutedEventArgs("Click", target, tx, ty, pt);
+            if (e != null) {
+                forwarded.button = e.button;
+                forwarded.modifiers = e.modifiers;
+                forwarded.isDoubleClick = e.isDoubleClick;
+                forwarded.gestureApp = e.gestureApp;
+                forwarded.gestureTicket = e.gestureTicket;
+            }
+            Control.RouteEventTo(target, forwarded, root != null ? root.parent : null);
+            if (e != null) { e.Handle(); }
+            return;
+        }
+        if ((target.InputFocusCapabilities() & 1) != 0) {
+            target.RequestRedraw();
+            if (e != null) { e.Handle(); }
+        }
+    }
+    public virtual void OnPointerEnter(RoutedEventArgs e) { this.isHovered = true; this.InvalidateLabelTarget(); }
+    public virtual void OnPointerLeave(RoutedEventArgs e) { this.isHovered = false; this.isPressed = false; this.InvalidateLabelTarget(); }
+    public virtual void OnPointerDown(RoutedEventArgs e) {
+        this.isPressed = true;
+        Control lt = this.LabelTarget();
+        if (lt != null && lt != this && !this.IsDisabled() && !lt.IsDisabled()) {
+            this.InvalidateLabelTarget();
+            if (e != null && e.button == 0 && (e.originalSource == null || !lt.ContainsInputControl(e.originalSource))) {
+                Control src = e.originalSource;
+                Control ep = src != null && src != this ? App.SurfaceEndpoint(src, this) : null;
+                if ((ep == null || ep == this || ep == lt) && (src == null || src == this || !src.HasInputClick())) {
+                    App a = this.FindApp();
+                    if (a != null && a.GetCapturedPointer() == null) { a.CapturePointer(this); a.RequestRedraw(); }
+                }
+            }
+        }
+    }
+    public virtual void OnPointerUp(RoutedEventArgs e) {
+        this.isPressed = false;
+        if (this.LabelTarget() != null) {
+            this.InvalidateLabelTarget();
+            App a = this.FindApp();
+            if (a != null && a.GetCapturedPointer() == this) { a.ReleasePointerCapture(); a.RequestRedraw(); }
+        }
+    }
     public virtual void OnPointerCancel(RoutedEventArgs e) {
         if (e == null || !e.keepHoverOnCancel) { this.isHovered = false; }
         this.isPressed = false;
+        this.InvalidateLabelTarget();
     }
     public virtual void OnPointerMove(RoutedEventArgs e) { }
     public virtual void OnClick(RoutedEventArgs e) {}
@@ -283,6 +363,7 @@ public partial class Control {
         else if (ev == "PointerMove" || ev == "MouseMove") { this.OnPointerMove(e); this.FireKeyNamed("Move"); }
         else if (ev == "Click") {
             this.OnClick(e);
+            if (!e.handled && e.RouteCurrent()) { this.ActivateLabelTarget(e); }
             if (e.RouteCurrent()) { this.TriggerEvent("Click"); }
         }
         else if (ev == "KeyDown") {
