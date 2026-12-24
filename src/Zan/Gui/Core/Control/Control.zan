@@ -27,6 +27,7 @@ public partial class Control : StyleNode, AppLoopOwner {
     bool fillH;
     int gap;
     private bool childrenShared;
+    private int childrenBorrowDepth;
     ControlExtra extra;
     internal static int BindingStructureRevision() { return GuiHostState.BindingStructureRevision(); }
     internal int EffectiveBindingStructureRevision(App fallback) {
@@ -72,6 +73,7 @@ public partial class Control : StyleNode, AppLoopOwner {
     }
     // 子节点表变了：自己重测（其余子节点按缓存），新挂上的子树在新祖先下样式可能不同，整棵重测。
     private void NoteStructureChange(Control added) {
+        this.ClearProjectedChildCaches();
         this.InvalidateAncestorNameIndexes();
         this.childrenMonotonicY = false;
         this.childrenPaintMonoY = false;
@@ -652,10 +654,25 @@ public partial class Control : StyleNode, AppLoopOwner {
     Control Float(int left, int top) { return this.Place(left, top); }
     Control Named(string n) {
         if (name == n) { return this; }
+        string prev = name;
         name = n;
         this.InvalidateAncestorNameIndexes();
+        App host = this.app != null ? this.app : this.FindApp();
+        if (host != null && !Style.IdMayAffectStyle(host, prev, n)) {
+            if (shValid && shCacheId == host.HostStyleCacheId()
+                && shGen == host.bgThemeGen && shRuleSig == host.CurrentStyleRuleSig()) {
+                shName = n;
+            } else {
+                shValid = false;
+            }
+            if (computedStyle != null && computedStyleApp == host && computedStyleId == prev) {
+                computedStyleId = n;
+            }
+            return this;
+        }
+        shValid = false;
         computedStyle = null;
-        Style.InvalidateChainCacheFor(this.app != null ? this.app : this.FindApp());
+        Style.InvalidateChainCacheFor(host);
         return this;
     }
     int IndexOf(Control c) {
@@ -927,10 +944,20 @@ public partial class Control : StyleNode, AppLoopOwner {
     }
     // 布局只读快照共享当前列表。首次结构变更前复制，保留重入布局正在遍历的旧顺序。
     internal List<Control> SnapshotChildrenCached() { childrenShared = true; return childNodes; }
+    internal List<Control> BorrowChildren() {
+        childrenBorrowDepth = childrenBorrowDepth + 1;
+        return childNodes;
+    }
+    internal void ReleaseBorrowedChildren(List<Control> borrowed) {
+        if (borrowed == childNodes && childrenBorrowDepth > 0) {
+            childrenBorrowDepth = childrenBorrowDepth - 1;
+        }
+    }
     private void PrepareChildMutation() {
-        if (!childrenShared) { return; }
+        if (!childrenShared && childrenBorrowDepth <= 0) { return; }
         childNodes = new List<Control>(childNodes);
         childrenShared = false;
+        childrenBorrowDepth = 0;
     }
     public Control Parent() { return parent; }
     public virtual void OnPaint() { this.OnPaint(this.App); }

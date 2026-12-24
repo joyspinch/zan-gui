@@ -419,35 +419,39 @@ public partial class Control {
                     if (!Control.IsMeasureHostValid(host, app, ownerParent)) { return; }
                 }
             } else {
-                List<Control> children = host.SnapshotChildrenCached();
-                if (display == 4 && !host.measureIntrinsic) {
+                List<Control> children = host.BorrowChildren();
+                try {
+                    if (display == 4 && !host.measureIntrinsic) {
+                        for (int i = 0; i < children.Count; i = i + 1) {
+                            Control child = children[i];
+                            if (child.parent != host) { continue; }
+                            Control.PrepareMeasureStyle(child, app);
+                            if (!Control.IsMeasureHostValid(host, app, ownerParent)) { return; }
+                        }
+                        preGridItems = host.GridItems();
+                        preGridAvail = host.GridMeasureWidth();
+                        int baseGap = cs != null && cs.gap >= 0 ? cs.gap : host.gap;
+                        int gridGap = cs != null && cs.colGap >= 0 ? cs.colGap : baseGap;
+                        preGridPlan = host.PlanGrid(preGridItems, preGridAvail, gridGap);
+                        deferGridKids = host.GridColumnsDefinite(preGridPlan, preGridAvail);
+                    }
                     for (int i = 0; i < children.Count; i = i + 1) {
                         Control child = children[i];
                         if (child.parent != host) { continue; }
-                        Control.PrepareMeasureStyle(child, app);
+                        if (deferGridKids) {
+                            StyleBox ccs = child.computedStyle;
+                            if (child.visible && (ccs == null || (ccs.display != 2 && ccs.visible != 0 && ccs.position < 2))) { continue; }
+                            Control.MeasureTreeNode(child, app, -1, false, false);
+                        } else if (intrinsicKids) {
+                            Control.MeasureTreeNode(child, app, -1, false, true);
+                        } else if (!row && childWidth > 0) {
+                            Control.MeasureTreeNode(child, app, childWidth, display == 1, false);
+                        } else { Control.MeasureTreeNode(child, app, -1, false, false); }
+                        if (child.measureDependsOnWidth) { dep = true; }
                         if (!Control.IsMeasureHostValid(host, app, ownerParent)) { return; }
                     }
-                    preGridItems = host.GridItems();
-                    preGridAvail = host.GridMeasureWidth();
-                    int baseGap = cs != null && cs.gap >= 0 ? cs.gap : host.gap;
-                    int gridGap = cs != null && cs.colGap >= 0 ? cs.colGap : baseGap;
-                    preGridPlan = host.PlanGrid(preGridItems, preGridAvail, gridGap);
-                    deferGridKids = host.GridColumnsDefinite(preGridPlan, preGridAvail);
-                }
-                for (int i = 0; i < children.Count; i = i + 1) {
-                    Control child = children[i];
-                    if (child.parent != host) { continue; }
-                    if (deferGridKids) {
-                        StyleBox ccs = child.computedStyle;
-                        if (child.visible && (ccs == null || (ccs.display != 2 && ccs.visible != 0 && ccs.position < 2))) { continue; }
-                        Control.MeasureTreeNode(child, app, -1, false, false);
-                    } else if (intrinsicKids) {
-                        Control.MeasureTreeNode(child, app, -1, false, true);
-                    } else if (!row && childWidth > 0) {
-                        Control.MeasureTreeNode(child, app, childWidth, display == 1, false);
-                    } else { Control.MeasureTreeNode(child, app, -1, false, false); }
-                    if (child.measureDependsOnWidth) { dep = true; }
-                    if (!Control.IsMeasureHostValid(host, app, ownerParent)) { return; }
+                } finally {
+                    host.ReleaseBorrowedChildren(children);
                 }
             }
         }
@@ -543,7 +547,11 @@ public partial class Control {
 
     internal static bool IsEmptyFlowBlock(Control c) {
         if (c.StyleDisplay() != 3) { return false; }
-        if (c.CaptureFlow().Count() > 0) { return false; }
+        if (c.UsesDefaultChildContainer()) {
+            if (c.ChildCount() > 0) { return false; }
+        } else if (c.CaptureFlow().Count() > 0) {
+            return false;
+        }
         StyleBox sb = c.computedStyle;
         if (sb != null) {
             if (sb.height > 0 || sb.heightPm > 0
@@ -726,13 +734,26 @@ public partial class Control {
 
     internal static void ArrangeScrollTail(Control host) {
         if (!host.IsScrollContainer()) { return; }
-        if (!host.UsesBaseScrollViewportCore() && host.RawChildNodes().Count == 0) { return; }
-        Rect view = host.ScrollViewport();
+        List<Control> rawChildren = host.RawChildNodes();
+        bool baseViewport = host.UsesBaseScrollViewportCore();
+        if (!baseViewport && rawChildren.Count == 0) { return; }
+        int vx;
+        int vy;
+        int vw;
+        int vh;
+        if (baseViewport) {
+            host.InnerFrameCoords(out vx, out vy, out vw, out vh);
+        } else {
+            Rect view = host.ScrollViewport();
+            vx = view.x;
+            vy = view.y;
+            vw = view.width;
+            vh = view.height;
+        }
         int previousX = host.scrollX;
         int previousY = host.scrollY;
-        int bottom = view.y;
-        int right = view.x;
-        List<Control> rawChildren = host.RawChildNodes();
+        int bottom = vy;
+        int right = vx;
         for (int i = 0; i < rawChildren.Count; i = i + 1) {
             Control c = rawChildren[i];
             if (!c.StyleVisible() || c.StylePosition() >= 2) { continue; }
@@ -741,10 +762,10 @@ public partial class Control {
             int r = c.bx + c.bw;
             if (r > right) { right = r; }
         }
-        int width = Math.Max(0, view.width);
-        int height = Math.Max(0, view.height);
-        host.scrollExtent = Math.Max(height, bottom + host.StylePadB() - view.y);
-        host.scrollExtentX = Math.Max(width, right + host.StylePadR() - view.x);
+        int width = Math.Max(0, vw);
+        int height = Math.Max(0, vh);
+        host.scrollExtent = Math.Max(height, bottom + host.StylePadB() - vy);
+        host.scrollExtentX = Math.Max(width, right + host.StylePadR() - vx);
         host.scrollY = Math.Max(0, Math.Min(host.scrollY, host.scrollExtent - height));
         host.scrollX = Math.Max(0, Math.Min(host.scrollX, host.scrollExtentX - width));
         int dy = 0 - host.scrollY;

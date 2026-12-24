@@ -73,9 +73,23 @@ public partial class Style {
         "48", "49", "50", "51", "52", "53", "54", "55",
         "56", "57", "58", "59", "60", "61", "62", "63"
     };
+    static string[] s_indexStrs = null;
     public static string StateStr(int state) {
         if (state >= 0 && state < 64) { return s_stateStrs[state]; }
         return Convert.ToString(state);
+    }
+    internal static string IndexStr(int idx) {
+        if (idx >= 0 && idx < 64) { return Style.s_stateStrs[idx]; }
+        if (idx >= 64 && idx < 4096) {
+            if (Style.s_indexStrs == null) { Style.s_indexStrs = new string[4096]; }
+            string hit = Style.s_indexStrs[idx];
+            if (hit == null) {
+                hit = Convert.ToString(idx);
+                Style.s_indexStrs[idx] = hit;
+            }
+            return hit;
+        }
+        return Convert.ToString(idx);
     }
     static StringBuilder s_keyBuf = new StringBuilder();
     static string BuildFullKey(string type, string cls, string id, int state,
@@ -185,6 +199,8 @@ public partial class Style {
     static int[] s_fastMetrics = null;
     static bool[] s_fastIsolate = null;
     static int[] s_fastState = null;
+    static int[] s_fastDep = null;
+    static long[] s_fastCtxHash = null;
     static string[] s_fastType = null;
     static string[] s_fastPart = null;
     static string[] s_fastFb = null;
@@ -207,6 +223,8 @@ public partial class Style {
         Style.s_fastMetrics = new int[Style.FastLookupCap];
         Style.s_fastIsolate = new bool[Style.FastLookupCap];
         Style.s_fastState = new int[Style.FastLookupCap];
+        Style.s_fastDep = new int[Style.FastLookupCap];
+        Style.s_fastCtxHash = new long[Style.FastLookupCap];
         Style.s_fastType = new string[Style.FastLookupCap];
         Style.s_fastPart = new string[Style.FastLookupCap];
         Style.s_fastFb = new string[Style.FastLookupCap];
@@ -227,12 +245,37 @@ public partial class Style {
         return (int)(h & (uint)Style.FastLookupMask);
     }
 
+    static int FastSlotCtx(int baseSlot, long ctxHash) {
+        unchecked {
+            ulong u = (ulong)ctxHash * 11400714819323198485UL;
+            int mix = (int)((u >> 32) ^ u);
+            return (baseSlot ^ mix) & Style.FastLookupMask;
+        }
+    }
+
+    static long FastDep1CtxHash(StyleHost app) {
+        StyleNode ctx = app.HostStyleCtx();
+        if (ctx == null) { return 0L; }
+        StyleNode par = ctx.StyleParentNode();
+        int seq = (Style.chainActiveSeq != 0 && Style.chainApp == app) ? Style.chainActiveSeq : 0;
+        long h = par == null
+            ? 1469598103934665603L
+            : ((seq != 0 && par.pureChSeq == seq) ? par.pureChVal : Style.PureAncestorChainHash(par, app, seq, 0));
+        unchecked {
+            h = (h ^ Style.SelfNodeHashIn(app, ctx)) * 1099511628211L;
+            if (h == 0L) { h = 1L; }
+        }
+        return h;
+    }
+
     static StyleBox FastLookupGet(int slot, StyleHost app, long cacheId, int gen, int ruleSig,
-                                  int dpi, int metrics, bool isolateApp, int state,
+                                  int dpi, int metrics, bool isolateApp, int state, int expectedDep, long ctxHash,
                                   string type, string part, string fallbackType, string cls, string id) {
         if (Style.s_fastBox == null || cacheId == 0L || app.HostStyleCacheGen() != gen) { return null; }
         StyleBox hit = Style.s_fastBox[slot];
         if (hit != null
+            && Style.s_fastDep[slot] == expectedDep
+            && Style.s_fastCtxHash[slot] == ctxHash
             && Style.s_fastCacheId[slot] == cacheId
             && Style.s_fastGen[slot] == gen
             && Style.s_fastRuleSig[slot] == ruleSig
@@ -253,6 +296,7 @@ public partial class Style {
     }
 
     static void FastLookupPut(int slot, StyleHost app, int gen, int ruleSig, int dpi, int metrics, bool isolateApp, int state,
+                              int dep, long ctxHash,
                               string type, string part, string fallbackType, string cls, string id, StyleBox box) {
         long cacheId = app.HostStyleCacheId();
         if (cacheId == 0L || box == null) { return; }
@@ -264,6 +308,8 @@ public partial class Style {
         Style.s_fastMetrics[slot] = metrics;
         Style.s_fastIsolate[slot] = isolateApp;
         Style.s_fastState[slot] = state;
+        Style.s_fastDep[slot] = dep;
+        Style.s_fastCtxHash[slot] = ctxHash;
         Style.s_fastType[slot] = type;
         Style.s_fastPart[slot] = part;
         Style.s_fastFb[slot] = fallbackType;
@@ -292,7 +338,10 @@ public partial class Style {
             + (Style.AnyMedia(basef, chartf, sheet) ? 1 : 0);
         string keyId = Style.EffectiveId(basef, chartf, sheet, id);
         bool noMedia = (ruleSig & 1) == 0;
+        int baseSlot = -1;
         int fastSlot = -1;
+        long fastCtxHash = 0L;
+        bool allowDep1Fast = false;
         int gen = 0;
         int dpi = 0;
         int metrics = 0;
@@ -300,24 +349,40 @@ public partial class Style {
             gen = app.HostBgThemeGen();
             dpi = app.HostDpiScale();
             metrics = app.HostMetricsScale();
-            fastSlot = Style.FastSlot(type, "", "", cls, keyId, state, isolateApp);
-            StyleBox fastHit = Style.FastLookupGet(fastSlot, app, app.HostStyleCacheId(), gen, ruleSig,
-                                                   dpi, metrics, isolateApp, state, type, "", "", cls, keyId);
+            long cid = app.HostStyleCacheId();
+            baseSlot = Style.FastSlot(type, "", "", cls, keyId, state, isolateApp);
+            StyleBox fastHit = Style.FastLookupGet(baseSlot, app, cid, gen, ruleSig,
+                                                   dpi, metrics, isolateApp, state, 0, 0L, type, "", "", cls, keyId);
             if (fastHit != null) { return fastHit; }
+            allowDep1Fast = !Style.HasAttrDependency(app);
+            if (allowDep1Fast && Style.s_fastBox != null) {
+                fastCtxHash = Style.FastDep1CtxHash(app);
+                int slot1 = Style.FastSlotCtx(baseSlot, fastCtxHash);
+                StyleBox fastHit1 = Style.FastLookupGet(slot1, app, cid, gen, ruleSig,
+                                                        dpi, metrics, isolateApp, state, 1, fastCtxHash, type, "", "", cls, keyId);
+                if (fastHit1 != null) { return fastHit1; }
+            }
         }
         int dependency = Style.ContextDependencyFor(basef, chartf, sheet, type, cls, keyId);
-        bool fastEligible = dependency == 0 && noMedia;
-        if (!fastEligible) { fastSlot = -1; }
+        bool fastDep0 = dependency == 0 && noMedia;
+        bool fastDep1 = dependency == 1 && noMedia && allowDep1Fast;
+        if (fastDep0) {
+            fastSlot = baseSlot;
+            fastCtxHash = 0L;
+        } else if (fastDep1) {
+            if (fastCtxHash == 0L && app.HostStyleCtx() != null) { fastCtxHash = Style.FastDep1CtxHash(app); }
+            fastSlot = Style.FastSlotCtx(baseSlot, fastCtxHash);
+        }
         StyleNode ctxNode = dependency == 0 ? null : app.HostStyleCtx();
         bool cacheable = dependency < 2 || ctxNode == null;
-        string sig = fastEligible ? "" : Style.ContextSigOf(app, basef, chartf, sheet, ctxNode, dependency);
+        string sig = fastDep0 ? "" : Style.ContextSigOf(app, basef, chartf, sheet, ctxNode, dependency);
         string key = Style.BuildFullKey(type, cls, keyId, state, Style.ScaleTag(app),
                                         isolateApp, sig);
         if (cacheable) {
             StyleBox hit = Style.CacheGet(app, key);
             if (hit != null) {
                 if (fastSlot >= 0) {
-                    Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, type, "", "", cls, keyId, hit);
+                    Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, dependency, fastCtxHash, type, "", "", cls, keyId, hit);
                 }
                 return hit;
             }
@@ -333,7 +398,7 @@ public partial class Style {
         if (cacheable) {
             Style.CachePut(app, key, b);
             if (fastSlot >= 0) {
-                Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, type, "", "", cls, keyId, b);
+                Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, dependency, fastCtxHash, type, "", "", cls, keyId, b);
             }
         }
         return b;
@@ -398,7 +463,10 @@ public partial class Style {
             + (Style.AnyMedia(basef, chartf, sheet) ? 1 : 0);
         string keyId = Style.EffectiveId(basef, chartf, sheet, id);
         bool noMedia = (ruleSig & 1) == 0;
+        int baseSlot = -1;
         int fastSlot = -1;
+        long fastCtxHash = 0L;
+        bool allowDep1Fast = false;
         int gen = 0;
         int dpi = 0;
         int metrics = 0;
@@ -406,28 +474,44 @@ public partial class Style {
             gen = app.HostBgThemeGen();
             dpi = app.HostDpiScale();
             metrics = app.HostMetricsScale();
-            fastSlot = Style.FastSlot(type, part, fallbackType, cls, keyId, state, isolateApp);
-            StyleBox fastHit = Style.FastLookupGet(fastSlot, app, app.HostStyleCacheId(), gen, ruleSig,
-                                                   dpi, metrics, isolateApp, state, type, part, fallbackType, cls, keyId);
+            long cid = app.HostStyleCacheId();
+            baseSlot = Style.FastSlot(type, part, fallbackType, cls, keyId, state, isolateApp);
+            StyleBox fastHit = Style.FastLookupGet(baseSlot, app, cid, gen, ruleSig,
+                                                   dpi, metrics, isolateApp, state, 0, 0L, type, part, fallbackType, cls, keyId);
             if (fastHit != null) { return fastHit; }
+            allowDep1Fast = !Style.HasAttrDependency(app);
+            if (allowDep1Fast && Style.s_fastBox != null) {
+                fastCtxHash = Style.FastDep1CtxHash(app);
+                int slot1 = Style.FastSlotCtx(baseSlot, fastCtxHash);
+                StyleBox fastHit1 = Style.FastLookupGet(slot1, app, cid, gen, ruleSig,
+                                                        dpi, metrics, isolateApp, state, 1, fastCtxHash, type, part, fallbackType, cls, keyId);
+                if (fastHit1 != null) { return fastHit1; }
+            }
         }
         int dependency = Style.ContextDependencyFor(basef, chartf, sheet, type, cls, keyId);
         if (fallbackType != "" && dependency < 5) {
             int fbDep = Style.ContextDependencyFor(basef, chartf, sheet, fallbackType, cls, "");
             if (fbDep > dependency) { dependency = fbDep; }
         }
-        bool fastEligible = dependency == 0 && noMedia;
-        if (!fastEligible) { fastSlot = -1; }
+        bool fastDep0 = dependency == 0 && noMedia;
+        bool fastDep1 = dependency == 1 && noMedia && allowDep1Fast;
+        if (fastDep0) {
+            fastSlot = baseSlot;
+            fastCtxHash = 0L;
+        } else if (fastDep1) {
+            if (fastCtxHash == 0L && app.HostStyleCtx() != null) { fastCtxHash = Style.FastDep1CtxHash(app); }
+            fastSlot = Style.FastSlotCtx(baseSlot, fastCtxHash);
+        }
         StyleNode ctxNode = dependency == 0 ? null : app.HostStyleCtx();
         bool cacheable = dependency < 2 || ctxNode == null;
-        string sig = fastEligible ? "" : Style.ContextSigOf(app, basef, chartf, sheet, ctxNode, dependency);
+        string sig = fastDep0 ? "" : Style.ContextSigOf(app, basef, chartf, sheet, ctxNode, dependency);
         string key = Style.BuildPartKey(type, part, fallbackType, cls, keyId, state,
                                         Style.ScaleTag(app), isolateApp, sig);
         if (cacheable) {
             StyleBox hit = Style.CacheGet(app, key);
             if (hit != null) {
                 if (fastSlot >= 0) {
-                    Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, type, part, fallbackType, cls, keyId, hit);
+                    Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, dependency, fastCtxHash, type, part, fallbackType, cls, keyId, hit);
                 }
                 return hit;
             }
@@ -454,7 +538,7 @@ public partial class Style {
         if (cacheable) {
             Style.CachePut(app, key, b);
             if (fastSlot >= 0) {
-                Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, type, part, fallbackType, cls, keyId, b);
+                Style.FastLookupPut(fastSlot, app, gen, ruleSig, dpi, metrics, isolateApp, state, dependency, fastCtxHash, type, part, fallbackType, cls, keyId, b);
             }
         }
         return b;
@@ -630,12 +714,52 @@ public partial class Style {
             return h;
         }
     }
-    internal static long SelfNodeHashKnown(StyleNode anc, string ty, string cls, string nm) {
-        if (anc.shValid && anc.shType == ty && anc.shClass == cls && anc.shName == nm) { return anc.shSelf; }
+    internal static bool HasAttrDependency(StyleHost app) {
+        if (app == null) { return false; }
+        StyleSheet basef = Style.BaseSheet(app);
+        if (basef != null && basef.HasAttrDependency()) { return true; }
+        StyleSheet chartf = app.HostChartSheet();
+        if (chartf != null && chartf.HasAttrDependency()) { return true; }
+        if (!app.HostIsolateAppSheet()) {
+            StyleSheet sheet = app.HostSheet();
+            if (sheet != null && sheet.HasAttrDependency()) { return true; }
+        }
+        return false;
+    }
+    internal static string EffectiveIdForHost(StyleHost app, string id) {
+        if (id == null || id == "") { return ""; }
+        if (app == null || Style.HasAttrDependency(app)) { return id; }
+        StyleSheet basef = Style.BaseSheet(app);
+        StyleSheet chartf = app.HostChartSheet();
+        StyleSheet sheet = app.HostIsolateAppSheet() ? null : app.HostSheet();
+        return Style.EffectiveId(basef, chartf, sheet, id);
+    }
+    internal static bool IdMayAffectStyle(StyleHost app, string oldId, string newId) {
+        if (oldId == newId) { return false; }
+        if (app == null || Style.HasAttrDependency(app)) { return true; }
+        StyleSheet basef = Style.BaseSheet(app);
+        StyleSheet chartf = app.HostChartSheet();
+        StyleSheet sheet = app.HostIsolateAppSheet() ? null : app.HostSheet();
+        if (oldId != null && oldId != "" && Style.EffectiveId(basef, chartf, sheet, oldId) != "") { return true; }
+        if (newId != null && newId != "" && Style.EffectiveId(basef, chartf, sheet, newId) != "") { return true; }
+        return false;
+    }
+    internal static long SelfNodeHashForHost(StyleHost app, StyleNode anc, string ty, string cls, string nm) {
+        long cid = app != null ? app.HostStyleCacheId() : 0L;
+        int gen = app != null ? app.HostBgThemeGen() : 0;
+        int rsig = app != null ? Style.ContextRuleSig(app) : 0;
+        if (anc.shValid && anc.shCacheId == cid && anc.shGen == gen && anc.shRuleSig == rsig
+            && anc.shType == ty && anc.shClass == cls && anc.shName == nm) {
+            return anc.shSelf;
+        }
+        string effNm = Style.EffectiveIdForHost(app, nm);
         long h = 1469598103934665603L;
         h = Style.MixHashStr(h, ty);
         h = Style.MixHashStr(h, cls);
-        h = Style.MixHashStr(h, nm);
+        h = Style.MixHashStr(h, effNm);
+        anc.shCacheId = cid;
+        anc.shGen = gen;
+        anc.shRuleSig = rsig;
         anc.shType = ty;
         anc.shClass = cls;
         anc.shName = nm;
@@ -643,8 +767,8 @@ public partial class Style {
         anc.shValid = true;
         return h;
     }
-    static long SelfNodeHash(StyleNode anc) {
-        return Style.SelfNodeHashKnown(anc, anc.StyleType(), anc.EffectiveClass(), anc.StyleNodeName());
+    static long SelfNodeHashIn(StyleHost app, StyleNode anc) {
+        return Style.SelfNodeHashForHost(app, anc, anc.StyleType(), anc.EffectiveClass(), anc.StyleNodeName());
     }
     static int chainSeq;
     static int chainPassDepth;
@@ -680,6 +804,9 @@ public partial class Style {
     internal static long AncestorChainHashFrom(StyleNode node, StyleHost app, int seq) {
         return Style.AncestorChainHash(node, app, seq, 0);
     }
+    internal static long PureAncestorChainHashFrom(StyleNode node, StyleHost app, int seq) {
+        return Style.PureAncestorChainHash(node, app, seq, 0);
+    }
     public static void BeginChainPass(StyleHost app) {
         if (chainPassDepth == 0) {
             chainSeq = chainSeq + 1;
@@ -711,13 +838,26 @@ public partial class Style {
             Style.InvalidateChainCache();
         }
     }
+    static long PureAncestorChainHash(StyleNode node, StyleHost app, int seq, int depth) {
+        if (node == null || depth >= 256) { return 1469598103934665603L; }
+        if (seq != 0 && node.pureChSeq == seq) { return node.pureChVal; }
+        StyleNode par = node.StyleParentNode();
+        long h = Style.PureAncestorChainHash(par, app, seq, depth + 1);
+        unchecked {
+            h = (h ^ Style.SelfNodeHashIn(app, node)) * 1099511628211L;
+            int st = node.StyleSurfaceStateIn(app);
+            h = Style.MixHashInt(h, st);
+        }
+        if (seq != 0) { node.pureChSeq = seq; node.pureChVal = h; }
+        return h;
+    }
     static long AncestorChainHash(StyleNode node, StyleHost app, int seq, int depth) {
         if (node == null || depth >= 256) { return 1469598103934665603L; }
         if (seq != 0 && node.chSeq == seq) { return node.chVal; }
         StyleNode par = node.StyleParentNode();
         long h = Style.AncestorChainHash(par, app, seq, depth + 1);
         unchecked {
-            h = (h ^ Style.SelfNodeHash(node)) * 1099511628211L;
+            h = (h ^ Style.SelfNodeHashIn(app, node)) * 1099511628211L;
             int idx = par == null ? 0 : par.StyleIndexOfNode(node);
             int st = node.StyleSurfaceStateIn(app);
             h = Style.MixHashInt(h, idx);
@@ -746,7 +886,7 @@ public partial class Style {
     internal static long SubtreeHash(StyleNode node, StyleHost app, int seq, int depth) {
         if (node == null || depth >= 64) { return 1469598103934665603L; }
         if (seq != 0 && node.stSeq == seq) { return node.stVal; }
-        long h = Style.SelfNodeHash(node);
+        long h = Style.SelfNodeHashIn(app, node);
         h = Style.MixHashInt(h, node.StyleSurfaceStateIn(app));
         int n = node.StyleChildCount();
         h = Style.MixHashInt(h, n);
@@ -764,20 +904,26 @@ public partial class Style {
         if (dependency == 0 && !anyMedia) { return 0L; }
         long h = 1469598103934665603L;
         unchecked {
-            if (dependency >= 1 && dependency <= 4) {
+            if (dependency == 1) {
+                if (anc != null) {
+                    int seq = (Style.chainActiveSeq != 0 && Style.chainApp == app) ? Style.chainActiveSeq : 0;
+                    if (par != null) {
+                        h = (seq != 0 && par.pureChSeq == seq) ? par.pureChVal : Style.PureAncestorChainHash(par, app, seq, 0);
+                    }
+                    h = (h ^ Style.SelfNodeHashForHost(app, anc, ty, cls, nm)) * 1099511628211L;
+                }
+            } else if (dependency >= 2 && dependency <= 4) {
                 if (anc != null) {
                     int seq = (Style.chainActiveSeq != 0 && Style.chainApp == app) ? Style.chainActiveSeq : 0;
                     if (par != null) {
                         h = (seq != 0 && par.chSeq == seq) ? par.chVal : Style.AncestorChainHash(par, app, seq, 0);
                     }
-                    h = (h ^ Style.SelfNodeHashKnown(anc, ty, cls, nm)) * 1099511628211L;
+                    h = (h ^ Style.SelfNodeHashForHost(app, anc, ty, cls, nm)) * 1099511628211L;
                     h = (h ^ (long)idx) * 1099511628211L;
-                    if (dependency >= 2) {
-                        int parCount = par == null ? 0 : par.StyleChildCount();
-                        int selfCount = anc.StyleChildCount();
-                        h = (h ^ (long)parCount) * 1099511628211L;
-                        h = (h ^ (long)selfCount) * 1099511628211L;
-                    }
+                    int parCount = par == null ? 0 : par.StyleChildCount();
+                    int selfCount = anc.StyleChildCount();
+                    h = (h ^ (long)parCount) * 1099511628211L;
+                    h = (h ^ (long)selfCount) * 1099511628211L;
                     if (dependency == 3) {
                         long sh = (seq != 0 && anc.stSeq == seq) ? anc.stVal : Style.SubtreeHash(anc, app, seq, 0);
                         h = (h ^ sh) * 1099511628211L;
@@ -797,20 +943,30 @@ public partial class Style {
         if (dependency == 0 && !anyMedia) { return 0L; }
         long h = 1469598103934665603L;
         unchecked {
-            if (dependency >= 1 && dependency <= 4) {
+            if (dependency == 1) {
                 StyleNode anc = app.HostStyleCtx();
                 if (anc != null) {
                     StyleNode par = anc.StyleParentNode();
                     int seq = (Style.chainActiveSeq != 0 && Style.chainApp == app) ? Style.chainActiveSeq : 0;
-                    h = Style.AncestorChainHash(par, app, seq, 0);
-                    h = (h ^ Style.SelfNodeHash(anc)) * 1099511628211L;
+                    if (par != null) {
+                        h = (seq != 0 && par.pureChSeq == seq) ? par.pureChVal : Style.PureAncestorChainHash(par, app, seq, 0);
+                    }
+                    h = (h ^ Style.SelfNodeHashIn(app, anc)) * 1099511628211L;
+                }
+            } else if (dependency >= 2 && dependency <= 4) {
+                StyleNode anc = app.HostStyleCtx();
+                if (anc != null) {
+                    StyleNode par = anc.StyleParentNode();
+                    int seq = (Style.chainActiveSeq != 0 && Style.chainApp == app) ? Style.chainActiveSeq : 0;
+                    if (par != null) {
+                        h = (seq != 0 && par.chSeq == seq) ? par.chVal : Style.AncestorChainHash(par, app, seq, 0);
+                    }
+                    h = (h ^ Style.SelfNodeHashIn(app, anc)) * 1099511628211L;
                     int idx = par == null ? 0 : par.StyleIndexOfNode(anc);
                     h = Style.MixHashInt(h, idx);
-                    if (dependency >= 2) {
-                        int parCount = par == null ? 0 : par.StyleChildCount();
-                        h = Style.MixHashInt(h, parCount);
-                        h = Style.MixHashInt(h, anc.StyleChildCount());
-                    }
+                    int parCount = par == null ? 0 : par.StyleChildCount();
+                    h = Style.MixHashInt(h, parCount);
+                    h = Style.MixHashInt(h, anc.StyleChildCount());
                     if (dependency == 3) {
                         long sh = (seq != 0 && anc.stSeq == seq) ? anc.stVal : Style.SubtreeHash(anc, app, seq, 0);
                         h = (h ^ sh) * 1099511628211L;
