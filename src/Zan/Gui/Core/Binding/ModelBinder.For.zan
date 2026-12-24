@@ -46,6 +46,7 @@ public partial class ModelBinder {
         string kind = c.Kind();
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         if (kind == "template") {
+            if (c.bindMount != "" && (state == null || c.bindMount != state.GetType().Name)) { return; }
             if (this.tmplMetas == null) { this.tmplMetas = new List<ChildTemplateMeta>(); }
             for (int i = 0; i < this.tmplMetas.Count; i = i + 1) {
                 if (this.tmplMetas[i].template == c) { return; }
@@ -175,15 +176,49 @@ public partial class ModelBinder {
                 this.EnsureExpandedKeyed(t, arr, doc, docArrSlot, objList, strongList, n, keyAttr, meta, ticket, generation, tree, state);
                 if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
             } else {
-                this.RemoveRows(t);
-                if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
-                if (n == 0) { this.RememberTemplate(meta, source, arr, doc, objList, strongList, n); continue; }
+                if (n == 0) {
+                    this.RemoveRows(t);
+                    if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                    this.RememberTemplate(meta, source, arr, doc, objList, strongList, n);
+                    continue;
+                }
                 Control p = t.parent;
                 if (p == null) { continue; }
+                int tplChildCnt = t.ChildCount();
+                if (tplChildCnt <= 0) { continue; }
+                List<int> rowIndices = null;
+                if (this.expandedRows != null) {
+                    for (int ri = 0; ri < this.expandedRows.Count; ri = ri + 1) {
+                        if (this.expandedRows[ri].template == t) {
+                            if (rowIndices == null) { rowIndices = new List<int>(); }
+                            rowIndices.Add(ri);
+                        }
+                    }
+                }
+                int existingRows = rowIndices != null ? rowIndices.Count : 0;
+                if (existingRows > 0 && (existingRows % tplChildCnt) != 0) {
+                    this.RemoveRows(t);
+                    if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                    rowIndices = null;
+                    existingRows = 0;
+                }
+                int oldItemCount = existingRows / tplChildCnt;
+                if (oldItemCount > n && rowIndices != null) {
+                    for (int ri = existingRows - 1; ri >= n * tplChildCnt; ri = ri - 1) {
+                        int erIdx = rowIndices[ri];
+                        Control row = this.expandedRows[erIdx].rowRoot;
+                        this.UnwireRowSubtree(row);
+                        this.DetachRow(row);
+                        if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                        this.ScopeDropRow(row, true);
+                        this.expandedRows.RemoveAt(erIdx);
+                    }
+                }
                 int idx = p.IndexOf(t);
                 if (idx < 0) { continue; }
                 int cur = idx + 1;
-                for (int k = 0; k < n; k = k + 1) {
+                int reuseCount = oldItemCount < n ? oldItemCount : n;
+                for (int k = 0; k < reuseCount; k = k + 1) {
                     object item = null;
                     if (arr != null) {
                         item = arr.At(k);
@@ -195,7 +230,43 @@ public partial class ModelBinder {
                         item = strongList.InvokeObject("Get", k);
                         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
                     }
-                    for (int j = 0; j < t.ChildCount(); j = j + 1) {
+                    for (int j = 0; j < tplChildCnt; j = j + 1) {
+                        int erIdx = rowIndices[k * tplChildCnt + j];
+                        Control row = this.expandedRows[erIdx].rowRoot;
+                        if (row != null && row.parent == p) {
+                            if (p.IndexOf(row) != cur) {
+                                p.MoveChild(row, cur);
+                                if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                            }
+                            cur = cur + 1;
+                            this.ScopeRow(row, item, meta.alias, true);
+                        } else {
+                            Control cloned = App.CloneTree(t.ChildAt(j));
+                            if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                            if (cloned == null) { continue; }
+                            p.InsertAt(cur, cloned);
+                            if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                            cur = cur + 1;
+                            this.ScopeRow(cloned, item, meta.alias, true);
+                            this.expandedRows[erIdx].rowRoot = cloned;
+                            this.WireExpandedRow(cloned);
+                            if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                        }
+                    }
+                }
+                for (int k = reuseCount; k < n; k = k + 1) {
+                    object item = null;
+                    if (arr != null) {
+                        item = arr.At(k);
+                    } else if (doc != null && docArrSlot >= 0) {
+                        item = new JsonDocCursor(doc, doc.At(docArrSlot, k));
+                    } else if (objList != null) {
+                        item = objList[k];
+                    } else if (strongList != null) {
+                        item = strongList.InvokeObject("Get", k);
+                        if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
+                    }
+                    for (int j = 0; j < tplChildCnt; j = j + 1) {
                         Control row = App.CloneTree(t.ChildAt(j));
                         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return mutated; }
                         if (row == null) { continue; }

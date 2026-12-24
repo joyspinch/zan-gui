@@ -7,15 +7,15 @@ using Zan.Gui.Core.Styling.Models;
 using Zan.Gui.Core.Styling.Selectors;
 namespace Zan.Gui.Core.Styling.StyleSheet;
 
-// ZCSS v1 预编译二进制样式表编解码器（B-ID248 ②③，按 Rule 18 独立命名空间避免巨石 partial class）：
+// ZCSS v2 预编译二进制样式表编解码器（向下兼容 v1，支持 @keyframes 零解析加载）：
 // - 编译期（zan-gui-aot）：复用纯 Zan Css.Parse + StyleSheet.Index()，把排序后的
-//   StyleRuleEntry / CompiledDecl / byType / byId / byClass / anyFallback / importantRules
+//   StyleRuleEntry / CompiledDecl / byType / byId / byClass / anyFallback / importantRules / keyframes
 //   压成紧凑小端二进制段直接落入 .rodata；
 // - 运行期：直接从 zan_embed_bytes 返回的 8 字节对齐只读内存指针零解析加载，
 //   跳过词法切分、CssDeclNode 树构建、颜色/枚举求值、规则排序与分桶。
 public class StyleSheetBinary {
     private const int ZcssMagic = 0x5353435A; // "ZCSS" LE
-    private const int ZcssVersion = 1;
+    private const int ZcssVersion = 2;
 
     public static extern nint zan_embed_bytes(string name, byte[] outLen);
 
@@ -137,6 +137,26 @@ public class StyleSheetBinary {
         StyleSheetBinary.BinPutBucketDict(body, sheet.byClass, strTab, strMap);
         StyleSheetBinary.BinPutIntList(body, sheet.anyFallback);
         StyleSheetBinary.BinPutIntList(body, sheet.importantRules);
+
+        int kfCnt = sheet.keyframes == null ? 0 : sheet.keyframes.Count;
+        StyleSheetBinary.BinPutI32(body, kfCnt);
+        if (kfCnt > 0) {
+            foreach (string kfKey in sheet.keyframes) {
+                CssKeyframeRule kr = null;
+                sheet.keyframes.TryGetValue(kfKey, out kr);
+                string kName = (kr != null && kr.name != null && kr.name != "") ? kr.name : kfKey;
+                StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, kName));
+                StyleSheetBinary.BinPutI32(body, (kr != null && kr.usesEntryEdge) ? 1 : 0);
+                int stopCnt = (kr != null && kr.stops != null) ? kr.stops.Count : 0;
+                StyleSheetBinary.BinPutI32(body, stopCnt);
+                for (int si = 0; si < stopCnt; si = si + 1) {
+                    CssKeyframeStop st = kr.stops[si];
+                    StyleSheetBinary.BinPutI32(body, st != null ? st.offsetPm : 0);
+                    StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, st != null ? st.entryEdge : ""));
+                    StyleSheetBinary.BinPutCompiledList(body, st != null ? st.compiled : null, strTab, strMap);
+                }
+            }
+        }
 
         List<byte> outBuf = new List<byte>();
         StyleSheetBinary.BinPutI32(outBuf, StyleSheetBinary.ZcssMagic);
@@ -275,7 +295,7 @@ public class StyleSheetBinary {
         int off = 0;
         int magic = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
         int ver = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
-        if (magic != StyleSheetBinary.ZcssMagic || ver != StyleSheetBinary.ZcssVersion) { return false; }
+        if (magic != StyleSheetBinary.ZcssMagic || (ver != 1 && ver != 2)) { return false; }
         int strCount = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
         int bodyLen = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
         if (strCount < 0 || bodyLen < 0) { return false; }
@@ -344,6 +364,26 @@ public class StyleSheetBinary {
         int impCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
         for (int ii = 0; ii < impCnt; ii = ii + 1) {
             target.importantRules.Add(baseRuleIdx + StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+        }
+        if (ver >= 2 && off < len) {
+            int kfCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+            for (int ki = 0; ki < kfCnt; ki = ki + 1) {
+                string kfName = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                int kfFlags = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                int stopCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                CssKeyframeRule kr = new CssKeyframeRule(kfName);
+                kr.usesEntryEdge = (kfFlags & 1) != 0;
+                for (int si = 0; si < stopCnt; si = si + 1) {
+                    int offsetPm = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                    string edge = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                    List<CompiledDecl> cdecls = StyleSheetBinary.ReadCompiledList(ptr, ref off, len, strTab);
+                    CssKeyframeStop st = new CssKeyframeStop(offsetPm, null);
+                    st.compiled = cdecls;
+                    st.entryEdge = edge;
+                    kr.stops.Add(st);
+                }
+                if (kfName != "") { target.AddKeyframes(kr); }
+            }
         }
         return true;
     }
