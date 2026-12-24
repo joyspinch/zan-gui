@@ -19,14 +19,95 @@ public class Text {
         return "…" + Text.Right(text, hi);
     }
 
+    private static int s_fitCacheRev = -1;
+    private static string[] s_fitSrc;
+    private static string[] s_fitSuffix;
+    private static int[] s_fitWidth;
+    private static int[] s_fitFlags;
+    private static string[] s_fitOut;
+    private static byte[] s_fitScratch;
+
+    private static string PrefixPlusSuffix(string text, int prefixLen, string suffix) {
+        if (prefixLen <= 0) { return suffix; }
+        int sfxLen = suffix != null ? suffix.Length : 0;
+        if (sfxLen == 0) { return prefixLen >= text.Length ? text : text.Substring(0, prefixLen); }
+        int total = prefixLen + sfxLen;
+        byte[] buf = Text.s_fitScratch;
+        if (buf == null || buf.Length < total) {
+            int cap = total < 256 ? 256 : total;
+            buf = new byte[cap];
+            if (cap <= 1024) { Text.s_fitScratch = buf; }
+        }
+        for (int i = 0; i < prefixLen; i = i + 1) { buf[i] = (byte)(text[i] & 255); }
+        for (int j = 0; j < sfxLen; j = j + 1) { buf[prefixLen + j] = (byte)(suffix[j] & 255); }
+        return buf.ToStr(0, total);
+    }
+
     // Shared by window captions and labels after the caller has measured the full line.
     internal static string FitOverflow(string text, int w, int fs, string suffix, bool keepOversizeSuffix) {
         if (text == null || w <= 0) { return ""; }
         string safeSuffix = suffix != null ? suffix : "";
+        int len = text.Length;
+        int rev = Canvas.TextMetricsRev();
+        int flags = (fs << 1) | (keepOversizeSuffix ? 1 : 0);
+        int cacheSlot = -1;
+        if (len <= 256) {
+            if (Text.s_fitSrc == null || Text.s_fitCacheRev != rev) {
+                Text.s_fitSrc = new string[1024];
+                Text.s_fitSuffix = new string[1024];
+                Text.s_fitWidth = new int[1024];
+                Text.s_fitFlags = new int[1024];
+                Text.s_fitOut = new string[1024];
+                Text.s_fitCacheRev = rev;
+            }
+            unchecked {
+                int h = (w * 397) ^ (flags * 16777619) ^ (len * 7919);
+                for (int i = 0; i < len; i = i + 1) { h = (h ^ (text[i] & 255)) * 16777619; }
+                cacheSlot = h & 1023;
+            }
+            if (Text.s_fitWidth[cacheSlot] == w && Text.s_fitFlags[cacheSlot] == flags
+                && Text.s_fitSrc[cacheSlot] == text && Text.s_fitSuffix[cacheSlot] == safeSuffix) {
+                return Text.s_fitOut[cacheSlot];
+            }
+        }
         int budget = w - Canvas.MeasureText(safeSuffix, fs);
-        if (budget <= 0) { return budget == 0 || keepOversizeSuffix ? safeSuffix : ""; }
+        if (budget <= 0) {
+            string emptyOut = budget == 0 || keepOversizeSuffix ? safeSuffix : "";
+            if (cacheSlot >= 0) {
+                Text.s_fitSrc[cacheSlot] = text;
+                Text.s_fitSuffix[cacheSlot] = safeSuffix;
+                Text.s_fitWidth[cacheSlot] = w;
+                Text.s_fitFlags[cacheSlot] = flags;
+                Text.s_fitOut[cacheSlot] = emptyOut;
+            }
+            return emptyOut;
+        }
         int lo = 0;
-        int hi = text.Length;
+        int hi = len;
+        int guess = Text.ClampCharStart(text, Canvas.EstimatePrefixFit(text, budget, fs));
+        if (guess > 0 && guess < hi) {
+            if (Canvas.MeasureText(Text.Left(text, guess), fs) <= budget) {
+                lo = guess;
+                int probeHi = guess;
+                for (int step = 0; step < 4 && probeHi < hi; step = step + 1) {
+                    probeHi = Text.NextCharEnd(text, probeHi);
+                }
+                if (probeHi < hi && Canvas.MeasureText(Text.Left(text, probeHi), fs) > budget) {
+                    int boundedHi = Text.PrevCharStart(text, probeHi);
+                    if (boundedHi >= lo && boundedHi < hi) { hi = boundedHi; }
+                }
+            } else {
+                int nextHi = Text.PrevCharStart(text, guess);
+                if (nextHi < hi) { hi = nextHi; }
+                int probeLo = hi;
+                for (int step = 0; step < 4 && probeLo > 0; step = step + 1) {
+                    probeLo = Text.PrevCharStart(text, probeLo);
+                }
+                if (probeLo > 0 && Canvas.MeasureText(Text.Left(text, probeLo), fs) <= budget) {
+                    lo = probeLo;
+                }
+            }
+        }
         while (lo < hi) {
             int mid = Text.ClampCharStart(text, hi - (hi - lo) / 2);
             if (mid <= lo) { mid = Text.NextCharEnd(text, lo); }
@@ -38,12 +119,19 @@ public class Text {
                 hi = nextHi;
             }
         }
-        string result = Text.Left(text, lo) + safeSuffix;
+        string result = Text.PrefixPlusSuffix(text, lo, safeSuffix);
         while (lo > 0 && Canvas.MeasureText(result, fs) > w) {
             int prev = Text.PrevCharStart(text, lo);
             if (prev >= lo) { lo = 0; result = safeSuffix; break; }
             lo = prev;
-            result = Text.Left(text, lo) + safeSuffix;
+            result = Text.PrefixPlusSuffix(text, lo, safeSuffix);
+        }
+        if (cacheSlot >= 0) {
+            Text.s_fitSrc[cacheSlot] = text;
+            Text.s_fitSuffix[cacheSlot] = safeSuffix;
+            Text.s_fitWidth[cacheSlot] = w;
+            Text.s_fitFlags[cacheSlot] = flags;
+            Text.s_fitOut[cacheSlot] = result;
         }
         return result;
     }

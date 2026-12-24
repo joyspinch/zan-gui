@@ -20,6 +20,7 @@ public class VirtualList : Control {
     private int builtFirst;
     private int builtLast;
     private VisibleRowHost rowHost;
+    private List<int> wantedScratch;
     private bool arrangingRows;
     private Rect viewportArea;
     private int layoutScrollY;
@@ -27,6 +28,7 @@ public class VirtualList : Control {
     public VirtualList() {
         this.InitControl("virtualList");
         this.rowHost = new VisibleRowHost(this, this);
+        this.wantedScratch = new List<int>(64);
         this.items = new List<string>();
         this.selected = 0 - 1;
         this.rowH = 0;
@@ -126,6 +128,7 @@ public class VirtualList : Control {
         rowAt = null;
         rowCount = 0;
         if (selected >= items.Count) { selected = -1; }
+        rowHost.EnsureRecycleCapacity(64);
         this.ReleaseRows();
     }
     public void Add(string row) {
@@ -139,6 +142,8 @@ public class VirtualList : Control {
             rowAt = build;
             rowCount = count;
             selected = -1;
+            if (build != null) { rowHost.DisableRecycling(); }
+            else { rowHost.EnsureRecycleCapacity(64); }
             this.ReleaseRows();
         }
     }
@@ -234,7 +239,19 @@ public class VirtualList : Control {
     }
     private Control CreateRow(int index) {
         RowAt build = rowAt;
-        if (build == null) { return new VirtualListStringRow(this, index, items[index]); }
+        if (build == null) {
+            string text = items[index];
+            bool isSelected = index == selected;
+            Control recycled = rowHost.TakeRecycledRow(index);
+            if (recycled is VirtualListStringRow) {
+                VirtualListStringRow reused = (VirtualListStringRow)recycled;
+                reused.Rebind(this, index, text, isSelected);
+                return reused;
+            }
+            VirtualListStringRow fresh = new VirtualListStringRow(this, index, text);
+            if (isSelected) { fresh.AddClass("selected"); }
+            return fresh;
+        }
         Control row = build(index);
         return row != null ? row : Panel.Root("vrow");
     }
@@ -247,9 +264,21 @@ public class VirtualList : Control {
             }
             if (complete) { this.SyncStringRows(); return true; }
         }
-        List<int> wanted = new List<int>();
+        int span = last - first;
+        if (rowAt == null) {
+            int needed = span > 0 ? span * 2 : 64;
+            if (needed < 64) { needed = 64; }
+            rowHost.EnsureRecycleCapacity(needed);
+        }
+        List<int> wanted = wantedScratch;
+        wantedScratch = null;
+        if (wanted == null) { wanted = new List<int>(span > 16 ? span : 16); }
+        else { wanted.Clear(); }
         for (int i = first; i < last; i = i + 1) { wanted.Add(i); }
-        if (!rowHost.Reconcile(wanted, this.CreateRow, app)) { return false; }
+        bool ok = rowHost.Reconcile(wanted, this.CreateRow, app);
+        wanted.Clear();
+        wantedScratch = wanted;
+        if (!ok) { return false; }
         builtFirst = first;
         builtLast = last;
         rowsStale = false;
@@ -267,6 +296,17 @@ internal class VirtualListStringRow : Button {
         owner = list;
         index = rowIndex;
         ClassName = "virtual-list-row";
+    }
+    internal void Rebind(VirtualList list, int rowIndex, string text, bool isSelected) {
+        owner = list;
+        index = rowIndex;
+        string safe = text != null ? text : "";
+        if (this.Label() != safe) { this.SetText(safe); }
+        string targetCls = isSelected ? "virtual-list-row selected" : "virtual-list-row";
+        if (ClassName != targetCls) {
+            ClassName = targetCls;
+            computedStyle = null;
+        }
     }
     public override void OnKeyDown(RoutedEventArgs e) {
         VirtualList list = owner;

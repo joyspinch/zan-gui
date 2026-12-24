@@ -6,20 +6,67 @@ public class VisibleRowHost {
     private weak Control body;
     private Dictionary<int, Control> rows;
     private List<int> indices;
+    private List<int> indicesScratch;
+    private List<Control> orderedScratch;
     private int revision;
     private bool reconciling;
     private List<Control> retired;
+    private List<int> retiredIndices;
     private bool retiring;
+    private Control[] recycleSlots;
+    private int recycleMask;
     public VisibleRowHost(Control owner, Control body) {
         this.owner = owner;
         this.body = body;
         rows = new Dictionary<int, Control>();
         indices = new List<int>();
+        indicesScratch = new List<int>(64);
+        orderedScratch = new List<Control>(64);
         retired = new List<Control>();
+        retiredIndices = new List<int>();
+        recycleSlots = null;
+        recycleMask = 0;
     }
     public int Revision() { return revision; }
     public void Invalidate() { revision = revision + 1; }
     public int Count() { return indices.Count; }
+
+    // 启用按索引模槽位亲和的退役行控件回收池（容量取 2 的幂，覆盖单屏窗口双倍容量以保证连续区间无碰撞）。
+    public void EnsureRecycleCapacity(int minCapacity) {
+        int cap = 64;
+        while (cap < minCapacity && cap < 4096) { cap = cap * 2; }
+        if (recycleSlots != null && recycleSlots.Length >= cap) { return; }
+        Control[] next = new Control[cap];
+        int nextMask = cap - 1;
+        if (recycleSlots != null) {
+            for (int i = 0; i < recycleSlots.Length; i = i + 1) {
+                Control c = recycleSlots[i];
+                if (c != null && c.parent == null) { next[i & nextMask] = c; }
+            }
+        }
+        recycleSlots = next;
+        recycleMask = nextMask;
+    }
+
+    public void DisableRecycling() {
+        recycleSlots = null;
+        recycleMask = 0;
+    }
+
+    public void ClearRecyclePool() {
+        if (recycleSlots == null) { return; }
+        for (int i = 0; i < recycleSlots.Length; i = i + 1) { recycleSlots[i] = null; }
+    }
+
+    public Control TakeRecycledRow(int index) {
+        if (recycleSlots == null || index < 0) { return null; }
+        int slot = index & recycleMask;
+        Control candidate = recycleSlots[slot];
+        if (candidate == null) { return null; }
+        recycleSlots[slot] = null;
+        if (candidate.parent != null) { return null; }
+        return candidate;
+    }
 
     // 统一虚拟列表/树的滚动视口同步、偏移裁剪与滚动条留白宽度计算。
     public static int ClampScrollViewport(Control owner, Control rowsBody,
@@ -61,9 +108,10 @@ public class VisibleRowHost {
     }
     public Control Row(int index) {
         Control container = body;
-        if (container == null || !rows.ContainsKey(index)) { return null; }
-        Control row = rows[index];
-        if (row == null || row.parent != container || container.IndexOf(row) < 0) { return null; }
+        if (container == null) { return null; }
+        Control row = null;
+        if (!rows.TryGetValue(index, out row) || row == null) { return null; }
+        if (row.parent != container || container.IndexOf(row) < 0) { return null; }
         return row;
     }
     private bool Current(int ticket, App app, Control parent, Control root, int rootGeneration) {
@@ -74,6 +122,11 @@ public class VisibleRowHost {
             && host.ContainsHostedControl(container) && container.FindApp() == app
             && (app == null || (app.rootControl == root && app.inputRootGeneration == rootGeneration));
     }
+    private void QueueRetired(Control row, int rowIndex) {
+        if (row == null || retired.Contains(row)) { return; }
+        retired.Add(row);
+        retiredIndices.Add(rowIndex);
+    }
     public void Reset() {
         revision = revision + 1;
         List<int> previous = indices;
@@ -81,8 +134,10 @@ public class VisibleRowHost {
         rows = new Dictionary<int, Control>();
         indices = new List<int>();
         for (int i = 0; i < previous.Count; i = i + 1) {
-            Control row = old.ContainsKey(previous[i]) ? old[previous[i]] : null;
-            if (row != null && !retired.Contains(row)) { retired.Add(row); }
+            int idx = previous[i];
+            Control row = null;
+            old.TryGetValue(idx, out row);
+            if (row != null) { this.QueueRetired(row, idx); }
         }
         this.DrainRetired();
     }
@@ -93,10 +148,23 @@ public class VisibleRowHost {
             while (retired.Count > 0) {
                 int last = retired.Count - 1;
                 Control row = retired[last];
+                int rowIdx = last < retiredIndices.Count ? retiredIndices[last] : -1;
                 Control container = body;
                 if (row != null && container != null && row.parent == container) { container.Remove(row); }
-                if (retired.Count > 0 && retired[retired.Count - 1] == row) { retired.RemoveAt(retired.Count - 1); }
-                else { retired.Remove(row); }
+                if (retired.Count > 0 && retired[retired.Count - 1] == row) {
+                    int popAt = retired.Count - 1;
+                    retired.RemoveAt(popAt);
+                    if (popAt < retiredIndices.Count) { retiredIndices.RemoveAt(popAt); }
+                } else {
+                    int at = retired.IndexOf(row);
+                    if (at >= 0) {
+                        retired.RemoveAt(at);
+                        if (at < retiredIndices.Count) { retiredIndices.RemoveAt(at); }
+                    }
+                }
+                if (recycleSlots != null && row != null && row.parent == null && rowIdx >= 0) {
+                    recycleSlots[rowIdx & recycleMask] = row;
+                }
             }
         } finally { retiring = false; }
     }
@@ -109,30 +177,50 @@ public class VisibleRowHost {
         Control parent = host.parent;
         Control root = app != null ? app.rootControl : null;
         int rootGeneration = app != null ? app.inputRootGeneration : 0;
-        List<int> requested = new List<int>();
-        requested.AddRange(wanted);
+        List<int> requested = indicesScratch;
+        indicesScratch = null;
+        if (requested == null) { requested = new List<int>(wanted.Count > 16 ? wanted.Count : 16); }
+        else { requested.Clear(); }
+        int wantedCount = wanted.Count;
+        bool contiguous = wantedCount > 0;
+        int wantedFirst = wantedCount > 0 ? wanted[0] : 0;
+        for (int i = 0; i < wantedCount; i = i + 1) {
+            int wIdx = wanted[i];
+            requested.Add(wIdx);
+            if (contiguous && wIdx != wantedFirst + i) { contiguous = false; }
+        }
+        int wantedLast = contiguous ? (wantedFirst + wantedCount) : 0;
         wanted = requested;
         int ticket = revision;
-        if (!this.Current(ticket, app, parent, root, rootGeneration)) { reconciling = false; return false; }
+        if (!this.Current(ticket, app, parent, root, rootGeneration)) {
+            requested.Clear();
+            indicesScratch = requested;
+            reconciling = false;
+            return false;
+        }
         try {
             this.DrainRetired();
             if (!this.Current(ticket, app, parent, root, rootGeneration)) { return false; }
             List<int> previous = indices;
             for (int i = 0; i < previous.Count; i = i + 1) {
                 int index = previous[i];
-                if (wanted.Contains(index)) { continue; }
-                Control row = rows.ContainsKey(index) ? rows[index] : null;
+                bool keep = contiguous ? (index >= wantedFirst && index < wantedLast) : wanted.Contains(index);
+                if (keep) { continue; }
+                Control row = null;
+                rows.TryGetValue(index, out row);
                 rows.Remove(index);
-                if (row != null && !retired.Contains(row)) { retired.Add(row); }
+                if (row != null) { this.QueueRetired(row, index); }
                 this.DrainRetired();
                 if (!this.Current(ticket, app, parent, root, rootGeneration)) { return false; }
             }
             indices = wanted;
+            previous.Clear();
+            indicesScratch = previous;
             for (int i = 0; i < wanted.Count; i = i + 1) {
                 int index = wanted[i];
-                if (rows.ContainsKey(index)) {
-                    Control existing = rows[index];
-                    if (existing == null || this.Row(index) != null) { continue; }
+                Control existing = null;
+                if (rows.TryGetValue(index, out existing)) {
+                    if (existing == null || (existing.parent == container && container.IndexOf(existing) >= 0)) { continue; }
                     rows.Remove(index);
                 }
                 Control row = build(index);
@@ -146,7 +234,7 @@ public class VisibleRowHost {
                         container = body;
                         if (host != null && container != null && host.FindApp() == app && host.parent == parent
                             && row.parent == container) {
-                            if (!retired.Contains(row)) { retired.Add(row); }
+                            this.QueueRetired(row, index);
                             this.DrainRetired();
                         }
                         return false;
@@ -165,16 +253,24 @@ public class VisibleRowHost {
             }
             container = body;
             if (container == null) { return false; }
-            List<Control> ordered = new List<Control>();
+            List<Control> ordered = orderedScratch;
+            orderedScratch = null;
+            if (ordered == null) { ordered = new List<Control>(wanted.Count + 4); }
+            else { ordered.Clear(); }
             for (int i = 0; i < wanted.Count; i = i + 1) {
                 Control row = this.Row(wanted[i]);
-                if (row != null && !ordered.Contains(row)) { ordered.Add(row); }
+                if (row != null && (contiguous || !ordered.Contains(row))) { ordered.Add(row); }
             }
-            for (int i = 0; i < container.ChildCount(); i = i + 1) {
-                Control child = container.ChildAt(i);
-                if (!ordered.Contains(child)) { ordered.Add(child); }
+            int childCount = container.ChildCount();
+            if (ordered.Count != childCount) {
+                for (int i = 0; i < childCount; i = i + 1) {
+                    Control child = container.ChildAt(i);
+                    if (!ordered.Contains(child)) { ordered.Add(child); }
+                }
             }
             container.ReorderChildren(ordered);
+            ordered.Clear();
+            orderedScratch = ordered;
             return true;
         } finally { reconciling = false; }
     }

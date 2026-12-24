@@ -231,7 +231,10 @@ public partial class Control : StyleNode, AppLoopOwner {
         set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().a11yRole = value; }
     }
     public string a11yLabel {
-        get { return this.extra != null ? this.extra.a11yLabel : ""; }
+        get {
+            if (this.extra != null && this.extra.a11yLabel.Length > 0) { return this.extra.a11yLabel; }
+            return this.ResolveLazyA11yLabel();
+        }
         set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().a11yLabel = value; }
     }
     public string a11yValue {
@@ -316,8 +319,10 @@ public partial class Control : StyleNode, AppLoopOwner {
         if (this.extra != null && this.extra.a11yRole.Length > 0) { return this.extra.a11yRole; }
         return fallback;
     }
+    public virtual string ResolveLazyA11yLabel() { return ""; }
     public string EffectiveA11yLabel(string fallback) {
-        if (this.extra != null && this.extra.a11yLabel.Length > 0) { return this.extra.a11yLabel; }
+        string lbl = this.a11yLabel;
+        if (lbl.Length > 0) { return lbl; }
         return fallback;
     }
     string Class;
@@ -559,7 +564,9 @@ public partial class Control : StyleNode, AppLoopOwner {
     void SetHostApp(App host) {
         if (this.app != host) {
             this.app = host;
-            this.computedStyle = null;
+            if (host != null && this.computedStyleApp != host) {
+                this.computedStyle = null;
+            }
             this.paintedStyle = null;
             this.surfaceNormal = null;
             this.surfaceTarget = null;
@@ -685,25 +692,49 @@ public partial class Control : StyleNode, AppLoopOwner {
         this.Invalidate();
     }
     public void ReorderChildren(List<Control> ordered) {
-        if (ordered == null || ordered.Count != childNodes.Count) {
+        int count = childNodes.Count;
+        if (ordered == null || ordered.Count != count) {
             throw new ArgumentException("Child order must contain every current child once.");
         }
         bool changed = false;
-        for (int i = 0; i < ordered.Count; i = i + 1) {
+        for (int i = 0; i < count; i = i + 1) {
             if (childNodes[i] != ordered[i]) { changed = true; break; }
         }
         if (!changed) { return; }
-        Dict<Control, bool> remaining = new Dict<Control, bool>();
-        for (int i = 0; i < childNodes.Count; i = i + 1) { remaining.Add(childNodes[i], true); }
-        for (int i = 0; i < ordered.Count; i = i + 1) {
-            Control child = ordered[i];
-            if (child == null || child.parent != this || !remaining.ContainsKey(child)) {
-                throw new ArgumentException("Child order must contain every current child once.");
+        for (int i = 0; i < count; i = i + 1) { childNodes[i].childIndex = i; }
+        if (count <= 64) {
+            ulong seen = 0UL;
+            for (int i = 0; i < count; i = i + 1) {
+                Control child = ordered[i];
+                if (child == null || child.parent != this) {
+                    throw new ArgumentException("Child order must contain every current child once.");
+                }
+                int idx = child.childIndex;
+                if (idx < 0 || idx >= count || childNodes[idx] != child) {
+                    throw new ArgumentException("Child order must contain every current child once.");
+                }
+                ulong bit = 1UL << idx;
+                if ((seen & bit) != 0UL) {
+                    throw new ArgumentException("Child order must contain every current child once.");
+                }
+                seen = seen | bit;
             }
-            remaining.Remove(child);
+        } else {
+            bool[] seenArr = new bool[count];
+            for (int i = 0; i < count; i = i + 1) {
+                Control child = ordered[i];
+                if (child == null || child.parent != this) {
+                    throw new ArgumentException("Child order must contain every current child once.");
+                }
+                int idx = child.childIndex;
+                if (idx < 0 || idx >= count || childNodes[idx] != child || seenArr[idx]) {
+                    throw new ArgumentException("Child order must contain every current child once.");
+                }
+                seenArr[idx] = true;
+            }
         }
         this.PrepareChildMutation();
-        for (int i = 0; i < ordered.Count; i = i + 1) { childNodes[i] = ordered[i]; ordered[i].childIndex = i; }
+        for (int i = 0; i < count; i = i + 1) { childNodes[i] = ordered[i]; ordered[i].childIndex = i; }
         this.NoteStructureChange(null);
         this.Invalidate();
     }
