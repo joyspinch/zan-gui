@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Zan.Gui.Engine.Core;
+using Zan.Gui.Platform.MacOS;
 
 namespace Zan.Gui.Graphics;
 
@@ -29,25 +30,35 @@ internal static class MacCoreText {
     static nint fill;
     static nint position;
     static nint draw;
+    static nint setAllowsAntialias;
+    static nint setShouldAntialias;
+    static nint setAllowsSmooth;
+    static nint setShouldSmooth;
+    static nint setAllowsSubpixelPos;
+    static nint setShouldSubpixelPos;
+    static nint setAllowsSubpixelQuant;
+    static nint setShouldSubpixelQuant;
+    static nint scaleCtm;
     static nint attrEntriesScratch;
     static bool initialized;
     static bool available;
-    // CTFont per (size, bold): CTFontCreateUIFontForLanguage on every measure/draw was the
+    // CTFont per (logicalSize, bold): CTFontCreateUIFontForLanguage on every measure/draw was the
     // dominant macOS text cost.  Bounded; sizes past the cap are created and released per call.
     static Dictionary<int, nint> fonts = new Dictionary<int, nint>();
     const int MaxCachedFonts = 96;
-    // Width per (size, text): Canvas.MeasureText only caches short strings, every other measure
-    // used to rebuild CFString/CFDictionary/CTLine.  Cleared wholesale at the cap (cheap to refill).
-    static Dictionary<int, Dictionary<string, int>> widths = new Dictionary<int, Dictionary<string, int>>();
+    // Width per (size, bold, scalePct, text): Canvas.MeasureText only caches short strings, every
+    // other measure used to rebuild CFString/CFDictionary/CTLine.  Cleared wholesale at the cap.
+    static Dictionary<long, Dictionary<string, int>> widths = new Dictionary<long, Dictionary<string, int>>();
     static int widthCount;
     const int MaxCachedWidths = 32768;
+    static int cachedMetricScalePct = 0;
     static int[] cachedHeights = new int[256];
     static int[] cachedAscents = new int[256];
-    // Rasterized masks, two generations keyed by (size, bold) then text.  A hit in the old
+    // Rasterized masks, two generations keyed by (size, bold, scalePct) then text.  A hit in the old
     // generation is promoted, so a screen with more distinct strings than one generation holds
     // keeps every visible string instead of wiping the whole cache each frame.
-    static Dictionary<int, Dictionary<string, GuiGlyphTile>> masks = new Dictionary<int, Dictionary<string, GuiGlyphTile>>();
-    static Dictionary<int, Dictionary<string, GuiGlyphTile>> oldMasks = new Dictionary<int, Dictionary<string, GuiGlyphTile>>();
+    static Dictionary<long, Dictionary<string, GuiGlyphTile>> masks = new Dictionary<long, Dictionary<string, GuiGlyphTile>>();
+    static Dictionary<long, Dictionary<string, GuiGlyphTile>> oldMasks = new Dictionary<long, Dictionary<string, GuiGlyphTile>>();
     static int maskCount;
     static int cacheBytes;
     const int MaxMasksPerGeneration = 4096;
@@ -95,6 +106,15 @@ internal static class MacCoreText {
         MacCoreText.bitmap = Interop.Symbol(cg, "CGBitmapContextCreate");
         MacCoreText.fill = Interop.Symbol(cg, "CGContextSetGrayFillColor");
         MacCoreText.position = Interop.Symbol(cg, "CGContextSetTextPosition");
+        MacCoreText.setAllowsAntialias = Interop.Symbol(cg, "CGContextSetAllowsAntialiasing");
+        MacCoreText.setShouldAntialias = Interop.Symbol(cg, "CGContextSetShouldAntialias");
+        MacCoreText.setAllowsSmooth = Interop.Symbol(cg, "CGContextSetAllowsFontSmoothing");
+        MacCoreText.setShouldSmooth = Interop.Symbol(cg, "CGContextSetShouldSmoothFonts");
+        MacCoreText.setAllowsSubpixelPos = Interop.Symbol(cg, "CGContextSetAllowsFontSubpixelPositioning");
+        MacCoreText.setShouldSubpixelPos = Interop.Symbol(cg, "CGContextSetShouldSubpixelPositionFonts");
+        MacCoreText.setAllowsSubpixelQuant = Interop.Symbol(cg, "CGContextSetAllowsFontSubpixelQuantization");
+        MacCoreText.setShouldSubpixelQuant = Interop.Symbol(cg, "CGContextSetShouldSubpixelQuantizeFonts");
+        MacCoreText.scaleCtm = Interop.Symbol(cg, "CGContextScaleCTM");
         nint grayFactory = Interop.Symbol(cg, "CGColorSpaceCreateDeviceGray");
         if (grayFactory == 0 || MacCoreText.createString == 0 || MacCoreText.release == 0 ||
             MacCoreText.dictionaryKeys == 0 || MacCoreText.dictionaryValues == 0 ||
@@ -120,17 +140,39 @@ internal static class MacCoreText {
         if (value != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.release, value); }
     }
 
+    // Retina 光学字号修正：macOS 的 San Francisco 字体在 >= 20pt 时会从 SF Pro Text 切到
+    // 更细、字距更紧的 SF Pro Display。Zan.Gui 传入的是物理像素字号（2x 屏 13pt = 26px），
+    // 若直接把 26 传给 CTFont，正文会误用 Display 变体。按逻辑 pt 建字形并由 CTM 缩放即可命中 Text。
+    static double EffectiveOpticalScale(float pixelSize, out int scalePct) {
+        int pct = MacPlatform.CurrentBackingScale();
+        if (pct < 105 || pixelSize < 16.0f || MacCoreText.scaleCtm == 0) {
+            scalePct = 100;
+            return 1.0;
+        }
+        scalePct = pct;
+        return (double)pct / 100.0;
+    }
+
     // Returned fonts are owned by the cache unless `owned` is true (caller must Release).
     // 正字号的浮点位型用符号位区分粗体，两级缓存都保留分数缩放后的字号。
     static int FontKey(float size, bool bold) { return BitConverter.SingleToInt32Bits(bold ? -size : size); }
 
-    static nint Font(float size, bool bold, out bool owned) {
+    static long TileKey(float size, bool bold, int scalePct) {
+        long f = (long)(uint)MacCoreText.FontKey(size, bold);
+        return (f << 16) | (long)(scalePct & 65535);
+    }
+
+    static long MeasureKey(int size, bool bold, int scalePct) {
+        return ((long)size << 20) | (bold ? (1L << 19) : 0L) | (long)(scalePct & 65535);
+    }
+
+    static nint Font(float logicalSize, bool bold, out bool owned) {
         owned = false;
-        int key = MacCoreText.FontKey(size, bold);
+        int key = MacCoreText.FontKey(logicalSize, bold);
         nint font = (nint)0;
         if (MacCoreText.fonts.TryGetValue(key, out font)) { return font; }
         // kCTFontUIFontSystem and kCTFontUIFontEmphasizedSystem.
-        font = NativeMemory.InvokeWithCC<nint>("c", MacCoreText.createFont, bold ? 3 : 2, (double)size, (nint)0);
+        font = NativeMemory.InvokeWithCC<nint>("c", MacCoreText.createFont, bold ? 3 : 2, (double)logicalSize, (nint)0);
         if (font == 0) { return font; }
         if (MacCoreText.fonts.Count < MacCoreText.MaxCachedFonts) {
             MacCoreText.fonts[key] = font;
@@ -140,6 +182,19 @@ internal static class MacCoreText {
 
     static void ReleaseOwned(nint font, bool owned) {
         if (owned) { MacCoreText.Release(font); }
+    }
+
+    static void ConfigureCrispContext(nint context) {
+        // 开启清晰灰度抗锯齿与亚像素定位；关闭遗留 LCD 水平字体平滑（FontSmoothing）与量化，
+        // 避免与 GPU/CPU 后端的 GlyphGamma 叠加形成双重加粗发虚。
+        if (MacCoreText.setAllowsAntialias != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setAllowsAntialias, context, 1); }
+        if (MacCoreText.setShouldAntialias != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setShouldAntialias, context, 1); }
+        if (MacCoreText.setAllowsSmooth != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setAllowsSmooth, context, 0); }
+        if (MacCoreText.setShouldSmooth != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setShouldSmooth, context, 0); }
+        if (MacCoreText.setAllowsSubpixelPos != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setAllowsSubpixelPos, context, 1); }
+        if (MacCoreText.setShouldSubpixelPos != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setShouldSubpixelPos, context, 1); }
+        if (MacCoreText.setAllowsSubpixelQuant != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setAllowsSubpixelQuant, context, 0); }
+        if (MacCoreText.setShouldSubpixelQuant != 0) { NativeMemory.InvokeWithCC<int>("c", MacCoreText.setShouldSubpixelQuant, context, 0); }
     }
 
     static nint Line(string text, nint font) {
@@ -170,24 +225,35 @@ internal static class MacCoreText {
         return NativeMemory.InvokeWithCC<double>("c", MacCoreText.lineWidth, line, (nint)0, (nint)0, (nint)0);
     }
 
-    static int Height(nint font) {
+    static int Height(nint font, double scale) {
         double a = NativeMemory.InvokeWithCC<double>("c", MacCoreText.ascent, font);
         double d = NativeMemory.InvokeWithCC<double>("c", MacCoreText.descent, font);
         double l = NativeMemory.InvokeWithCC<double>("c", MacCoreText.leading, font);
-        return (int)Math.Ceiling(a + d + l);
+        return (int)Math.Ceiling((a + d + l) * scale);
     }
 
     internal static int FontMetric(int size, bool height) {
+        int curScalePct = MacPlatform.CurrentBackingScale();
+        if (MacCoreText.cachedMetricScalePct != curScalePct) {
+            for (int i = 0; i < 256; i = i + 1) {
+                MacCoreText.cachedHeights[i] = 0;
+                MacCoreText.cachedAscents[i] = 0;
+            }
+            MacCoreText.cachedMetricScalePct = curScalePct;
+        }
         if (size > 0 && size < 256) {
             int hit = height ? MacCoreText.cachedHeights[size] : MacCoreText.cachedAscents[size];
             if (hit > 0) { return hit; }
         }
         if (!MacCoreText.Initialize()) { return 0; }
+        int scalePct = 100;
+        double scale = MacCoreText.EffectiveOpticalScale((float)size, out scalePct);
+        float logicalSize = (float)((double)size / scale);
         bool owned = false;
-        nint font = MacCoreText.Font(size, false, out owned);
+        nint font = MacCoreText.Font(logicalSize, false, out owned);
         if (font == 0) { return 0; }
         try {
-            int val = height ? MacCoreText.Height(font) : (int)Math.Ceiling(NativeMemory.InvokeWithCC<double>("c", MacCoreText.ascent, font));
+            int val = height ? MacCoreText.Height(font, scale) : (int)Math.Ceiling(NativeMemory.InvokeWithCC<double>("c", MacCoreText.ascent, font) * scale);
             if (size > 0 && size < 256 && val > 0) {
                 if (height) { MacCoreText.cachedHeights[size] = val; } else { MacCoreText.cachedAscents[size] = val; }
             }
@@ -221,15 +287,23 @@ internal static class MacCoreText {
     }
 
     internal static int Measure(string text, int size) {
+        return MacCoreText.Measure(text, size, false);
+    }
+
+    internal static int Measure(string text, int size, bool bold) {
         if (!MacCoreText.Initialize()) { return 0; }
         if (text == null || text.Length == 0) { return 0; }
+        int scalePct = 100;
+        double scale = MacCoreText.EffectiveOpticalScale((float)size, out scalePct);
+        long mkey = MacCoreText.MeasureKey(size, bold, scalePct);
         Dictionary<string, int> bySize = null;
-        if (MacCoreText.widths.TryGetValue(size, out bySize)) {
+        if (MacCoreText.widths.TryGetValue(mkey, out bySize)) {
             int cached = 0;
             if (bySize.TryGetValue(text, out cached)) { return cached; }
         }
+        float logicalSize = (float)((double)size / scale);
         bool owned = false;
-        nint font = MacCoreText.Font(size, false, out owned);
+        nint font = MacCoreText.Font(logicalSize, bold, out owned);
         if (font == 0) { return 0; }
         double width = 0.0;
         try {
@@ -239,15 +313,15 @@ internal static class MacCoreText {
                 foreach (string row in MacCoreText.Lines(text)) { width = Math.Max(width, MacCoreText.RowWidth(row, font)); }
             }
         } finally { MacCoreText.ReleaseOwned(font, owned); }
-        int result = (int)Math.Ceiling(width);
+        int result = (int)Math.Ceiling(width * scale);
         if (MacCoreText.widthCount >= MacCoreText.MaxCachedWidths) {
             MacCoreText.widths.Clear();
             MacCoreText.widthCount = 0;
             bySize = null;
         }
-        if (bySize == null && !MacCoreText.widths.TryGetValue(size, out bySize)) {
+        if (bySize == null && !MacCoreText.widths.TryGetValue(mkey, out bySize)) {
             bySize = new Dictionary<string, int>();
-            MacCoreText.widths[size] = bySize;
+            MacCoreText.widths[mkey] = bySize;
         }
         bySize[text] = result;
         MacCoreText.widthCount = MacCoreText.widthCount + 1;
@@ -257,7 +331,7 @@ internal static class MacCoreText {
     // Padding around a rasterized mask; callers offset draws by -Padding(size).
     internal static int Padding(float size) { return Math.Max(2, (int)size / 4); }
 
-    static GuiGlyphTile LookupMask(Dictionary<int, Dictionary<string, GuiGlyphTile>> gen, int key, string text) {
+    static GuiGlyphTile LookupMask(Dictionary<long, Dictionary<string, GuiGlyphTile>> gen, long key, string text) {
         Dictionary<string, GuiGlyphTile> bucket = null;
         if (!gen.TryGetValue(key, out bucket)) { return null; }
         GuiGlyphTile tile = null;
@@ -265,11 +339,11 @@ internal static class MacCoreText {
         return null;
     }
 
-    static void StoreMask(int key, string text, GuiGlyphTile tile, int bytes) {
+    static void StoreMask(long key, string text, GuiGlyphTile tile, int bytes) {
         if (MacCoreText.maskCount >= MacCoreText.MaxMasksPerGeneration ||
             MacCoreText.cacheBytes + bytes > MacCoreText.MaxMaskBytesPerGeneration) {
             MacCoreText.oldMasks = MacCoreText.masks;
-            MacCoreText.masks = new Dictionary<int, Dictionary<string, GuiGlyphTile>>();
+            MacCoreText.masks = new Dictionary<long, Dictionary<string, GuiGlyphTile>>();
             MacCoreText.maskCount = 0;
             MacCoreText.cacheBytes = 0;
         }
@@ -285,13 +359,16 @@ internal static class MacCoreText {
 
     internal static GuiGlyphTile Rasterize(string text, float size, bool bold) {
         if (!MacCoreText.Initialize() || size > 1024.0f) { return null; }
-        int key = MacCoreText.FontKey(size, bold);
+        int scalePct = 100;
+        double scale = MacCoreText.EffectiveOpticalScale(size, out scalePct);
+        long key = MacCoreText.TileKey(size, bold, scalePct);
         GuiGlyphTile tile = MacCoreText.LookupMask(MacCoreText.masks, key, text);
         if (tile != null) { return tile; }
         tile = MacCoreText.LookupMask(MacCoreText.oldMasks, key, text);
         if (tile != null) { MacCoreText.StoreMask(key, text, tile, tile.Width * tile.Height); return tile; }
+        float logicalSize = (float)((double)size / scale);
         bool owned = false;
-        nint font = MacCoreText.Font(size, bold, out owned);
+        nint font = MacCoreText.Font(logicalSize, bold, out owned);
         if (font == 0) { return null; }
         List<string> rows = MacCoreText.Lines(text);
         List<nint> lines = new List<nint>();
@@ -299,15 +376,16 @@ internal static class MacCoreText {
         bool pooledPixels = false;
         nint context = (nint)0;
         try {
-            double width = 0.0;
+            double widthLogical = 0.0;
             foreach (string row in rows) {
                 nint line = row == "" ? (nint)0 : MacCoreText.Line(row, font);
                 lines.Add(line);
-                if (line != 0) { width = Math.Max(width, MacCoreText.Width(line)); }
+                if (line != 0) { widthLogical = Math.Max(widthLogical, MacCoreText.Width(line)); }
             }
             int padding = MacCoreText.Padding(size);
-            int step = MacCoreText.Height(font);
-            int w = (int)Math.Ceiling(width) + 2 * padding;
+            int step = MacCoreText.Height(font, scale);
+            int pixelWidth = (int)Math.Ceiling(widthLogical * scale);
+            int w = pixelWidth + 2 * padding;
             long height = (long)step * lines.Count + 2L * padding;
             if (w <= 0 || height <= 0 || (long)w * height > 4194304L) { return null; }
             int h = (int)height;
@@ -325,14 +403,20 @@ internal static class MacCoreText {
             context = NativeMemory.InvokeWithCC<nint>("c", MacCoreText.bitmap, pixels, (long)w, (long)h,
                 8L, (long)w, MacCoreText.gray, 0U);
             if (context == 0) { return null; }
+            MacCoreText.ConfigureCrispContext(context);
+            if (scale > 1.01) {
+                NativeMemory.InvokeWithCC<int>("c", MacCoreText.scaleCtm, context, scale, scale);
+            }
             NativeMemory.InvokeWithCC<int>("c", MacCoreText.fill, context, 1.0, 1.0);
-            double baseline = (double)(h - padding) - Math.Round(NativeMemory.InvokeWithCC<double>("c", MacCoreText.ascent, font));
+            double ascentPx = Math.Round(NativeMemory.InvokeWithCC<double>("c", MacCoreText.ascent, font) * scale);
+            double baselinePx = (double)(h - padding) - ascentPx;
+            double drawX = (double)padding / scale;
             foreach (nint line in lines) {
                 if (line != 0) {
-                    NativeMemory.InvokeWithCC<int>("c", MacCoreText.position, context, (double)padding, baseline);
+                    NativeMemory.InvokeWithCC<int>("c", MacCoreText.position, context, drawX, baselinePx / scale);
                     NativeMemory.InvokeWithCC<int>("c", MacCoreText.draw, line, context);
                 }
-                baseline = baseline - (double)step;
+                baselinePx = baselinePx - (double)step;
             }
             byte[] coverage = new byte[bytes];
             Marshal.Copy(pixels, coverage, 0, bytes);
@@ -341,7 +425,7 @@ internal static class MacCoreText {
             uint id = MacCoreText.nextTileId;
             MacCoreText.nextTileId = MacCoreText.nextTileId + 1U;
             if (MacCoreText.nextTileId == 0U) { MacCoreText.nextTileId = 0x80000001U; }
-            tile = new GuiGlyphTile(id, 1U, w, h, 0, 0, (int)Math.Ceiling(width), 1, 0, coverage);
+            tile = new GuiGlyphTile(id, 1U, w, h, 0, 0, pixelWidth, 1, 0, coverage);
             MacCoreText.StoreMask(key, text, tile, bytes);
             return tile;
         } finally {

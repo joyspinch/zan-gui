@@ -1,6 +1,7 @@
 #if MACOS
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Zan.Gui;
 using Zan.Gui.Backend;
@@ -224,10 +225,10 @@ public partial class MacPlatform {
     }
 
     // ---- vsync：NSView 显示链路（macOS 14+，主线程 run loop 回调，跟随窗口所在屏幕刷新率） ----
-    public bool RequestDisplayFrame(nint hwnd) {
-        if (!MacPlatform.EnsureInit() || MacPlatform.HasNoMainScreen()) { return false; }
-        MacWinRecord rec = MacPlatform.FindWin(hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin);
-        if (rec == null || rec.ContentView == (nint)0 || MacPlatform.delegateObj == (nint)0) { return false; }
+    internal static bool EnsureDisplayLink(MacWinRecord rec) {
+        if (rec == null || rec.ContentView == (nint)0 || MacPlatform.delegateObj == (nint)0 || MacPlatform.HasNoMainScreen()) {
+            return false;
+        }
         if (rec.DisplayLink == (nint)0) {
             if (!MacPlatform.ObjcResponds(rec.ContentView, "displayLinkWithTarget:selector:")) { return false; }
             nint link = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView,
@@ -242,13 +243,84 @@ public partial class MacPlatform {
                 runLoop, MacPlatform.CommonRunLoopModes());
             rec.DisplayLink = link;
             rec.LinkPaused = false;
-        }
-        rec.FrameArmed = true;
-        rec.IdleTicks = 0;
-        if (rec.LinkPaused) {
+        } else if (rec.LinkPaused) {
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.DisplayLink, MacPlatform.MacSel("setPaused:"), 0);
             rec.LinkPaused = false;
         }
+        return true;
+    }
+
+    // 外接显示器休眠唤醒、跨屏 backing 切换或窗口隐藏后重现时，旧 CADisplayLink 可能绑定已失效的
+    // CGDirectDisplayID 而永久停摆：主动销毁旧链路，并在有挂起帧或高刷保活期内原地重建。
+    internal static void ResetDisplayLink(MacWinRecord rec) {
+        if (rec == null) { return; }
+        bool wasArmed = rec.FrameArmed;
+        bool keepHold = !rec.LinkPaused && rec.Focused && rec.ProMotionHoldUntilMs > Stopwatch.GetMilliseconds();
+        if (rec.DisplayLink != (nint)0) {
+            MacPlatform.ObjcSend(rec.DisplayLink, "invalidate");
+            MacPlatform.ObjcRelease(rec.DisplayLink);
+            rec.DisplayLink = (nint)0;
+            rec.LinkPaused = true;
+            rec.LinkResetCount = rec.LinkResetCount + 1L;
+        }
+        rec.IdleTicks = 0;
+        if (rec.Visible && rec.NsWindow != (nint)0 && !MacPlatform.HasNoMainScreen()) {
+            if (wasArmed) {
+                if (MacPlatform.EnsureDisplayLink(rec)) {
+                    rec.FrameArmed = true;
+                } else {
+                    rec.FrameArmed = false;
+                    rec.FrameReady = true;
+                    MacPlatform.PostWake();
+                }
+            } else if (keepHold) {
+                MacPlatform.EnsureDisplayLink(rec);
+            }
+        }
+    }
+
+    internal static double QueryWindowRefreshRate(MacWinRecord rec) {
+        // 先问窗口所在屏幕的 NSScreen.maximumFramesPerSecond（macOS 12+）：内建屏（含 ProMotion
+        // 120 Hz）的 CGDisplayModeGetRefreshRate 恒为 0。
+        if (rec != null && rec.NsWindow != (nint)0) {
+            nint screen = MacPlatform.ObjcSend(rec.NsWindow, "screen");
+            if (screen != (nint)0 && MacPlatform.ObjcResponds(screen, "maximumFramesPerSecond")) {
+                long fps = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, screen,
+                    MacPlatform.MacSel("maximumFramesPerSecond"));
+                if (fps >= 24L && fps <= 480L) { return (double)fps; }
+            }
+        }
+        if (MacPlatform.fnCgMainDisplayId != (nint)0 && MacPlatform.fnCgDisplayCopyDisplayMode != (nint)0
+            && MacPlatform.fnCgDisplayModeGetRefreshRate != (nint)0) {
+            uint disp = NativeMemory.InvokeWithCC<uint>("c", MacPlatform.fnCgMainDisplayId);
+            nint mode = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgDisplayCopyDisplayMode, disp);
+            if (mode != (nint)0) {
+                double hz = NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnCgDisplayModeGetRefreshRate, mode);
+                if (MacPlatform.fnCgDisplayModeRelease != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgDisplayModeRelease, mode);
+                }
+                if (hz >= 24.0 && hz <= 480.0) { return hz; }
+            }
+        }
+        return 60.0;
+    }
+
+    // ProMotion (>60Hz) 输入后 1 秒高刷保活：维持活跃 CADisplayLink 防止面板回落 60Hz 造成下一笔交互首帧爬坡迟滞；
+    // 60Hz 普通屏直接跳过，且空转保活期不发 PostWake()，UI 线程 WaitEvent 保持零轮询真睡眠。
+    internal static void NoteInteractiveInput(MacWinRecord rec) {
+        if (rec == null || !rec.Visible || !rec.Focused) { return; }
+        if (MacPlatform.QueryWindowRefreshRate(rec) <= 61.0) { return; }
+        rec.ProMotionHoldUntilMs = Stopwatch.GetMilliseconds() + 1000L;
+        rec.IdleTicks = 0;
+        MacPlatform.EnsureDisplayLink(rec);
+    }
+
+    public bool RequestDisplayFrame(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || MacPlatform.HasNoMainScreen()) { return false; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin);
+        if (rec == null || !MacPlatform.EnsureDisplayLink(rec)) { return false; }
+        rec.FrameArmed = true;
+        rec.IdleTicks = 0;
         return true;
     }
 

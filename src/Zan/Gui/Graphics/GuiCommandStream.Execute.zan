@@ -50,7 +50,7 @@ internal sealed partial class GuiCommandStream {
     }
 
     private static bool TryIntermediateDrawBounds(
-        nint p, long nb, int op, string[] strs,
+        nint p, long nb, int op, string[] strs, GuiNativeBitmapEntry[] imgs,
         int simX0, int simY0, int simX1, int simY1,
         out int bx0, out int by0, out int bx1, out int by1
     ) {
@@ -61,6 +61,15 @@ internal sealed partial class GuiCommandStream {
             int y = NativeMemory.At<int>(p, nb + 3L);
             int w = NativeMemory.At<int>(p, nb + 4L);
             int h = NativeMemory.At<int>(p, nb + 5L);
+            if (op == OpBlit && (w <= 0 || h <= 0)) {
+                int imgSlot = NativeMemory.At<int>(p, nb + 10L);
+                GuiNativeBitmapEntry img = (imgs != null && imgSlot >= 0 && imgSlot < imgs.Length) ? imgs[imgSlot] : null;
+                GuiBitmap bmp = img != null ? img.Bitmap : null;
+                if (bmp != null) {
+                    if (w <= 0) { w = bmp.Width; }
+                    if (h <= 0) { h = bmp.Height; }
+                }
+            }
             if (w <= 0 || h <= 0) { return true; }
             bx0 = x > simX0 ? x : simX0;
             by0 = y > simY0 ? y : simY0;
@@ -88,7 +97,7 @@ internal sealed partial class GuiCommandStream {
         if (op == OpFillCircle || op == OpDrawCircle || op == OpFillRadial || op == OpFillSector) {
             int cx = NativeMemory.At<int>(p, nb + 2L);
             int cy = NativeMemory.At<int>(p, nb + 3L);
-            int rad = NativeMemory.At<int>(p, nb + 4L);
+            int rad = NativeMemory.At<int>(p, op == OpFillSector ? nb + 5L : nb + 4L);
             int pad = (op == OpDrawCircle ? NativeMemory.At<int>(p, nb + 6L) : 0) + rad + 4;
             bx0 = (cx - pad) > simX0 ? (cx - pad) : simX0;
             by0 = (cy - pad) > simY0 ? (cy - pad) : simY0;
@@ -114,23 +123,34 @@ internal sealed partial class GuiCommandStream {
             return true;
         }
         if (op == OpDrawText) {
+            int tx = NativeMemory.At<int>(p, nb + 2L);
             int ty = NativeMemory.At<int>(p, nb + 3L);
             int fs = (int)Math.Ceiling((double)NativeMemory.At<float>(p, nb + 5L));
             int ang = NativeMemory.At<int>(p, nb + 7L);
             int tSlot = NativeMemory.At<int>(p, nb + 8L);
+            long linOff = NativeMemory.At<long>(p, (nb + 10L) / 2L);
             string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
-            bool single = ang == 0 && fs > 0 && fs <= 128 && txt != null;
+            if (txt != null && txt.Length == 0) { return true; }
+            bool single = ang == 0 && linOff < 0L && fs > 0 && fs <= 256 && txt != null;
+            bool hasWide = false;
             if (single) {
                 for (int k = 0; k < txt.Length; k = k + 1) {
                     char ch = txt[k];
                     if (ch == '\n' || ch == '\r') { single = false; break; }
+                    if (ch == '\t' || (ch >= '\u2E3A' && ch <= '\u2E3B') || (ch >= '\uFB50' && ch <= '\uFDFF')) {
+                        hasWide = true;
+                    }
                 }
             }
             if (single) {
+                int lpad = (fs >> 1) + 6;
+                long maxAdv = (long)txt.Length * (long)(hasWide ? fs * 12 : fs * 2) + (long)lpad + 12L;
+                long lx = (long)tx - (long)lpad;
+                long rx = (long)tx + maxAdv;
+                bx0 = lx > (long)simX0 ? (lx < (long)simX1 ? (int)lx : simX1) : simX0;
+                bx1 = rx < (long)simX1 ? (rx > (long)simX0 ? (int)rx : simX0) : simX1;
                 int top = ty - fs - 4;
                 int bot = ty + fs * 2 + 8;
-                bx0 = simX0;
-                bx1 = simX1;
                 by0 = top > simY0 ? top : simY0;
                 by1 = bot < simY1 ? bot : simY1;
             } else { bx0 = simX0; by0 = simY0; bx1 = simX1; by1 = simY1; }
@@ -161,24 +181,34 @@ internal sealed partial class GuiCommandStream {
             return true;
         }
         if (op == OpDrawTextOutlined) {
+            int tx = NativeMemory.At<int>(p, nb + 2L);
             int ty = NativeMemory.At<int>(p, nb + 3L);
             int fs = NativeMemory.At<int>(p, nb + 6L);
             int o = NativeMemory.At<int>(p, nb + 7L);
             if (o < 0) { o = 0; }
             int tSlot = NativeMemory.At<int>(p, nb + 8L);
             string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
-            bool single = fs > 0 && fs <= 128 && txt != null;
+            if (txt != null && txt.Length == 0) { return true; }
+            bool single = fs > 0 && fs <= 256 && txt != null;
+            bool hasWide = false;
             if (single) {
                 for (int k = 0; k < txt.Length; k = k + 1) {
                     char ch = txt[k];
                     if (ch == '\n' || ch == '\r') { single = false; break; }
+                    if (ch == '\t' || (ch >= '\u2E3A' && ch <= '\u2E3B') || (ch >= '\uFB50' && ch <= '\uFDFF')) {
+                        hasWide = true;
+                    }
                 }
             }
             if (single) {
+                int lpad = (fs >> 1) + 6 + o;
+                long maxAdv = (long)txt.Length * (long)(hasWide ? fs * 12 : fs * 2) + (long)lpad + 12L + (long)o;
+                long lx = (long)tx - (long)lpad;
+                long rx = (long)tx + maxAdv;
+                bx0 = lx > (long)simX0 ? (lx < (long)simX1 ? (int)lx : simX1) : simX0;
+                bx1 = rx < (long)simX1 ? (rx > (long)simX0 ? (int)rx : simX0) : simX1;
                 int top = ty - fs - 4 - o;
                 int bot = ty + fs * 2 + 8 + o;
-                bx0 = simX0;
-                bx1 = simX1;
                 by0 = top > simY0 ? top : simY0;
                 by1 = bot < simY1 ? bot : simY1;
             } else { bx0 = simX0; by0 = simY0; bx1 = simX1; by1 = simY1; }
@@ -187,9 +217,57 @@ internal sealed partial class GuiCommandStream {
         return false;
     }
 
+    // 提取不透明圆角矩形 / 圆角面板在 4x4 超采样抗锯齿下严格 100% 覆盖 (alpha == 255) 的中心内接矩形。
+    private static bool TryRoundedOpaqueCore(
+        nint p, long nb, int op,
+        int simX0, int simY0, int simX1, int simY1,
+        out int wx0, out int wy0, out int wx1, out int wy1,
+        out int ox0, out int oy0, out int ox1, out int oy1
+    ) {
+        wx0 = 0; wy0 = 0; wx1 = 0; wy1 = 0;
+        ox0 = 0; oy0 = 0; ox1 = 0; oy1 = 0;
+        if (op != OpFillRound && op != OpSurfaceRound) { return false; }
+        int fill = NativeMemory.At<int>(p, nb + 8L);
+        if ((fill & 0xff000000) != 0xff000000) { return false; }
+        int fx = NativeMemory.At<int>(p, nb + 2L);
+        int fy = NativeMemory.At<int>(p, nb + 3L);
+        int fw = NativeMemory.At<int>(p, nb + 4L);
+        int fh = NativeMemory.At<int>(p, nb + 5L);
+        if (fw <= 0 || fh <= 0) { return false; }
+        int rad = NativeMemory.At<int>(p, nb + 6L);
+        int mask = NativeMemory.At<int>(p, nb + 7L) & 15;
+        int r = (mask == 0 || rad <= 0) ? 0 : rad;
+        int halfMin = (fw < fh ? fw : fh) >> 1;
+        if (r > halfMin) { r = halfMin; }
+        int effT = 0;
+        if (op == OpSurfaceRound) {
+            int border = NativeMemory.At<int>(p, nb + 9L);
+            int thick = NativeMemory.At<int>(p, nb + 10L);
+            if (thick > 0 && (border & 0xff000000) != 0xff000000) { effT = thick + 1; }
+        }
+        int ir = r > effT ? r - effT : 0;
+        int inset = effT + (ir <= 0 ? 0 : (((ir * 310 + 1023) >> 10) + 2));
+        if (inset * 2 >= fw || inset * 2 >= fh) { return false; }
+        ox0 = fx > simX0 ? fx : simX0;
+        oy0 = fy > simY0 ? fy : simY0;
+        long oxEnd = (long)fx + (long)fw;
+        long oyEnd = (long)fy + (long)fh;
+        ox1 = oxEnd < (long)simX1 ? (int)oxEnd : simX1;
+        oy1 = oyEnd < (long)simY1 ? (int)oyEnd : simY1;
+        int cx0 = fx + inset;
+        int cy0 = fy + inset;
+        long cx1 = oxEnd - (long)inset;
+        long cy1 = oyEnd - (long)inset;
+        wx0 = cx0 > simX0 ? cx0 : simX0;
+        wy0 = cy0 > simY0 ? cy0 : simY0;
+        wx1 = cx1 < (long)simX1 ? (int)cx1 : simX1;
+        wy1 = cy1 < (long)simY1 ? (int)cy1 : simY1;
+        return wx1 > wx0 && wy1 > wy0;
+    }
+
     private static bool TrimOccludedRect(
-        GuiHost host, nint p, int idx, int n, int sid, GuiSurface s, string[] strs,
-        ref int rx0, ref int ry0, ref int rx1, ref int ry1, bool clampReset = false
+        GuiHost host, nint p, int idx, int n, int sid, GuiSurface s, string[] strs, GuiNativeBitmapEntry[] imgs,
+        ref int rx0, ref int ry0, ref int rx1, ref int ry1, bool clampReset = false, bool trackIntermediate = true
     ) {
         int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
         int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
@@ -221,7 +299,7 @@ internal sealed partial class GuiCommandStream {
             }
             if (IsTwoSlotOp(op)) { break; }
             sidOps = sidOps + 1;
-            if (sidOps > 32) { break; }
+            if (sidOps > 128) { break; }
             if (op == OpPushClip) {
                 if (stkDepth >= 2) { break; }
                 if (stkDepth == 0) { s0x0 = simX0; s0y0 = simY0; s0x1 = simX1; s0y1 = simY1; }
@@ -255,7 +333,9 @@ internal sealed partial class GuiCommandStream {
                 continue;
             }
             int wx0 = 0; int wy0 = 0; int wx1 = 0; int wy1 = 0;
+            int ox0 = 0; int oy0 = 0; int ox1 = 0; int oy1 = 0;
             bool isBlitWrite = false;
+            bool isRoundCore = false;
             if (op == OpBlitSurface && host != null) {
                 int srcSid = NativeMemory.At<int>(p, nb + 2L);
                 if (srcSid == sid) { break; }
@@ -280,15 +360,18 @@ internal sealed partial class GuiCommandStream {
                 wx1 = bxEnd < (long)simX1 ? (int)bxEnd : simX1;
                 wy1 = byEnd < (long)simY1 ? (int)byEnd : simY1;
                 isBlitWrite = true;
+            } else if (op == OpFillRound || op == OpSurfaceRound) {
+                isRoundCore = TryRoundedOpaqueCore(p, nb, op, simX0, simY0, simX1, simY1,
+                    out wx0, out wy0, out wx1, out wy1, out ox0, out oy0, out ox1, out oy1);
             }
-            bool isOpaqueWrite = isBlitWrite || op == OpClear || op == OpClearRect
+            bool isOpaqueWrite = isBlitWrite || isRoundCore || op == OpClear || op == OpClearRect
                 || (op == OpFillRect && (NativeMemory.At<int>(p, nb + 6L) & 0xff000000) == 0xff000000);
             if (!isOpaqueWrite) {
                 int bx0; int by0; int bx1; int by1;
-                if (!TryIntermediateDrawBounds(p, nb, op, strs, simX0, simY0, simX1, simY1, out bx0, out by0, out bx1, out by1)) {
+                if (!TryIntermediateDrawBounds(p, nb, op, strs, imgs, simX0, simY0, simX1, simY1, out bx0, out by0, out bx1, out by1)) {
                     break;
                 }
-                if (bx1 > bx0 && by1 > by0) {
+                if (trackIntermediate && bx1 > bx0 && by1 > by0) {
                     if (bx0 < dX0) { dX0 = bx0; }
                     if (by0 < dY0) { dY0 = by0; }
                     if (bx1 > dX1) { dX1 = bx1; }
@@ -296,7 +379,7 @@ internal sealed partial class GuiCommandStream {
                 }
                 continue;
             }
-            if (!isBlitWrite) {
+            if (!isBlitWrite && !isRoundCore) {
                 if (op == OpClear) {
                     wx0 = simX0; wy0 = simY0; wx1 = simX1; wy1 = simY1;
                 } else {
@@ -313,95 +396,243 @@ internal sealed partial class GuiCommandStream {
                     wy1 = fyEnd < (long)simY1 ? (int)fyEnd : simY1;
                 }
             }
-            if (wx1 <= wx0 || wy1 <= wy0) { continue; }
-            if (dX1 > dX0 && dY1 > dY0 && dX0 < wx1 && dX1 > wx0 && dY0 < wy1 && dY1 > wy0) {
-                int botH = wy1 - (dY1 > wy0 ? dY1 : wy0);
-                int topH = (dY0 < wy1 ? dY0 : wy1) - wy0;
-                if (botH >= topH && botH > 0) { wy0 = dY1 > wy0 ? dY1 : wy0; }
-                else if (topH > 0) { wy1 = dY0 < wy1 ? dY0 : wy1; }
-                else {
-                    int rgtW = wx1 - (dX1 > wx0 ? dX1 : wx0);
-                    int lftW = (dX0 < wx1 ? dX0 : wx1) - wx0;
-                    if (rgtW >= lftW && rgtW > 0) { wx0 = dX1 > wx0 ? dX1 : wx0; }
-                    else if (lftW > 0) { wx1 = dX0 < wx1 ? dX0 : wx1; }
-                    else { continue; }
+            int effWx0 = wx0; int effWy0 = wy0; int effWx1 = wx1; int effWy1 = wy1;
+            if (effWx1 > effWx0 && effWy1 > effWy0) {
+                if (trackIntermediate && dX1 > dX0 && dY1 > dY0 && dX0 < effWx1 && dX1 > effWx0 && dY0 < effWy1 && dY1 > effWy0) {
+                    int botH = effWy1 - (dY1 > effWy0 ? dY1 : effWy0);
+                    int topH = (dY0 < effWy1 ? dY0 : effWy1) - effWy0;
+                    if (botH >= topH && botH > 0) { effWy0 = dY1 > effWy0 ? dY1 : effWy0; }
+                    else if (topH > 0) { effWy1 = dY0 < effWy1 ? dY0 : effWy1; }
+                    else {
+                        int rgtW = effWx1 - (dX1 > effWx0 ? dX1 : effWx0);
+                        int lftW = (dX0 < effWx1 ? dX0 : effWx1) - effWx0;
+                        if (rgtW >= lftW && rgtW > 0) { effWx0 = dX1 > effWx0 ? dX1 : effWx0; }
+                        else if (lftW > 0) { effWx1 = dX0 < effWx1 ? dX0 : effWx1; }
+                        else { effWx1 = effWx0; }
+                    }
+                }
+                if (effWx1 > effWx0 && effWy1 > effWy0) {
+                    if (effWx0 <= rx0 && effWy0 <= ry0 && effWx1 >= rx1 && effWy1 >= ry1) { return true; }
+                    if (effWx0 <= rx0 && effWx1 >= rx1) {
+                        if (effWy0 <= ry0 && effWy1 > ry0) { ry0 = effWy1; }
+                        else if (effWy1 >= ry1 && effWy0 < ry1) { ry1 = effWy0; }
+                    }
+                    if (effWy0 <= ry0 && effWy1 >= ry1) {
+                        if (effWx0 <= rx0 && effWx1 > rx0) { rx0 = effWx1; }
+                        else if (effWx1 >= rx1 && effWx0 < rx1) { rx1 = effWx0; }
+                    }
+                    if (rx1 <= rx0 || ry1 <= ry0) { return true; }
                 }
             }
-            if (wx1 <= wx0 || wy1 <= wy0) { continue; }
-            if (wx0 <= rx0 && wy0 <= ry0 && wx1 >= rx1 && wy1 >= ry1) { return true; }
-            if (wx0 <= rx0 && wx1 >= rx1) {
-                if (wy0 <= ry0 && wy1 > ry0) { ry0 = wy1; }
-                else if (wy1 >= ry1 && wy0 < ry1) { ry1 = wy0; }
+            if (trackIntermediate && isRoundCore && ox1 > ox0 && oy1 > oy0
+                && (wx0 > ox0 || wy0 > oy0 || wx1 < ox1 || wy1 < oy1)) {
+                if (ox0 < dX0) { dX0 = ox0; }
+                if (oy0 < dY0) { dY0 = oy0; }
+                if (ox1 > dX1) { dX1 = ox1; }
+                if (oy1 > dY1) { dY1 = oy1; }
             }
-            if (wy0 <= ry0 && wy1 >= ry1) {
-                if (wx0 <= rx0 && wx1 > rx0) { rx0 = wx1; }
-                else if (wx1 >= rx1 && wx0 < rx1) { rx1 = wx0; }
-            }
-            if (rx1 <= rx0 || ry1 <= ry0) { return true; }
         }
         return false;
     }
 
 #if !ZAN_GUI_CPU_ONLY
-    private void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n) {
-        Action[] jobs = this.jobPool;
-        GuiGlBatcher batcher = gpu.Batcher;
-        int cachedSid = -1;
-        GuiSurface cachedSurf = null;
-        bool fastActive = false;
-        float clipX0 = 0.0f;
-        float clipY0 = 0.0f;
-        float clipX1 = 0.0f;
-        float clipY1 = 0.0f;
-        float dirtyX0 = 0.0f;
-        float dirtyY0 = 0.0f;
-        float dirtyX1 = 0.0f;
-        float dirtyY1 = 0.0f;
-        bool anyDirty = false;
+    private static bool DefBlitsOverlap(
+        int[] scratch, int count,
+        int ux0, int uy0, int ux1, int uy1,
+        int bx0, int by0, int bx1, int by1
+    ) {
+        if (bx1 <= bx0 || by1 <= by0) { return false; }
+        if (bx0 >= ux1 || bx1 <= ux0 || by0 >= uy1 || by1 <= uy0) { return false; }
+        for (int k = 0; k < count; k = k + 1) {
+            int kb = k * 10;
+            if (bx0 < scratch[kb + 3] && bx1 > scratch[kb + 1] &&
+                by0 < scratch[kb + 4] && by1 > scratch[kb + 2]) {
+                return true;
+            }
+        }
+        return false;
+    }
 
+    private static bool DefBlitsConflictSerial(
+        int[] scratch, ulong[] serials, int count,
+        int ux0, int uy0, int ux1, int uy1,
+        int bx0, int by0, int bx1, int by1, ulong newSerial
+    ) {
+        if (bx1 <= bx0 || by1 <= by0) { return false; }
+        if (bx0 >= ux1 || bx1 <= ux0 || by0 >= uy1 || by1 <= uy0) { return false; }
+        for (int k = 0; k < count; k = k + 1) {
+            if (serials[k] == newSerial) { continue; }
+            int kb = k * 10;
+            if (bx0 < scratch[kb + 3] && bx1 > scratch[kb + 1] &&
+                by0 < scratch[kb + 4] && by1 > scratch[kb + 2]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void FlushDeferredBlits(
+        GuiHost host, GuiGlBackend gpu, GuiSurface s, int sid, nint p, ref int defCount
+    ) {
+        if (defCount <= 0 || s == null) { defCount = 0; return; }
+        int count = defCount;
+        defCount = 0;
+        int[] scratch = this.defBlitScratch;
+        ulong[] serials = this.defBlitSerials;
+        int savedCX0 = s.ClipX0;
+        int savedCY0 = s.ClipY0;
+        int savedCX1 = s.ClipX1;
+        int savedCY1 = s.ClipY1;
+        int curCX0 = savedCX0;
+        int curCY0 = savedCY0;
+        int curCX1 = savedCX1;
+        int curCY1 = savedCY1;
+        for (int g = 0; g < count; g = g + 1) {
+            int gb = g * 10;
+            if (scratch[gb + 9] != 0) { continue; }
+            ulong targetSerial = serials[g];
+            for (int m = g; m < count; m = m + 1) {
+                int mb = m * 10;
+                if (scratch[mb + 9] != 0 || serials[m] != targetSerial) { continue; }
+                scratch[mb + 9] = 1;
+                int mcx0 = scratch[mb + 5];
+                int mcy0 = scratch[mb + 6];
+                int mcx1 = scratch[mb + 7];
+                int mcy1 = scratch[mb + 8];
+                if (mcx0 != curCX0 || mcy0 != curCY0 || mcx1 != curCX1 || mcy1 != curCY1) {
+                    gpu.SetClip(s, mcx0, mcy0, mcx1, mcy1);
+                    curCX0 = s.ClipX0;
+                    curCY0 = s.ClipY0;
+                    curCX1 = s.ClipX1;
+                    curCY1 = s.ClipY1;
+                }
+                long cmdOff = (long)scratch[mb] * (long)StrideInts;
+                this.ReplayBlit(host, sid, p, cmdOff);
+            }
+        }
+        if (curCX0 != savedCX0 || curCY0 != savedCY0 || curCX1 != savedCX1 || curCY1 != savedCY1) {
+            gpu.SetClip(s, savedCX0, savedCY0, savedCX1, savedCY1);
+        }
+    }
+
+    private void ExecuteGpuBlit(
+        GuiHost host, GuiGlBackend gpu, GuiGlBatcher batcher, GuiSurface s, int sid,
+        nint p, long b, int cmdIdx, GuiNativeBitmapEntry[] imgs,
+        ref bool anyDirty, float dirtyX0, float dirtyY0, float dirtyX1, float dirtyY1,
+        ref bool fastActive, ref int defCount,
+        ref int defUX0, ref int defUY0, ref int defUX1, ref int defUY1
+    ) {
         unchecked {
-        for (int i = 0; i < n; i = i + 1) {
-            long b = (long)i * (long)StrideInts;
-            int op = NativeMemory.At<int>(p, b);
-            if (IsTwoSlotOp(op)) { i++; }
-            int sid = NativeMemory.At<int>(p, b + 1L);
-
-            if (op == OpCustomJob) {
-                if (anyDirty && cachedSurf != null) {
-                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
-                    anyDirty = false;
-                }
+            int imgSlot = NativeMemory.At<int>(p, b + 10L);
+            GuiNativeBitmapEntry image = (imgs != null && imgSlot >= 0 && imgSlot < imgs.Length) ? imgs[imgSlot] : null;
+            GuiBitmap bmp = image != null ? image.Bitmap : null;
+            if (bmp == null || !bmp.IsValid()) { return; }
+            int dx = NativeMemory.At<int>(p, b + 2L);
+            int dy = NativeMemory.At<int>(p, b + 3L);
+            int dw = NativeMemory.At<int>(p, b + 4L);
+            int dh = NativeMemory.At<int>(p, b + 5L);
+            int outW = dw > 0 ? dw : bmp.Width;
+            int outH = dh > 0 ? dh : bmp.Height;
+            if (outW <= 0 || outH <= 0) { return; }
+            int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+            int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+            int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+            int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+            int bx0 = dx > cX0 ? dx : cX0;
+            int by0 = dy > cY0 ? dy : cY0;
+            long ex = (long)dx + (long)outW;
+            long ey = (long)dy + (long)outH;
+            int bx1 = ex < (long)cX1 ? (int)ex : cX1;
+            int by1 = ey < (long)cY1 ? (int)ey : cY1;
+            if (bx1 <= bx0 || by1 <= by0) { return; }
+            ulong ser = image.Serial;
+            if (ser == 0UL) {
+                if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
                 fastActive = false;
-                batcher.Flush();
-                int jSlot = NativeMemory.At<int>(p, b + 2L);
-                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) { jobs[jSlot](); }
-                cachedSid = -1;
-                cachedSurf = null;
-                continue;
-            }
-
-            if (sid != cachedSid) {
-                if (anyDirty && cachedSurf != null) {
-                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
-                    anyDirty = false;
+                if (defCount > 0 && DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, bx0, by0, bx1, by1)) {
+                    this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
                 }
-                cachedSid = sid;
-                cachedSurf = host.GetSurface(sid);
-                fastActive = false;
+                this.ReplayBlit(host, sid, p, b);
+                return;
             }
-            GuiSurface s = cachedSurf;
-            if (s == null || !s.IsValid()) { continue; }
+            if (defCount >= MaxDeferredBlits ||
+                (defCount > 0 && DefBlitsConflictSerial(this.defBlitScratch, this.defBlitSerials, defCount,
+                    defUX0, defUY0, defUX1, defUY1, bx0, by0, bx1, by1, ser))) {
+                if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+                fastActive = false;
+                this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+            }
+            if (this.defBlitScratch == null) { this.defBlitScratch = new int[MaxDeferredBlits * 10]; }
+            if (this.defBlitSerials == null) { this.defBlitSerials = new ulong[MaxDeferredBlits]; }
+            int db = defCount * 10;
+            this.defBlitScratch[db] = cmdIdx;
+            this.defBlitScratch[db + 1] = bx0;
+            this.defBlitScratch[db + 2] = by0;
+            this.defBlitScratch[db + 3] = bx1;
+            this.defBlitScratch[db + 4] = by1;
+            this.defBlitScratch[db + 5] = s.ClipX0;
+            this.defBlitScratch[db + 6] = s.ClipY0;
+            this.defBlitScratch[db + 7] = s.ClipX1;
+            this.defBlitScratch[db + 8] = s.ClipY1;
+            this.defBlitScratch[db + 9] = 0;
+            this.defBlitSerials[defCount] = ser;
+            if (defCount == 0) {
+                defUX0 = bx0; defUY0 = by0; defUX1 = bx1; defUY1 = by1;
+            } else {
+                if (bx0 < defUX0) { defUX0 = bx0; }
+                if (by0 < defUY0) { defUY0 = by0; }
+                if (bx1 > defUX1) { defUX1 = bx1; }
+                if (by1 > defUY1) { defUY1 = by1; }
+            }
+            defCount = defCount + 1;
+        }
+    }
 
+    private void ExecuteGpuFastFill(
+        GuiHost host, GuiGlBackend gpu, GuiGlBatcher batcher, GuiSurface s, int sid,
+        nint p, long b, int op, int i, int n, string[] strs, GuiNativeBitmapEntry[] imgs,
+        ref bool fastActive, ref float clipX0, ref float clipY0, ref float clipX1, ref float clipY1,
+        ref float dirtyX0, ref float dirtyY0, ref float dirtyX1, ref float dirtyY1, ref bool anyDirty,
+        ref int defCount, int defUX0, int defUY0, int defUX1, int defUY1
+    ) {
+        unchecked {
             if (op == OpFillRect) {
                 int x = NativeMemory.At<int>(p, b + 2L);
                 int y = NativeMemory.At<int>(p, b + 3L);
                 int w = NativeMemory.At<int>(p, b + 4L);
                 int h = NativeMemory.At<int>(p, b + 5L);
                 uint color = (uint)NativeMemory.At<int>(p, b + 6L);
-                if (w <= 0 || h <= 0 || ((color >> 24) & 255U) == 0U) { continue; }
-                bool fullCover = ((color >> 24) & 255U) == 255U && x <= 0 && y <= 0 &&
-                    x + w >= s.Width && y + h >= s.Height &&
+                if (w <= 0 || h <= 0 || ((color >> 24) & 255U) == 0U) { return; }
+                bool isOpaque = ((color >> 24) & 255U) == 255U;
+                bool fullCover = isOpaque && x <= 0 && y <= 0 &&
+                    (long)x + (long)w >= (long)s.Width && (long)y + (long)h >= (long)s.Height &&
                     s.ClipX0 <= 0 && s.ClipY0 <= 0 && s.ClipX1 >= s.Width && s.ClipY1 >= s.Height;
+                if (!fullCover && isOpaque && (long)w * (long)h >= 16384L && i + 1 < n) {
+                    int rx0 = x; int ry0 = y;
+                    long rx1L = (long)x + (long)w;
+                    long ry1L = (long)y + (long)h;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, false, false)) { return; }
+                    x = rx0; y = ry0; w = rx1 - rx0; h = ry1 - ry0;
+                }
+                if (defCount > 0) {
+                    int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+                    int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+                    int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+                    int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+                    int obx0 = x > cX0 ? x : cX0;
+                    int oby0 = y > cY0 ? y : cY0;
+                    long oex = (long)x + (long)w;
+                    long oey = (long)y + (long)h;
+                    int obx1 = oex < (long)cX1 ? (int)oex : cX1;
+                    int oby1 = oey < (long)cY1 ? (int)oey : cY1;
+                    if (DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, obx0, oby0, obx1, oby1)) {
+                        if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+                        fastActive = false;
+                        this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+                    }
+                }
                 if (!fullCover) {
                     if (!fastActive) {
                         if (gpu.TryBeginFastOpaqueBatch(s, out clipX0, out clipY0, out clipX1, out clipY1)) {
@@ -420,54 +651,78 @@ internal sealed partial class GuiCommandStream {
                             if (qy1 > dirtyY1) { dirtyY1 = qy1; }
                             anyDirty = true;
                         }
-                        continue;
+                        return;
                     }
                 }
                 if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
                 fastActive = false;
                 gpu.FillRect(s, x, y, w, h, color);
-                continue;
+                return;
             }
 
-            if (op == OpFillRound) {
-                int x = NativeMemory.At<int>(p, b + 2L);
-                int y = NativeMemory.At<int>(p, b + 3L);
-                int w = NativeMemory.At<int>(p, b + 4L);
-                int h = NativeMemory.At<int>(p, b + 5L);
-                int radius = NativeMemory.At<int>(p, b + 6L);
-                int mask = NativeMemory.At<int>(p, b + 7L);
-                uint color = (uint)NativeMemory.At<int>(p, b + 8L);
-                if (w <= 0 || h <= 0 || ((color >> 24) & 255U) == 0U) { continue; }
-                if (!fastActive) {
-                    if (gpu.TryBeginFastOpaqueBatch(s, out clipX0, out clipY0, out clipX1, out clipY1)) {
-                        fastActive = true;
-                        dirtyX0 = clipX1; dirtyY0 = clipY1; dirtyX1 = clipX0; dirtyY1 = clipY0;
-                    }
-                }
-                if (fastActive) {
-                    float qx0; float qy0; float qx1; float qy1;
-                    if (batcher.PushSolidRectOpaqueFast(x, y, w, h, radius, mask, color,
-                            clipX0, clipY0, clipX1, clipY1,
-                            out qx0, out qy0, out qx1, out qy1)) {
-                        if (qx0 < dirtyX0) { dirtyX0 = qx0; }
-                        if (qy0 < dirtyY0) { dirtyY0 = qy0; }
-                        if (qx1 > dirtyX1) { dirtyX1 = qx1; }
-                        if (qy1 > dirtyY1) { dirtyY1 = qy1; }
-                        anyDirty = true;
-                    }
-                    continue;
-                }
-                gpu.FillRound(s, x, y, w, h, radius, mask, color);
-                continue;
+            int rx = NativeMemory.At<int>(p, b + 2L);
+            int ry = NativeMemory.At<int>(p, b + 3L);
+            int rw = NativeMemory.At<int>(p, b + 4L);
+            int rh = NativeMemory.At<int>(p, b + 5L);
+            int radius = NativeMemory.At<int>(p, b + 6L);
+            int mask = NativeMemory.At<int>(p, b + 7L);
+            uint rcol = (uint)NativeMemory.At<int>(p, b + 8L);
+            if (rw <= 0 || rh <= 0 || ((rcol >> 24) & 255U) == 0U) { return; }
+            if ((long)rw * (long)rh >= 16384L && i + 1 < n) {
+                int rx0 = rx; int ry0 = ry;
+                long rx1L = (long)rx + (long)rw;
+                long ry1L = (long)ry + (long)rh;
+                int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, false, false)) { return; }
             }
+            if (defCount > 0) {
+                int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+                int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+                int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+                int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+                int obx0 = rx > cX0 ? rx : cX0;
+                int oby0 = ry > cY0 ? ry : cY0;
+                long oex = (long)rx + (long)rw;
+                long oey = (long)ry + (long)rh;
+                int obx1 = oex < (long)cX1 ? (int)oex : cX1;
+                int oby1 = oey < (long)cY1 ? (int)oey : cY1;
+                if (DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, obx0, oby0, obx1, oby1)) {
+                    if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+                    fastActive = false;
+                    this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+                }
+            }
+            if (!fastActive) {
+                if (gpu.TryBeginFastOpaqueBatch(s, out clipX0, out clipY0, out clipX1, out clipY1)) {
+                    fastActive = true;
+                    dirtyX0 = clipX1; dirtyY0 = clipY1; dirtyX1 = clipX0; dirtyY1 = clipY0;
+                }
+            }
+            if (fastActive) {
+                float qx0; float qy0; float qx1; float qy1;
+                if (batcher.PushSolidRectOpaqueFast(rx, ry, rw, rh, radius, mask, rcol,
+                        clipX0, clipY0, clipX1, clipY1,
+                        out qx0, out qy0, out qx1, out qy1)) {
+                    if (qx0 < dirtyX0) { dirtyX0 = qx0; }
+                    if (qy0 < dirtyY0) { dirtyY0 = qy0; }
+                    if (qx1 > dirtyX1) { dirtyX1 = qx1; }
+                    if (qy1 > dirtyY1) { dirtyY1 = qy1; }
+                    anyDirty = true;
+                }
+                return;
+            }
+            gpu.FillRound(s, rx, ry, rw, rh, radius, mask, rcol);
+        }
+    }
 
-            if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
-            fastActive = false;
-
-            if ((op == OpClear || op == OpClearRect) && i + 1 < n && ReplacesClear(p, b, sid, s)) { continue; }
-            if (op == OpClear) {
-                gpu.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
-            } else if (op == OpClearRect) {
+    private void ExecuteGpuTrimmedOp(
+        GuiHost host, GuiGlBackend gpu, GuiSurface s, int sid,
+        nint p, long b, int op, int i, int n, string[] strs, GuiNativeBitmapEntry[] imgs,
+        ref int defCount, int defUX0, int defUY0, int defUX1, int defUY1
+    ) {
+        unchecked {
+            if (op == OpClearRect) {
                 int cx = NativeMemory.At<int>(p, b + 2L);
                 int cy = NativeMemory.At<int>(p, b + 3L);
                 int cw = NativeMemory.At<int>(p, b + 4L);
@@ -477,27 +732,94 @@ internal sealed partial class GuiCommandStream {
                 long ry1L = (long)cy + (long)ch;
                 int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
                 int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
-                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, this.strPool, ref rx0, ref ry0, ref rx1, ref ry1)) { continue; }
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1)) { return; }
+                if (defCount > 0) { this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount); }
                 gpu.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 6L));
+                return;
+            }
+            if (op == OpSurfaceRound) {
+                int sx = NativeMemory.At<int>(p, b + 2L);
+                int sy = NativeMemory.At<int>(p, b + 3L);
+                int sw = NativeMemory.At<int>(p, b + 4L);
+                int sh = NativeMemory.At<int>(p, b + 5L);
+                if (sw <= 0 || sh <= 0) { return; }
+                if ((long)sw * (long)sh >= 16384L && i + 1 < n) {
+                    int rx0 = sx; int ry0 = sy;
+                    long rx1L = (long)sx + (long)sw;
+                    long ry1L = (long)sy + (long)sh;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, false, false)) { return; }
+                }
+                if (defCount > 0) {
+                    int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+                    int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+                    int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+                    int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+                    int obx0 = sx > cX0 ? sx : cX0;
+                    int oby0 = sy > cY0 ? sy : cY0;
+                    long oex = (long)sx + (long)sw;
+                    long oey = (long)sy + (long)sh;
+                    int obx1 = oex < (long)cX1 ? (int)oex : cX1;
+                    int oby1 = oey < (long)cY1 ? (int)oey : cY1;
+                    if (DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, obx0, oby0, obx1, oby1)) {
+                        this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+                    }
+                }
+                gpu.SurfaceRound(s, sx, sy, sw, sh,
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L),
+                    NativeMemory.At<int>(p, b + 10L));
+                return;
+            }
+            int shx = NativeMemory.At<int>(p, b + 2L);
+            int shy = NativeMemory.At<int>(p, b + 3L);
+            int shw = NativeMemory.At<int>(p, b + 4L);
+            int shh = NativeMemory.At<int>(p, b + 5L);
+            int srad = NativeMemory.At<int>(p, b + 6L);
+            int sblur = NativeMemory.At<int>(p, b + 7L);
+            uint scol = (uint)NativeMemory.At<int>(p, b + 8L);
+            if (shw <= 0 || shh <= 0 || ((scol >> 24) & 255U) == 0U) { return; }
+            int pad = sblur > 0 ? (sblur * 3 + 1) / 2 + 1 : 0;
+            long totW = (long)shw + (long)pad * 2L;
+            long totH = (long)shh + (long)pad * 2L;
+            if (totW * totH >= 16384L && i + 1 < n) {
+                int rx0 = shx - pad; int ry0 = shy - pad;
+                long rx1L = (long)shx + (long)shw + (long)pad;
+                long ry1L = (long)shy + (long)shh + (long)pad;
+                int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, false, false)) { return; }
+            }
+            if (defCount > 0) {
+                int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+                int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+                int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+                int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+                int obx0 = (shx - pad) > cX0 ? (shx - pad) : cX0;
+                int oby0 = (shy - pad) > cY0 ? (shy - pad) : cY0;
+                long oex = (long)shx + (long)shw + (long)pad;
+                long oey = (long)shy + (long)shh + (long)pad;
+                int obx1 = oex < (long)cX1 ? (int)oex : cX1;
+                int oby1 = oey < (long)cY1 ? (int)oey : cY1;
+                if (DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, obx0, oby0, obx1, oby1)) {
+                    this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+                }
+            }
+            gpu.ShadowRound(s, shx, shy, shw, shh, srad, sblur, scol);
+        }
+    }
+
+    private void DispatchGpuDirectOp(GuiHost host, GuiGlBackend gpu, GuiSurface s, int sid, nint p, long b, int op) {
+        unchecked {
+            if (op == OpClear) {
+                gpu.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
             } else if (op == OpDrawRound) {
                 gpu.DrawRound(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
                     NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
                     (uint)NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L));
-            } else if (op == OpSurfaceRound) {
-                gpu.SurfaceRound(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
-                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L),
-                    NativeMemory.At<int>(p, b + 10L));
-            } else if (op == OpShadowRound) {
-                gpu.ShadowRound(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
-                    (uint)NativeMemory.At<int>(p, b + 8L));
             } else if (op == OpFillVGrad) {
                 gpu.FillVGrad(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
@@ -531,24 +853,142 @@ internal sealed partial class GuiCommandStream {
                 this.ReplayText(host, sid, p, b);
             } else if (op == OpDrawTextOutlined) {
                 this.ReplayTextOutlined(host, sid, p, b);
-            } else if (op == OpBlit) {
-                this.ReplayBlit(host, sid, p, b);
             } else if (op == OpBlitSurface) {
                 ReplaySurface(host, sid, p, b);
-            } else if (op == OpPushClip) {
+            } else if (op >= OpBlur && op <= OpPopCornerClip) {
+                this.ReplayExtendedOp(host, gpu, s, op, sid, p, b);
+            }
+        }
+    }
+
+    private void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n) {
+        string[] strs = this.strPool;
+        GuiNativeBitmapEntry[] imgs = this.images;
+        Action[] jobs = this.jobPool;
+        GuiGlBatcher batcher = gpu.Batcher;
+        int cachedSid = -1;
+        GuiSurface cachedSurf = null;
+        bool fastActive = false;
+        float clipX0 = 0.0f;
+        float clipY0 = 0.0f;
+        float clipX1 = 0.0f;
+        float clipY1 = 0.0f;
+        float dirtyX0 = 0.0f;
+        float dirtyY0 = 0.0f;
+        float dirtyX1 = 0.0f;
+        float dirtyY1 = 0.0f;
+        bool anyDirty = false;
+        int defCount = 0;
+        int defUX0 = 0;
+        int defUY0 = 0;
+        int defUX1 = 0;
+        int defUY1 = 0;
+
+        unchecked {
+        for (int i = 0; i < n; i = i + 1) {
+            int cmdIdx = i;
+            long b = (long)cmdIdx * (long)StrideInts;
+            int op = NativeMemory.At<int>(p, b);
+            if (IsTwoSlotOp(op)) { i++; }
+            int sid = NativeMemory.At<int>(p, b + 1L);
+
+            if (op == OpCustomJob) {
+                if (anyDirty && cachedSurf != null) {
+                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                fastActive = false;
+                if (defCount > 0 && cachedSurf != null) {
+                    this.FlushDeferredBlits(host, gpu, cachedSurf, cachedSid, p, ref defCount);
+                }
+                batcher.Flush();
+                int jSlot = NativeMemory.At<int>(p, b + 2L);
+                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) { jobs[jSlot](); }
+                cachedSid = -1;
+                cachedSurf = null;
+                continue;
+            }
+
+            if (sid != cachedSid) {
+                if (anyDirty && cachedSurf != null) {
+                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                fastActive = false;
+                if (defCount > 0 && cachedSurf != null) {
+                    this.FlushDeferredBlits(host, gpu, cachedSurf, cachedSid, p, ref defCount);
+                }
+                cachedSid = sid;
+                cachedSurf = host.GetSurface(sid);
+            }
+            GuiSurface s = cachedSurf;
+            if (s == null || !s.IsValid()) { continue; }
+
+            if (op == OpPushClip) {
+                if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+                fastActive = false;
                 s.PushClip(
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L));
                 gpu.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
-            } else if (op == OpPopClip) {
+                continue;
+            }
+
+            if (op == OpPopClip) {
+                if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+                fastActive = false;
                 if (NativeMemory.At<int>(p, b + 2L) != 0) { s.ResetClip(); }
                 else { s.PopClip(); }
                 gpu.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
-            } else if (op >= OpBlur && op <= OpPopCornerClip) { this.ReplayExtendedOp(host, gpu, s, op, sid, p, b); }
+                continue;
+            }
+
+            if (op == OpBlit) {
+                this.ExecuteGpuBlit(host, gpu, batcher, s, sid, p, b, cmdIdx, imgs,
+                    ref anyDirty, dirtyX0, dirtyY0, dirtyX1, dirtyY1,
+                    ref fastActive, ref defCount, ref defUX0, ref defUY0, ref defUX1, ref defUY1);
+                continue;
+            }
+
+            if (op == OpFillRect || op == OpFillRound) {
+                this.ExecuteGpuFastFill(host, gpu, batcher, s, sid, p, b, op, i, n, strs, imgs,
+                    ref fastActive, ref clipX0, ref clipY0, ref clipX1, ref clipY1,
+                    ref dirtyX0, ref dirtyY0, ref dirtyX1, ref dirtyY1, ref anyDirty,
+                    ref defCount, defUX0, defUY0, defUX1, defUY1);
+                continue;
+            }
+
+            if (anyDirty) { batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1); anyDirty = false; }
+            fastActive = false;
+
+            if ((op == OpClear || op == OpClearRect) && i + 1 < n && ReplacesClear(p, b, sid, s)) { continue; }
+            if (op == OpClearRect || op == OpSurfaceRound || op == OpShadowRound) {
+                this.ExecuteGpuTrimmedOp(host, gpu, s, sid, p, b, op, i, n, strs, imgs,
+                    ref defCount, defUX0, defUY0, defUX1, defUY1);
+                continue;
+            }
+
+            if (defCount > 0) {
+                int cX0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+                int cY0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+                int cX1 = s.ClipX1 < s.Width ? s.ClipX1 : s.Width;
+                int cY1 = s.ClipY1 < s.Height ? s.ClipY1 : s.Height;
+                int obx0 = 0; int oby0 = 0; int obx1 = 0; int oby1 = 0;
+                bool hasBounds = !IsTwoSlotOp(op) &&
+                    TryIntermediateDrawBounds(p, b, op, strs, imgs, cX0, cY0, cX1, cY1, out obx0, out oby0, out obx1, out oby1);
+                if (!hasBounds || DefBlitsOverlap(this.defBlitScratch, defCount, defUX0, defUY0, defUX1, defUY1, obx0, oby0, obx1, oby1)) {
+                    this.FlushDeferredBlits(host, gpu, s, sid, p, ref defCount);
+                }
+            }
+
+            this.DispatchGpuDirectOp(host, gpu, s, sid, p, b, op);
         }
         }
 
         if (anyDirty && cachedSurf != null) { batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1); }
+        if (defCount > 0 && cachedSurf != null) {
+            this.FlushDeferredBlits(host, gpu, cachedSurf, cachedSid, p, ref defCount);
+        }
     }
 #endif
 
@@ -652,6 +1092,7 @@ internal sealed partial class GuiCommandStream {
 
     private void ExecuteGenericCore(GuiHost host, nint p, int n, int clampSid, int clampX, int clampY, int clampW, int clampH, bool runOnceOps) {
         string[] strs = this.strPool;
+        GuiNativeBitmapEntry[] imgs = this.images;
         Action[] jobs = this.jobPool;
         IGuiBackend be = host.ActiveBackend;
         if (be == null) { return; }
@@ -691,18 +1132,28 @@ internal sealed partial class GuiCommandStream {
                     long ry1L = (long)fy + (long)fh;
                     int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
                     int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
-                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped, false)) { continue; }
                     be.FillRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, fcol);
                 } else { be.FillRect(s, fx, fy, fw, fh, fcol); }
             } else if (op == OpFillRound) {
-                be.FillRound(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                int fx = NativeMemory.At<int>(p, b + 2L);
+                int fy = NativeMemory.At<int>(p, b + 3L);
+                int fw = NativeMemory.At<int>(p, b + 4L);
+                int fh = NativeMemory.At<int>(p, b + 5L);
+                if (fw > 0 && fh > 0 && (long)fw * (long)fh >= 16384L && i + 1 < n) {
+                    int rx0 = fx; int ry0 = fy;
+                    long rx1L = (long)fx + (long)fw;
+                    long ry1L = (long)fy + (long)fh;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped, false)) { continue; }
+                }
+                be.FillRound(s, fx, fy, fw, fh,
                     NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
                     (uint)NativeMemory.At<int>(p, b + 8L));
             } else if (op == OpClear) {
                 int rx0 = 0; int ry0 = 0; int rx1 = s.Width; int ry1 = s.Height;
-                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
                 be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 2L));
             } else if (op == OpClearRect) {
                 int cx = NativeMemory.At<int>(p, b + 2L);
@@ -714,7 +1165,7 @@ internal sealed partial class GuiCommandStream {
                 long ry1L = (long)cy + (long)ch;
                 int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
                 int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
-                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
+                if (i + 1 < n && TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped)) { continue; }
                 be.ClearRect(s, rx0, ry0, rx1 - rx0, ry1 - ry0, (uint)NativeMemory.At<int>(p, b + 6L));
             } else if (op == OpDrawRound) {
                 be.DrawRound(s,
@@ -723,18 +1174,42 @@ internal sealed partial class GuiCommandStream {
                     NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
                     (uint)NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L));
             } else if (op == OpSurfaceRound) {
-                be.SurfaceRound(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                int sx = NativeMemory.At<int>(p, b + 2L);
+                int sy = NativeMemory.At<int>(p, b + 3L);
+                int sw = NativeMemory.At<int>(p, b + 4L);
+                int sh = NativeMemory.At<int>(p, b + 5L);
+                if (sw > 0 && sh > 0 && (long)sw * (long)sh >= 16384L && i + 1 < n) {
+                    int rx0 = sx; int ry0 = sy;
+                    long rx1L = (long)sx + (long)sw;
+                    long ry1L = (long)sy + (long)sh;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped, false)) { continue; }
+                }
+                be.SurfaceRound(s, sx, sy, sw, sh,
                     NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
                     (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L),
                     NativeMemory.At<int>(p, b + 10L));
             } else if (op == OpShadowRound) {
-                be.ShadowRound(s,
-                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
-                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
-                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
-                    (uint)NativeMemory.At<int>(p, b + 8L));
+                int sx = NativeMemory.At<int>(p, b + 2L);
+                int sy = NativeMemory.At<int>(p, b + 3L);
+                int sw = NativeMemory.At<int>(p, b + 4L);
+                int sh = NativeMemory.At<int>(p, b + 5L);
+                int srad = NativeMemory.At<int>(p, b + 6L);
+                int sblur = NativeMemory.At<int>(p, b + 7L);
+                uint scol = (uint)NativeMemory.At<int>(p, b + 8L);
+                int pad = sblur > 0 ? (sblur * 3 + 1) / 2 + 1 : 0;
+                long totW = (long)sw + (long)pad * 2L;
+                long totH = (long)sh + (long)pad * 2L;
+                if (sw > 0 && sh > 0 && totW * totH >= 16384L && i + 1 < n) {
+                    int rx0 = sx - pad; int ry0 = sy - pad;
+                    long rx1L = (long)sx + (long)sw + (long)pad;
+                    long ry1L = (long)sy + (long)sh + (long)pad;
+                    int rx1 = rx1L > (long)s.Width ? s.Width : (int)rx1L;
+                    int ry1 = ry1L > (long)s.Height ? s.Height : (int)ry1L;
+                    if (TrimOccludedRect(host, p, i, n, sid, s, strs, imgs, ref rx0, ref ry0, ref rx1, ref ry1, clamped, false)) { continue; }
+                }
+                be.ShadowRound(s, sx, sy, sw, sh, srad, sblur, scol);
             } else if (op == OpFillVGrad) {
                 be.FillVGrad(s,
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),

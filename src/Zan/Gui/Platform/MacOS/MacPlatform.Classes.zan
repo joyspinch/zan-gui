@@ -1,6 +1,7 @@
 #if MACOS
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Zan.Gui;
@@ -330,7 +331,9 @@ public partial class MacPlatform {
     private static void ViewInsertText(nint self, nint cmd, nint str, long rLoc, long rLen) {
         string s = MacPlatform.PlainString(str);
         MacPlatform.imeMarked = "";
-        MacPlatform.EnqueueText(s, 0, MacPlatform.ViewWindow(self));
+        MacWinRecord rec = MacPlatform.FindWinByView(self);
+        if (rec != null) { MacPlatform.NoteInteractiveInput(rec); }
+        MacPlatform.EnqueueText(s, 0, rec != null ? rec.NsWindow : MacPlatform.ViewWindow(self));
     }
 
     [UnmanagedCallersOnly]
@@ -611,6 +614,7 @@ public partial class MacPlatform {
         MacWinRecord rec = MacPlatform.FindWin(win);
         if (rec == null) { return; }
         MacPlatform.cachedScale = MacPlatform.QueryDisplayScale();
+        MacPlatform.ResetDisplayLink(rec);
         if (MacPlatform.RefreshGeometry(rec)) {
             MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, win));
             MacPlatform.InvalidateActiveInputCoordinates();
@@ -632,6 +636,7 @@ public partial class MacPlatform {
         for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
             MacWinRecord rec = MacPlatform.windows[i];
             if (rec == null || rec.NsWindow == (nint)0) { continue; }
+            MacPlatform.ResetDisplayLink(rec);
             if (MacPlatform.RefreshGeometry(rec)) {
                 MacPlatform.eventQueue.Add(new MacEventEntry(7, rec.Width, rec.Height, 0, 0, 0, 0, rec.NsWindow));
             }
@@ -641,7 +646,8 @@ public partial class MacPlatform {
         MacPlatform.PostWake();
     }
 
-    // 显示链路回调（主线程 run loop）：被请求过则置就绪并唤醒事件等待；连续空转 4 帧后暂停链路。
+    // 显示链路回调（主线程 run loop）：被请求过则置就绪并唤醒事件等待；
+    // ProMotion 聚焦窗口在交互后 1 秒保活期内维持链路不暂停（不发 PostWake，不打断空闲睡眠），过后连续空转 4 帧暂停链路。
     [UnmanagedCallersOnly]
     private static void DelegateDisplayTick(nint self, nint cmd, nint link) {
         if (MacPlatform.windows == null) { return; }
@@ -653,7 +659,10 @@ public partial class MacPlatform {
                 rec.FrameReady = true;
                 rec.IdleTicks = 0;
                 MacPlatform.PostWake();
+            } else if (rec.Visible && rec.Focused && rec.ProMotionHoldUntilMs > Stopwatch.GetMilliseconds()) {
+                rec.IdleTicks = 0;
             } else {
+                rec.ProMotionHoldUntilMs = 0L;
                 rec.IdleTicks = rec.IdleTicks + 1;
                 if (rec.IdleTicks >= 4) {
                     NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, link, MacPlatform.MacSel("setPaused:"), 1);
