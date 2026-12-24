@@ -395,7 +395,7 @@ public partial class Style {
             t.error, ColorMath.ScaleAlpha(t.error, 30), ColorMath.WithAlpha(Theme.Rgb(232, 17, 35), 255),
             t.tooltipBg, t.tooltipBorder, t.tooltipText, ColorMath.WithAlpha(t.textPrimary, 37),
             surfBg, t.bgSecondary, t.bgTertiary, fieldBg,
-            popupBg, ColorMath.LerpOklab(t.bgPrimary, t.primary, 96), t.scrollbar, t.scrollbarHover,
+            popupBg, Style.SelectionBg(t), t.scrollbar, t.scrollbarHover,
             t.scrollbarHover, t.overlay, t.scrim, t.scrimChip, t.scrimChipHover,
             t.onScrim, t.tooltipTextMuted, dockBg, Style.Fade(t.primary, 260)
         });
@@ -616,7 +616,7 @@ public partial class Style {
             ColorMath.WithAlpha(t.bgPrimary, 255), surfBg, t.bgSecondary, t.bgTertiary,
             fieldBg, isLight ? ColorMath.WithAlpha(t.bgSecondary, StyleBox.AlphaOf(fieldBg)) : t.bgHover,
             fieldBg, t.borderHover,
-            popupBg, ColorMath.LerpOklab(t.bgPrimary, t.primary, 96),
+            popupBg, Style.SelectionBg(t),
             glass ? surfBg : ColorMath.LerpOklab(t.bgPrimary, t.bgSecondary, isLight ? 380 : 280),
             ColorMath.LerpOklab(t.bgSecondary, t.bgTertiary, isLight ? 340 : 420),
             ColorMath.LerpOklab(t.bgSecondary, t.bgTertiary, 240),
@@ -784,6 +784,93 @@ public partial class Style {
         int rgb = color % 16777216;
         if (rgb < 0) { rgb = rgb + 16777216; }
         return unchecked((255 * a / 1000) * 16777216 + rgb);
+    }
+    // 文本选区默认采用中明度半透明主色叠层，避免把宿主窗口 bgPrimary 烤死成不透明浅/深色块，
+    // 确保浅色皮肤内嵌深色日志台或深色皮肤内嵌浅色纸页框时，选区条既清晰可辨又不洗白正文。
+    public static int SelectionBg(Theme t) {
+        if (t == null) { return 0; }
+        int tint = ColorMath.WithAlpha(t.primary, 255);
+        double lum = ColorMath.RelativeLuminance(tint);
+        if (lum < 0.14) {
+            tint = ColorMath.ShiftLightness(tint, lum < 0.06 ? 240 : 120);
+        } else if (lum > 0.58) {
+            tint = ColorMath.ShiftLightness(tint, -140);
+        }
+        return ColorMath.ScaleAlpha(tint, t.IsLightBg() ? 280 : 340);
+    }
+    // 沿控件自身与最多 8 层祖先缓存样式合成真实承载底色（零堆分配），透明容器若正文字色与宿主底极性相反则按字色反推极性。
+    public static int EffectiveSurfaceBg(StyleHost app, Control owner, StyleBox ownStyle) {
+        int ownBg = ownStyle != null ? ownStyle.bg : 0;
+        if (((ownBg >> 24) & 255) >= 255) { return ownBg; }
+        Theme t = app != null ? app.HostTheme() : Theme.Light();
+        int baseBg = t != null ? ColorMath.WithAlpha(t.bgPrimary, 255) : unchecked((int)4294967295);
+        int chain0 = 0; int chain1 = 0; int chain2 = 0; int chain3 = 0;
+        int chain4 = 0; int chain5 = 0; int chain6 = 0; int chain7 = 0;
+        int depth = 0;
+        Control cur = owner != null ? owner.Parent() : null;
+        while (cur != null && depth < 8) {
+            StyleBox box = cur.paintedStyle != null ? cur.paintedStyle : cur.computedStyle;
+            int abg = box != null ? box.bg : cur.styleBg;
+            if (((abg >> 24) & 255) > 0) {
+                if (depth == 0) { chain0 = abg; }
+                else if (depth == 1) { chain1 = abg; }
+                else if (depth == 2) { chain2 = abg; }
+                else if (depth == 3) { chain3 = abg; }
+                else if (depth == 4) { chain4 = abg; }
+                else if (depth == 5) { chain5 = abg; }
+                else if (depth == 6) { chain6 = abg; }
+                else { chain7 = abg; }
+                depth = depth + 1;
+                if (((abg >> 24) & 255) >= 255) { break; }
+            }
+            cur = cur.Parent();
+        }
+        if (depth == 0 && ((ownBg >> 24) & 255) == 0 && ownStyle != null && ownStyle.fg != 0) {
+            if (ColorMath.ContrastRatio(ownStyle.fg, baseBg) < 2.2) {
+                baseBg = ColorMath.ContrastFg(ownStyle.fg);
+            }
+        }
+        int surf = baseBg;
+        for (int i = depth - 1; i >= 0; i = i - 1) {
+            int layer = i == 0 ? chain0 : (i == 1 ? chain1 : (i == 2 ? chain2 : (i == 3 ? chain3
+                : (i == 4 ? chain4 : (i == 5 ? chain5 : (i == 6 ? chain6 : chain7))))));
+            surf = ColorMath.CompositeOver(surf, layer);
+        }
+        if (((ownBg >> 24) & 255) > 0) { surf = ColorMath.CompositeOver(surf, ownBg); }
+        return surf;
+    }
+    // 解析文本选区底色与选区文字色：优先尊重 ::selection 显式 color，并在自定义不透明选区底与正文撞色时自动切高对比墨色。
+    public static void ResolveSelection(StyleHost app, Control owner, StyleBox ownStyle,
+                                        StyleBox selectionStyle, out int selBg, out int selFg) {
+        Theme t = app != null ? app.HostTheme() : Theme.Light();
+        int fallbackAccent = ownStyle != null && ownStyle.accent != 0
+            ? Style.Fade(ownStyle.accent, t != null && !t.IsLightBg() ? 340 : 280)
+            : Style.SelectionBg(t);
+        selBg = selectionStyle != null ? selectionStyle.BgOr(fallbackAccent) : fallbackAccent;
+        int normalFg = ownStyle != null && ownStyle.fg != 0
+            ? ownStyle.fg : (t != null ? t.textPrimary : unchecked((int)4278190080));
+        int surfBg = Style.EffectiveSurfaceBg(app, owner, ownStyle);
+        int effSelBg = ColorMath.CompositeOver(surfBg, selBg);
+        if (((selBg >> 24) & 255) < 240 && ColorMath.MaxChannelDiff(effSelBg, surfBg) < 20) {
+            selBg = ColorMath.WithAlpha(ColorMath.ContrastFg(surfBg), 72);
+            effSelBg = ColorMath.CompositeOver(surfBg, selBg);
+        }
+        int explicitFg = selectionStyle != null ? selectionStyle.fg : 0;
+        if (explicitFg != 0) {
+            selFg = explicitFg;
+            return;
+        }
+        if (ColorMath.ContrastRatio(normalFg, effSelBg) >= 3.5) {
+            selFg = normalFg;
+            return;
+        }
+        int primaryInk = t != null ? t.textPrimary : unchecked((int)4278190080);
+        int inverseInk = t != null ? t.textInverse : unchecked((int)4294967295);
+        double cPrimary = ColorMath.ContrastRatio(primaryInk, effSelBg);
+        double cInverse = ColorMath.ContrastRatio(inverseInk, effSelBg);
+        int bestThemeInk = cPrimary >= cInverse ? primaryInk : inverseInk;
+        double bestThemeContrast = cPrimary >= cInverse ? cPrimary : cInverse;
+        selFg = bestThemeContrast >= 4.5 ? bestThemeInk : ColorMath.ContrastFg(effSelBg);
     }
     public static int TypeColor(Theme t, int type) {
         if (type == 1) { return t.primary; }

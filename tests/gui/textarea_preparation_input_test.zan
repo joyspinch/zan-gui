@@ -90,6 +90,139 @@ class TextAreaPreparationInputTest {
         Check("visible selection is painted", different > w);
     }
 
+    static void CheckSelectionPolarityAndContrast() {
+        // 1. 浅色皮肤（porcelain）内嵌深色日志台（#0D1B36 底 + #DCE6F5 字）：默认半透明选区既清晰可见又不洗白浅字
+        App lightApp = App.CreateOffscreen("selection-light-host", 420, 260);
+        lightApp.SetOffscreenViewport(420, 260, 200);
+        lightApp.UseSkin("porcelain");
+        lightApp.UseAppCss(
+            "textarea.dark-log { background: #0d1b36; color: #dce6f5; border: 1 #1c315a; padding: 8; font-size: 14; }\n"
+            + "textarea.opaque-clash { background: #0d1b36; color: #dce6f5; border: 1 #1c315a; padding: 8; font-size: 14; }\n"
+            + "textarea.opaque-clash::selection { background: #dde4f1; }\n"
+            + "input.explicit-sel { background: #ffffff; color: #1e293b; }\n"
+            + "input.explicit-sel::selection { background: #0f766e; color: #fef08a; }\n");
+
+        TextArea darkLog = new TextArea("");
+        darkLog.Class = "dark-log";
+        darkLog.ReadOnly(true);
+        darkLog.SetText("00:30:55  win  扫描完成  0 个文件  0 B\n00:30:55  扫描目录  Center.exe");
+        darkLog.UseApp(lightApp);
+        lightApp.SetRootControl(darkLog);
+        darkLog.Focus();
+        int row1Start = darkLog.GetText().IndexOf("\n") + 1;
+        darkLog.selAnchor = row1Start;
+        darkLog.cursorPos = darkLog.GetText().Length;
+        Prepare(lightApp, darkLog, lightApp.Scale(360), lightApp.Scale(110));
+        Paint(lightApp, darkLog);
+
+        StyleBox darkBox = darkLog.ResolveStyleCached(lightApp, "textarea", darkLog.Class, Style.SNormal());
+        StyleBox defSel = Style.PartRef(lightApp, "textarea", "selection", "", darkLog.Class, "", Style.SNormal());
+        int resolvedBg = 0;
+        int resolvedFg = 0;
+        Style.ResolveSelection(lightApp, darkLog, darkBox, defSel, out resolvedBg, out resolvedFg);
+        int effDarkSelBg = ColorMath.CompositeOver(darkBox.bg, resolvedBg);
+        Check("dark-in-light selection bar visible against dark console",
+            ColorMath.MaxChannelDiff(effDarkSelBg, darkBox.bg) >= 24);
+        Check("dark-in-light selected text preserves >= 7:1 contrast",
+            ColorMath.ContrastRatio(resolvedFg, effDarkSelBg) >= 7.0);
+
+        // 采样真实画布像素：第二行选区内必须既有深海蓝选区底，又有高亮度清晰字形像素
+        Rect darkView = darkLog.ScrollViewport();
+        int lineH = TextArea.LineHeight(lightApp);
+        int yRow1Top = darkView.y + lineH;
+        int yRow1Bot = yRow1Top + Canvas.FontHeight(darkBox.FontOr(lightApp.Scale(14)));
+        int xScanEnd = darkView.x + lightApp.Scale(180);
+        bool sawTintedSelBg = false;
+        bool sawBrightGlyphOnSel = false;
+        for (int py = yRow1Top + 2; py < yRow1Bot - 2; py = py + 1) {
+            for (int px = darkView.x + 2; px < xScanEnd; px = px + 1) {
+                int p = lightApp.canvas.GetPixel(px, py);
+                if (ColorMath.MaxChannelDiff(p, darkBox.bg) >= 24 && ColorMath.RelativeLuminance(p) < 0.12) {
+                    sawTintedSelBg = true;
+                }
+                if (ColorMath.RelativeLuminance(p) > 0.55) {
+                    sawBrightGlyphOnSel = true;
+                }
+            }
+        }
+        Check("dark-in-light rendered pixels show both royal-navy selection bar and crisp light glyphs",
+            sawTintedSelBg && sawBrightGlyphOnSel);
+
+        // 2. 自定义不透明浅色 ::selection（#DDE4F1）叠在深色日志台上：自动对比度护栏将选中段字形反转为深墨色
+        TextArea clashLog = new TextArea("");
+        clashLog.Class = "opaque-clash";
+        clashLog.SetText("ABCD████  未选段");
+        clashLog.UseApp(lightApp);
+        lightApp.SetRootControl(clashLog);
+        clashLog.Focus();
+        clashLog.selAnchor = 0;
+        clashLog.cursorPos = "ABCD████".Length;
+        Prepare(lightApp, clashLog, lightApp.Scale(320), lightApp.Scale(72));
+        Paint(lightApp, clashLog);
+        Rect clashView = clashLog.ScrollViewport();
+        int fsClash = darkBox.FontOr(lightApp.Scale(14));
+        int selMidEnd = clashView.x + Canvas.MeasureText("ABCD██", fsClash);
+        bool sawDarkRescuedGlyph = false;
+        for (int py = clashView.y + 2; py < clashView.y + Canvas.FontHeight(fsClash) - 2; py = py + 1) {
+            for (int px = clashView.x + 2; px < selMidEnd; px = px + 1) {
+                int p = lightApp.canvas.GetPixel(px, py);
+                if (ColorMath.RelativeLuminance(p) < 0.12) { sawDarkRescuedGlyph = true; }
+            }
+        }
+        Check("opaque light ::selection on dark console automatically switches selected glyphs to dark ink",
+            sawDarkRescuedGlyph);
+
+        // 3. 显式 input::selection { background: #0f766e; color: #fef08a; }：严格尊重显式选区文字色
+        Input explicitInp = new Input("");
+        explicitInp.Class = "explicit-sel";
+        explicitInp.SetText("████选区显式配色");
+        explicitInp.UseApp(lightApp);
+        lightApp.SetRootControl(explicitInp);
+        explicitInp.Focus();
+        explicitInp.SelectAll();
+        explicitInp.MeasureTree(lightApp, lightApp.Scale(260));
+        explicitInp.Arrange(lightApp.Scale(10), lightApp.Scale(12), lightApp.Scale(260), explicitInp.PreferredHeight);
+        lightApp.BeginOffscreenFrame();
+        explicitInp.RenderTree(lightApp);
+        lightApp.EndOffscreenFrame();
+        bool sawExplicitYellowGlyph = false;
+        for (int py = lightApp.Scale(14); py < lightApp.Scale(12) + explicitInp.PreferredHeight - 2; py = py + 1) {
+            for (int px = lightApp.Scale(16); px < lightApp.Scale(140); px = px + 1) {
+                int p = lightApp.canvas.GetPixel(px, py);
+                int r = (p >> 16) & 255;
+                int g = (p >> 8) & 255;
+                int b = p & 255;
+                if (r > 200 && g > 190 && b < 170) { sawExplicitYellowGlyph = true; }
+            }
+        }
+        Check("explicit input::selection color is rendered on selected glyphs", sawExplicitYellowGlyph);
+        lightApp.SetRootControl(null);
+        lightApp.canvas.Destroy();
+
+        // 4. 深色皮肤（obsidian）内嵌浅色纸页框（#F8FAFC 底 + #0F172A 字）：跨极性选区同样 >= 7:1 高对比
+        App darkApp = App.CreateOffscreen("selection-dark-host", 360, 180);
+        darkApp.SetOffscreenViewport(360, 180, 200);
+        darkApp.UseSkin("obsidian");
+        darkApp.UseAppCss("textarea.light-paper { background: #f8fafc; color: #0f172a; padding: 8; }");
+        TextArea paper = new TextArea("");
+        paper.Class = "light-paper";
+        paper.SetText("浅色纸页内嵌深色皮肤");
+        paper.UseApp(darkApp);
+        darkApp.SetRootControl(paper);
+        StyleBox paperBox = paper.ResolveStyleCached(darkApp, "textarea", paper.Class, Style.SNormal());
+        StyleBox darkThemeSel = Style.PartRef(darkApp, "textarea", "selection", "", paper.Class, "", Style.SNormal());
+        int pSelBg = 0;
+        int pSelFg = 0;
+        Style.ResolveSelection(darkApp, paper, paperBox, darkThemeSel, out pSelBg, out pSelFg);
+        int effPaperSelBg = ColorMath.CompositeOver(paperBox.bg, pSelBg);
+        Check("light-in-dark selection bar visible against light paper",
+            ColorMath.MaxChannelDiff(effPaperSelBg, paperBox.bg) >= 24);
+        Check("light-in-dark selected text preserves >= 7:1 contrast",
+            ColorMath.ContrastRatio(pSelFg, effPaperSelBg) >= 7.0);
+        darkApp.SetRootControl(null);
+        darkApp.canvas.Destroy();
+    }
+
     static void Run(int dpi) {
         App app = App.CreateOffscreen("textarea-prepare", 400, 300);
         app.SetOffscreenViewport(400, 300, dpi);
@@ -160,6 +293,7 @@ class TextAreaPreparationInputTest {
         Run(100);
         Run(150);
         Run(200);
+        CheckSelectionPolarityAndContrast();
         Console.WriteLine("TEXTAREAPREP PASS");
     }
 }

@@ -57,7 +57,7 @@ public class BackdropFx {
     static int Argb(int color, int alpha) {
         if (alpha <= 0) { return 0; }
         if (alpha > 255) { alpha = 255; }
-        return (alpha << 24) | (color & 0xFFFFFF);
+        return unchecked((alpha << 24) | (color & 0xFFFFFF));
     }
     static void FR(Canvas c, int x, int y, int w, int h, int color) {
         if (w <= 0 || h <= 0) { return; }
@@ -305,10 +305,52 @@ public class BackdropFx {
         if (r < 1) { r = 1; }
         return r;
     }
+    // 在 [lo, hi] 首尾 fadeSpan 区间内按正弦半波平滑渐入渐出（返回 0..1000），消除循环粒子/光斑跨界闪断。
+    static int EdgeFadePm(int pos, int lo, int hi, int fadeSpan) {
+        if (pos <= lo || pos >= hi) { return 0; }
+        if (fadeSpan <= 0) { return 1000; }
+        int dLo = pos - lo;
+        int dHi = hi - pos;
+        int d = dLo < dHi ? dLo : dHi;
+        if (d >= fadeSpan) { return 1000; }
+        return BackdropFx.Sin1000(d * 90 / fadeSpan);
+    }
+    // 渐缩柔光彗星尾：6 层自尾向头累积叠绘细尾（消除分段接缝圆头双叠亮珠）+ 双层柔光冠。
+    static void SoftComet(Canvas c, int tx, int ty, int hx, int hy,
+                          int rgb, int peakAlpha, int maxThick, int headGlowR, int dpi) {
+        if (peakAlpha <= 0 || (tx == hx && ty == hy)) { return; }
+        int baseRgb = rgb & 0xFFFFFF;
+        int coreRgb = ColorMath.LerpOklab(baseRgb | unchecked((int)4278190080),
+            unchecked((int)4294967295), 520) & 0xFFFFFF;
+        int mx0 = tx + (hx - tx) * 35 / 100;
+        int my0 = ty + (hy - ty) * 35 / 100;
+        int bloomA = peakAlpha * 11 / 100;
+        if (bloomA > 0) {
+            BackdropFx.FL(c, mx0, my0, hx, hy,
+                BackdropFx.Argb(baseRgb, bloomA), maxThick + BackdropFx.Px(3, dpi));
+        }
+        int steps = 6;
+        int layerA = (peakAlpha * 11 + 50) / 100;
+        if (layerA > 0) {
+            int denom = steps * steps;
+            for (int s = 0; s < steps; s = s + 1) {
+                int num = s * s;
+                int x0 = tx + (hx - tx) * num / denom;
+                int y0 = ty + (hy - ty) * num / denom;
+                int segCol = s >= 4 ? coreRgb : baseRgb;
+                int segT = s >= 4 ? maxThick : Math.Max(1, maxThick - 1);
+                BackdropFx.FL(c, x0, y0, hx, hy, BackdropFx.Argb(segCol, layerA), segT);
+            }
+        }
+        if (headGlowR > 0) {
+            BackdropFx.RAD(c, hx, hy, headGlowR, baseRgb, peakAlpha * 42 / 100);
+            BackdropFx.RAD(c, hx, hy, Math.Max(2, headGlowR * 38 / 100), coreRgb, peakAlpha * 60 / 100);
+        }
+    }
     static void Stars(Canvas c, int x, int y, int w, int h, int now,
                       int color, int dpi) {
         int hi = (color != 0 ? color : Theme.Rgb(220, 234, 255)) & 0xFFFFFF;
-        int n = 76;
+        int n = 64;
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 11);
             int hy = BackdropFx.Hash(i, 23);
@@ -316,112 +358,95 @@ public class BackdropFx {
             int px = x + BackdropFx.StepMod(hx, now, 3, w);
             int py = y + BackdropFx.StepMod(hy, now, spd, h);
             int tw = BackdropFx.Sin1000(now / 9 + hx % 360);
-            int alpha = 110 + tw * 105 / 1000;
+            int alpha = 68 + (tw + 1000) * 58 / 2000;
             int size = 1 + hy % 2;
-            if (dpi > 140) { size = size + 1; }
+            if (dpi > 160 && i % 3 == 0) { size = size + 1; }
             BackdropFx.FR(c, px, py, size, size, BackdropFx.Argb(hi, alpha));
             if (i % 7 == 0) {
                 int r = BackdropFx.Px(6, dpi) + (tw > 0 ? tw * BackdropFx.Px(4, dpi) / 1000 : 0);
-                BackdropFx.RAD(c, px, py, r, hi, 48 + tw * 24 / 1000);
+                BackdropFx.RAD(c, px, py, r, hi, 30 + (tw + 1000) * 18 / 2000);
             }
         }
-        // Periodic deep-space meteor streak
-        int cycle = 4200;
+        // Periodic deep-space meteor streak with tapered comet tail
+        int cycle = 4400;
         int mPhase = now % cycle;
         if (mPhase < 0) { mPhase = mPhase + cycle; }
-        if (mPhase < 950) {
+        if (mPhase < 960) {
             int idx = (now / cycle) & 7;
             int sx = x + w * (18 + (idx * 23) % 62) / 100;
             int sy = y + h * (8 + (idx * 17) % 28) / 100;
-            int dist = BackdropFx.Px(220, dpi) * mPhase / 950;
+            int dist = BackdropFx.Px(220, dpi) * mPhase / 960;
             int ex = sx + dist;
             int ey = sy + dist * 45 / 100;
-            int tail = BackdropFx.Px(78, dpi);
+            int tail = BackdropFx.Px(84, dpi);
             int tx = ex - tail;
             int ty = ey - tail * 45 / 100;
-            int fade = mPhase < 200 ? mPhase * 255 / 200 : (950 - mPhase) * 255 / 750;
-            BackdropFx.FL(c, tx, ty, ex, ey, BackdropFx.Argb(hi, fade * 35 / 100), BackdropFx.Px(4, dpi));
-            BackdropFx.FL(c, (tx + ex) / 2, (ty + ey) / 2, ex, ey, BackdropFx.Argb(0xFFFFFF, fade * 75 / 100), BackdropFx.Px(2, dpi));
-            BackdropFx.RAD(c, ex, ey, BackdropFx.Px(9, dpi), 0xFFFFFF, fade * 55 / 100);
+            int envPm = BackdropFx.Sin1000(mPhase * 180 / 960);
+            BackdropFx.SoftComet(c, tx, ty, ex, ey, hi, 116 * envPm / 1000,
+                BackdropFx.Px(3, dpi), BackdropFx.Px(11, dpi), dpi);
         }
     }
     static void Aurora(Canvas c, int x, int y, int w, int h, int now, int dpi) {
-        // Three sweeping multi-wave northern-lights silk curtains spanning full viewport width
-        int segs = 24;
-        int rBase = BackdropFx.Px(96, dpi);
+        // Three sweeping multi-wave northern-lights silk curtains (pure radial mist, no polyline折线)
+        int segs = 22;
+        int rBase = BackdropFx.Px(88, dpi);
         int amp1 = h * 11 / 100;
         int amp2 = h * 6 / 100;
         if (amp1 < BackdropFx.Px(28, dpi)) { amp1 = BackdropFx.Px(28, dpi); }
         for (int band = 0; band < 3; band = band + 1) {
-            int rgb = band == 0 ? Theme.Rgb(0, 245, 165)
-                : (band == 1 ? Theme.Rgb(24, 214, 255) : Theme.Rgb(168, 92, 255));
+            int rgb = band == 0 ? Theme.Rgb(0, 232, 162)
+                : (band == 1 ? Theme.Rgb(36, 204, 250) : Theme.Rgb(162, 96, 250));
+            int crestRgb = ColorMath.LerpOklab(rgb | unchecked((int)4278190080),
+                unchecked((int)4294967295), 360) & 0xFFFFFF;
             int baseY = y + h * (22 + band * 16) / 100;
             int spd = band == 0 ? 14 : (band == 1 ? 19 : 24);
-            int prevX = 0;
-            int prevY = 0;
             for (int s = 0; s <= segs; s = s + 1) {
                 int px = x + s * w / segs;
-                int w1 = BackdropFx.Sin1000(s * 17 + now / spd + band * 115);
-                int w2 = BackdropFx.Sin1000(s * 31 - now / (spd + 7) + band * 70);
+                int w1 = BackdropFx.Sin1000(s * 16 + now / spd + band * 115);
+                int w2 = BackdropFx.Sin1000(s * 29 - now / (spd + 7) + band * 70);
                 int py = baseY + w1 * amp1 / 1000 + w2 * amp2 / 1000;
-                if (s % 2 == 0) {
-                    int breath = 54 + (w1 + 1000) * 28 / 2000;
-                    if (band == 2) { breath = breath * 82 / 100; }
-                    int rad = rBase + (w2 + 1000) * BackdropFx.Px(24, dpi) / 2000;
-                    BackdropFx.RAD(c, px, py, rad, rgb, breath);
-                    // Soft feathered radial aurora curtain plumes rising above wave crests
-                    if (w1 > 120 && s > 0 && s < segs) {
-                        int plumeA = 18 + (w1 - 120) * 26 / 880;
-                        int pr1 = BackdropFx.Px(46, dpi);
-                        int pr2 = BackdropFx.Px(34, dpi);
-                        BackdropFx.RAD(c, px, py - BackdropFx.Px(36, dpi), pr1, rgb, plumeA);
-                        BackdropFx.RAD(c, px, py - BackdropFx.Px(74, dpi), pr2, rgb, plumeA * 65 / 100);
-                    }
+                int breath = 26 + (w1 + 1000) * 16 / 2000;
+                if (band == 2) { breath = breath * 82 / 100; }
+                int rad = rBase + (w2 + 1000) * BackdropFx.Px(22, dpi) / 2000;
+                BackdropFx.RAD(c, px, py, rad, rgb, breath);
+                BackdropFx.RAD(c, px, py, BackdropFx.Px(34, dpi), crestRgb, breath * 40 / 100);
+                // Soft feathered radial aurora curtain plumes rising above wave crests
+                if (s % 2 == 0 && w1 > 120 && s > 0 && s < segs) {
+                    int plumeA = 14 + (w1 - 120) * 18 / 880;
+                    BackdropFx.RAD(c, px, py - BackdropFx.Px(36, dpi), BackdropFx.Px(46, dpi), rgb, plumeA);
+                    BackdropFx.RAD(c, px, py - BackdropFx.Px(72, dpi), BackdropFx.Px(34, dpi), rgb, plumeA * 62 / 100);
                 }
-                if (s > 0) {
-                    BackdropFx.FL(c, prevX, prevY, px, py,
-                        BackdropFx.Argb(rgb, 56), BackdropFx.Px(4, dpi));
-                    BackdropFx.FL(c, prevX, prevY, px, py,
-                        BackdropFx.Argb(0xFFFFFF, 34), BackdropFx.Px(1, dpi));
-                }
-                prevX = px;
-                prevY = py;
             }
         }
     }
     static void Lightfall(Canvas c, int x, int y, int w, int h, int now,
                           int colorA, int colorB, int colorC, int dpi) {
-        // Diagonal prismatic laser rays with layered glow + white-hot core + starburst head
-        int cA = colorA != 0 ? colorA : Theme.Rgb(0, 240, 255);
-        int cB = colorB != 0 ? colorB : Theme.Rgb(255, 46, 151);
+        // Diagonal prismatic light rays with smooth tapered comet tails & viewport entry/exit fade
+        int cA = colorA != 0 ? colorA : Theme.Rgb(56, 218, 248);
+        int cB = colorB != 0 ? colorB : Theme.Rgb(236, 92, 168);
         int cC = colorC != 0 ? colorC : Theme.Rgb(167, 139, 250);
-        int n = 12;
+        int n = 9;
         int slantX = w * 32 / 100;
+        int fadeZone = BackdropFx.Px(96, dpi);
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 41);
             int hy = BackdropFx.Hash(i, 57);
-            int len = BackdropFx.Px(130 + hy % 170, dpi);
-            int spd = 190 + hx % 180;
-            int span = h + len + BackdropFx.Px(80, dpi);
+            int len = BackdropFx.Px(118 + hy % 142, dpi);
+            int spd = 165 + hx % 145;
+            int margin = BackdropFx.Px(48, dpi);
+            int span = h + len + margin * 2;
             int progress = BackdropFx.StepMod(hy, now, spd, span);
-            int headY = y + progress - BackdropFx.Px(40, dpi);
+            int headY = y + progress - margin;
             int startX = x - slantX / 2 + hx % (w + slantX);
             int headX = startX + progress * 48 / 100;
             int tailY = headY - len;
             int tailX = headX - len * 48 / 100;
-            int col = i % 3 == 0 ? cA : (i % 3 == 1 ? cB : cC);
-            int outerW = BackdropFx.Px(8, dpi);
-            int midW = BackdropFx.Px(3, dpi);
-            int coreW = BackdropFx.Px(1, dpi);
-            // Outer bloom + bright beam + hot specular core
-            BackdropFx.FL(c, tailX, tailY, headX, headY, BackdropFx.Argb(col, 34), outerW);
-            BackdropFx.FL(c, (tailX + headX) / 2, (tailY + headY) / 2, headX, headY,
-                BackdropFx.Argb(col, 118), midW);
-            BackdropFx.FL(c, (tailX + headX * 2) / 3, (tailY + headY * 2) / 3, headX, headY,
-                BackdropFx.Argb(0xFFFFFF, 195), coreW);
-            // Starburst head flare
-            BackdropFx.RAD(c, headX, headY, BackdropFx.Px(16, dpi), col, 95);
-            BackdropFx.FC(c, headX, headY, BackdropFx.Px(2, dpi), BackdropFx.Argb(0xFFFFFF, 220));
+            int edgePm = BackdropFx.EdgeFadePm(headY, y - margin, y + h + len + margin, fadeZone);
+            if (edgePm > 0) {
+                int col = i % 3 == 0 ? cA : (i % 3 == 1 ? cB : cC);
+                BackdropFx.SoftComet(c, tailX, tailY, headX, headY, col,
+                    112 * edgePm / 1000, BackdropFx.Px(3, dpi), BackdropFx.Px(13, dpi), dpi);
+            }
         }
     }
     static void Ink(Canvas c, int x, int y, int w, int h, int now,
@@ -443,75 +468,109 @@ public class BackdropFx {
     }
     static void Petals(Canvas c, int x, int y, int w, int h, int now,
                        int colorA, int colorB, int dpi) {
-        int cA = colorA != 0 ? (colorA & 0xFFFFFF) : Theme.Rgb(238, 140, 170);
-        int cB = colorB != 0 ? (colorB & 0xFFFFFF) : Theme.Rgb(252, 190, 208);
-        int n = 26;
+        int cA = colorA != 0 ? (colorA & 0xFFFFFF) : Theme.Rgb(234, 152, 174);
+        int cB = colorB != 0 ? (colorB & 0xFFFFFF) : Theme.Rgb(248, 198, 212);
+        int n = 18;
+        int margin = BackdropFx.Px(28, dpi);
+        int fadeZone = BackdropFx.Px(56, dpi);
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 83);
             int hy = BackdropFx.Hash(i, 97);
-            int spd = 28 + hx % 34;  // 下落速度 px/s
-            int margin = BackdropFx.Px(24, dpi);
+            int spd = 24 + hx % 28;  // 下落速度 px/s
             int span = h + margin * 2;
             int py = y + BackdropFx.StepMod(hy, now, spd, span) - margin;
-            int sway = BackdropFx.Sin1000(now / 9 + hx % 360)
+            int edgePm = BackdropFx.EdgeFadePm(py, y - margin, y + h + margin, fadeZone);
+            if (edgePm <= 0) { continue; }
+            int sway = BackdropFx.Sin1000(now / 10 + hx % 360)
                      * BackdropFx.Px(16, dpi) / 1000;
             int px = x + hx % w + sway;
-            int r = BackdropFx.Px(3, dpi) + hy % 4;
-            int spin = BackdropFx.Sin1000(now / 6 + hy % 360) * r / 1000;
-            BackdropFx.FC(c, px, py, r, BackdropFx.Argb(cA, 168));
-            BackdropFx.FC(c, px + spin + 1, py + 1, r - 1, BackdropFx.Argb(cB, 192));
+            int r = BackdropFx.Px(3, dpi) + hy % 3;
+            int spin = BackdropFx.Sin1000(now / 7 + hy % 360) * Math.Max(1, r / 2) / 1000;
+            int breathPm = 820 + 180 * BackdropFx.Sin1000(now / 12 + hx % 360) / 1000;
+            int envPm = edgePm * breathPm / 1000;
+            BackdropFx.RAD(c, px, py, r * 2 + BackdropFx.Px(3, dpi), cA, 28 * envPm / 1000);
+            BackdropFx.FC(c, px, py, r, BackdropFx.Argb(cA, 62 * envPm / 1000));
+            BackdropFx.FC(c, px + spin, py + 1, Math.Max(1, r - 1), BackdropFx.Argb(cB, 72 * envPm / 1000));
         }
     }
-    static void BokehOrb(Canvas c, int cx, int cy, int r, int color, bool dark, int dpi) {
+    static void BokehOrb(Canvas c, int cx, int cy, int r, int color, bool dark, int dpi, int fadePm) {
+        if (fadePm <= 0 || r <= 0) { return; }
         int rgb = color & 0xFFFFFF;
-        int bloomAlpha = dark ? 62 : 48;
-        int discAlpha = dark ? 18 : 22;
-        int rimAlpha = dark ? 30 : 38;
-        int rimW = BackdropFx.Px(1, dpi);
-        // Dreamy optical lens bokeh: wide soft aura + translucent lens disc + delicate rim
-        BackdropFx.RAD(c, cx, cy, r * 125 / 100, rgb, bloomAlpha);
-        BackdropFx.FC(c, cx, cy, r * 72 / 100, BackdropFx.Argb(rgb, discAlpha));
-        BackdropFx.RING(c, cx, cy, r * 74 / 100, BackdropFx.Argb(0xFFFFFF, rimAlpha), rimW);
+        int innerTint = ColorMath.LerpOklab(rgb | unchecked((int)4278190080),
+            unchecked((int)4294967295), dark ? 260 : 380) & 0xFFFFFF;
+        int bloomAlpha = (dark ? 44 : 36) * fadePm / 1000;
+        int coreGlowAlpha = (dark ? 22 : 20) * fadePm / 1000;
+        int discAlpha = (dark ? 8 : 9) * fadePm / 1000;
+        int rimAlpha = (dark ? 10 : 12) * fadePm / 1000;
+        // Creamy optical lens bokeh: dual radial light pool + whisper-subtle aperture tint (no harsh white ring)
+        BackdropFx.RAD(c, cx, cy, r * 128 / 100, rgb, bloomAlpha);
+        BackdropFx.RAD(c, cx, cy, r * 78 / 100, innerTint, coreGlowAlpha);
+        if (discAlpha > 0) {
+            BackdropFx.FC(c, cx, cy, r * 68 / 100, BackdropFx.Argb(rgb, discAlpha));
+        }
+        if (rimAlpha > 0) {
+            BackdropFx.RING(c, cx, cy, r * 69 / 100, BackdropFx.Argb(innerTint, rimAlpha), BackdropFx.Px(1, dpi));
+        }
+    }
+    // 沿左下->右上斜向铺设双层错峰 3-stop OKLab 渐变光幕（内置 16-bit LUT + 4x4 Bayer 抖动），
+    // 外包框全程覆盖视口以消除任何矩形切边与胶囊端头，双峰错位抵消脊线折角并随正弦包络柔和呼吸进出。
+    static void SoftDiagonalVeil(Canvas c, int x, int y, int w, int h,
+                                 int progressPm, int rgb, int peakAlpha) {
+        if (peakAlpha <= 0 || w <= 0 || h <= 0 || progressPm <= 0 || progressPm >= 1000) { return; }
+        int envPm = BackdropFx.Sin1000(progressPm * 180 / 1000);
+        int effPeak = (peakAlpha * envPm + 500) / 1000;
+        if (effPeak <= 0) { return; }
+        int padW = Math.Max(4, w * 42 / 100);
+        int padH = Math.Max(4, h * 42 / 100);
+        int bw = w + padW;
+        int bh = h + padH;
+        int baseRgb = rgb & 0xFFFFFF;
+        BackdropFx.Mark(x, y, w, h);
+        // 双层对称错峰叠加：将单层三角脊线柔化为圆顶钟形剖面，全程硬件/CPU 4x4 Bayer 抖动零色带。
+        int tA = Math.Clamp(progressPm - 75, 0, 1000);
+        int tB = Math.Clamp(progressPm + 75, 0, 1000);
+        int halfA = (effPeak * 54 + 50) / 100;
+        if (halfA <= 0) { halfA = 1; }
+        int viaCol = BackdropFx.Argb(baseRgb, halfA);
+        int bxA = x - padW + padW * tA / 1000;
+        int byA = y - padH + padH * tA / 1000;
+        c.FillGradMask(bxA, byA, bw, bh, 0, 0, 2, baseRgb, viaCol, baseRgb);
+        int bxB = x - padW + padW * tB / 1000;
+        int byB = y - padH + padH * tB / 1000;
+        c.FillGradMask(bxB, byB, bw, bh, 0, 0, 2, baseRgb, viaCol, baseRgb);
     }
     static void Bokeh(Canvas c, int x, int y, int w, int h, int now,
                       int colorA, int colorB, int colorC, bool dark, int dpi, int diameter) {
         int cA = colorA != 0 ? colorA : (dark ? Theme.Rgb(56, 182, 255) : Theme.Rgb(56, 189, 248));
         int cB = colorB != 0 ? colorB : (dark ? Theme.Rgb(192, 108, 255) : Theme.Rgb(167, 139, 250));
         int cC = colorC != 0 ? colorC : (dark ? Theme.Rgb(255, 126, 182) : 0xFFFFFF);
-        // 1. Living diagonal glass specular sheen sweep gliding smoothly across the viewport
-        int sweepSpan = w + h + BackdropFx.Px(260, dpi);
-        int sx = x - h * 45 / 100 + BackdropFx.StepMod(w / 2, now, 170, sweepSpan) - BackdropFx.Px(130, dpi);
-        int slant = h * 58 / 100;
-        int sheenRgb = dark ? Theme.Rgb(184, 226, 255) : 0xFFFFFF;
-        BackdropFx.FL(c, sx, y + h, sx + slant, y,
-            BackdropFx.Argb(sheenRgb, dark ? 18 : 30), BackdropFx.Px(66, dpi));
-        BackdropFx.FL(c, sx + BackdropFx.Px(12, dpi), y + h,
-            sx + slant + BackdropFx.Px(12, dpi), y,
-            BackdropFx.Argb(sheenRgb, dark ? 30 : 48), BackdropFx.Px(22, dpi));
-        BackdropFx.FL(c, sx + BackdropFx.Px(18, dpi), y + h,
-            sx + slant + BackdropFx.Px(18, dpi), y,
-            BackdropFx.Argb(0xFFFFFF, dark ? 56 : 86), BackdropFx.Px(4, dpi));
-        // Secondary subtle counter-prism sheen band
-        int sx2 = x - h * 45 / 100 + BackdropFx.StepMod(w + BackdropFx.Px(120, dpi), now, 115, sweepSpan) - BackdropFx.Px(130, dpi);
-        BackdropFx.FL(c, sx2, y + h, sx2 + slant, y,
-            BackdropFx.Argb(cB, dark ? 16 : 18), BackdropFx.Px(42, dpi));
-        // 2. Soft floating optical bokeh light pools
-        int n = 13;
+        // 1. Soft feathered diagonal glass refraction veil gliding calmly across the viewport
+        int prog1 = BackdropFx.StepMod(420, now, 52, 1000);
+        int sheenRgb = dark ? Theme.Rgb(156, 210, 255) : 0xFFFFFF;
+        BackdropFx.SoftDiagonalVeil(c, x, y, w, h, prog1, sheenRgb, dark ? 22 : 30);
+        // Secondary subtle counter-prism ambient veil
+        int prog2 = BackdropFx.StepMod(760, now, 34, 1000);
+        BackdropFx.SoftDiagonalVeil(c, x, y, w, h, prog2, cB, dark ? 12 : 14);
+        // 2. Soft floating optical bokeh light pools with smooth boundary entry/exit fade
+        int n = 12;
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 151);
             int hy = BackdropFx.Hash(i, 167);
-            int r = BackdropFx.Px(18, dpi) + hy % BackdropFx.Px(38, dpi);
+            int r = BackdropFx.Px(18, dpi) + hy % BackdropFx.Px(36, dpi);
             // Keep three large light pools. Smaller points supply depth without
             // blending several additional viewport-sized circles every frame.
             if (diameter > 0 && i < 3) { r = Math.Max(1, diameter / 2); }
-            int spd = 16 + hx % 24;
-            int span = h + r * 2;
-            int py = y + h + r - BackdropFx.StepMod(hy, now, spd, span);
+            int spd = 15 + hx % 22;
+            int margin = r + BackdropFx.Px(16, dpi);
+            int span = h + margin * 2;
+            int py = y + h + margin - BackdropFx.StepMod(hy, now, spd, span);
+            int fadePm = BackdropFx.EdgeFadePm(py, y - margin, y + h + margin, r + BackdropFx.Px(36, dpi));
+            if (fadePm <= 0) { continue; }
             int sway = BackdropFx.Sin1000(now / 15 + hx % 360)
-                     * BackdropFx.Px(28, dpi) / 1000;
+                     * BackdropFx.Px(26, dpi) / 1000;
             int px = x + hx % w + sway;
             int col = i % 3 == 0 ? cA : (i % 3 == 1 ? cB : cC);
-            BackdropFx.BokehOrb(c, px, py, r, col, dark, dpi);
+            BackdropFx.BokehOrb(c, px, py, r, col, dark, dpi, fadePm);
         }
     }
     static void Mesh(Canvas c, int x, int y, int w, int h, int now,
@@ -522,10 +581,10 @@ public class BackdropFx {
         int offy = BackdropFx.StepMod(0, now, 12, cell);
         int rgbP = (colorA != 0 ? colorA : Theme.Rgb(0, 245, 255)) & 0xFFFFFF;
         int rgbI = (colorB != 0 ? colorB : Theme.Rgb(255, 42, 133)) & 0xFFFFFF;
-        int gridA = dark ? 34 : 26;
+        int gridA = dark ? 28 : 22;
         int cols = w / cell + 2;
         int rows = h / cell + 2;
-        // 1. Glowing tactical cyber neon grid
+        // 1. Subtle tactical grid
         for (int ci = 0; ci < cols; ci = ci + 1) {
             int gx = x + ci * cell - cell + offx;
             if (gx >= x && gx < x + w) { BackdropFx.FR(c, gx, y, lw, h, BackdropFx.Argb(rgbP, gridA)); }
@@ -534,46 +593,48 @@ public class BackdropFx {
             int gy = y + ri * cell - cell + offy;
             if (gy >= y && gy < y + h) { BackdropFx.FR(c, x, gy, w, lw, BackdropFx.Argb(rgbP, gridA)); }
         }
-        // 2. Sweeping full-width neon laser scanline beam with luminous trailing gradient
-        int scanH = BackdropFx.Px(46, dpi);
-        int scanSpan = h + scanH * 2;
-        int scanY = y - scanH + BackdropFx.StepMod(0, now, 125, scanSpan);
-        BackdropFx.VG(c, x, scanY - scanH, w, scanH,
-            BackdropFx.Argb(rgbP, 0), BackdropFx.Argb(rgbP, dark ? 52 : 36));
-        BackdropFx.FR(c, x, scanY, w, BackdropFx.Px(2, dpi),
-            BackdropFx.Argb(rgbP, dark ? 168 : 130));
-        BackdropFx.FR(c, x, scanY, w, BackdropFx.Px(1, dpi),
-            BackdropFx.Argb(0xFFFFFF, dark ? 140 : 100));
-        // 3. High-speed horizontal neon energy pulses racing along grid tracks
+        // 2. Symmetric feathered full-width ambient scan band (no hard razor cliff)
+        int halfH = BackdropFx.Px(54, dpi);
+        int scanSpan = h + halfH * 2;
+        int scanProg = BackdropFx.StepMod(scanSpan * 36 / 100, now, 62, scanSpan);
+        int scanY = y - halfH + scanProg;
+        int scanEnv = 350 + 650 * BackdropFx.Sin1000(scanProg * 180 / Math.Max(1, scanSpan)) / 1000;
+        int scanPeak = ((dark ? 28 : 20) * scanEnv + 500) / 1000;
+        BackdropFx.VG(c, x, scanY - halfH, w, halfH,
+            BackdropFx.Argb(rgbP, 0), BackdropFx.Argb(rgbP, scanPeak));
+        BackdropFx.VG(c, x, scanY, w, halfH,
+            BackdropFx.Argb(rgbP, scanPeak), BackdropFx.Argb(rgbP, 0));
+        // 3. Tapered horizontal energy pulses gliding along grid tracks
         for (int p = 0; p < 5; p = p + 1) {
             int hp = BackdropFx.Hash(p, 199);
             int trackRow = (hp % rows);
             int py = y + trackRow * cell - cell + offy;
             if (py >= y && py < y + h) {
-                int pLen = BackdropFx.Px(68 + (hp % 56), dpi);
-                int pSpd = 210 + (hp % 150);
+                int pLen = BackdropFx.Px(72 + (hp % 52), dpi);
+                int pSpd = 190 + (hp % 140);
                 int px = x - pLen + BackdropFx.StepMod(hp, now, pSpd, w + pLen * 2);
                 int col = p % 2 == 0 ? rgbP : rgbI;
-                BackdropFx.FL(c, px, py, px + pLen, py, BackdropFx.Argb(col, 65), BackdropFx.Px(3, dpi));
-                BackdropFx.FL(c, px + pLen / 2, py, px + pLen, py, BackdropFx.Argb(0xFFFFFF, 165), BackdropFx.Px(1, dpi));
-                BackdropFx.RAD(c, px + pLen, py, BackdropFx.Px(10, dpi), col, 115);
+                BackdropFx.SoftComet(c, px, py, px + pLen, py, col,
+                    dark ? 104 : 80, BackdropFx.Px(2, dpi), BackdropFx.Px(10, dpi), dpi);
             }
         }
-        // 4. Pulsing neon intersection crosshairs + energy nodes
-        int arm = BackdropFx.Px(5, dpi);
-        for (int i = 0; i < 18; i = i + 1) {
+        // 4. Restrained breathing intersection nodes
+        int arm = BackdropFx.Px(4, dpi);
+        for (int i = 0; i < 16; i = i + 1) {
             int hc = BackdropFx.Hash(i, 181);
             int nx = x + (hc % cols) * cell - cell + offx;
             int ny = y + ((hc / 7) % rows) * cell - cell + offy;
             if (nx >= x && nx < x + w && ny >= y && ny < y + h) {
-                int pulse = BackdropFx.Sin1000(now / 6 + hc % 360);
-                int alpha = 85 + pulse * 65 / 1000;
-                if (alpha < 25) { alpha = 25; }
+                int pulse = BackdropFx.Sin1000(now / 7 + hc % 360);
+                int alpha = (dark ? 52 : 40) + pulse * 28 / 1000;
+                if (alpha < 18) { alpha = 18; }
                 int rgb = (i % 2 == 1) ? rgbI : rgbP;
-                BackdropFx.RAD(c, nx, ny, BackdropFx.Px(11, dpi), rgb, alpha * 65 / 100);
-                BackdropFx.FR(c, nx - arm, ny, arm * 2 + 1, lw, BackdropFx.Argb(rgb, alpha));
-                BackdropFx.FR(c, nx, ny - arm, lw, arm * 2 + 1, BackdropFx.Argb(rgb, alpha));
-                BackdropFx.FC(c, nx, ny, BackdropFx.Px(2, dpi), BackdropFx.Argb(0xFFFFFF, alpha));
+                int coreRgb = ColorMath.LerpOklab(rgb | unchecked((int)4278190080),
+                    unchecked((int)4294967295), 460) & 0xFFFFFF;
+                BackdropFx.RAD(c, nx, ny, BackdropFx.Px(10, dpi), rgb, alpha * 58 / 100);
+                BackdropFx.FR(c, nx - arm, ny, arm * 2 + 1, lw, BackdropFx.Argb(rgb, alpha * 78 / 100));
+                BackdropFx.FR(c, nx, ny - arm, lw, arm * 2 + 1, BackdropFx.Argb(rgb, alpha * 78 / 100));
+                BackdropFx.FC(c, nx, ny, Math.Max(1, BackdropFx.Px(1, dpi)), BackdropFx.Argb(coreRgb, alpha));
             }
         }
     }
@@ -603,11 +664,11 @@ public class BackdropFx {
                         int px = x + col * colw;
                         int py = y + row * rowh;
                         if (k == 0) {
-                            BackdropFx.RAD(c, px + fs / 2, py + fs / 2, BackdropFx.Px(10, dpi), bodyRgb, dark ? 68 : 42);
-                            BackdropFx.DT(c, px, py, glyphs[gi], BackdropFx.Argb(headRgb, dark ? 225 : 195), fs);
+                            BackdropFx.RAD(c, px + fs / 2, py + fs / 2, BackdropFx.Px(10, dpi), bodyRgb, dark ? 52 : 34);
+                            BackdropFx.DT(c, px, py, glyphs[gi], BackdropFx.Argb(headRgb, dark ? 168 : 148), fs);
                         } else {
-                            int alpha = (dark ? 135 : 115) - k * 14;
-                            if (alpha < 18) { alpha = 18; }
+                            int alpha = (dark ? 104 : 88) - k * 11;
+                            if (alpha < 14) { alpha = 14; }
                             BackdropFx.DT(c, px, py, glyphs[gi], BackdropFx.Argb(bodyRgb, alpha), fs);
                         }
                     }
@@ -627,71 +688,72 @@ public class BackdropFx {
             int ySpan = h * 2 / 3;
             if (ySpan <= 0) { ySpan = 1; }
             int py = y + BackdropFx.Px(30, dpi) + hy % ySpan;
-            int tint = Theme.Rgba(255, 226, 168, 34);
+            int tint = Theme.Rgba(255, 226, 168, 28);
             BackdropFx.FC(c, px, py, r, tint);
             BackdropFx.FC(c, px + r, py + r / 3, r * 3 / 4, tint);
             BackdropFx.FC(c, px - r, py + r / 3, r * 2 / 3, tint);
         }
-        int m = 14;
+        int m = 12;
+        int margin = BackdropFx.Px(24, dpi);
+        int fadeZone = BackdropFx.Px(52, dpi);
         for (int j = 0; j < m; j = j + 1) {
             int hx = BackdropFx.Hash(j, 307);
             int hy = BackdropFx.Hash(j, 331);
-            int r = BackdropFx.Px(4, dpi) + hy % 4;
-            int spd = 34 + hx % 40;
-            int margin = BackdropFx.Px(20, dpi);
+            int r = BackdropFx.Px(3, dpi) + hy % 3;
+            int spd = 30 + hx % 34;
             int span = h + margin * 2;
             int py = y + BackdropFx.StepMod(hy, now, spd, span) - margin;
+            int edgePm = BackdropFx.EdgeFadePm(py, y - margin, y + h + margin, fadeZone);
+            if (edgePm <= 0) { continue; }
             int px = x + hx % w
                    + BackdropFx.Sin1000(now / 10 + hx % 360) * BackdropFx.Px(10, dpi) / 1000;
-            int squash = BackdropFx.Sin1000(now / 4 + hy % 360);
-            int rr = r * (400 + squash * 6 / 10) / 1000;
+            int squash = BackdropFx.Sin1000(now / 5 + hy % 360);
+            int rr = r * (420 + squash * 5 / 10) / 1000;
             if (rr < 1) { rr = 1; }
-            BackdropFx.FC(c, px, py, r, Theme.Rgba(224, 164, 32, 120));
-            BackdropFx.FC(c, px, py, rr, Theme.Rgba(255, 226, 130, 170));
+            BackdropFx.RAD(c, px, py, r * 3, Theme.Rgb(236, 182, 56), 30 * edgePm / 1000);
+            BackdropFx.FC(c, px, py, r, Theme.Rgba(224, 164, 32, 72 * edgePm / 1000));
+            BackdropFx.FC(c, px, py, rr, Theme.Rgba(255, 226, 130, 98 * edgePm / 1000));
         }
     }
     static void DarkGold(Canvas c, int x, int y, int w, int h, int now, int dpi) {
-        // 1. Luxury horology brushed champagne-gold diagonal metallic sweep
-        int sweepSpan = w + h + BackdropFx.Px(300, dpi);
-        int sx = x - h * 45 / 100 + BackdropFx.StepMod(w / 2, now, 125, sweepSpan) - BackdropFx.Px(150, dpi);
-        int slant = h * 55 / 100;
-        BackdropFx.FL(c, sx, y + h, sx + slant, y,
-            Theme.Rgba(212, 162, 68, 24), BackdropFx.Px(74, dpi));
-        BackdropFx.FL(c, sx + BackdropFx.Px(16, dpi), y + h,
-            sx + slant + BackdropFx.Px(16, dpi), y,
-            Theme.Rgba(248, 214, 128, 40), BackdropFx.Px(22, dpi));
-        BackdropFx.FL(c, sx + BackdropFx.Px(22, dpi), y + h,
-            sx + slant + BackdropFx.Px(22, dpi), y,
-            Theme.Rgba(255, 244, 206, 68), BackdropFx.Px(3, dpi));
+        // 1. Soft diffused champagne-gold lacquer luster veil gliding slowly across the dark ground
+        int prog = BackdropFx.StepMod(420, now, 42, 1000);
+        BackdropFx.SoftDiagonalVeil(c, x, y, w, h, prog, Theme.Rgb(218, 168, 74), 24);
         // 2. Warm breathing molten-gold horizon glow
         int glowH = BackdropFx.Px(110, dpi);
-        int breath = 38 + BackdropFx.Sin1000(now / 20) * 14 / 1000;
+        int breath = 32 + BackdropFx.Sin1000(now / 20) * 12 / 1000;
         BackdropFx.VG(c, x, y + h - glowH, w, glowH,
             Theme.Rgba(210, 148, 42, 0), Theme.Rgba(210, 148, 42, breath));
-        // 3. Rising champagne-gold dust embers & 4-point diamond glints
-        int n = 36;
+        // 3. Rising champagne-gold dust embers with symmetric bottom-birth & top-dissolve envelope
+        int n = 22;
+        int margin = BackdropFx.Px(22, dpi);
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 419);
             int hy = BackdropFx.Hash(i, 431);
-            int spd = 30 + hx % 52;
-            int margin = BackdropFx.Px(18, dpi);
+            int spd = 24 + hx % 38;
             int span = h + margin * 2;
             int py = y + h + margin - BackdropFx.StepMod(hy, now, spd, span);
-            int drift = BackdropFx.Sin1000(now / 11 + hx % 360)
-                      * BackdropFx.Px(18, dpi) / 1000;
+            int lifePm = (py - (y - margin)) * 1000 / Math.Max(1, span);
+            if (lifePm <= 0 || lifePm >= 1000) { continue; }
+            int envPm = BackdropFx.Sin1000(lifePm * 180 / 1000);
+            int drift = BackdropFx.Sin1000(now / 12 + hx % 360)
+                      * BackdropFx.Px(16, dpi) / 1000;
             int px = x + hx % w + drift;
-            int r = BackdropFx.Px(2, dpi) + hy % 3;
-            int life = (py - y) * 100 / h;
-            life = Math.Clamp(life, 0, 100);
-            int tw = BackdropFx.Sin1000(now / 7 + hx % 360);
-            int alpha = 65 + life * 145 / 100 + tw * 35 / 1000;
-            alpha = Math.Clamp(alpha, 20, 240);
-            BackdropFx.RAD(c, px, py, r * 4, Theme.Rgb(235, 168, 52), alpha * 48 / 100);
-            BackdropFx.FC(c, px, py, r, Theme.Rgba(255, 224, 138, alpha));
-            if (i % 6 == 0 && tw > 250) {
-                int arm = r * 4;
-                BackdropFx.FR(c, px - arm, py, arm * 2 + 1, 1, Theme.Rgba(255, 245, 210, alpha * 75 / 100));
-                BackdropFx.FR(c, px, py - arm, 1, arm * 2 + 1, Theme.Rgba(255, 245, 210, alpha * 75 / 100));
+            int r = BackdropFx.Px(2, dpi) + hy % 2;
+            int tw = BackdropFx.Sin1000(now / 8 + hx % 360);
+            int alpha = (26 + envPm * 66 / 1000 + (tw + 1000) * 14 / 2000) * envPm / 1000;
+            if (alpha <= 2) { continue; }
+            BackdropFx.RAD(c, px, py, r * 4 + BackdropFx.Px(2, dpi),
+                Theme.Rgb(230, 168, 56), alpha * 46 / 100);
+            BackdropFx.FC(c, px, py, Math.Max(1, r - 1),
+                Theme.Rgba(255, 224, 142, alpha * 62 / 100));
+            if (i % 7 == 0 && tw > 420) {
+                int arm = r * 2 + BackdropFx.Px(1, dpi);
+                int glintA = alpha * 30 / 100;
+                if (glintA > 0) {
+                    BackdropFx.FR(c, px - arm, py, arm * 2 + 1, 1, Theme.Rgba(255, 242, 198, glintA));
+                    BackdropFx.FR(c, px, py - arm, 1, arm * 2 + 1, Theme.Rgba(255, 242, 198, glintA));
+                }
             }
         }
     }
@@ -706,48 +768,47 @@ public class BackdropFx {
             int rgb = k == 0 ? Theme.Rgb(196, 152, 255)
                 : (k == 1 ? Theme.Rgb(128, 198, 255)
                 : (k == 2 ? Theme.Rgb(246, 162, 216) : Theme.Rgb(166, 180, 255)));
-            int na = 38 + (BackdropFx.Sin1000(now / 15 + k * 80) + 1000) * 16 / 2000;
+            int na = 34 + (BackdropFx.Sin1000(now / 15 + k * 80) + 1000) * 14 / 2000;
             BackdropFx.RAD(c, cx, cy, nebR, rgb, na);
         }
-        // 2. Crisp twinkling 4-point diamond starlight flares
-        int n = 44;
+        // 2. Soft twinkling pastel starlight motes
+        int n = 28;
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 521);
             int hy = BackdropFx.Hash(i, 541);
             int px = x + hx % w;
             int py = y + hy % h;
-            int ph = BackdropFx.Sin1000(now / 5 + (hx + hy) % 360);
+            int ph = BackdropFx.Sin1000(now / 6 + (hx + hy) % 360);
             if (ph < 0) { ph = 0; }
-            int r = BackdropFx.Px(1, dpi) + ph * BackdropFx.Px(3, dpi) / 1000;
-            int alpha = 60 + ph * 185 / 1000;
-            BackdropFx.FC(c, px, py, r, Theme.Rgba(255, 252, 255, alpha));
-            if (i % 4 == 0 && ph > 180) {
-                int arm = r * 4 + BackdropFx.Px(3, dpi);
-                BackdropFx.RAD(c, px, py, arm, Theme.Rgb(216, 196, 255), alpha * 38 / 100);
-                BackdropFx.FR(c, px - arm, py, arm * 2 + 1, 1, Theme.Rgba(242, 232, 255, alpha * 80 / 100));
-                BackdropFx.FR(c, px, py - arm, 1, arm * 2 + 1, Theme.Rgba(242, 232, 255, alpha * 80 / 100));
+            int r = BackdropFx.Px(1, dpi) + ph * BackdropFx.Px(2, dpi) / 1000;
+            int alpha = 28 + ph * 94 / 1000;
+            BackdropFx.RAD(c, px, py, r * 3 + BackdropFx.Px(2, dpi), Theme.Rgb(216, 196, 255), alpha * 36 / 100);
+            BackdropFx.FC(c, px, py, r, Theme.Rgba(248, 242, 255, alpha * 72 / 100));
+            if (i % 5 == 0 && ph > 320) {
+                int arm = r * 2 + BackdropFx.Px(2, dpi);
+                int glintA = alpha * 34 / 100;
+                BackdropFx.FR(c, px - arm, py, arm * 2 + 1, 1, Theme.Rgba(242, 232, 255, glintA));
+                BackdropFx.FR(c, px, py - arm, 1, arm * 2 + 1, Theme.Rgba(242, 232, 255, glintA));
             }
         }
-        // 3. Graceful shooting starlight meteors gliding diagonally across the nebula
+        // 3. Graceful shooting starlight meteors with tapered comet tails
         for (int m = 0; m < 2; m = m + 1) {
-            int period = 3200 + m * 1100;
-            int mp = (now + m * 1500) % period;
+            int period = 3600 + m * 1200;
+            int mp = (now + m * 1600) % period;
             if (mp < 0) { mp = mp + period; }
             if (mp < 1100) {
                 int sx = x + w * (12 + m * 36) / 100;
                 int sy = y + h * (10 + m * 18) / 100;
-                int dist = BackdropFx.Px(260, dpi) * mp / 1100;
+                int dist = BackdropFx.Px(250, dpi) * mp / 1100;
                 int ex = sx + dist;
                 int ey = sy + dist * 42 / 100;
                 int tail = BackdropFx.Px(92, dpi);
                 int tx = ex - tail;
                 int ty = ey - tail * 42 / 100;
-                int fade = mp < 220 ? mp * 255 / 220 : (1100 - mp) * 255 / 880;
+                int envPm = BackdropFx.Sin1000(mp * 180 / 1100);
                 int mCol = m == 0 ? Theme.Rgb(216, 180, 254) : Theme.Rgb(147, 197, 253);
-                BackdropFx.FL(c, tx, ty, ex, ey, BackdropFx.Argb(mCol, fade * 42 / 100), BackdropFx.Px(4, dpi));
-                BackdropFx.FL(c, (tx + ex) / 2, (ty + ey) / 2, ex, ey, BackdropFx.Argb(0xFFFFFF, fade * 82 / 100), BackdropFx.Px(2, dpi));
-                BackdropFx.RAD(c, ex, ey, BackdropFx.Px(12, dpi), mCol, fade * 62 / 100);
-                BackdropFx.FC(c, ex, ey, BackdropFx.Px(2, dpi), BackdropFx.Argb(0xFFFFFF, fade));
+                BackdropFx.SoftComet(c, tx, ty, ex, ey, mCol, 120 * envPm / 1000,
+                    BackdropFx.Px(3, dpi), BackdropFx.Px(12, dpi), dpi);
             }
         }
     }
@@ -802,67 +863,91 @@ public class BackdropFx {
             }
         }
     }
-    // 14. 萤火虫：金色与薄荷青微光沿着柔滑曲线游弋，伴随呼吸光晕与尾迹。
+    // 14. 萤火虫：柔化双层生物微光沿曲线缓慢呼吸游弋，以两枚渐隐余晖替代硬线段与纯白实心圆点。
     static void Fireflies(Canvas c, int x, int y, int w, int h, int now,
                           int colorA, int colorB, int colorC, bool dark, int dpi) {
         int cA = colorA != 0 ? (colorA & 0xFFFFFF) : Theme.Rgb(110, 248, 198);
         int cB = colorB != 0 ? (colorB & 0xFFFFFF) : Theme.Rgb(255, 214, 96);
         int cC = colorC != 0 ? (colorC & 0xFFFFFF) : Theme.Rgb(164, 240, 92);
-        int n = 28;
+        int n = 20;
         for (int i = 0; i < n; i = i + 1) {
             int hx = BackdropFx.Hash(i, 701);
             int hy = BackdropFx.Hash(i, 733);
             int cx = x + (hx % (w > 0 ? w : 1));
             int cy = y + (hy % (h > 0 ? h : 1));
-            int rx = BackdropFx.Px(48 + hx % 72, dpi);
-            int ry = BackdropFx.Px(32 + hy % 54, dpi);
-            int sx = 14 + hx % 14;
-            int sy = 17 + hy % 15;
-            int px = cx + BackdropFx.Sin1000(now / sx + hx % 360) * rx / 1000;
-            int py = cy + BackdropFx.Sin1000(now / sy + hy % 360 + 90) * ry / 1000;
-            int tx = cx + BackdropFx.Sin1000((now - 140) / sx + hx % 360) * rx / 1000;
-            int ty = cy + BackdropFx.Sin1000((now - 140) / sy + hy % 360 + 90) * ry / 1000;
-            int pulse = BackdropFx.Sin1000(now / (7 + i % 5) + hx % 360);
-            int alpha = (dark ? 135 : 115) + pulse * 95 / 1000;
-            alpha = Math.Clamp(alpha, 24, 240);
+            int rx = BackdropFx.Px(46 + hx % 68, dpi);
+            int ry = BackdropFx.Px(30 + hy % 50, dpi);
+            int sx = 15 + hx % 14;
+            int sy = 18 + hy % 15;
+            int phX = hx % 360;
+            int phY = hy % 360 + 90;
+            int px = cx + BackdropFx.Sin1000(now / sx + phX) * rx / 1000;
+            int py = cy + BackdropFx.Sin1000(now / sy + phY) * ry / 1000;
+            int t1x = cx + BackdropFx.Sin1000((now - 95) / sx + phX) * rx / 1000;
+            int t1y = cy + BackdropFx.Sin1000((now - 95) / sy + phY) * ry / 1000;
+            int t2x = cx + BackdropFx.Sin1000((now - 190) / sx + phX) * rx / 1000;
+            int t2y = cy + BackdropFx.Sin1000((now - 190) / sy + phY) * ry / 1000;
+            int pulse = BackdropFx.Sin1000(now / (8 + i % 5) + phX);
+            int breathPm = (pulse + 1000) / 2;
+            int alpha = (dark ? 40 : 32) + breathPm * (dark ? 74 : 58) / 1000;
             int rgb = (i % 3 == 0) ? cA : ((i % 3 == 1) ? cB : cC);
-            int r = BackdropFx.Px(2, dpi) + (i % 2);
-            BackdropFx.FL(c, tx, ty, px, py, BackdropFx.Argb(rgb, alpha * 38 / 100), BackdropFx.Px(2, dpi));
-            BackdropFx.RAD(c, px, py, BackdropFx.Px(16, dpi) + (pulse > 0 ? pulse * BackdropFx.Px(8, dpi) / 1000 : 0),
-                rgb, alpha * (dark ? 52 : 42) / 100);
-            BackdropFx.FC(c, px, py, r, BackdropFx.Argb(0xFFFFFF, alpha));
+            int coreRgb = ColorMath.LerpOklab(rgb | unchecked((int)4278190080),
+                unchecked((int)4294967295), 460) & 0xFFFFFF;
+            // Soft trailing afterglow motes instead of stiff tadpole line
+            BackdropFx.RAD(c, t2x, t2y, BackdropFx.Px(5, dpi), rgb, alpha * 14 / 100);
+            BackdropFx.RAD(c, t1x, t1y, BackdropFx.Px(8, dpi), rgb, alpha * 24 / 100);
+            // Outer bioluminescent halo + warm/cyan tinted inner core
+            int outerR = BackdropFx.Px(16, dpi) + breathPm * BackdropFx.Px(7, dpi) / 1000;
+            BackdropFx.RAD(c, px, py, outerR, rgb, alpha * (dark ? 46 : 38) / 100);
+            BackdropFx.RAD(c, px, py, BackdropFx.Px(5, dpi) + (i % 2), coreRgb, alpha * 76 / 100);
+            BackdropFx.FC(c, px, py, Math.Max(1, BackdropFx.Px(1, dpi)), BackdropFx.Argb(coreRgb, alpha * 50 / 100));
         }
     }
-    // 15. 水波纹：彩色光晕涟漪在画布多点柔和扩散并渐隐，适合玻璃与极简皮肤。
+    // 15. 水波纹：先正弦渐入再二次衰减的静谧细线涟漪，消除 t=0 满亮度突兀闪现与粗圈叠压。
     static void Ripples(Canvas c, int x, int y, int w, int h, int now,
                         int colorA, int colorB, int colorC, bool dark, int dpi) {
         int cA = colorA != 0 ? (colorA & 0xFFFFFF) : Theme.Rgb(56, 198, 255);
         int cB = colorB != 0 ? (colorB & 0xFFFFFF) : Theme.Rgb(176, 118, 255);
         int cC = colorC != 0 ? (colorC & 0xFFFFFF) : Theme.Rgb(52, 224, 178);
-        int n = 7;
-        int maxR = BackdropFx.Px(190, dpi);
-        int thick = BackdropFx.Px(2, dpi);
+        int n = 5;
+        int maxR = BackdropFx.Px(182, dpi);
+        int thick = BackdropFx.Px(1, dpi);
         for (int i = 0; i < n; i = i + 1) {
-            int period = 3600 + i * 520;
-            int age = (now + i * 740) % period;
+            int period = 4200 + i * 620;
+            int age = (now + i * 910) % period;
             if (age < 0) { age = age + period; }
-            int cycle = (now + i * 740) / period;
+            int cycle = (now + i * 910) / period;
             int hx = BackdropFx.Hash(i * 31 + cycle * 17, 811);
             int hy = BackdropFx.Hash(i * 47 + cycle * 23, 829);
-            int cx = x + w * (12 + hx % 76) / 100;
-            int cy = y + h * (14 + hy % 72) / 100;
-            int r = BackdropFx.Px(10, dpi) + maxR * age / period;
-            int fade = (period - age) * 1000 / period;
+            int cx = x + w * (14 + hx % 72) / 100;
+            int cy = y + h * (16 + hy % 68) / 100;
+            int r = BackdropFx.Px(8, dpi) + maxR * age / period;
+            int birthSpan = period * 22 / 100;
+            int birthPm = age < birthSpan
+                ? BackdropFx.Sin1000(age * 90 / Math.Max(1, birthSpan))
+                : 1000;
+            int rem = period - age;
+            int decayPm = (int)((long)rem * (long)rem * 1000L / ((long)period * (long)period));
+            int envPm = birthPm * decayPm / 1000;
             int rgb = i % 3 == 0 ? cA : (i % 3 == 1 ? cB : cC);
-            int a1 = fade * (dark ? 156 : 132) / 1000;
-            int a2 = fade * (dark ? 88 : 70) / 1000;
-            if (a1 > 8) {
+            int innerRgb = ColorMath.LerpOklab(rgb | unchecked((int)4278190080),
+                unchecked((int)4294967295), dark ? 340 : 440) & 0xFFFFFF;
+            int a1 = envPm * (dark ? 78 : 62) / 1000;
+            int a2 = envPm * (dark ? 42 : 34) / 1000;
+            if (a1 > 3) {
                 BackdropFx.RING(c, cx, cy, r, BackdropFx.Argb(rgb, a1), thick);
-                int r2 = r * 72 / 100;
-                if (r2 > BackdropFx.Px(6, dpi)) {
-                    BackdropFx.RING(c, cx, cy, r2, BackdropFx.Argb(0xFFFFFF, a2), BackdropFx.Px(1, dpi));
+                int r2 = r * 68 / 100;
+                if (r2 > BackdropFx.Px(6, dpi) && a2 > 2) {
+                    BackdropFx.RING(c, cx, cy, r2, BackdropFx.Argb(innerRgb, a2), thick);
                 }
-                if (fade > 650) { BackdropFx.RAD(c, cx, cy, BackdropFx.Px(22, dpi), rgb, (fade - 650) * 120 / 350); }
+            }
+            int dropSpan = period * 30 / 100;
+            if (age < dropSpan) {
+                int dropPm = BackdropFx.Sin1000(age * 180 / Math.Max(1, dropSpan));
+                int dropA = dropPm * (dark ? 36 : 26) / 1000;
+                if (dropA > 1) {
+                    BackdropFx.RAD(c, cx, cy, BackdropFx.Px(20, dpi), rgb, dropA);
+                }
             }
         }
     }
