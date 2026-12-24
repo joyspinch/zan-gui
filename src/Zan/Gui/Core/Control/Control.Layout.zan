@@ -25,6 +25,8 @@ public partial class Control {
     }
     internal bool InheritsChildFlow() { return (this.LayoutHooks() & GuiCoreState.DefaultChildFlow) != 0; }
     internal bool InheritsEmptySyncBinding() { return (this.LayoutHooks() & GuiCoreState.EmptySyncBinding) != 0; }
+    internal bool InheritsDefaultHitTest() { return (this.LayoutHooks() & GuiCoreState.DefaultHitTest) != 0; }
+    internal bool InheritsDefaultShiftTree() { return (this.LayoutHooks() & GuiCoreState.DefaultShiftTree) != 0; }
     private bool IsBaseControlKind() {
         if (this.cachedKindControl == 0) { this.cachedKindControl = this.Kind() == "Control" ? (byte)1 : (byte)2; }
         return this.cachedKindControl == 1;
@@ -33,6 +35,7 @@ public partial class Control {
     // The layout engine can then read its own child snapshot without invoking
     // the public, mutable-list API. Subclasses with custom content must opt out.
     protected virtual bool UsesBaseFlowOnly() { return this.IsBaseControlKind(); }
+    internal virtual bool UsesDefaultChildContainer() { return this.UsesBaseFlowOnly() || this.InheritsChildFlow(); }
     protected virtual bool UsesBaseSyncBinding() { return this.IsBaseControlKind(); }
     protected virtual bool IsWidthDependentMeasure() { return false; }
     public virtual bool TrySimpleTextLeafFast() { return false; }
@@ -76,6 +79,7 @@ public partial class Control {
     // 最近一次真排版（ArrangeBounds）时宿主的布局提交序号：增量布局跳过的子树保持旧值。
     internal int arrangeCommitSeq;
     internal long LayoutFingerprint() { return Control.LayoutFingerprint(this); }
+    [ZanGuiDefaultShiftTree]
     public virtual void ShiftTree(int dx, int dy) { Control.ShiftTree(this, dx, dy); }
     public void ArrangeBounds(int px, int py, int pw, int ph) { Control.ArrangeBounds(this, px, py, pw, ph); }
     public virtual void Arrange(int px, int py, int pw, int ph) { Control.Arrange(this, px, py, pw, ph); }
@@ -816,10 +820,141 @@ public partial class Control {
         host.by = host.by + dy;
         if (host.layoutCache != null) { host.layoutCache.fpValid = false; }
         List<Control> rawChildren = host.RawChildNodes();
-        for (int i = 0; i < rawChildren.Count; i = i + 1) {
-            if (rawChildren[i].StylePosition() == 3) { continue; }
-            rawChildren[i].ShiftTree(dx, dy);
+        int count = rawChildren.Count;
+        if (count == 0) { return; }
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = rawChildren[i];
+            StyleBox ccs = c.computedStyle;
+            if (ccs != null && ccs.position == 3) { continue; }
+            if (c.InheritsDefaultShiftTree() || (c is Element && !((Element)c).HasPlacedRuns())) {
+                if (c.RawChildNodes().Count == 0) {
+                    c.bx = c.bx + dx;
+                    c.by = c.by + dy;
+                    if (c.layoutCache != null) { c.layoutCache.fpValid = false; }
+                } else {
+                    Control.ShiftTree(c, dx, dy);
+                }
+                continue;
+            }
+            c.ShiftTree(dx, dy);
         }
+    }
+
+    private static bool ChildNodePaintPad(Control c, out int pad) {
+        if (c.PaintWithinBounds()) { pad = 0; return true; }
+        Widget.Label lbl = c as Widget.Label;
+        if (lbl != null && lbl.Kind() == "Label" && lbl.SingleLineBounded()) { pad = 4; return true; }
+        Element el = c as Element;
+        if (el != null && el.BoundedTextRuns()) { pad = 4; return true; }
+        pad = 0;
+        return false;
+    }
+
+    private static void UpdateSpatialSummary(Control host) {
+        List<Control> kids = host.RawChildNodes();
+        int n = kids != null ? kids.Count : 0;
+        if (n == 0) {
+            host.subtreeDescWithinBounds = true;
+            host.subtreeOverhangPx = (byte)0;
+            host.childrenMonotonicY = false;
+            host.childrenPaintMonoY = false;
+            host.childrenMaxOverY = (byte)0;
+            return;
+        }
+        if (!host.UsesDefaultChildContainer() || host.ChildControlsRenderedByOwner()) {
+            host.subtreeDescWithinBounds = false;
+            host.subtreeOverhangPx = (byte)255;
+            host.childrenMonotonicY = false;
+            host.childrenPaintMonoY = false;
+            host.childrenMaxOverY = (byte)255;
+            return;
+        }
+        int hx0 = host.bx;
+        int hy0 = host.by;
+        int hx1 = hx0 + (host.bw > 0 ? host.bw : 0);
+        int hy1 = hy0 + (host.bh > 0 ? host.bh : 0);
+        int maxOver = 0;
+        bool hitMonoY = n >= 16;
+        bool paintMonoY = n >= 16;
+        int maxChildOverY = 0;
+        int prevBy = -2147483647;
+        int prevEndY = -2147483647;
+        for (int i = 0; i < n; i = i + 1) {
+            Control c = kids[i];
+            if (c == null || c.parent != host) {
+                maxOver = -1;
+                hitMonoY = false;
+                paintMonoY = false;
+                break;
+            }
+            StyleBox ccs = c.computedStyle;
+            if (ccs != null && (ccs.position == 3 || ccs.zIndex != 0 || Control.StyleHasPadOrShift(ccs))) {
+                hitMonoY = false;
+                paintMonoY = false;
+                if (ccs.position == 3 || Control.StyleHasPadOrShift(ccs)) { maxOver = -1; }
+            }
+            if (maxOver < 0 && !hitMonoY && !paintMonoY) { break; }
+            if (hitMonoY) {
+                if (!c.InheritsDefaultHitTest()) {
+                    hitMonoY = false;
+                    paintMonoY = false;
+                } else {
+                    int cby = c.by;
+                    int cend = cby + (c.bh > 0 ? c.bh : 0);
+                    if (cby < prevBy || cend < prevEndY) {
+                        hitMonoY = false;
+                        paintMonoY = false;
+                    } else {
+                        prevBy = cby;
+                        prevEndY = cend;
+                    }
+                }
+            }
+            if ((maxOver >= 0 || paintMonoY) && c.visible) {
+                int cDescOver = 0;
+                if (c.RawChildNodes().Count > 0
+                    && !(ccs != null && (ccs.overflowX != 0 || ccs.overflowY != 0 || ccs.overflow != 0))
+                    && !c.ChildrenWithinBounds()) {
+                    cDescOver = c.subtreeOverhangPx < (byte)255 ? (int)c.subtreeOverhangPx : -1;
+                }
+                int selfPad = 0;
+                if (cDescOver < 0 || c is Zan.Gui.Core.NativeWindowHost
+                    || c.surfaceFrom != null || (c.Tip != null && c.Tip.Length > 0)
+                    || Control.StyleHasPadOrShift(c.surfaceNormal)
+                    || Control.StyleHasPadOrShift(c.surfaceTarget)
+                    || (c.extra != null && ((c.extra.Paint != null && c.extra.Paint.Count() > 0)
+                        || (c.extra.surfaceTransitionKey != 0
+                            && c.extra.surfaceTransitionKey != c.extra.paintedSurfaceTransitionKey)))
+                    || !Control.ChildNodePaintPad(c, out selfPad)) {
+                    maxOver = -1;
+                    paintMonoY = false;
+                } else {
+                    int cTotalOut = selfPad > cDescOver ? selfPad : cDescOver;
+                    if (paintMonoY) {
+                        if (cTotalOut > 64) { paintMonoY = false; }
+                        else if (cTotalOut > maxChildOverY) { maxChildOverY = cTotalOut; }
+                    }
+                    if (maxOver >= 0) {
+                        int cw = c.bw > 0 ? c.bw : 0;
+                        int ch = c.bh > 0 ? c.bh : 0;
+                        int overL = hx0 - (c.bx - cTotalOut);
+                        int overT = hy0 - (c.by - cTotalOut);
+                        int overR = (c.bx + cw + cTotalOut) - hx1;
+                        int overB = (c.by + ch + cTotalOut) - hy1;
+                        if (overL > maxOver) { maxOver = overL; }
+                        if (overT > maxOver) { maxOver = overT; }
+                        if (overR > maxOver) { maxOver = overR; }
+                        if (overB > maxOver) { maxOver = overB; }
+                        if (maxOver > 64) { maxOver = -1; }
+                    }
+                }
+            }
+        }
+        host.subtreeDescWithinBounds = maxOver == 0;
+        host.subtreeOverhangPx = maxOver >= 0 ? (byte)maxOver : (byte)255;
+        host.childrenMonotonicY = hitMonoY;
+        host.childrenPaintMonoY = paintMonoY;
+        host.childrenMaxOverY = paintMonoY ? (byte)maxChildOverY : (byte)255;
     }
 
     internal static void ArrangeBounds(Control host, int px, int py, int pw, int ph) {
@@ -843,6 +978,11 @@ public partial class Control {
         StyleBox cs = host.computedStyle;
         List<Control> rawChildren = host.RawChildNodes();
         if ((rawChildren == null || rawChildren.Count == 0) && host.UsesBaseFlowOnly()) {
+            host.subtreeDescWithinBounds = true;
+            host.subtreeOverhangPx = (byte)0;
+            host.childrenMonotonicY = false;
+            host.childrenPaintMonoY = false;
+            host.childrenMaxOverY = (byte)0;
             if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0)) { Control.ArrangeScrollTail(host); }
             return;
         }
@@ -870,6 +1010,7 @@ public partial class Control {
         } else { host.ArrangeFlow(cx, cy, cw, ch, innerGap); }
         if (needPositioned) { Control.ArrangePositioned(host, pbx, pby, pbw, pbh); }
         if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0)) { Control.ArrangeScrollTail(host); }
+        Control.UpdateSpatialSummary(host);
     }
 
     internal static void ArrangePositioned(Control host, int cx, int cy, int cw, int ch) {

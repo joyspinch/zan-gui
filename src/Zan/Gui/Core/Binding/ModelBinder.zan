@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Zan.Json;
 using Zan.Gui;
+using Zan.Gui.Backend;
 using Zan.Gui.Core.Binding;
 namespace Zan.Gui;
 public partial class ModelBinder : AppLoopOwner, AppModelHost {
@@ -19,7 +20,11 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
     }
     HandlerRegistry handlers;
     List<ModelBindingAction> wiredActions;
+    Dict<int, List<ModelBindingAction>> actionsByControl;
     List<ModelValueBinding> valueBindings;
+    Dict<int, List<ModelValueBinding>> bindingsByControl;
+    bool hasDetachedBindings;
+    bool hasInactiveActions;
     int collectedStructureRevision;
     weak App app;
     List<ChildTemplateMeta> tmplMetas;
@@ -30,21 +35,37 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
     // 同步途中 SetRoot/换模型重建出的新绑定表照常同步，旧遍历靠 HostBindingCurrent 自行退出。
     List<ModelValueBinding> syncingBindings;
     List<ChildScopeBinding> scopeBindings;
+    Dict<int, ChildScopeBinding> scopeById;
+
     public ModelBinder() {
         this.root = null;
         this.model = null;
         this.handlers = null;
         this.app = null;
         this.valueBindings = null;
+        this.bindingsByControl = null;
+        this.actionsByControl = null;
+        this.hasDetachedBindings = false;
+        this.hasInactiveActions = false;
         this.collectedStructureRevision = -1;
         this.tmplMetas = null;
         this.expandedRows = null;
         this.scopeBindings = null;
+        this.scopeById = null;
     }
+
+    private int EffectiveStructureRevision() {
+        if (this.app != null) { return this.app.EffectiveBindingStructureRevision(); }
+        if (this.root != null) { return this.root.EffectiveBindingStructureRevision(null); }
+        return Control.BindingStructureRevision();
+    }
+
     public void SetRoot(Control tree, object m) {
         if (this.root == tree && this.model != m && this.tmplMetas != null) {
             this.model = m;
             this.valueBindings = null;
+            this.bindingsByControl = null;
+            this.hasDetachedBindings = false;
             this.collectedStructureRevision = -1;
             return;
         }
@@ -60,6 +81,9 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         this.root = tree;
         this.model = m;
+        if (tree != null && this.app != null && tree.FindApp() == null && !tree.explicitApp) {
+            tree.InheritApp(this.app);
+        }
         if (this.handlers == null) { this.handlers = new HandlerRegistry(); }
     }
     public void SetRoot(Control tree, JsonValue m) { this.SetRoot(tree, (object)m); }
@@ -68,10 +92,16 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         List<ModelBindingAction> actions = this.wiredActions;
         List<ChildExpandedRow> rows = this.expandedRows;
         List<ChildScopeBinding> scopes = this.scopeBindings;
+        Dict<int, ChildScopeBinding> scopeMap = this.scopeById;
         this.wiredActions = null;
+        this.actionsByControl = null;
         this.expandedRows = null;
         this.scopeBindings = null;
+        this.scopeById = null;
         this.valueBindings = null;
+        this.bindingsByControl = null;
+        this.hasDetachedBindings = false;
+        this.hasInactiveActions = false;
         this.collectedStructureRevision = -1;
         this.tmplMetas = null;
         this.handlers = null;
@@ -81,6 +111,16 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         if (actions != null) {
             for (int i = 0; i < actions.Count; i = i + 1) { actions[i].active = false; }
             actions.Clear();
+        }
+        if (scopeMap != null) {
+            foreach (int k in scopeMap) {
+                ChildScopeBinding sb = null;
+                if (scopeMap.TryGetValue(k, out sb) && sb != null) {
+                    Control control = sb.control;
+                    if (control != null) { control.item = null; control.itemAlias = ""; }
+                }
+            }
+            scopeMap.Clear();
         }
         if (scopes != null) {
             for (int i = 0; i < scopes.Count; i = i + 1) {
@@ -110,8 +150,14 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         } finally { retiringRowsBusy = false; }
     }
     public void SetApp(App a) {
-        if (this.app != a) { this.RetireHostRegistration(); }
+        if (this.app != a) {
+            this.RetireHostRegistration();
+            this.collectedStructureRevision = -1;
+        }
         this.app = a;
+        if (this.root != null && a != null && !this.root.explicitApp && this.root.app != a) {
+            this.root.InheritApp(a);
+        }
     }
     public App HostApp() { return this.app; }
     public AppLoopRegistration HostRegistration() { return this.hostRegistration; }
@@ -169,6 +215,9 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
     }
     public void Wire() {
         if (this.root == null) { return; }
+        if (this.app != null && this.root.FindApp() == null && !this.root.explicitApp) {
+            this.root.InheritApp(this.app);
+        }
         AppLoopRegistration ticket = this.hostRegistration;
         int generation = ticket != null ? ticket.generation : 0;
         Control tree = this.root;
@@ -178,7 +227,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         this.RegisterTemplates(tree);
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         this.RebuildValueBindings(tree);
-        this.collectedStructureRevision = Control.BindingStructureRevision();
+        this.collectedStructureRevision = this.EffectiveStructureRevision();
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         this.SyncFromModel();
     }
@@ -188,7 +237,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         this.CollectValueBindings(c);
     }
     private bool RefreshStructure(AppLoopRegistration ticket, int generation, Control tree, object state) {
-        if (tree == null || this.collectedStructureRevision == Control.BindingStructureRevision()) { return true; }
+        if (tree == null || this.collectedStructureRevision == this.EffectiveStructureRevision()) { return true; }
         this.PruneDetachedTemplates(tree);
         this.WireNodeCurrent(tree, ticket, generation, tree, state);
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return false; }
@@ -196,22 +245,31 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         this.RegisterTemplates(tree);
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return false; }
         this.RebuildValueBindings(tree);
-        this.collectedStructureRevision = Control.BindingStructureRevision();
+        this.collectedStructureRevision = this.EffectiveStructureRevision();
         return this.HostBindingCurrent(ticket, generation, tree, state);
     }
     private void RebuildValueBindings(Control tree) {
-        List<ModelValueBinding> previous = this.valueBindings;
+        Dict<int, List<ModelValueBinding>> prevByControl = this.bindingsByControl;
         this.valueBindings = null;
+        this.bindingsByControl = null;
+        this.hasDetachedBindings = false;
         this.CollectValueBindings(tree);
-        if (previous == null || this.valueBindings == null) { return; }
+        if (prevByControl == null || this.valueBindings == null) { return; }
         for (int i = 0; i < this.valueBindings.Count; i = i + 1) {
             ModelValueBinding binding = this.valueBindings[i];
-            for (int j = 0; j < previous.Count; j = j + 1) {
-                ModelValueBinding old = previous[j];
-                if (old.control == binding.control && old.path == binding.path
+            Control c = binding.control;
+            if (c == null || c.commonId == 0) { continue; }
+            List<ModelValueBinding> oldList = null;
+            if (!prevByControl.TryGetValue(c.commonId, out oldList) || oldList == null) { continue; }
+            for (int j = 0; j < oldList.Count; j = j + 1) {
+                ModelValueBinding old = oldList[j];
+                if (!old.detached && old.control == c && old.path == binding.path
                     && old.property == binding.property && old.twoWay == binding.twoWay) {
                     binding.snapshot = old.snapshot;
                     binding.hasSnapshot = old.hasSnapshot;
+                    binding.hasLastDouble = old.hasLastDouble;
+                    binding.lastDouble = old.lastDouble;
+                    binding.lastDoubleStr = old.lastDoubleStr;
                     break;
                 }
             }
@@ -225,15 +283,35 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         return false;
     }
+    private static bool IsVisibleInRoot(Control control, Control stopRoot) {
+        Control cur = control;
+        while (cur != null) {
+            if (!cur.visible) { return false; }
+            if (cur == stopRoot) { break; }
+            cur = cur.parent;
+        }
+        return true;
+    }
     private void PruneDetachedActions(Control tree) {
         if (this.wiredActions == null) { return; }
-        for (int i = this.wiredActions.Count - 1; i >= 0; i = i - 1) {
+        int write = 0;
+        for (int i = 0; i < this.wiredActions.Count; i = i + 1) {
             ModelBindingAction action = this.wiredActions[i];
-            if (action.control == null || !this.InRoot(action.control, tree)) {
-                action.active = false;
-                this.wiredActions.RemoveAt(i);
+            Control c = action != null ? action.control : null;
+            if (c == null || !action.active || !this.InRoot(c, tree)) {
+                if (action != null) { action.active = false; }
+                if (c != null && c.commonId != 0 && this.actionsByControl != null) {
+                    this.actionsByControl.Remove(c.commonId);
+                }
+            } else {
+                this.wiredActions[write] = action;
+                write = write + 1;
             }
         }
+        while (this.wiredActions.Count > write) {
+            this.wiredActions.RemoveAt(this.wiredActions.Count - 1);
+        }
+        this.hasInactiveActions = false;
     }
     private void PruneDetachedTemplates(Control tree) {
         if (this.tmplMetas == null) { return; }
@@ -242,39 +320,109 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
             if (template == null || !this.InRoot(template, tree)) { this.tmplMetas.RemoveAt(i); }
         }
     }
+    internal void UnwireRowSubtree(Control c) {
+        if (c == null) { return; }
+        int cid = c.commonId;
+        if (cid != 0) {
+            if (this.bindingsByControl != null) {
+                List<ModelValueBinding> blist = null;
+                if (this.bindingsByControl.TryGetValue(cid, out blist) && blist != null) {
+                    for (int i = 0; i < blist.Count; i = i + 1) { blist[i].detached = true; }
+                    this.bindingsByControl.Remove(cid);
+                    this.hasDetachedBindings = true;
+                }
+            }
+            if (this.actionsByControl != null) {
+                List<ModelBindingAction> alist = null;
+                if (this.actionsByControl.TryGetValue(cid, out alist) && alist != null) {
+                    for (int i = 0; i < alist.Count; i = i + 1) { alist[i].active = false; }
+                    this.actionsByControl.Remove(cid);
+                    this.hasInactiveActions = true;
+                }
+            }
+        }
+        if (this.tmplMetas != null && c.Kind() == "template") {
+            for (int t = this.tmplMetas.Count - 1; t >= 0; t = t - 1) {
+                if (this.tmplMetas[t].template == c) { this.tmplMetas.RemoveAt(t); }
+            }
+        }
+        int n = c.ChildCount();
+        for (int j = 0; j < n; j = j + 1) { this.UnwireRowSubtree(c.ChildAt(j)); }
+    }
+    private void CompactDetachedEntries() {
+        if (this.hasDetachedBindings && this.valueBindings != null) {
+            int write = 0;
+            int n = this.valueBindings.Count;
+            for (int i = 0; i < n; i = i + 1) {
+                ModelValueBinding b = this.valueBindings[i];
+                if (b != null && !b.detached && b.control != null) {
+                    this.valueBindings[write] = b;
+                    write = write + 1;
+                }
+            }
+            while (this.valueBindings.Count > write) {
+                this.valueBindings.RemoveAt(this.valueBindings.Count - 1);
+            }
+            this.hasDetachedBindings = false;
+        }
+        if (this.hasInactiveActions && this.wiredActions != null) {
+            int write = 0;
+            int n = this.wiredActions.Count;
+            for (int i = 0; i < n; i = i + 1) {
+                ModelBindingAction a = this.wiredActions[i];
+                if (a != null && a.active && a.control != null) {
+                    this.wiredActions[write] = a;
+                    write = write + 1;
+                }
+            }
+            while (this.wiredActions.Count > write) {
+                this.wiredActions.RemoveAt(this.wiredActions.Count - 1);
+            }
+            this.hasInactiveActions = false;
+        }
+    }
     private void CollectValueBindings(Control tree) {
         if (tree == null) { return; }
         this.CollectValueBindingsCurrent(tree);
     }
     private void CollectValueBindingsCurrent(Control c) {
         if (c == null || c.Kind() == "template") { return; }
-        if (c.bindings != null) {
+        if (c.bindings != null && c.bindings.Count > 0) {
+            int cid = c.CommonId();
+            if (this.bindingsByControl == null) { this.bindingsByControl = new Dict<int, List<ModelValueBinding>>(); }
+            List<ModelValueBinding> perCtl = null;
+            if (!this.bindingsByControl.TryGetValue(cid, out perCtl) || perCtl == null) {
+                perCtl = new List<ModelValueBinding>();
+                this.bindingsByControl[cid] = perCtl;
+            }
             for (int i = 0; i < c.bindings.Count; i = i + 1) {
                 ModelBindingDeclaration declaration = c.bindings[i];
-                if (this.FindValueBinding(c, declaration.path, declaration.property) == null) {
+                if (ModelBinder.FindInControlBindings(perCtl, c, declaration.path, declaration.property) == null) {
                     ModelValueBinding binding = new ModelValueBinding(c, declaration);
-                    this.ValidateValueBinding(binding);
+                    this.ValidateValueBinding(binding, perCtl);
                     if (this.valueBindings == null) { this.valueBindings = new List<ModelValueBinding>(); }
                     this.valueBindings.Add(binding);
+                    perCtl.Add(binding);
                 }
             }
         }
-        for (int j = 0; j < c.ChildCount(); j = j + 1) { this.CollectValueBindingsCurrent(c.ChildAt(j)); }
+        int childCount = c.ChildCount();
+        for (int j = 0; j < childCount; j = j + 1) { this.CollectValueBindingsCurrent(c.ChildAt(j)); }
     }
-    private void ValidateValueBinding(ModelValueBinding binding) {
+    private void ValidateValueBinding(ModelValueBinding binding, List<ModelValueBinding> perCtl) {
         if (binding == null) { return; }
         Control c = binding.control;
         if (c == null) { return; }
         object scope = this.ScopeItemOf(c);
         if (binding.twoWay && scope != null) {
-            string actualPath = ModelBinder.StripAlias(binding.path, this.ScopeAliasOf(c));
+            string actualPath = binding.ActualPath(this.ScopeAliasOf(c));
             int check = ModelAccessor.For(scope).WriteCheck(scope, actualPath);
             if (check == 1) { throw new InvalidOperationException("Two-way binding requires a writable model: " + binding.path); }
             if (check == 2) {
                 throw new InvalidOperationException("Two-way binding requires a writable target: " + binding.path);
             }
         }
-        int modelKind = this.ModelValueKind(c, binding.path);
+        int modelKind = this.ModelValueKind(c, binding);
         PropSpec spec = c.BindingSpec(binding.property, modelKind == 1);
         bool common = binding.property == "class" || binding.property == "disabled" || binding.property == "visible";
         if (binding.property != "" && spec != null && !spec.Answers(binding.property)) { spec = null; }
@@ -287,56 +435,73 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         string resolved = spec != null ? spec.key : binding.property;
         binding.modelKind = modelKind;
-        if (this.valueBindings != null) {
-            for (int i = 0; i < this.valueBindings.Count; i = i + 1) {
-                ModelValueBinding other = this.valueBindings[i];
-                if (other.control == c && this.BoundProperty(other) == resolved) {
+        if (perCtl != null) {
+            for (int i = 0; i < perCtl.Count; i = i + 1) {
+                ModelValueBinding other = perCtl[i];
+                if (!other.detached && other.control == c && this.BoundProperty(other) == resolved) {
                     throw new InvalidOperationException("Duplicate binding for property '" + resolved + "' on " + c.Kind());
                 }
             }
         }
         binding.resolvedProperty = resolved;
+        binding.resolvedSpec = spec;
+        binding.directSpecRead = spec != null && spec.IsBound() && !(c is Element)
+            && resolved != "class" && resolved != "name" && c.HasStaticPropertySchema();
         binding.valueKind = valueKind;
     }
-    private ModelValueBinding FindValueBinding(Control c, string path, string property) {
-        if (this.valueBindings == null) { return null; }
-        for (int i = 0; i < this.valueBindings.Count; i = i + 1) {
-            ModelValueBinding binding = this.valueBindings[i];
-            if (binding.control == c && binding.path == path && binding.property == property) { return binding; }
+    private static ModelValueBinding FindInControlBindings(List<ModelValueBinding> perCtl, Control c, string path, string property) {
+        if (perCtl == null) { return null; }
+        for (int i = 0; i < perCtl.Count; i = i + 1) {
+            ModelValueBinding binding = perCtl[i];
+            if (!binding.detached && binding.control == c && binding.path == path && binding.property == property) {
+                return binding;
+            }
         }
         return null;
     }
     private void WireNodeCurrent(Control c, AppLoopRegistration ticket, int generation, Control tree, object state) {
         if (c == null || !this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
-        for (int i = 0; i < c.events.Count; i = i + 1) {
-            string evt = c.events[i].key;
-            string hname = c.events[i].val;
+        int evCount = c.events.Count;
+        if (evCount > 0) {
+            int cid = c.CommonId();
             if (this.wiredActions == null) { this.wiredActions = new List<ModelBindingAction>(); }
-            ModelBindingAction found = null;
-            for (int k = 0; k < this.wiredActions.Count; k = k + 1) {
-                ModelBindingAction candidate = this.wiredActions[k];
-                if (candidate.control == c && candidate.evt == evt) { found = candidate; break; }
+            if (this.actionsByControl == null) { this.actionsByControl = new Dict<int, List<ModelBindingAction>>(); }
+            List<ModelBindingAction> perCtl = null;
+            if (!this.actionsByControl.TryGetValue(cid, out perCtl) || perCtl == null) {
+                perCtl = new List<ModelBindingAction>();
+                this.actionsByControl[cid] = perCtl;
             }
-            if (found != null) {
-                found.hname = hname;
-                found.arg = c.handlerArg;
-                continue;
+            for (int i = 0; i < evCount; i = i + 1) {
+                string evt = c.events[i].key;
+                string hname = c.events[i].val;
+                ModelBindingAction found = null;
+                for (int k = 0; k < perCtl.Count; k = k + 1) {
+                    ModelBindingAction candidate = perCtl[k];
+                    if (candidate.active && candidate.control == c && candidate.evt == evt) { found = candidate; break; }
+                }
+                if (found != null) {
+                    found.hname = hname;
+                    found.arg = c.handlerArg;
+                    continue;
+                }
+                if (hname == "") { continue; }
+                ModelBindingAction action = new ModelBindingAction();
+                action.binder = this;
+                action.control = c;
+                action.evt = evt;
+                action.hname = hname;
+                action.arg = c.handlerArg;
+                action.active = true;
+                this.wiredActions.Add(action);
+                perCtl.Add(action);
+                c.BindEvent(evt, () => { action.Run(); });
+                if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
             }
-            if (hname == "") { continue; }
-            ModelBindingAction action = new ModelBindingAction();
-            action.binder = this;
-            action.control = c;
-            action.evt = evt;
-            action.hname = hname;
-            action.arg = c.handlerArg;
-            action.active = true;
-            this.wiredActions.Add(action);
-            c.BindEvent(evt, () => { action.Run(); });
-            if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         }
         App.AutoLinkTree(c, this.app);
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
-        for (int j = 0; j < c.ChildCount(); j = j + 1) {
+        int childCount = c.ChildCount();
+        for (int j = 0; j < childCount; j = j + 1) {
             this.WireNodeCurrent(c.ChildAt(j), ticket, generation, tree, state);
             if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         }
@@ -357,7 +522,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         if (this.app != null) { this.app.RequestRedraw(); this.app.Wake(); }
     }
     internal bool NeedsFrameSync() {
-        return this.root != null && (this.collectedStructureRevision != Control.BindingStructureRevision()
+        return this.root != null && (this.collectedStructureRevision != this.EffectiveStructureRevision()
             || (this.valueBindings != null && this.valueBindings.Count > 0)
             || (this.tmplMetas != null && this.tmplMetas.Count > 0));
     }
@@ -369,8 +534,16 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         object state = this.model;
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
         if (!this.RefreshStructure(ticket, generation, tree, state)) { return; }
-        this.EnsureExpanded();
+        int revPreExpand = this.EffectiveStructureRevision();
+        int uhPreExpand = GuiHostState.UserHandlerRevision();
+        bool expandedMutated = this.EnsureExpanded();
         if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
+        if (expandedMutated) {
+            this.CompactDetachedEntries();
+            if (GuiHostState.UserHandlerRevision() == uhPreExpand && this.collectedStructureRevision == revPreExpand) {
+                this.collectedStructureRevision = this.EffectiveStructureRevision();
+            }
+        }
         if (!this.RefreshStructure(ticket, generation, tree, state)) { return; }
         this.SyncValuesFromModel(ticket, generation, tree, state);
     }
@@ -389,6 +562,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
             for (int i = 0; this.valueBindings != null && i < this.valueBindings.Count; i = i + 1) {
                 if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
                 ModelValueBinding binding = this.valueBindings[i];
+                if (binding.detached) { continue; }
                 Control c = binding.control;
                 if (c == null || !binding.twoWay) { continue; }
                 if (!binding.hasSnapshot) { continue; }
@@ -409,10 +583,15 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
             for (int i = 0; this.valueBindings != null && i < this.valueBindings.Count; i = i + 1) {
                 if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
                 ModelValueBinding binding = this.valueBindings[i];
+                if (binding.detached) { continue; }
                 Control c = binding.control;
                 if (c == null) { continue; }
+                if (binding.hasSnapshot && binding.resolvedProperty != "visible"
+                    && !ModelBinder.IsVisibleInRoot(c, tree)) {
+                    continue;
+                }
                 string value = "";
-                bool hasValue = this.TryResolveString(c, binding.path, out value);
+                bool hasValue = this.TryResolveBindingString(c, binding, out value);
                 if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
                 if (!hasValue) {
                     throw new InvalidOperationException("Cannot resolve binding path '" + binding.path + "' on " + c.Kind());
@@ -420,21 +599,31 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
                 string current = this.BoundValue(binding);
                 if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
                 if (!binding.twoWay || !binding.hasSnapshot || current == binding.snapshot) {
-                    string property = this.BoundProperty(binding);
-                    binding.snapshot = value;
-                    binding.hasSnapshot = true;
-                    if (current != value) { c.SetProp(property, value); }
-                    if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
-                    binding.snapshot = this.BoundValue(binding);
-                    binding.hasSnapshot = true;
-                    if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
+                    if (current != value) {
+                        string property = this.BoundProperty(binding);
+                        binding.snapshot = value;
+                        binding.hasSnapshot = true;
+                        c.SetProp(property, value);
+                        if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
+                        binding.snapshot = this.BoundValue(binding);
+                        binding.hasSnapshot = true;
+                        if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
+                    } else if (!binding.hasSnapshot) {
+                        binding.snapshot = current;
+                        binding.hasSnapshot = true;
+                    }
                 }
             }
         } finally { this.syncingBindings = outerSync; }
     }
     public static string StripAlias(string path, string alias) {
         if (path == null) { return ""; }
-        if (alias != null && alias != "" && path.StartsWith(alias + ".")) { return path.Substring(alias.Length + 1); }
+        if (alias != null && alias != "") {
+            int alen = alias.Length;
+            if (path.Length > alen && (path[alen] & 255) == 46 && path.StartsWith(alias)) {
+                return path.Substring(alen + 1);
+            }
+        }
         return path;
     }
     static string StrListJson(List<string> items) {
@@ -473,6 +662,29 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         return cur;
     }
 
+    private bool TryResolveBindingString(Control c, ModelValueBinding binding, out string result) {
+        result = "";
+        string path = binding.path;
+        if (path == "") { return false; }
+        object scope = this.ScopeItemOf(c);
+        if (scope == null) { return false; }
+        string actualPath = binding.ActualPath(this.ScopeAliasOf(c));
+        ModelAccessor acc = ModelAccessor.For(scope);
+        if (acc is PocoAccessor) {
+            if (((PocoAccessor)acc).TryGetForBinding(scope, actualPath, binding, out result)) { return true; }
+        } else if (acc.TryGet(scope, actualPath, out result)) {
+            return true;
+        }
+        if (scope != this.model && this.model != null) {
+            ModelAccessor rootAcc = ModelAccessor.For(this.model);
+            if (rootAcc is PocoAccessor) {
+                return ((PocoAccessor)rootAcc).TryGetForBinding(this.model, path, binding, out result);
+            }
+            return rootAcc.TryGet(this.model, path, out result);
+        }
+        return false;
+    }
+
     // 从任意多态模型解析字符串：取值经 ModelAccessor 统一分派；行作用域取不到时
     // 回落根模型（按完整路径）。
     public bool TryResolveString(Control c, string path, out string result) {
@@ -487,6 +699,24 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         return false;
     }
+
+    static string[] s_smallIntStrs;
+    internal static string FormatDoubleFast(double d) {
+        int iv = (int)d;
+        if (iv >= 0 && iv < 2048 && (double)iv == d && (iv != 0 || (1.0 / d) > 0.0)) {
+            if (ModelBinder.s_smallIntStrs == null) {
+                ModelBinder.s_smallIntStrs = new string[2048];
+            }
+            string hit = ModelBinder.s_smallIntStrs[iv];
+            if (hit == null) {
+                hit = Convert.ToString(iv);
+                ModelBinder.s_smallIntStrs[iv] = hit;
+            }
+            return hit;
+        }
+        return Convert.ToString(d);
+    }
+
     static int TypeNameKind(string name) {
         if (name == "bool") { return 2; }
         if (name == "int" || name == "long" || name == "double"
@@ -494,8 +724,71 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
             || name == "uint" || name == "ulong" || name == "ushort") { return 1; }
         return 0;
     }
+
+    // Packed POCO member metadata bits:
+    // bit 0 (1): hasField
+    // bits 1..2: fieldValueKind (0..2)
+    // bit 3 (8): hasGetter
+    // bits 4..5: getterValueKind (0..2)
+    // bit 6 (64): hasSetter
+    private static Dict<string, Dict<string, int>> s_pocoMetaByType;
+
+    private static Dict<string, int> GetPocoTypeMeta(TypeInfo type) {
+        string tname = type.FullName;
+        if (tname == null || tname == "") { return null; }
+        if (ModelBinder.s_pocoMetaByType == null) {
+            ModelBinder.s_pocoMetaByType = new Dict<string, Dict<string, int>>();
+        }
+        Dict<string, int> map = null;
+        if (ModelBinder.s_pocoMetaByType.TryGetValue(tname, out map)) { return map; }
+        map = new Dict<string, int>();
+        int fCount = type.FieldCount;
+        for (int i = 0; i < fCount; i = i + 1) {
+            string fn = type.GetFieldName(i);
+            if (fn == null || fn == "") { continue; }
+            int vk = ModelBinder.TypeNameKind(type.GetFieldType(i)) & 3;
+            int prev = 0;
+            map.TryGetValue(fn, out prev);
+            if ((prev & 1) == 0) {
+                map[fn] = (prev & ~6) | 1 | (vk << 1);
+            }
+        }
+        int mCount = type.MethodCount;
+        for (int i = 0; i < mCount; i = i + 1) {
+            string mn = type.GetMethodName(i);
+            if (mn == null || mn.Length <= 4) { continue; }
+            if (mn.StartsWith("get_")) {
+                string prop = mn.Substring(4);
+                int vk = ModelBinder.TypeNameKind(type.GetMethodReturnType(i)) & 3;
+                int prev = 0;
+                map.TryGetValue(prop, out prev);
+                if ((prev & 8) == 0) {
+                    map[prop] = (prev & ~48) | 8 | (vk << 4);
+                }
+            } else if (mn.StartsWith("set_")) {
+                string prop = mn.Substring(4);
+                int prev = 0;
+                map.TryGetValue(prop, out prev);
+                map[prop] = prev | 64;
+            }
+        }
+        if (ModelBinder.s_pocoMetaByType.Count < 1024) {
+            ModelBinder.s_pocoMetaByType[tname] = map;
+        }
+        return map;
+    }
+
     static int FieldValueKind(object target, string leaf) {
         TypeInfo type = target.GetType();
+        Dict<string, int> map = ModelBinder.GetPocoTypeMeta(type);
+        if (map != null) {
+            int meta = 0;
+            if (map.TryGetValue(leaf, out meta)) {
+                if ((meta & 1) != 0) { return (meta >> 1) & 3; }
+                if ((meta & 8) != 0) { return (meta >> 4) & 3; }
+            }
+            return 0;
+        }
         for (int i = 0; i < type.FieldCount; i = i + 1) {
             if (type.GetFieldName(i) == leaf) { return ModelBinder.TypeNameKind(type.GetFieldType(i)); }
         }
@@ -506,6 +799,16 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
     }
     static bool WritableField(object target, string leaf) {
         TypeInfo type = target.GetType();
+        Dict<string, int> map = ModelBinder.GetPocoTypeMeta(type);
+        if (map != null) {
+            int meta = 0;
+            if (map.TryGetValue(leaf, out meta)) {
+                if ((meta & 64) != 0) { return true; }
+                if ((meta & 8) != 0) { return false; }
+                return (meta & 1) != 0;
+            }
+            return false;
+        }
         bool getter = false;
         for (int i = 0; i < type.MethodCount; i = i + 1) {
             string method = type.GetMethodName(i);
@@ -518,20 +821,24 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         return false;
     }
-    int ModelValueKind(Control c, string bindingPath) {
+    private int ModelValueKind(Control c, ModelValueBinding binding) {
         object scope = this.ScopeItemOf(c);
         if (scope == null) { return 0; }
-        string path = ModelBinder.StripAlias(bindingPath, this.ScopeAliasOf(c));
+        string path = binding.ActualPath(this.ScopeAliasOf(c));
         int kind = ModelAccessor.For(scope).ValueKind(scope, path);
         if (kind < 0 && scope != this.model && this.model != null) {
-            kind = ModelAccessor.For(this.model).ValueKind(this.model, bindingPath);
+            kind = ModelAccessor.For(this.model).ValueKind(this.model, binding.path);
         }
         return kind < 0 ? 0 : kind;
     }
     string BoundProperty(ModelValueBinding binding) { return binding.resolvedProperty; }
     string BoundValue(ModelValueBinding binding) {
         Control c = binding.control;
-        return c != null ? c.GetProp(this.BoundProperty(binding)) : "";
+        if (c == null) { return ""; }
+        if (binding.directSpecRead && binding.resolvedSpec != null) {
+            return binding.resolvedSpec.ReadFrom(c);
+        }
+        return c.GetProp(this.BoundProperty(binding));
     }
     void WriteBoundValue(ModelValueBinding binding, string s) {
         Control c = binding.control;
@@ -555,7 +862,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
         }
         object scope = this.ScopeItemOf(c);
         string alias = this.ScopeAliasOf(c);
-        string actualPath = ModelBinder.StripAlias(binding.path, alias);
+        string actualPath = binding.ActualPath(alias);
         if (scope != null) {
             if (!ModelAccessor.For(scope).Write(scope, actualPath, s, modelKind)) {
                 throw new InvalidOperationException("Binding target is unknown, read-only or type-incompatible: " + binding.path);
@@ -563,6 +870,7 @@ public partial class ModelBinder : AppLoopOwner, AppModelHost {
             if (!this.HostBindingCurrent(ticket, generation, tree, state)) { return; }
             binding.snapshot = s;
             binding.hasSnapshot = true;
+            binding.hasLastDouble = false;
         }
     }
 }

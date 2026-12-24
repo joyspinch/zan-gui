@@ -29,10 +29,33 @@ public partial class Control : StyleNode, AppLoopOwner {
     private bool childrenShared;
     ControlExtra extra;
     internal static int BindingStructureRevision() { return GuiHostState.BindingStructureRevision(); }
+    internal int EffectiveBindingStructureRevision(App fallback) {
+        App host = fallback != null ? fallback : (this.app != null ? this.app : this.FindApp());
+        return host != null ? host.EffectiveBindingStructureRevision() : GuiHostState.BindingStructureRevision();
+    }
     static void NoteBindingStructureChanged() {
-        GuiHostState.NextBindingStructureRevision();
+        GuiHostState.NoteUnattachedBindingStructureMutation();
         GuiHostState.NoteUnattachedLayoutMutation();
         Style.InvalidateChainCache();
+    }
+    internal void NoteInstanceBindingStructureChanged() {
+        App host = this.app != null ? this.app : this.FindApp();
+        if (host != null) {
+            host.NoteOwnBindingStructureMutation();
+            if (!host.hostLayoutRunning) { host.NoteOwnLayoutMutation(); }
+            Style.InvalidateChainCacheFor(host);
+        } else {
+            GuiHostState.NoteUnattachedBindingStructureMutation();
+            GuiHostState.NoteUnattachedLayoutMutation();
+            Style.InvalidateChainCache();
+        }
+    }
+    internal void InvalidateAncestorNameIndexes() {
+        Control cur = this;
+        while (cur != null) {
+            if (cur.extra != null) { cur.extra.nameIndexValid = false; }
+            cur = cur.parent;
+        }
     }
     // 公开改动接口改了布局输入：推进所属宿主（或未挂树全局）布局纪元，作废已提交的整树布局。
     // 宿主排版进行中由排版代码自己做的改动属于这次布局本身，不计。
@@ -49,9 +72,20 @@ public partial class Control : StyleNode, AppLoopOwner {
     }
     // 子节点表变了：自己重测（其余子节点按缓存），新挂上的子树在新祖先下样式可能不同，整棵重测。
     private void NoteStructureChange(Control added) {
-        GuiHostState.NextBindingStructureRevision();
-        Style.InvalidateChainCache();
+        this.InvalidateAncestorNameIndexes();
+        this.childrenMonotonicY = false;
+        this.childrenPaintMonoY = false;
+        this.subtreeDescWithinBounds = false;
+        this.subtreeOverhangPx = (byte)255;
+        this.childrenMaxOverY = (byte)255;
         App host = this.app != null ? this.app : this.FindApp();
+        if (host != null) {
+            host.NoteOwnBindingStructureMutation();
+            Style.InvalidateChainCacheFor(host);
+        } else {
+            GuiHostState.NoteUnattachedBindingStructureMutation();
+            Style.InvalidateChainCache();
+        }
         if (host != null && host.hostLayoutRunning) { host.NoteOwnLayoutMutation(); return; }
         if (host != null) { host.NoteOwnAttributedLayoutMutation(); }
         else { GuiHostState.NoteUnattachedAttributedLayoutMutation(); }
@@ -123,7 +157,19 @@ public partial class Control : StyleNode, AppLoopOwner {
         }
         set { this.EnsureExtra().events = value; }
     }
-    WidgetEvents On;
+    private WidgetEvents onEvents;
+    public WidgetEvents On {
+        get {
+            if (this.onEvents == null) { this.onEvents = new WidgetEvents(); }
+            return this.onEvents;
+        }
+        set { this.onEvents = value; }
+    }
+    internal bool subtreeDescWithinBounds;
+    internal bool childrenMonotonicY;
+    internal bool childrenPaintMonoY;
+    internal byte subtreeOverhangPx = (byte)255;
+    internal byte childrenMaxOverY = (byte)255;
     int commonId;
     bool wiresOwnEvents;
     public UiEvent Paint {
@@ -422,7 +468,7 @@ public partial class Control : StyleNode, AppLoopOwner {
         bh = 0;
         parent = null;
         childNodes = new List<Control>();
-        On = new WidgetEvents();
+        onEvents = null;
         commonId = 0;
         wiresOwnEvents = false;
         Tip = "";
@@ -605,9 +651,11 @@ public partial class Control : StyleNode, AppLoopOwner {
     }
     Control Float(int left, int top) { return this.Place(left, top); }
     Control Named(string n) {
+        if (name == n) { return this; }
         name = n;
+        this.InvalidateAncestorNameIndexes();
         computedStyle = null;
-        Style.InvalidateChainCache();
+        Style.InvalidateChainCacheFor(this.app != null ? this.app : this.FindApp());
         return this;
     }
     int IndexOf(Control c) {
@@ -757,6 +805,7 @@ public partial class Control : StyleNode, AppLoopOwner {
         }
         return false;
     }
+    [ZanGuiDefaultHitTest]
     protected virtual Control HitTestCore(int x, int y, int pointerType, List<Control> excludedSubtrees) {
         if (!this.StyleVisible()) { return null; }
         if (!this.ContainsPoint(x, y, pointerType)) { return null; }
@@ -770,12 +819,33 @@ public partial class Control : StyleNode, AppLoopOwner {
             if (!this.InsideScrollView(view, x, y)) { return null; }
         }
         int count = childNodes.Count;
+        if (count == 0) { return this; }
         Control onlyChild = count == 1 ? childNodes[0] : null;
         List<Control> ordered = count > 1 ? this.PaintChildrenFast() : null;
         bool fastPoint = pointerType == 0 && (excludedSubtrees == null || excludedSubtrees.Count == 0);
+        if (fastPoint && count >= 16 && this.childrenMonotonicY && ordered == childNodes) {
+            int lo = 0;
+            int hi = count - 1;
+            int lastStartLeY = -1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                if (childNodes[mid].by <= y) { lastStartLeY = mid; lo = mid + 1; }
+                else { hi = mid - 1; }
+            }
+            for (int i = lastStartLeY; i >= 0; i = i - 1) {
+                Control child = childNodes[i];
+                if (child.by + child.bh <= y) { break; }
+                if (!child.visible || child.bw <= 0 || child.bh <= 0
+                    || x < child.bx || x >= child.bx + child.bw) { continue; }
+                if (!this.ChildInViewport(child)) { continue; }
+                Control hit = child.HitTest(x, y, 0, null);
+                if (hit != null) { return hit; }
+            }
+            return this;
+        }
         for (int i = count - 1; i >= 0; i = i - 1) {
             Control child = ordered != null ? ordered[i] : onlyChild;
-            if (fastPoint && child.PaintWithinBounds() && child.ChildrenWithinBounds()) {
+            if (fastPoint && child.InheritsDefaultHitTest()) {
                 StyleBox ccs = child.computedStyle;
                 bool noTransform = ccs == null || (ccs.tx == 0 && ccs.ty == 0
                     && (ccs.scale <= 0 || ccs.scale == 1000) && (ccs.rotate % 360) == 0);
@@ -788,14 +858,51 @@ public partial class Control : StyleNode, AppLoopOwner {
         }
         return this;
     }
-    public Control FindByName(string n) {
-        if (n == "" || n == null) { return null; }
-        if (name == n) { return this; }
-        for (int i = 0; i < childNodes.Count; i = i + 1) {
-            Control r = childNodes[i].FindByName(n);
+    private static void PopulateNameIndex(Control node, Dict<string, ModelRef> idx) {
+        string nm = node.name;
+        if (nm != null && nm.Length > 0 && !idx.ContainsKey(nm)) {
+            idx.Add(nm, new ModelRef(node));
+        }
+        List<Control> kids = node.childNodes;
+        int n = kids.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            Control.PopulateNameIndex(kids[i], idx);
+        }
+    }
+    private Control FindByNameCounted(string n, ref int visited) {
+        visited = visited + 1;
+        if (this.name == n) { return this; }
+        int cnt = this.childNodes.Count;
+        for (int i = 0; i < cnt; i = i + 1) {
+            Control r = this.childNodes[i].FindByNameCounted(n, ref visited);
             if (r != null) { return r; }
         }
         return null;
+    }
+    public Control FindByName(string n) {
+        if (n == "" || n == null) { return null; }
+        if (name == n) { return this; }
+        int cnt = childNodes.Count;
+        if (cnt == 0) { return null; }
+        ControlExtra ex = this.extra;
+        if (ex != null && ex.nameIndexValid && ex.nameIndex != null) {
+            ModelRef mref = null;
+            if (ex.nameIndex.TryGetValue(n, out mref) && mref != null) {
+                Control target = (Control)mref.Get();
+                if (target != null && target.name == n && this.ContainsHostedControl(target)) { return target; }
+            }
+            return null;
+        }
+        int visited = 0;
+        Control found = this.FindByNameCounted(n, ref visited);
+        if (visited >= 32) {
+            ControlExtra dst = this.EnsureExtra();
+            if (dst.nameIndex == null) { dst.nameIndex = new Dict<string, ModelRef>(); }
+            else { dst.nameIndex.Clear(); }
+            Control.PopulateNameIndex(this, dst.nameIndex);
+            dst.nameIndexValid = true;
+        }
+        return found;
     }
     public Control Find(string n) {
         if (n == "" || n == null) { return null; }

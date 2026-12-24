@@ -47,18 +47,23 @@ public class ChildWindows {
         if (m.wins == null) { m.wins = new List<ChildWindowBase>(); }
         return m.wins;
     }
+    static Dict<nint, ChildWindowBase> ByHwnd(ChildWindowManager m) {
+        if (m.byHwnd == null) { m.byHwnd = new Dict<nint, ChildWindowBase>(); }
+        return m.byHwnd;
+    }
     // 把窗口加入主循环驱动队列（OpenHost 自动调用）。
     static void Register(ChildWindowBase w) {
         if (w == null) { return; }
-        if (!ChildWindows.All().Contains(w)) {
-            List<ChildWindowBase> next = new List<ChildWindowBase>();
-            foreach (ChildWindowBase current in ChildWindows.All()) { next.Add(current); }
-            next.Add(w);
-            ChildWindows.Mgr().wins = next;
-        }
+        ChildWindowManager m = ChildWindows.Mgr();
+        List<ChildWindowBase> all = ChildWindows.All();
+        if (!all.Contains(w)) { all.Add(w); }
+        nint h = w.HostHandle();
+        if (h != 0) { ChildWindows.ByHwnd(m)[h] = w; }
     }
     static void ApplyLanguage(string lang) {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
             if (w == null || !w.IsOpen()) { continue; }
             w.OnLanguageChanged(lang);
             if (w.host != null) { w.host.SetWindowTitle(w.Title()); }
@@ -75,14 +80,38 @@ public class ChildWindows {
     }
     static void Prune() {
         ChildWindowManager m = ChildWindows.Mgr();
-        List<ChildWindowBase> keep = new List<ChildWindowBase>();
-        foreach (ChildWindowBase w in ChildWindows.All()) {
-            if (w == null) { continue; }
-            if (w.IsOpen()) { keep.Add(w); }
-            else { w.Teardown(); }
+        List<ChildWindowBase> all = m.wins;
+        if (all != null && all.Count > 0) {
+            int write = 0;
+            bool removedAny = false;
+            for (int i = 0; i < all.Count; i = i + 1) {
+                ChildWindowBase w = all[i];
+                if (w == null) { removedAny = true; continue; }
+                if (w.IsOpen()) {
+                    all[write] = w;
+                    write = write + 1;
+                    nint h = w.HostHandle();
+                    if (h != 0 && m.byHwnd != null) { m.byHwnd[h] = w; }
+                } else {
+                    removedAny = true;
+                    nint h = w.HostHandle();
+                    if (h != 0 && m.byHwnd != null) { m.byHwnd.Remove(h); }
+                    w.Teardown();
+                }
+            }
+            if (removedAny) {
+                while (all.Count > write) { all.RemoveAt(all.Count - 1); }
+                if (m.byHwnd != null) {
+                    m.byHwnd.Clear();
+                    for (int i = 0; i < all.Count; i = i + 1) {
+                        ChildWindowBase w = all[i];
+                        nint h = w != null ? w.HostHandle() : 0;
+                        if (h != 0) { m.byHwnd[h] = w; }
+                    }
+                }
+            }
         }
-        m.wins = keep;
-        if (m.pickers != null) {
+        if (m.pickers != null && m.pickers.Count > 0) {
             int write = 0;
             for (int i = 0; i < m.pickers.Count; i = i + 1) {
                 IModalWindow p = m.pickers[i];
@@ -101,14 +130,27 @@ public class ChildWindows {
         return false;
     }
     static bool AnyOpen() {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
-            if (w.IsOpen()) { return true; }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
+            if (w != null && w.IsOpen()) { return true; }
         }
         return ChildWindows.AnyPickerOpen();
     }
+    static bool AnyRequiresIdlePoll() {
+        if (ChildWindows.AnyPickerOpen()) { return true; }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
+            if (w != null && w.IsOpen() && w.RequiresIdlePoll()) { return true; }
+        }
+        return false;
+    }
     static bool Wants() {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
-            if (w.NeedsRedraw()) { return true; }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
+            if (w != null && w.NeedsRedraw()) { return true; }
         }
         List<IModalWindow> ps = ChildWindows.Mgr().pickers;
         if (ps != null) {
@@ -121,7 +163,9 @@ public class ChildWindows {
     static App LoopRoot(App app) { return ChildWindows.LoopRootDepth(app, 0); }
     static App LoopRootDepth(App app, int depth) {
         if (app == null || depth >= 32) { return app; }
-        foreach (ChildWindowBase child in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase child = all[i];
             if (child == null || !child.IsOpen() || child.host != app || child.parentApp == null || child.parentApp == app) { continue; }
             return ChildWindows.LoopRootDepth(child.parentApp, depth + 1);
         }
@@ -130,7 +174,9 @@ public class ChildWindows {
     static int LoopDeadline(App parent, int deadline) { return ChildWindows.LoopDeadlineDepth(parent, deadline, 0); }
     static int LoopDeadlineDepth(App parent, int deadline, int depth) {
         if (parent == null || depth >= 32) { return deadline; }
-        foreach (ChildWindowBase child in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase child = all[i];
             if (child == null || !child.IsOpen() || child.parentApp != parent || child.host == null || child.host == parent) { continue; }
             int due = child.host.MinLoopDeadline();
             due = ChildWindows.LoopDeadlineDepth(child.host, due, depth + 1);
@@ -140,7 +186,9 @@ public class ChildWindows {
     }
     static void WakeLoopParent(App childApp) {
         if (childApp == null) { return; }
-        foreach (ChildWindowBase child in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase child = all[i];
             if (child == null || !child.IsOpen() || child.host != childApp) { continue; }
             App parent = child.parentApp;
             if (parent != null) { parent.WakeLoopParticipants(); }
@@ -150,27 +198,47 @@ public class ChildWindows {
     static void ServiceLoopParticipants(App parent, int turn, int now) {
         ChildWindows.ServiceLoopParticipantsDepth(parent, turn, now, 0);
     }
+    public static void NotifyClosed(ChildWindowBase w) {
+        if (w == null) { return; }
+        ChildWindowManager m = ChildWindows.Mgr();
+        if (m.byHwnd != null) {
+            nint h = w.HostHandle();
+            if (h != 0) { m.byHwnd.Remove(h); }
+        }
+        if (m.pumpingDepth == 0) { ChildWindows.Prune(); }
+    }
     static void ServiceLoopParticipantsDepth(App parent, int turn, int now, int depth) {
         if (parent == null || depth >= 32) { return; }
-        List<ChildWindowBase> snapshot = ChildWindows.All();
-        foreach (ChildWindowBase child in snapshot) {
-            if (child == null || !child.IsOpen() || child.parentApp != parent || child.host == null || child.host == parent) { continue; }
-            child.host.SyncSurface();
-            child.host.DrainPosts();
-            if (!child.IsOpen() || !child.host.isRunning) { continue; }
-            child.host.TickLoopParticipantsForTurn(turn, now);
-            if (child.IsOpen()) { ChildWindows.ServiceLoopParticipantsDepth(child.host, turn, now, depth + 1); }
-        }
+        ChildWindowManager m = ChildWindows.Mgr();
+        m.pumpingDepth = m.pumpingDepth + 1;
+        try {
+            List<ChildWindowBase> all = ChildWindows.All();
+            for (int i = 0; i < all.Count; i = i + 1) {
+                ChildWindowBase child = all[i];
+                if (child == null || !child.IsOpen() || child.parentApp != parent || child.host == null || child.host == parent) { continue; }
+                child.host.SyncSurface();
+                child.host.DrainPosts();
+                if (!child.IsOpen() || !child.host.isRunning) { continue; }
+                child.host.TickLoopParticipantsForTurn(turn, now);
+                if (child.IsOpen()) { ChildWindows.ServiceLoopParticipantsDepth(child.host, turn, now, depth + 1); }
+            }
+        } finally { m.pumpingDepth = m.pumpingDepth - 1; }
+        if (depth == 0 && m.pumpingDepth == 0) { ChildWindows.Prune(); }
     }
     static int Deadline(int deadline) {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
+            if (w == null) { continue; }
             int a = w.AnimNextMs();
             if (a >= 0 && (deadline < 0 || a < deadline)) { deadline = a; }
         }
         return deadline;
     }
     static void TickDue(int now) {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
             if (w == null) { continue; }
             w.TickInputGestures();
             if (w.host != null) {
@@ -180,19 +248,35 @@ public class ChildWindows {
             }
         }
     }
+    private static ChildWindowBase LookupByHwnd(ChildWindowManager m, nint hwnd) {
+        if (hwnd == 0) { return null; }
+        ChildWindowBase hit = null;
+        if (m.byHwnd != null && m.byHwnd.TryGetValue(hwnd, out hit)) {
+            if (hit != null && hit.OwnsWindow(hwnd)) { return hit; }
+            m.byHwnd.Remove(hwnd);
+        }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            ChildWindowBase w = all[i];
+            if (w != null && w.OwnsWindow(hwnd)) {
+                ChildWindows.ByHwnd(m)[hwnd] = w;
+                return w;
+            }
+        }
+        return null;
+    }
     static bool RouteEvent(nint hwnd) {
         ChildWindowManager m = ChildWindows.Mgr();
         long seq = BackendWindow.EventSeqGlobal();
         if (seq == m.routedSeq) { return m.routedHandled; }
         m.routedSeq = seq;
         m.routedHandled = false;
-        foreach (ChildWindowBase w in ChildWindows.All()) {
-            if (w.OwnsWindow(hwnd)) {
-                w.ApplyEvent(hwnd);
-                m.routedHandled = true;
-                if (w.NeedsRedraw()) { w.Render(); }
-                return true;
-            }
+        ChildWindowBase w = ChildWindows.LookupByHwnd(m, hwnd);
+        if (w != null) {
+            w.ApplyEvent(hwnd);
+            m.routedHandled = true;
+            if (w.NeedsRedraw()) { w.Render(); }
+            return true;
         }
         if (m.pickers != null) {
             for (int i = 0; i < m.pickers.Count; i = i + 1) {
@@ -208,27 +292,30 @@ public class ChildWindows {
         return false;
     }
     static bool PaintForResize(nint hwnd) {
-        foreach (ChildWindowBase w in ChildWindows.All()) {
-            if (w != null && w.OwnsWindow(hwnd)) {
-                if (w.host != null) { w.host.SyncSurface(); }
-                w.Render();
-                return true;
-            }
+        ChildWindowManager m = ChildWindows.Mgr();
+        ChildWindowBase w = ChildWindows.LookupByHwnd(m, hwnd);
+        if (w != null) {
+            if (w.host != null) { w.host.SyncSurface(); }
+            w.Render();
+            return true;
         }
         return false;
     }
     static void PumpAll() {
         ChildWindowManager m = ChildWindows.Mgr();
         int now = BackendWindow.GetTickMs();
-        ChildWindows.TickDue(now);
-        ChildWindows.PumpChildren();
-        if (m.pickers != null) {
-            for (int i = 0; i < m.pickers.Count; i = i + 1) {
-                IModalWindow p = m.pickers[i];
-                if (p != null && p.IsOpen()) { p.RenderWindow(); }
+        m.pumpingDepth = m.pumpingDepth + 1;
+        try {
+            ChildWindows.TickDue(now);
+            ChildWindows.PumpChildren();
+            if (m.pickers != null) {
+                for (int i = 0; i < m.pickers.Count; i = i + 1) {
+                    IModalWindow p = m.pickers[i];
+                    if (p != null && p.IsOpen()) { p.RenderWindow(); }
+                }
             }
-        }
-        ChildWindows.Prune();
+        } finally { m.pumpingDepth = m.pumpingDepth - 1; }
+        if (m.pumpingDepth == 0) { ChildWindows.Prune(); }
     }
     static void PumpChildren() {
         ChildWindowManager m = ChildWindows.Mgr();
@@ -265,33 +352,47 @@ public class ChildWindows {
         if (main == null) { return; }
         int dl = ChildWindows.Deadline(-1);
         if (dl >= 0) { main.RequestWakeAt(dl); }
-        int now = BackendWindow.GetTickMs();
-        if (ChildWindows.Wants()) { main.RequestWakeAt(now + 16); }
-        else if (ChildWindows.AnyOpen()) { main.RequestWakeAt(now + 250); }
+        if (ChildWindows.Wants()) {
+            int now = BackendWindow.GetTickMs();
+            int due = main.DisplayFrameDueMs();
+            if (due < now) { due = now; }
+            main.RequestWakeAt(due);
+        } else if (ChildWindows.AnyRequiresIdlePoll()) {
+            int now = BackendWindow.GetTickMs();
+            main.RequestWakeAt(now + 250);
+        }
     }
     static void FollowSkin(int i) {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.FollowSkin(i); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].FollowSkin(i); } }
     }
     static void FollowOpacity(int percent) {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.FollowOpacity(percent); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].FollowOpacity(percent); } }
     }
     static void FollowCaptionTips(App main) {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.FollowCaptionTips(main); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].FollowCaptionTips(main); } }
     }
     static void FollowWallpaper(string path, int opacity) {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.FollowWallpaper(path, opacity); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].FollowWallpaper(path, opacity); } }
     }
     static void FollowFx(int enabledState, int kindOverride) {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.FollowFx(enabledState, kindOverride); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].FollowFx(enabledState, kindOverride); } }
     }
     static void RequestRedrawAll() {
-        foreach (ChildWindowBase w in ChildWindows.All()) { w.RequestRedraw(); }
+        List<ChildWindowBase> all = ChildWindows.All();
+        for (int k = 0; k < all.Count; k = k + 1) { if (all[k] != null) { all[k].RequestRedraw(); } }
     }
 }
 
 internal class ChildWindowManager {
     internal List<ChildWindowBase> wins;
+    internal Dict<nint, ChildWindowBase> byHwnd;
     internal List<IModalWindow> pickers;
+    internal int pumpingDepth;
     internal long routedSeq;
     internal bool routedHandled;
     internal int renderBudgetMs = 50;

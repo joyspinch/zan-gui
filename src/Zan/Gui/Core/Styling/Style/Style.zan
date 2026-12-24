@@ -129,10 +129,6 @@ public partial class Style {
         return Style.cachedScaleTag;
     }
     const int HotCacheCap = 2048;
-    static weak StyleHost s_warmHost;
-    static long s_warmCacheId;
-    static int s_warmGen = -1;
-    static Dict<string, StyleBox> s_warmCache;
 
     public static StyleBox CacheGet(StyleHost app, string key) {
         if (app == null || key == null) { return null; }
@@ -140,21 +136,16 @@ public partial class Style {
         int gen = app.HostBgThemeGen();
         Dict<string, StyleBox> cache = app.HostStyleCache();
         if (cache == null || app.HostStyleCacheGen() != gen) {
-            if (Style.s_warmHost == app) {
-                Style.s_warmCache = null;
-                Style.s_warmHost = null;
-                Style.s_warmCacheId = 0L;
-            }
+            app.HostSetWarmStyleCache(null, gen);
             app.HostSetStyleCache(new Dict<string, StyleBox>(), gen);
             return null;
         }
         StyleBox hit = null;
         if (cache.TryGetValue(key, out hit)) { Style.statHit = Style.statHit + 1; return hit; }
-        if (Style.s_warmCache != null
-            && Style.s_warmHost == app
-            && Style.s_warmGen == gen
-            && Style.s_warmCacheId == app.HostStyleCacheId()
-            && Style.s_warmCache.TryGetValue(key, out hit)) {
+        Dict<string, StyleBox> warm = app.HostWarmStyleCache();
+        if (warm != null
+            && app.HostWarmStyleCacheGen() == gen
+            && warm.TryGetValue(key, out hit)) {
             Style.statHit = Style.statHit + 1;
             if (cache.Count < Style.HotCacheCap) { cache.Add(key, hit); }
             return hit;
@@ -167,16 +158,13 @@ public partial class Style {
         if (cache == null) { return; }
         if (cache.ContainsKey(key)) { return; }
         // Row IDs, generated classes and ancestor signatures can be unique on every scroll.
-        // Rotate the full hot table into a single warm generation so active on-screen
-        // controls promote smoothly on hit instead of triggering a full-table stampede.
+        // Rotate the full hot table into a per-host warm generation so active on-screen
+        // controls promote smoothly on hit without cross-window warm cache eviction.
         if (cache.Count >= Style.HotCacheCap) {
             int gen = app.HostBgThemeGen();
-            Style.s_warmHost = app;
-            Style.s_warmGen = gen;
-            Style.s_warmCache = cache;
+            app.HostSetWarmStyleCache(cache, gen);
             cache = new Dict<string, StyleBox>();
             app.HostSetStyleCache(cache, gen);
-            Style.s_warmCacheId = app.HostStyleCacheId();
         }
         cache.Add(key, box);
     }
@@ -187,8 +175,8 @@ public partial class Style {
     public static StyleBox Of(string type, string cls, int state) { return Style.Of(null, type, cls, state); }
     public static StyleBox Of(string type, int state) { return Style.Of(null, type, "", state); }
     public static StyleBox Of(string type) { return Style.Of(null, type, "", Style.SNormal()); }
-    const int FastLookupCap = 128;
-    const int FastLookupMask = 127;
+    const int FastLookupCap = 1024;
+    const int FastLookupMask = 1023;
     static long s_nextStyleCacheId = 0L;
     static long[] s_fastCacheId = null;
     static int[] s_fastGen = null;
@@ -718,6 +706,11 @@ public partial class Style {
             chainActiveSeq = chainSeq;
         }
     }
+    public static void InvalidateChainCacheFor(StyleHost host) {
+        if (host == null || chainApp == null || chainApp == host) {
+            Style.InvalidateChainCache();
+        }
+    }
     static long AncestorChainHash(StyleNode node, StyleHost app, int seq, int depth) {
         if (node == null || depth >= 256) { return 1469598103934665603L; }
         if (seq != 0 && node.chSeq == seq) { return node.chVal; }
@@ -916,7 +909,7 @@ public partial class Style {
                 if (p != "") { outp.Add(p); }
             }
         }
-        if (Style.classesCache.Count < 512) { Style.classesCache.Add(cls, outp); }
+        if (Style.classesCache.Count < 2048) { Style.classesCache.Add(cls, outp); }
         return outp;
     }
     public static bool Has(string cls, string name) {

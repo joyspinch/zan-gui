@@ -121,6 +121,8 @@ public partial class Control {
         List<Control> kids = host.RawChildNodes();
         if (kids.Count == 0 || host.IsScrollContainer() || (style != null && style.overflow != 0)
             || host.ChildrenWithinBounds()) { return true; }
+        if (host.subtreeDescWithinBounds
+            && !app.Damage.FrameDamageIntersects(host.bx - 4, host.by - 4, host.bw + 8, host.bh + 8)) { return true; }
         for (int i = 0; i < kids.Count; i = i + 1) {
             if (!Control.CanBoundsCullSubtree(kids[i], app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return false; }
         }
@@ -168,6 +170,7 @@ public partial class Control {
         int h = host.bh > 0 ? host.bh : 0;
         if (c.IsRectInClip(host.bx - padX, host.by - padY, w + padX * 2, h + padY * 2)) { return false; }
         StyleBox cs = host.computedStyle;
+        if (host.subtreeDescWithinBounds) { return true; }
         if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0)) { return true; }
         if (host.ChildrenWithinBounds()) { return true; }
         List<Control> kids = host.RawChildNodes();
@@ -210,7 +213,7 @@ public partial class Control {
         long frameSeq = app.window.EventSeq();
         int framePhase = app.inputPreparationTicket;
         int frameNum = app.frameSeq;
-        int frameStructRev = Control.BindingStructureRevision();
+        int frameStructRev = app.EffectiveBindingStructureRevision();
         int passRuleSig = app.CurrentStyleRuleSig();
         bool passAnyMedia = (passRuleSig & 1) != 0;
         long passMediaHash = passAnyMedia ? Style.PassMediaHash(app) : 0L;
@@ -233,7 +236,7 @@ public partial class Control {
         if (host.rootControl != root || host.inputRootGeneration != generation
             || host.inputPreparationTicket != phase || host.frameSeq != frame) { return false; }
         if (node.parent == ownerParent && node.app == host && node.preparingLayoutOwner == null
-            && Control.BindingStructureRevision() == structRev
+            && host.EffectiveBindingStructureRevision() == structRev
             && node.LayoutRevision() == revision && node.StyleVisible()) { return host.window.EventSeq() == sequence; }
         return node.LayoutPhaseCurrent(host, root, generation, sequence, phase, frame)
             && node.LayoutNodeCurrent(host, ownerParent, revision) && node.StyleVisible()
@@ -391,10 +394,13 @@ public partial class Control {
         if (host is Zan.Gui.Core.NativeWindowHost) { return false; }
         if (host.surfaceFrom != null || (host.Tip != null && host.Tip.Length > 0)) { return false; }
         StyleBox cs = host.computedStyle;
-        bool kidsBounded = host.RawChildNodes().Count == 0
-            || (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0))
-            || host.ChildrenWithinBounds();
-        if (!kidsBounded) { return false; }
+        int descOver = 0;
+        if (host.RawChildNodes().Count > 0
+            && !(cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0))
+            && !host.ChildrenWithinBounds()) {
+            if (host.subtreeOverhangPx == (byte)255) { return false; }
+            descOver = (int)host.subtreeOverhangPx;
+        }
         if (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
             || (host.extra.surfaceTransitionKey != 0
                 && host.extra.surfaceTransitionKey != host.extra.paintedSurfaceTransitionKey))) { return false; }
@@ -403,8 +409,9 @@ public partial class Control {
             || Control.StyleHasPadOrShift(host.surfaceTarget)) { return false; }
         int w = host.bw > 0 ? host.bw : 0;
         int h = host.bh > 0 ? host.bh : 0;
-        return host.bx + w + margin <= clipX0 || host.by + h + margin <= clipY0
-            || host.bx - margin >= clipX1 || host.by - margin >= clipY1;
+        int effMargin = margin + descOver;
+        return host.bx + w + effMargin <= clipX0 || host.by + h + effMargin <= clipY0
+            || host.bx - effMargin >= clipX1 || host.by - effMargin >= clipY1;
     }
 
     private static void RenderSimpleChildren(Control node, App app, int count, bool selfDisabled, bool partialFrame, Control ownerParent,
@@ -433,14 +440,31 @@ public partial class Control {
         }
         List<Control> ordered = node.PaintChildrenFast();
         bool liveList = ordered == kids;
-        bool defaultOwns = liveList && node.UsesBaseFlowOnly();
+        bool defaultOwns = liveList && node.UsesDefaultChildContainer();
+        bool monoY = fastClip && defaultOwns && count >= 16 && node.childrenPaintMonoY;
+        int monoMargin = monoY ? (cullMargin + (int)node.childrenMaxOverY) : cullMargin;
         int i = 0;
+        if (monoY) {
+            int lo = 0;
+            int hi = count - 1;
+            int firstIn = count;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                Control mc = ordered[mid];
+                int mh = mc.bh > 0 ? mc.bh : 0;
+                if (mc.by + mh + monoMargin > clipY0) { firstIn = mid; hi = mid - 1; }
+                else { lo = mid + 1; }
+            }
+            if (firstIn >= count) { return; }
+            i = firstIn;
+        }
         while (i < count) {
             if (liveList && i >= ordered.Count) { break; }
             Control child = ordered[i];
             if (defaultOwns ? (child == null || child.parent != node) : !node.OwnsLayoutChild(child)) {
                 i = i + 1; continue;
             }
+            if (monoY && node.childrenPaintMonoY && child.by - monoMargin >= clipY1) { break; }
             if (fastClip && Control.FastChildOutsideClip(child, clipX0, clipY0, clipX1, clipY1, cullMargin)) {
                 i = i + 1; continue;
             }

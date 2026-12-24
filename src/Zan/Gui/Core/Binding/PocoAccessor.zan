@@ -6,13 +6,27 @@ namespace Zan.Gui.Core.Binding;
 
 // 强类型实体反射，支持点号级联导航（user.addr.city）。
 class PocoAccessor : ModelAccessor {
-    public override bool TryGet(object scope, string path, out string result) {
+    internal bool TryGetForBinding(object scope, string path, ModelValueBinding binding, out string result) {
         result = "";
         string leaf = "";
         object target = ModelBinder.ResolveFieldScope(scope, path, out leaf);
         if (target == null || !target.HasField(leaf)) { return false; }
         int valueKind = ModelBinder.FieldValueKind(target, leaf);
-        if (valueKind == 1) { result = Convert.ToString(target.GetFieldDouble(leaf)); return true; }
+        if (valueKind == 1) {
+            double d = target.GetFieldDouble(leaf);
+            if (binding != null && binding.hasLastDouble && d == binding.lastDouble
+                && (d != 0.0 || (1.0 / d) == (1.0 / binding.lastDouble))) {
+                result = binding.lastDoubleStr;
+                return true;
+            }
+            result = ModelBinder.FormatDoubleFast(d);
+            if (binding != null) {
+                binding.hasLastDouble = true;
+                binding.lastDouble = d;
+                binding.lastDoubleStr = result;
+            }
+            return true;
+        }
         if (valueKind == 2) { result = PropSpec.Flag(target.GetFieldBool(leaf)); return true; }
         result = target.GetFieldString(leaf);
         if (result == "") {
@@ -28,10 +42,14 @@ class PocoAccessor : ModelAccessor {
             }
             double d = target.GetFieldDouble(leaf);
             if (d != 0.0) {
-                result = Convert.ToString(d);
+                result = ModelBinder.FormatDoubleFast(d);
             } else if (target.GetFieldBool(leaf)) { result = "true"; }
         }
         return true;
+    }
+
+    public override bool TryGet(object scope, string path, out string result) {
+        return this.TryGetForBinding(scope, path, null, out result);
     }
 
     public override int ValueKind(object scope, string path) {

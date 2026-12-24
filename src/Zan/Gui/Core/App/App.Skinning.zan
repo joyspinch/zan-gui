@@ -8,6 +8,7 @@ namespace Zan.Gui;
 public partial class App {
     Theme theme;
     StyleSheet sheet;
+    internal bool sheetShared;
     StyleSheet chartSheet;
     bool showThemeButton;
     Action<App> themeSettingsAction;
@@ -29,6 +30,7 @@ public partial class App {
         this.theme = Theme.Light();
         this.showThemeButton = false;
         this.sheet = new StyleSheet();
+        this.sheetShared = false;
         this.chartSheet = null;
         this.bgThemeGen = 1;
         this.hasViewportUnitStyles = false;
@@ -320,23 +322,51 @@ public partial class App {
                     fastSkin.GetCachedDefaultSheets(this.theme, varList, varList.Count, out cachedSkin, out cachedApp);
                     this.skinSheet = cachedSkin;
                     this.sheet = cachedApp;
+                    this.sheetShared = true;
                     return;
                 }
             }
         }
-        StyleSheet fresh = new StyleSheet();
-        fresh.MergeSheet(Style.UaSheetFor(this.theme, varList));
+        StyleSheet uaSheet = Style.UaSheetFor(this.theme, varList);
         this.skinSheet = null;
         if (skinName != "") {
             Skin s = Skin.Load(skinName);
             if (s.IsLoaded()) {
                 bool hasCustom = (paletteName != "" && paletteName != "default")
                     || accentOverride != 0 || s.ResolvedPalette() != "";
-                string ov = hasCustom ? Style.PaletteOverridesCss(this.theme) : "";
-                this.skinSheet = s.SheetWithVars(varList, varList.Count, ov);
-                fresh.MergeSheet(this.skinSheet);
+                if (!hasCustom) {
+                    StyleSheet cachedSkin = null;
+                    StyleSheet cachedDefaultApp = null;
+                    s.GetCachedDefaultSheets(this.theme, varList, varList.Count, out cachedSkin, out cachedDefaultApp);
+                    this.skinSheet = cachedSkin;
+                } else {
+                    string ov = Style.PaletteOverridesCss(this.theme);
+                    this.skinSheet = s.SheetWithVars(varList, varList.Count, ov);
+                }
             }
-        } else if (useCssSheet != null) { fresh.MergeSheet(useCssSheet); }
+        }
+        if (appCss != "" && noExtraMounts && (skinName != "" || useCssSheet == null)) {
+            int themeVarCount = varList.Count;
+            if (uaSheet != null && uaSheet.vars != null) {
+                for (int i = 0; i < uaSheet.vars.Count(); i = i + 1) {
+                    CssDeclNode valNode = uaSheet.vars.ValAt(i);
+                    if (valNode != null) { varList.Add(new CssVarDecl(uaSheet.vars.KeyAt(i), valNode.AsString(""))); }
+                }
+            }
+            if (this.skinSheet != null && this.skinSheet.vars != null) {
+                for (int i = 0; i < this.skinSheet.vars.Count(); i = i + 1) {
+                    CssDeclNode valNode = this.skinSheet.vars.ValAt(i);
+                    if (valNode != null) { varList.Add(new CssVarDecl(this.skinSheet.vars.KeyAt(i), valNode.AsString(""))); }
+                }
+            }
+            this.sheet = App.LookupOrBuildFullAppSheet(uaSheet, this.skinSheet, appCss, varList, themeVarCount);
+            this.sheetShared = true;
+            return;
+        }
+        StyleSheet fresh = new StyleSheet();
+        fresh.MergeSheet(uaSheet);
+        if (this.skinSheet != null) { fresh.MergeSheet(this.skinSheet); }
+        else if (useCssSheet != null) { fresh.MergeSheet(useCssSheet); }
         if (appCss != "") {
             int themeVarCount = varList.Count;
             if (fresh.vars != null) {
@@ -345,7 +375,7 @@ public partial class App {
                     if (valNode != null) { varList.Add(new CssVarDecl(fresh.vars.KeyAt(i), valNode.AsString(""))); }
                 }
             }
-            fresh.MergeSheet(Css.ParseWithSources(appCss, varList, themeVarCount));
+            fresh.MergeSheet(App.LookupOrParseAppCssSheet(appCss, varList, themeVarCount));
         }
         if (!noExtraMounts) {
             for (int mi = 0; mi < this.precompiledMounts.Count; mi = mi + 1) {
@@ -353,6 +383,134 @@ public partial class App {
             }
         }
         this.sheet = fresh;
+        this.sheetShared = false;
+    }
+
+    private const int AppCssCacheCap = 8;
+    private static string[] s_appCssKeys;
+    private static long[] s_appCssVarHashes;
+    private static int[] s_appCssThemeCounts;
+    private static StyleSheet[] s_appCssSheets;
+    private static int[] s_appCssTicks;
+    private static int s_appCssCount;
+    private static int s_appCssClock;
+    private static StyleSheet[] s_fullUaKeys;
+    private static StyleSheet[] s_fullSkinKeys;
+    private static string[] s_fullCssKeys;
+    private static long[] s_fullVarHashes;
+    private static int[] s_fullThemeCounts;
+    private static StyleSheet[] s_fullSheets;
+    private static int[] s_fullTicks;
+    private static int s_fullCount;
+
+    private static long HashCssVars(List<CssVarDecl> vars) {
+        unchecked {
+            long h = 1469598103934665603L;
+            if (vars == null) { return h; }
+            int n = vars.Count;
+            h = (h ^ (long)n) * 1099511628211L;
+            for (int i = 0; i < n; i = i + 1) {
+                CssVarDecl d = vars[i];
+                string nm = d.name;
+                if (nm != null) {
+                    int nl = nm.Length;
+                    for (int k = 0; k < nl; k = k + 1) { h = (h ^ (long)(nm[k] & 255)) * 1099511628211L; }
+                }
+                h = (h ^ 61L) * 1099511628211L;
+                string vl = d.val;
+                if (vl != null) {
+                    int vlen = vl.Length;
+                    for (int k = 0; k < vlen; k = k + 1) { h = (h ^ (long)(vl[k] & 255)) * 1099511628211L; }
+                }
+                h = (h ^ 59L) * 1099511628211L;
+            }
+            return h;
+        }
+    }
+
+    private static StyleSheet LookupOrParseAppCssSheet(string css, List<CssVarDecl> vars, int themeVarCount) {
+        if (App.s_appCssKeys == null) {
+            App.s_appCssKeys = new string[App.AppCssCacheCap];
+            App.s_appCssVarHashes = new long[App.AppCssCacheCap];
+            App.s_appCssThemeCounts = new int[App.AppCssCacheCap];
+            App.s_appCssSheets = new StyleSheet[App.AppCssCacheCap];
+            App.s_appCssTicks = new int[App.AppCssCacheCap];
+        }
+        long vh = App.HashCssVars(vars);
+        App.s_appCssClock = App.s_appCssClock + 1;
+        for (int i = 0; i < App.s_appCssCount; i = i + 1) {
+            if (App.s_appCssVarHashes[i] == vh
+                && App.s_appCssThemeCounts[i] == themeVarCount
+                && App.s_appCssKeys[i] == css) {
+                App.s_appCssTicks[i] = App.s_appCssClock;
+                return App.s_appCssSheets[i];
+            }
+        }
+        StyleSheet parsed = Css.ParseWithSources(css, vars, themeVarCount);
+        int slot = 0;
+        if (App.s_appCssCount < App.AppCssCacheCap) {
+            slot = App.s_appCssCount;
+            App.s_appCssCount = slot + 1;
+        } else {
+            int minTick = App.s_appCssTicks[0];
+            for (int i = 1; i < App.AppCssCacheCap; i = i + 1) {
+                if (App.s_appCssTicks[i] < minTick) { minTick = App.s_appCssTicks[i]; slot = i; }
+            }
+        }
+        App.s_appCssKeys[slot] = css;
+        App.s_appCssVarHashes[slot] = vh;
+        App.s_appCssThemeCounts[slot] = themeVarCount;
+        App.s_appCssSheets[slot] = parsed;
+        App.s_appCssTicks[slot] = App.s_appCssClock;
+        return parsed;
+    }
+
+    private static StyleSheet LookupOrBuildFullAppSheet(StyleSheet ua, StyleSheet skin, string css,
+                                                        List<CssVarDecl> vars, int themeVarCount) {
+        if (App.s_fullCssKeys == null) {
+            App.s_fullUaKeys = new StyleSheet[App.AppCssCacheCap];
+            App.s_fullSkinKeys = new StyleSheet[App.AppCssCacheCap];
+            App.s_fullCssKeys = new string[App.AppCssCacheCap];
+            App.s_fullVarHashes = new long[App.AppCssCacheCap];
+            App.s_fullThemeCounts = new int[App.AppCssCacheCap];
+            App.s_fullSheets = new StyleSheet[App.AppCssCacheCap];
+            App.s_fullTicks = new int[App.AppCssCacheCap];
+        }
+        long vh = App.HashCssVars(vars);
+        App.s_appCssClock = App.s_appCssClock + 1;
+        for (int i = 0; i < App.s_fullCount; i = i + 1) {
+            if (App.s_fullUaKeys[i] == ua
+                && App.s_fullSkinKeys[i] == skin
+                && App.s_fullVarHashes[i] == vh
+                && App.s_fullThemeCounts[i] == themeVarCount
+                && App.s_fullCssKeys[i] == css) {
+                App.s_fullTicks[i] = App.s_appCssClock;
+                return App.s_fullSheets[i];
+            }
+        }
+        StyleSheet parsedApp = App.LookupOrParseAppCssSheet(css, vars, themeVarCount);
+        StyleSheet merged = new StyleSheet();
+        if (ua != null) { merged.MergeSheet(ua); }
+        if (skin != null) { merged.MergeSheet(skin); }
+        if (parsedApp != null) { merged.MergeSheet(parsedApp); }
+        int slot = 0;
+        if (App.s_fullCount < App.AppCssCacheCap) {
+            slot = App.s_fullCount;
+            App.s_fullCount = slot + 1;
+        } else {
+            int minTick = App.s_fullTicks[0];
+            for (int i = 1; i < App.AppCssCacheCap; i = i + 1) {
+                if (App.s_fullTicks[i] < minTick) { minTick = App.s_fullTicks[i]; slot = i; }
+            }
+        }
+        App.s_fullUaKeys[slot] = ua;
+        App.s_fullSkinKeys[slot] = skin;
+        App.s_fullCssKeys[slot] = css;
+        App.s_fullVarHashes[slot] = vh;
+        App.s_fullThemeCounts[slot] = themeVarCount;
+        App.s_fullSheets[slot] = merged;
+        App.s_fullTicks[slot] = App.s_appCssClock;
+        return merged;
     }
 
     private void PrewarmSingleSkinVariant(Skin s, ThemeMetricsSnapshot snap, int targetDensity,
