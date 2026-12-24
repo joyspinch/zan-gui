@@ -128,15 +128,20 @@ internal static class VectorRaster {
     // 在设备裁剪矩形 [cx0, cx1) × [cy0, cy1) 内光栅化（所有子路径自动闭合）。全空返回 null。
     // 返回独立拥有的 CoverageMask（用于 BeginClip 等需要跨调用保存的场合）。
     internal static CoverageMask Rasterize(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1) {
-        lock (scanLock) { return VectorRaster.RasterizeCore(c, fillRule, cx0, cy0, cx1, cy1, false); }
+        lock (scanLock) { return VectorRaster.RasterizeCore(c, fillRule, cx0, cy0, cx1, cy1, false, false); }
+    }
+
+    // 返回带每行精确有效区间（RowMin/RowMax）的独立不可变 CoverageMask，供矢量路径 LRU 缓存跨帧复用。
+    internal static CoverageMask RasterizeCached(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1) {
+        lock (scanLock) { return VectorRaster.RasterizeCore(c, fillRule, cx0, cy0, cx1, cy1, false, true); }
     }
 
     // 同 Rasterize，但复用内部共享 CoverageMask（仅本次立即合成有效，零分配）。
     internal static CoverageMask RasterizeReusable(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1) {
-        lock (scanLock) { return VectorRaster.RasterizeCore(c, fillRule, cx0, cy0, cx1, cy1, true); }
+        lock (scanLock) { return VectorRaster.RasterizeCore(c, fillRule, cx0, cy0, cx1, cy1, true, true); }
     }
 
-    private static CoverageMask RasterizeCore(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1, bool reuseMask) {
+    private static CoverageMask RasterizeCore(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1, bool reuseMask, bool wantSpans) {
         if (c == null || c.Count == 0 || cx1 <= cx0 || cy1 <= cy0) { return null; }
         List<double> cXs = c.Xs;
         List<double> cYs = c.Ys;
@@ -202,7 +207,19 @@ internal static class VectorRaster {
 
         int w = bx1 - bx0;
         int h = by1 - by0;
-        CoverageMask mask = reuseMask ? VectorRaster.AcquireSharedMask(bx0, by0, w, h) : new CoverageMask(bx0, by0, w, h);
+        CoverageMask mask;
+        if (reuseMask) {
+            mask = VectorRaster.AcquireSharedMask(bx0, by0, w, h);
+        } else {
+            mask = new CoverageMask(bx0, by0, w, h);
+            if (wantSpans) {
+                mask.RowMin = new int[h];
+                mask.RowMax = new int[h];
+                mask.HasRowSpans = true;
+                mask.ActY0 = h;
+                mask.ActY1 = -1;
+            }
+        }
         VectorRaster.EnsureSpanCap(w);
         int[] part = sPart;
         int[] full = sFull;

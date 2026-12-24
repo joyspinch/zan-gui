@@ -131,6 +131,7 @@ internal class LayoutCacheState {
     public int fpScrollExt;
     public int fpScrollExtX;
     public bool fpVisible;
+    public bool replayedOnWrite;
 }
 public partial class Control {
     // 自身布局输入变了（真测量自己，子节点按各自缓存判断）。
@@ -148,6 +149,36 @@ public partial class Control {
     // 未跟踪输入的轮询兜底（Binding 字段整体赋值不经任何回调）：控件覆写它，比较测量用到的绑定值
     // 与上次轮询时是否不同；纯节点的输入全部经公开接口跟踪，不需要。
     internal virtual bool LayoutInputsChanged() { return false; }
+    // 叶子文本更新的测量约束重放：复用 LayoutCacheState 上次真测量的宽度约束重测；
+    // 首选尺寸与宽度依赖均未变时就地刷新文本落位并仅发局部脏区，免标脏父链与免推进布局纪元。
+    internal virtual bool TryReplayTextLayout(App app) { return false; }
+    internal bool CanReplayCachedText(App app, out LayoutCacheState lc) {
+        lc = this.layoutCache;
+        if (app == null || lc == null || !app.CanReplayTextLayout()) { return false; }
+        if (!this.visible || this.bw <= 0 || this.bh <= 0 || this.parent == null) { return false; }
+        if (this.layoutDirty || this.layoutSubtreeDirty || Control.InForcedSubtree(this)) { return false; }
+        if (!lc.measureValid || !lc.arrangeValid || lc.volatileReads || lc.serial != app.layoutCacheSerial) { return false; }
+        ControlExtra ex = this.extra;
+        int hint = ex != null ? ex.hintWrapW : 0;
+        int wrap = ex != null ? ex.flexWrapMain : 0;
+        if (lc.hintIn != hint || lc.wrapIn != wrap || (ex != null && ex.hostFloats != null)) { return false; }
+        return this.computedStyle != null && this.computedStyleState == 0 && this.ComputedStyleCurrent(app);
+    }
+    internal void PrepareReplayMeasureWidth(LayoutCacheState lc) {
+        this.measureWidth = lc.widthIn;
+        this.measureIntrinsic = lc.intrinsic;
+        if (lc.avail >= 0) {
+            StyleBox cs = this.computedStyle;
+            int ml = this.marSet ? this.marL : (cs != null && cs.marL > 0 ? cs.marL : 0);
+            int mr = this.marSet ? this.marR : (cs != null && cs.marR > 0 ? cs.marR : 0);
+            int room = lc.avail - ml - mr;
+            if (room < 0) { room = 0; }
+            bool declW = cs != null && (cs.width >= 0 || cs.widthPm >= 0);
+            int wAvail = declW ? this.StyleWidthIn(lc.avail) : room;
+            if (lc.clamp && wAvail > room) { wAvail = room; }
+            this.measureWidth = wAvail > 0 ? wAvail : 0;
+        }
+    }
     // 可信帧排版前的轮询：可见子树里的控件先跑 SyncBinding（把绑定/字段的变化经公开接口落到类名、
     // 子控件文本——自动标脏），再问 LayoutInputsChanged。隐藏子树不进：重新显示时整棵重测。
     internal void SweepLayoutInputs(App app) { Control.SweepLayoutInputs(this, app); }
@@ -939,7 +970,16 @@ public partial class Control {
                 try { host.SyncBinding(); }
                 finally { host.syncingBinding = false; app.styleCtx = previous; }
             }
-            if (host.LayoutInputsChanged()) { Control.MarkLayoutDirty(host, true); }
+            if (host.LayoutInputsChanged()) {
+                if (host.TryReplayTextLayout(app)) {
+                    if (app != null && app.Damage != null && app.Damage.partialFrame
+                        && !app.Damage.FrameDamageContains(host.bx - 4, host.by - 4, host.bw + 8, host.bh + 8)) {
+                        host.Invalidate();
+                    }
+                } else {
+                    Control.MarkLayoutDirty(host, true);
+                }
+            }
         }
         List<Control> rawChildren = host.RawChildNodes();
         int count = rawChildren.Count;

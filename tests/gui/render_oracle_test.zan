@@ -1,0 +1,550 @@
+// 双窗锁步机械 Oracle 对拍与矢量覆盖率 LRU 缓存零误差一致性回归：
+// 1. 窗口 A（fast）开启 KeepOffscreenHost(true) + SetOffscreenPartialFrames(true)：
+//    同时激活已提交布局跨帧复用、叶子文本测量约束重放（Element / Label / TableCell）、
+//    多矩形局部脏区裁剪（BeginMultiClipCapture）、子树空间边界剪枝（SkipBoundedPaint + FastChildOutsideClip）、
+//    TableRow 局部悬停失效，以及毛玻璃模糊跨脏区扩展（WidenDamageToGlass）与滚动串欠账结算（SettleGlassRefresh）。
+// 2. 窗口 B（slow）保持 KeepOffscreenHost(false) + SetOffscreenPartialFrames(false)：
+//    每一帧从头跑完整树 Measure / Arrange 与整窗 Clear / RenderTree 作为真值 Oracle。
+// 3. 在 120 步确定性随机事件与突变序列（等宽高频报价刷新、变宽文本回退、角落双按钮与表格行多矩形悬停、
+//    滚轮滚动与滚动串停顿结算、增删节点、类名/内联样式/可见性切换）下，逐步核对：
+//    - 全树每个控件的 (bx, by, bw, bh) 100% 相等；
+//    - 采样网格的 HitTest 命中控件类型与几何盒 100% 相等；
+//    - 整幅画布全部像素逐点 0-LSB 相等；
+//    - 快路径计数器（LayoutTextReplayHits / ReusedHostLayouts / CulledControlPaints）真实命中。
+// 4. VectorPathCache 开启 vs 关闭逐像素 0-LSB 对拍：覆盖无理数五角星（NonZero / EvenOdd）、
+//    三次贝塞尔圆头圆角折线、斜接/斜切/虚线描边、线性与径向渐变变换、亚像素相位平移、
+//    同一遮罩先低透明度后不透明合成（验证 RowMin/RowMax 不可变性）、窄裁剪条带、LRU 淘汰与空闲回收。
+
+using System;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+using Zan.Gui.Markup;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Vector;
+
+class RenderOracleScene {
+    public Form form;
+    public App app;
+    public Control root;
+    public Control scrollList;
+    public Control[] priceSpans;
+    public Control[] volSpans;
+    public Label[] metricLabels;
+    public Table table;
+    public TableCell[] liveCells;
+    public Button cornerTopLeft;
+    public Button cornerBottomRight;
+    public Control glassOverlay;
+}
+
+class RenderOracleTest {
+    static void Require(bool ok, string msg) {
+        if (!ok) {
+            throw new Exception("RenderOracle FAIL: " + msg);
+        }
+    }
+
+    static int NextRand(ref int seed) {
+        unchecked {
+            seed = seed * 1103515245 + 12345;
+            return (seed >>> 1) & 0x7fffffff;
+        }
+    }
+
+    static string DashboardHtml(int rows) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<div id=\"stage\" style=\"position:relative;display:flex;flex-direction:column;height:100%;background:#121722;padding:6px;gap:6px\">");
+        sb.Append("<div id=\"topbar\" style=\"display:flex;flex-direction:row;align-items:center;gap:8px;padding:6px;background:#1b2232;border:1px solid #2b354d\">");
+        sb.Append("<span id=\"brand\" style=\"font-weight:700;color:#e6edf7\">ZAN-120HZ</span>");
+        sb.Append("<div id=\"metrics\" style=\"display:flex;flex-direction:row;gap:8px;flex-grow:1\"></div>");
+        sb.Append("</div>");
+        sb.Append("<div id=\"mid\" style=\"display:flex;flex-direction:row;gap:6px;flex-grow:1;overflow:hidden\">");
+        sb.Append("<div id=\"list\" style=\"overflow:auto;width:270px;padding:6px;background:#161c2a;border:1px solid #263047\">");
+        for (int i = 0; i < rows; i = i + 1) {
+            sb.Append("<div id=\"row" + i + "\" class=\"feed-row\" style=\"display:flex;flex-direction:row;gap:6px;padding:3px;border-bottom:1px solid #222b3e\">");
+            sb.Append("<span id=\"sym" + i + "\" style=\"color:#93a4c3\">S" + (100 + i) + "</span>");
+            sb.Append("<span id=\"px" + i + "\" style=\"flex-grow:1;color:#e2e8f0\">128.45</span>");
+            sb.Append("<span id=\"vol" + i + "\" style=\"color:#38bdf8\">4200</span>");
+            sb.Append("</div>");
+        }
+        sb.Append("</div>");
+        sb.Append("<div id=\"rightPane\" style=\"display:flex;flex-direction:column;flex-grow:1;gap:6px;padding:4px;background:#161c2a;border:1px solid #263047\">");
+        sb.Append("<div id=\"tableMount\" style=\"display:flex;flex-direction:column;flex-grow:1\"></div>");
+        sb.Append("<div id=\"footerBar\" style=\"display:flex;flex-direction:row;justify-content:space-between;padding:2px\"></div>");
+        sb.Append("</div>");
+        sb.Append("</div>");
+        sb.Append("<div id=\"glass\" style=\"position:absolute;left:180px;top:76px;width:136px;height:68px;padding:8px;border-radius:10px;backdrop-filter:blur(6px);background:rgba(36,56,88,0.42);border:1px solid rgba(255,255,255,0.22)\">");
+        sb.Append("<span id=\"glassTitle\" style=\"color:#f8fafc\">HUD Glass</span>");
+        sb.Append("</div>");
+        sb.Append("</div>");
+        return sb.ToString();
+    }
+
+    static RenderOracleScene BuildScene(string name, bool fastMode) {
+        RenderOracleScene s = new RenderOracleScene();
+        Form form = Form.CreateOffscreen(name, 520, 360);
+        App app = form.GetApp();
+        app.SetChromeVisible(false);
+        app.SetBackdropFx(false);
+        app.reducedMotion = true;
+        app.SetOffscreenViewport(520, 360, 100);
+        if (fastMode) {
+            form.KeepOffscreenHost(true);
+            app.SetOffscreenPartialFrames(true);
+        }
+        Control root = Html.Load(app, DashboardHtml(36), null, "");
+        form.Add(root);
+
+        Button tl = new Button("Arm");
+        tl.Small();
+        Control topbar = form.Find("topbar")!;
+        topbar.InsertAt(0, tl);
+
+        Control metrics = form.Find("metrics")!;
+        Label[] lbls = new Label[4];
+        for (int i = 0; i < 4; i = i + 1) {
+            Label lb = new Label("M" + i + ":400");
+            lbls[i] = lb;
+            metrics.Add(lb);
+        }
+
+        Table tbl = new Table();
+        TableRow head = new TableRow(true);
+        head.AddCell("Slot", 64);
+        head.AddCell("Quote", 0);
+        tbl.AddRow(head);
+        TableCell[] cells = new TableCell[6];
+        for (int r = 0; r < 6; r = r + 1) {
+            TableRow tr = new TableRow(false);
+            tr.AddCell("R" + r, 64);
+            TableCell qc = new TableCell("94.80");
+            cells[r] = qc;
+            tr.AddCell(qc);
+            tbl.AddRow(tr);
+        }
+        Control tableMount = form.Find("tableMount")!;
+        tableMount.Add(tbl);
+
+        Button br = new Button("Commit");
+        br.Small();
+        Control footer = form.Find("footerBar")!;
+        footer.Add(new Label("Ready"));
+        footer.Add(br);
+
+        s.form = form;
+        s.app = app;
+        s.root = root;
+        s.scrollList = form.Find("list")!;
+        s.glassOverlay = form.Find("glass")!;
+        s.cornerTopLeft = tl;
+        s.cornerBottomRight = br;
+        s.metricLabels = lbls;
+        s.table = tbl;
+        s.liveCells = cells;
+        s.priceSpans = new Control[36];
+        s.volSpans = new Control[36];
+        for (int i = 0; i < 36; i = i + 1) {
+            s.priceSpans[i] = form.Find("px" + i)!;
+            s.volSpans[i] = form.Find("vol" + i)!;
+        }
+        return s;
+    }
+
+    static void AssertBoundsMatch(Control a, Control b, int step, string path, bool parentVisible = true) {
+        Require((a == null) == (b == null), "step " + step + " null mismatch at " + path);
+        if (a == null || b == null) { return; }
+        Require(a.Kind() == b.Kind(), "step " + step + " kind mismatch at " + path + ": " + a.Kind() + " vs " + b.Kind());
+        Require(a.Visible == b.Visible, "step " + step + " visible mismatch at " + path);
+        bool effVis = parentVisible && a.Visible;
+        if (effVis) {
+            if (a.bx != b.bx || a.by != b.by || a.bw != b.bw || a.bh != b.bh) {
+                throw new Exception("RenderOracle FAIL: step " + step + " bounds mismatch at " + path
+                    + " fast=(" + a.bx + "," + a.by + "," + a.bw + "," + a.bh + ")"
+                    + " slow=(" + b.bx + "," + b.by + "," + b.bw + "," + b.bh + ")");
+            }
+        }
+        int ca = a.ChildCount();
+        int cb = b.ChildCount();
+        Require(ca == cb, "step " + step + " child count mismatch at " + path);
+        for (int i = 0; i < ca; i = i + 1) {
+            Control ka = a.ChildAt(i);
+            Control kb = b.ChildAt(i);
+            AssertBoundsMatch(ka, kb, step, path + "/" + ka.Kind() + "[" + i + "]", effVis);
+        }
+    }
+
+    static void AssertHitTestsMatch(RenderOracleScene fast, RenderOracleScene slow, int step) {
+        for (int y = 18; y < 350; y = y + 46) {
+            for (int x = 20; x < 510; x = x + 64) {
+                Control ha = fast.root.HitTest(x, y);
+                Control hb = slow.root.HitTest(x, y);
+                Require((ha == null) == (hb == null), "step " + step + " HitTest null mismatch at (" + x + "," + y + ")");
+                if (ha != null && hb != null) {
+                    if (ha.Kind() != hb.Kind() || ha.bx != hb.bx || ha.by != hb.by || ha.bw != hb.bw || ha.bh != hb.bh) {
+                        throw new Exception("RenderOracle FAIL: step " + step + " HitTest mismatch at (" + x + "," + y + ")"
+                            + " fast=" + ha.Kind() + "(" + ha.bx + "," + ha.by + "," + ha.bw + "," + ha.bh + ")"
+                            + " slow=" + hb.Kind() + "(" + hb.bx + "," + hb.by + "," + hb.bw + "," + hb.bh + ")");
+                    }
+                }
+            }
+        }
+    }
+
+    static void AssertPixelsMatch(Canvas ca, Canvas cb, int step, string tag, Control skipBox = null) {
+        int w = ca.Width();
+        int h = ca.Height();
+        Require(w == cb.Width() && h == cb.Height(), "step " + step + " canvas size mismatch");
+        bool hasSkip = skipBox != null && skipBox.Visible && skipBox.bw > 0 && skipBox.bh > 0;
+        int sx0 = hasSkip ? skipBox.bx : 0;
+        int sy0 = hasSkip ? skipBox.by : 0;
+        int sx1 = hasSkip ? (skipBox.bx + skipBox.bw) : 0;
+        int sy1 = hasSkip ? (skipBox.by + skipBox.bh) : 0;
+        for (int y = 0; y < h; y = y + 1) {
+            bool skipRow = hasSkip && y >= sy0 && y < sy1;
+            for (int x = 0; x < w; x = x + 1) {
+                if (skipRow && x >= sx0 && x < sx1) { continue; }
+                int pa = ca.GetPixel(x, y);
+                int pb = cb.GetPixel(x, y);
+                if (pa != pb) {
+                    throw new Exception("RenderOracle FAIL: " + tag + " step " + step
+                        + " pixel mismatch at (" + x + "," + y + ")"
+                        + " fast=" + Convert.ToString(pa) + " slow=" + Convert.ToString(pb));
+                }
+            }
+        }
+    }
+
+    static void SettleAndCompare(RenderOracleScene fast, RenderOracleScene slow, int step, string tag) {
+        Canvas cf = fast.form.CaptureSnapshot();
+        int guard = 0;
+        while (fast.app.needsRedraw && guard < 4) {
+            cf = fast.form.CaptureSnapshot();
+            guard = guard + 1;
+        }
+        Require(!fast.app.needsRedraw, "step " + step + " fast form did not settle redraw within 4 frames");
+        Canvas cs = slow.form.CaptureSnapshot();
+        AssertBoundsMatch(fast.root, slow.root, step, "root");
+        AssertHitTestsMatch(fast, slow, step);
+        Control skipGlass = fast.app.GlassRefreshDeferred() ? fast.glassOverlay : null;
+        AssertPixelsMatch(cf, cs, step, tag, skipGlass);
+    }
+
+    static void RunLockstepDualWindowOracle() {
+        int nowMs = 10000;
+        BackendWindow.FreezeTick(nowMs);
+        RenderOracleScene fast = BuildScene("oracle-fast", true);
+        RenderOracleScene slow = BuildScene("oracle-slow", false);
+        try {
+            // Initial two identical frames commit the fixed-point layout on fast.
+            SettleAndCompare(fast, slow, 0, "init-0");
+            SettleAndCompare(fast, slow, 1, "init-1");
+
+            // Explicit Pillar 1 check: equal-width text updates across Element, Label, and TableCell
+            // must replay measurement constraints without invalidating the committed host layout!
+            int replay0 = fast.app.LayoutTextReplayHits();
+            int reuse0 = fast.app.ReusedHostLayouts();
+            int cull0 = fast.app.CulledControlPaints();
+
+            fast.priceSpans[1].SetProp("text", "128.85");
+            slow.priceSpans[1].SetProp("text", "128.85");
+            fast.metricLabels[0].SetText("M0:800");
+            slow.metricLabels[0].SetText("M0:800");
+            fast.liveCells[2].SetProp("text", "98.40");
+            slow.liveCells[2].SetProp("text", "98.40");
+            nowMs = nowMs + 16;
+            BackendWindow.FreezeTick(nowMs);
+            SettleAndCompare(fast, slow, 2, "explicit-replay");
+
+            Require(fast.app.LayoutTextReplayHits() >= replay0 + 3,
+                "expected >= 3 text measurement replay hits on Element/Label/TableCell, got delta="
+                + (fast.app.LayoutTextReplayHits() - replay0));
+            Require(fast.app.ReusedHostLayouts() > reuse0,
+                "expected committed host layout reuse on equal-size text replay");
+            Require(fast.app.CulledControlPaints() > cull0,
+                "expected partial-damage spatial bounds culling on untouched subtrees");
+
+            // Explicit proportional-width fallback check ('8' -> '1' narrows advance, shifting M1..M3):
+            // must cleanly reject replay and repaint shifted siblings with zero stale overhang pixels.
+            fast.metricLabels[0].SetText("M0:111");
+            slow.metricLabels[0].SetText("M0:111");
+            fast.liveCells[2].SetProp("text", "91.10");
+            slow.liveCells[2].SetProp("text", "91.10");
+            nowMs = nowMs + 16;
+            BackendWindow.FreezeTick(nowMs);
+            SettleAndCompare(fast, slow, 200, "explicit-width-fallback");
+
+            // Explicit multi-rect hover check: move pointer from top-left button directly to bottom-right button
+            // (disjoint corner rects -> BeginMultiClipCapture + CanBoundsCullSubtree across middle dashboard).
+            int cullBeforeMulti = fast.app.CulledControlPaints();
+            int tlX = fast.cornerTopLeft.bx + fast.cornerTopLeft.bw / 2;
+            int tlY = fast.cornerTopLeft.by + fast.cornerTopLeft.bh / 2;
+            nowMs = nowMs + 16;
+            BackendWindow.FreezeTick(nowMs);
+            fast.form.ProcessOffscreenInput(1, tlX, tlY, 0, 0, 0, 0);
+            slow.form.ProcessOffscreenInput(1, tlX, tlY, 0, 0, 0, 0);
+            SettleAndCompare(fast, slow, 3, "hover-tl");
+
+            int brX = fast.cornerBottomRight.bx + fast.cornerBottomRight.bw / 2;
+            int brY = fast.cornerBottomRight.by + fast.cornerBottomRight.bh / 2;
+            nowMs = nowMs + 16;
+            BackendWindow.FreezeTick(nowMs);
+            fast.form.ProcessOffscreenInput(1, brX, brY, 0, 0, 0, 0);
+            slow.form.ProcessOffscreenInput(1, brX, brY, 0, 0, 0, 0);
+            SettleAndCompare(fast, slow, 4, "hover-multi-corner");
+            Require(fast.app.CulledControlPaints() >= cullBeforeMulti + 10,
+                "expected multi-rect corner hover to cull untouched middle subtrees");
+
+            // Explicit TableRow partial hover check.
+            Control rowTarget = fast.table.ChildAt(2);
+            int trX = rowTarget.bx + rowTarget.bw / 2;
+            int trY = rowTarget.by + rowTarget.bh / 2;
+            nowMs = nowMs + 16;
+            BackendWindow.FreezeTick(nowMs);
+            fast.form.ProcessOffscreenInput(1, trX, trY, 0, 0, 0, 0);
+            slow.form.ProcessOffscreenInput(1, trX, trY, 0, 0, 0, 0);
+            SettleAndCompare(fast, slow, 5, "hover-tablerow");
+
+            // 120-step deterministic PRNG lockstep sequence mixing all operations.
+            int seed = 0x5A414E31;
+            int dynamicSeq = 0;
+            string[] quotePool = new string[] { "128.45", "128.85", "124.85", "128.40" };
+            string[] widePool = new string[] { "9.5", "10482.75 USD", "128.45", "0.0042189 BTC" };
+            string[] cellPool = new string[] { "94.80", "98.40", "90.48", "98.04" };
+
+            for (int step = 6; step < 126; step = step + 1) {
+                int r = NextRand(ref seed);
+                int op = r % 10;
+                // Advance clock: occasionally jump > 160ms to settle scroll-burst frosted-glass refresh debt.
+                nowMs = nowMs + ((step % 11 == 0) ? 180 : 16);
+                BackendWindow.FreezeTick(nowMs);
+
+                if (op <= 2) {
+                    // Equal-width quote / metric / table-cell burst (exercises Text Measurement Replay + glass overlap).
+                    int idxA = (r / 11) % 36;
+                    int idxB = (idxA + 7) % 36;
+                    string qA = quotePool[(r / 37) % 4];
+                    string qB = quotePool[(r / 53) % 4];
+                    fast.priceSpans[idxA].SetProp("text", qA);
+                    slow.priceSpans[idxA].SetProp("text", qA);
+                    string volTxt = Convert.ToString(1000 + ((r / 19) % 8999));
+                    ((Element)fast.volSpans[idxB]).TextContent = volTxt;
+                    ((Element)slow.volSpans[idxB]).TextContent = volTxt;
+                    int ci = (r / 71) % 6;
+                    string cq = cellPool[(r / 97) % 4];
+                    fast.liveCells[ci].SetText(cq);
+                    slow.liveCells[ci].SetText(cq);
+                } else if (op == 3) {
+                    // Width-changing text update + Binding<string> field assignment (exercises fallback to incremental layout).
+                    int idx = (r / 13) % 36;
+                    string wtxt = widePool[(r / 29) % 4];
+                    fast.priceSpans[idx].SetProp("text", wtxt);
+                    slow.priceSpans[idx].SetProp("text", wtxt);
+                    int li = (r / 41) % 4;
+                    string ltxt = (step % 2 == 0) ? ("M" + li + ":99999") : ("M" + li + ":100");
+                    fast.metricLabels[li].Text = ltxt;
+                    slow.metricLabels[li].Text = ltxt;
+                } else if (op == 4 || op == 5) {
+                    // Pointer hover sweep across list, glass overlay, table rows, and corner buttons.
+                    int mx = 16 + ((r / 17) % 488);
+                    int my = 14 + ((r / 31) % 332);
+                    fast.form.ProcessOffscreenInput(1, mx, my, 0, 0, 0, 0);
+                    slow.form.ProcessOffscreenInput(1, mx, my, 0, 0, 0, 0);
+                } else if (op == 6 || op == 7) {
+                    // Wheel scroll over the scrollable feed list underneath the frosted-glass HUD panel.
+                    int delta = ((r / 23) % 3 == 0) ? 120 : -120;
+                    fast.form.ProcessOffscreenInput(13, 110, 180, 0, delta, 0, 0);
+                    slow.form.ProcessOffscreenInput(13, 110, 180, 0, delta, 0, 0);
+                } else if (op == 8) {
+                    // Visibility & inline style toggle.
+                    int rowIdx = 2 + ((r / 43) % 10);
+                    Control rf = fast.scrollList.ChildAt(rowIdx);
+                    Control rs = slow.scrollList.ChildAt(rowIdx);
+                    if ((r / 61) % 2 == 0) {
+                        bool nextVis = !rf.Visible;
+                        rf.Visible = nextVis;
+                        rs.Visible = nextVis;
+                    } else {
+                        string css = (step % 4 < 2)
+                            ? "display:flex;flex-direction:row;gap:6px;padding:6px;background:#22304a;border-bottom:1px solid #3b82f6"
+                            : "display:flex;flex-direction:row;gap:6px;padding:3px;border-bottom:1px solid #222b3e";
+                        rf.InlineCss = css;
+                        rs.InlineCss = css;
+                    }
+                } else {
+                    // Dynamic add / remove row in scrollable container or toggle frosted-glass visibility.
+                    if ((r / 83) % 3 == 0) {
+                        bool gv = !fast.glassOverlay.Visible;
+                        fast.glassOverlay.Visible = gv;
+                        slow.glassOverlay.Visible = gv;
+                    } else if (fast.scrollList.ChildCount() < 40) {
+                        dynamicSeq = dynamicSeq + 1;
+                        string rowMarkup = "<div class=\"feed-row\" style=\"display:flex;flex-direction:row;gap:6px;padding:3px;border-bottom:1px solid #222b3e\">"
+                            + "<span style=\"color:#f59e0b\">D" + dynamicSeq + "</span>"
+                            + "<span style=\"flex-grow:1;color:#e2e8f0\">512.00</span><span>800</span></div>";
+                        fast.scrollList.InsertAt(1, Html.Load(fast.app, rowMarkup, null, ""));
+                        slow.scrollList.InsertAt(1, Html.Load(slow.app, rowMarkup, null, ""));
+                    } else {
+                        fast.scrollList.Remove(fast.scrollList.ChildAt(1));
+                        slow.scrollList.Remove(slow.scrollList.ChildAt(1));
+                    }
+                }
+
+                SettleAndCompare(fast, slow, step, "lockstep-op-" + op);
+            }
+
+            // Advance past any active 140ms scroll-burst window and verify full-canvas 0-LSB parity including glass.
+            nowMs = nowMs + 180;
+            BackendWindow.FreezeTick(nowMs);
+            SettleAndCompare(fast, slow, 126, "post-burst-glass-settle");
+            Require(!fast.app.GlassRefreshDeferred(), "expected deferred glass blur to settle after scroll burst");
+
+            Require(fast.app.LayoutTextReplayHits() >= 30,
+                "expected >= 30 cumulative text replay hits, got " + fast.app.LayoutTextReplayHits());
+            Require(fast.app.ReusedHostLayouts() >= 25,
+                "expected >= 25 cumulative reused host layouts, got " + fast.app.ReusedHostLayouts());
+            Require(fast.app.CulledControlPaints() >= 200,
+                "expected >= 200 cumulative culled control paints, got " + fast.app.CulledControlPaints());
+        } finally {
+            fast.form.KeepOffscreenHost(false);
+            fast.app.canvas.Destroy();
+            slow.app.canvas.Destroy();
+            BackendWindow.UnfreezeTick();
+        }
+    }
+
+    static Path2D MakeStar(double cx, double cy, double r) {
+        Path2D p = new Path2D();
+        for (int i = 0; i < 5; i = i + 1) {
+            double a = (double)(i * 144 - 90) * Math.PI / 180.0;
+            double x = cx + r * Math.Cos(a);
+            double y = cy + r * Math.Sin(a);
+            if (i == 0) { p.MoveTo(x, y); } else { p.LineTo(x, y); }
+        }
+        return p.Close();
+    }
+
+    static Path2D MakeSpark(double ox, double oy) {
+        Path2D p = new Path2D();
+        p.MoveTo(ox, oy + 14.0);
+        p.CubicTo(ox + 12.0, oy - 2.0, ox + 26.0, oy + 28.0, ox + 40.0, oy + 9.0);
+        p.QuadTo(ox + 54.0, oy - 4.0, ox + 68.0, oy + 15.0);
+        p.LineTo(ox + 84.0, oy + 5.0);
+        return p;
+    }
+
+    static void DrawVectorParityScene(Canvas c) {
+        c.Clear(unchecked((int)0xff101622));
+        StrokeStyle roundStroke = new StrokeStyle(2.75, LineCap.Round, LineJoin.Round);
+        StrokeStyle miterDash = new StrokeStyle(3.0, LineCap.Square, LineJoin.Miter)
+            .WithDash(new double[] { 7.0, 5.0 }, 2.0);
+        double[] phases = new double[] { 0.0, 0.25, 0.375, 0.5, 0.75, 0.99999999999999 };
+
+        // 1. Translated irrational stars (NonZero & EvenOdd) + cubic/quad sparklines across subpixel phases,
+        //    plus low-opacity draw BEFORE full-opacity draw on the same cached mask to verify RowMin/RowMax immutability.
+        for (int row = 0; row < 6; row = row + 1) {
+            double sub = phases[row];
+            for (int col = 0; col < 4; col = col + 1) {
+                double ox = 18.0 + (double)(col * 118) + sub;
+                double oy = 14.0 + (double)(row * 36) + sub * 0.5;
+                c.opacityPm = (col == 0) ? 180 : 1000;
+                int rule = (row % 2 == 0) ? FillRule.NonZero : FillRule.EvenOdd;
+                c.FillPath(MakeStar(ox + 12.0, oy + 14.0, 11.0), unchecked((int)0xe03b82f6), rule);
+                c.StrokePath(MakeSpark(ox + 26.0, oy + 2.0),
+                    (row % 2 == 0) ? roundStroke : miterDash,
+                    unchecked((int)0xd822c55e));
+            }
+        }
+        c.opacityPm = 1000;
+
+        // 2. Linear & radial gradient fills under Canvas transform translation + rotation.
+        for (int k = 0; k < 4; k = k + 1) {
+            double gx = 28.0 + (double)(k * 116);
+            c.SaveTransform();
+            c.Translate(gx, 250.0);
+            c.Rotate(18.0);
+            Paint2D grad = Paint2D.LinearAngle(-16.0, -16.0, 32.0, 32.0, 45.0)
+                .AddStop(0.0, 0xffff5f6dU)
+                .AddStop(1.0, 0xffffc371U);
+            c.FillPath(MakeStar(0.0, 0.0, 15.0), grad, FillRule.NonZero);
+            c.RestoreTransform();
+        }
+
+        // 3. Tight rectangular clip slicing directly through cached shapes.
+        c.PushClip(35, 22, 190, 95);
+        try {
+            for (int i = 0; i < 6; i = i + 1) {
+                double cx = 24.0 + (double)(i * 42);
+                c.FillPath(MakeStar(cx, 66.0, 18.0), unchecked((int)0x99f43f5e), FillRule.NonZero);
+                c.StrokePath(MakeSpark(cx - 10.0, 52.0), roundStroke, unchecked((int)0xccfbbf24));
+            }
+        } finally {
+            c.PopClip();
+        }
+    }
+
+    static void RunVectorPathCacheParityAndLru() {
+        VectorPathCache.Clear();
+        VectorPathCache.ResetStats();
+        Canvas cachedCanvas = new Canvas(500, 300);
+        Canvas directCanvas = new Canvas(500, 300);
+        try {
+            VectorPathCache.SetEnabled(true);
+            // Run twice so pass 1 populates and pass 2 exercises 100% cache hits.
+            DrawVectorParityScene(cachedCanvas);
+            long hitsAfterFirst = VectorPathCache.HitCount();
+            long missesAfterFirst = VectorPathCache.MissCount();
+            Require(missesAfterFirst > 0 && hitsAfterFirst > 0,
+                "expected translated instances in frame 1 to hit VectorPathCache");
+            DrawVectorParityScene(cachedCanvas);
+            Require(VectorPathCache.HitCount() > hitsAfterFirst + 40,
+                "expected second vector frame to hit cached CoverageMasks");
+
+            VectorPathCache.SetEnabled(false);
+            DrawVectorParityScene(directCanvas);
+            VectorPathCache.SetEnabled(true);
+
+            AssertPixelsMatch(cachedCanvas, directCanvas, 0, "vector-path-cache-parity");
+
+            // Exercise LRU capacity cap (512 entries) and idle memory trim.
+            for (int i = 0; i < 560; i = i + 1) {
+                Path2D p = new Path2D();
+                p.MoveTo(10.0, 10.0);
+                p.LineTo(22.0 + (double)(i % 31) * 0.5, 12.0 + (double)(i / 31) * 0.75);
+                p.LineTo(14.0, 25.0 + (double)(i % 17) * 0.25);
+                p.Close();
+                cachedCanvas.FillPath(p, unchecked((int)0xff60a5fa), FillRule.NonZero);
+            }
+            Require(VectorPathCache.EntryCount() <= 512,
+                "expected VectorPathCache LRU cap <= 512, got " + VectorPathCache.EntryCount());
+            Require(VectorPathCache.EvictCount() > 0,
+                "expected VectorPathCache LRU eviction after > 512 unique shapes");
+
+            Canvas.TrimIdleMemory();
+            Require(VectorPathCache.EntryCount() == 0 && VectorPathCache.RetainedBytes() == 0L,
+                "expected TrimIdleMemory to release VectorPathCache entries");
+        } finally {
+            VectorPathCache.SetEnabled(true);
+            VectorPathCache.Clear();
+            cachedCanvas.Destroy();
+            directCanvas.Destroy();
+        }
+    }
+
+    static int Main() {
+        try {
+            Canvas.SetBackend(RenderBackend.Cpu());
+            Html.Install();
+            RunLockstepDualWindowOracle();
+            RunVectorPathCacheParityAndLru();
+            Console.WriteLine("GUI_RENDER_ORACLE_OK");
+            return 0;
+        } catch (Exception ex) {
+            Console.WriteLine("ERR: " + ex.Message);
+            return 1;
+        }
+    }
+}

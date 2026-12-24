@@ -204,6 +204,9 @@ public class Label : Control {
             && computedStyleType == "label" && computedStyleCls == Class)
             ? computedStyle : this.ResolvedStyle(app);
         string txt = this.Str();
+        this.sweepText = txt;
+        this.sweepWrap = this.wrap;
+        this.sweepValid = true;
         if (s != null && s.fontPx > 0 && !wrap && s.whiteSpace != 3) {
             int fsFast = s.fontPx;
             int rev = Canvas.TextMetricsRev();
@@ -265,6 +268,74 @@ public class Label : Control {
     public override int MinContentMain(bool row) {
         if (row && this.EffectiveWrap(computedStyle) && minCharW > 0) { return minCharW; }
         return base.MinContentMain(row);
+    }
+    public void SetText(string v) {
+        string safe = v != null ? v : "";
+        if (this.Str() == safe) { return; }
+        if (Text != null && !Text.IsLive()) { Text.Set(safe); }
+        else { Text = safe; }
+        this.sweepText = safe;
+        this.sweepWrap = this.wrap;
+        this.sweepValid = true;
+        App host = this.app != null ? this.app : this.FindApp();
+        if (host != null && this.TryReplayTextLayout(host)) {
+            if (this.layoutCache != null) { this.layoutCache.replayedOnWrite = true; }
+            this.Invalidate();
+            return;
+        }
+        this.NoteLayoutChange(false);
+        this.Invalidate();
+    }
+    internal override bool TryReplayTextLayout(App app) {
+        if (this.Kind() != "Label" || this.ChildCount() != 0) { return false; }
+        LayoutCacheState lc = null;
+        if (!this.CanReplayCachedText(app, out lc)) { return false; }
+        Control par = this.parent;
+        bool nextDep = this.IsWidthDependentMeasure() || (this.computedStyle != null && this.computedStyle.aspect != 0);
+        if (par.StyleDisplay() == 1 && par.StyleFlexDir() != 1 && par.StyleWrap() == 0 && (lc.dep || nextDep)) {
+            return false;
+        }
+        int prevMeasW = this.measureWidth;
+        bool prevIntrinsic = this.measureIntrinsic;
+        int prevPrefW = this.prefW;
+        int prevPrefH = this.prefH;
+        bool prevFillW = this.fillW;
+        bool prevFillH = this.fillH;
+        bool prevDep = this.measureDependsOnWidth;
+        int prevMinCharW = this.minCharW;
+        this.PrepareReplayMeasureWidth(lc);
+        int keepW = this.prefW;
+        int keepH = this.prefH;
+        bool keepSet = this.prefSet;
+        if (this.fillW) { this.prefW = 0; this.fillW = false; }
+        if (this.fillH) { this.prefH = 0; this.fillH = false; }
+        this.OnMeasure(app);
+        if (keepSet) {
+            if (keepW > 0) { this.prefW = keepW; }
+            if (keepH > 0) { this.prefH = keepH; }
+            this.prefSet = true;
+        }
+        if (this.prefW != lc.prefW || this.prefH != lc.prefH
+            || this.fillW != lc.fillW || this.fillH != lc.fillH
+            || nextDep != lc.dep || (nextDep && this.minCharW != prevMinCharW)) {
+            this.measureWidth = prevMeasW;
+            this.measureIntrinsic = prevIntrinsic;
+            this.prefW = prevPrefW;
+            this.prefH = prevPrefH;
+            this.fillW = prevFillW;
+            this.fillH = prevFillH;
+            this.measureDependsOnWidth = prevDep;
+            this.minCharW = prevMinCharW;
+            return false;
+        }
+        this.measureWidth = prevMeasW;
+        this.measureIntrinsic = prevIntrinsic;
+        this.measureDependsOnWidth = nextDep;
+        this.sweepText = this.Str();
+        this.sweepWrap = this.wrap;
+        this.sweepValid = true;
+        app.layoutTextReplayHits = app.layoutTextReplayHits + 1;
+        return true;
     }
     protected override bool PaintWithinBounds() { return this.ClipsText() && this.Kind() == "Label"; }
     internal bool SingleLineBounded() {

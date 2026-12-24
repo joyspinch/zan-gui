@@ -298,12 +298,24 @@ public class DamageTracker {
         int pad = app.Scale(6);
         if (hasRa) {
             if (this.AddPendingRect(oldControl.bx - pad, oldControl.by - pad, oldControl.bw + pad * 2, oldControl.bh + pad * 2) < 0) {
+                app.backdropDirty = true;
                 return;
             }
         }
         if (hasRb) {
             if (this.AddPendingRect(newControl.bx - pad, newControl.by - pad, newControl.bw + pad * 2, newControl.bh + pad * 2) < 0) {
+                app.backdropDirty = true;
                 return;
+            }
+        }
+        if (glassPanels != null && glassPanels.Count > 0 && dmgW > 0 && dmgH > 0) {
+            for (int gi = 0; gi < glassPanels.Count; gi = gi + 1) {
+                Rect gp = glassPanels[gi];
+                if (gp != null && gp.x + gp.width > dmgX && dmgX + dmgW > gp.x
+                    && gp.y + gp.height > dmgY && dmgY + dmgH > gp.y) {
+                    app.backdropDirty = true;
+                    break;
+                }
             }
         }
     }
@@ -390,46 +402,23 @@ public class DamageTracker {
         return true;
     }
 
-    // 滚动串结束后的玻璃还账：串里暂用旧模糊的面板攒在
-    // glassDeferredRects，这里在串结束后武装一帧「条带 ∪ 欠账
-    // 面板」的扩展刷新，让它们的模糊从整块新鲜背景重算。整窗帧
-    // 渲染过则一切像素本就新鲜，直接销账。每帧 EndFrame 调用。
-    void SettleGlassRefresh() {
-        if (!partialFrame) {
-            glassRefreshOwe = false;
-            glassRefreshArmedAt = 0 - 1;
-            if (glassDeferredPanels != null) { glassDeferredPanels.Clear(); }
-            glassDeferredRects.Clear();
-            glassDeferred = false;
-            return;
-        }
-        if (glassDeferred) { return; }
-        if (!glassRefreshOwe || app.ScrollBurstActive()) { return; }
-        if (glassRefreshArmedAt >= 0) {
-            if (glassRefreshArmedAt != app.frameCount) {
-                glassRefreshOwe = false;
-                glassRefreshArmedAt = 0 - 1;
-                if (glassDeferredPanels != null) { glassDeferredPanels.Clear(); }
-                glassDeferredRects.Clear();
-            }
-            return;
-        }
-        int x0 = dmgX;
-        int y0 = dmgY;
-        int x1 = dmgX + dmgW;
-        int y1 = dmgY + dmgH;
+    internal bool ArmDeferredGlassDamage() {
+        if (!glassRefreshOwe || app == null || app.canvas == null) { return false; }
+        bool hasBox = partialPending && dmgW > 0 && dmgH > 0;
+        int x0 = hasBox ? dmgX : app.canvas.Width();
+        int y0 = hasBox ? dmgY : app.canvas.Height();
+        int x1 = hasBox ? (dmgX + dmgW) : 0;
+        int y1 = hasBox ? (dmgY + dmgH) : 0;
+        bool any = false;
         if (glassDeferredPanels != null && glassDeferredPanels.Count > 0) {
             for (int p = 0; p < glassDeferredPanels.Count; p = p + 1) {
                 Rect r = glassDeferredPanels[p];
-                if (r == null) { continue; }
-                int gx = r.x;
-                int gy = r.y;
-                int gw = r.width;
-                int gh = r.height;
-                if (gx < x0) { x0 = gx; }
-                if (gy < y0) { y0 = gy; }
-                if (gx + gw > x1) { x1 = gx + gw; }
-                if (gy + gh > y1) { y1 = gy + gh; }
+                if (r == null || r.width <= 0 || r.height <= 0) { continue; }
+                if (r.x < x0) { x0 = r.x; }
+                if (r.y < y0) { y0 = r.y; }
+                if (r.x + r.width > x1) { x1 = r.x + r.width; }
+                if (r.y + r.height > y1) { y1 = r.y + r.height; }
+                any = true;
             }
         } else {
             int i = 0;
@@ -439,11 +428,18 @@ public class DamageTracker {
                 int gw = glassDeferredRects[i + 2];
                 int gh = glassDeferredRects[i + 3];
                 i = i + 4;
+                if (gw <= 0 || gh <= 0) { continue; }
                 if (gx < x0) { x0 = gx; }
                 if (gy < y0) { y0 = gy; }
                 if (gx + gw > x1) { x1 = gx + gw; }
                 if (gy + gh > y1) { y1 = gy + gh; }
+                any = true;
             }
+        }
+        if (!any) {
+            glassRefreshOwe = false;
+            glassRefreshArmedAt = 0 - 1;
+            return false;
         }
         if (x0 < 0) { x0 = 0; }
         if (y0 < 0) { y0 = 0; }
@@ -452,11 +448,15 @@ public class DamageTracker {
         int w = x1 - x0;
         int h = y1 - y0;
         app.needsRedraw = true;
+        app.backdropDirty = true;
         if (w <= 0 || h <= 0
             || w * h * 2 > app.canvas.Width() * app.canvas.Height()) {
             partialBlocked = true;
             forceFullNext = true;
-            return;
+            partialPending = false;
+            pendingRectCount = 0;
+            glassRefreshArmedAt = app.frameCount;
+            return true;
         }
         dmgX = x0;
         dmgY = y0;
@@ -469,6 +469,36 @@ public class DamageTracker {
         pendingRectCount = 1;
         partialPending = true;
         glassRefreshArmedAt = app.frameCount;
+        return true;
+    }
+
+    // 跨出局部裁剪条带或滚动串结束后的玻璃还账：暂用旧模糊的面板攒在
+    // glassDeferredRects，非滚动帧当帧尾部即刻武装下一帧扩展刷新，
+    // 滚动串内预约串结束后唤醒刷新。整窗帧渲染过则直接销账。
+    void SettleGlassRefresh() {
+        if (!partialFrame) {
+            glassRefreshOwe = false;
+            glassRefreshArmedAt = 0 - 1;
+            if (glassDeferredPanels != null) { glassDeferredPanels.Clear(); }
+            glassDeferredRects.Clear();
+            glassDeferred = false;
+            return;
+        }
+        if (!glassRefreshOwe) { return; }
+        if (app.ScrollBurstActive()) {
+            int waitMs = scrollBusyUntilMs - app.nowMs;
+            if (waitMs < 1) { waitMs = 1; }
+            app.RequestWakeFrameIn(waitMs);
+            return;
+        }
+        if (!glassDeferred && glassRefreshArmedAt >= 0) {
+            glassRefreshOwe = false;
+            glassRefreshArmedAt = 0 - 1;
+            if (glassDeferredPanels != null) { glassDeferredPanels.Clear(); }
+            glassDeferredRects.Clear();
+            return;
+        }
+        this.ArmDeferredGlassDamage();
     }
 
     // Tests the App-owned damage clip captured by BeginFrame, not mutable
@@ -521,6 +551,9 @@ public class DamageTracker {
     // This does not change the current frame's clip; Present and abort keep the latch.
     public void RequireFullFrame() { forceFullNext = true; this.paintSerial = this.paintSerial + 1; }
 
+    internal bool animDamageIncluded;
+    internal bool animPartialFrame;
+
     // An input frame can arrive before the animation deadline. Its clip must
     // still visit active animations so they can request their following frame.
     internal void IncludeAnimation() {
@@ -528,7 +561,7 @@ public class DamageTracker {
         if (!app.Anim.animRectValid) { return; }
         int x; int y; int w; int h;
         app.Anim.CommitAnimDamage(out x, out y, out w, out h);
-        this.AddPendingRect(x, y, w, h);
+        if (this.AddPendingRect(x, y, w, h) > 0) { animDamageIncluded = true; }
     }
 
     // 声明本次状态变化只改变 [x,y,w,h] 这块像素：下一帧被裁剪
@@ -539,6 +572,7 @@ public class DamageTracker {
         this.paintSerial = this.paintSerial + 1;
         if (!app.AllowsPartialDamage()) { partialBlocked = true; }
         app.needsRedraw = true;
+        app.backdropDirty = true;
         // 画布已销毁（离屏宿主拆除后仍收到悬停离开等通知）：没有可裁的视口，只记重绘。
         if (partialBlocked || app.blocksInputBelow || app.canvas == null) {
             partialPending = false;

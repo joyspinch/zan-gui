@@ -337,16 +337,119 @@ public class Element : Control {
         return true;
     }
     internal override bool PlainLayoutNode() { return true; }
+    protected override bool PaintWithinBounds() {
+        return elTitle == "" && elRunCount == 0 && this.GetType().FullName == typeof(Element).FullName;
+    }
+    internal bool BoundedTextRuns() {
+        if (elTitle != "" || this.GetType().FullName != typeof(Element).FullName) { return false; }
+        if (elRunCount <= 0 || elRuns == null) { return true; }
+        if (bw <= 0 || bh <= 0) { return false; }
+        StyleBox s = computedStyle;
+        if (s == null || s.tsColor != 0 || (s.rotate % 360) != 0) { return false; }
+        bool current = elRunsPlaced && ((elRunsSeq != 0 && elRunsSeq == arrangeCommitSeq)
+            || (this.app != null && elRunsFrame == this.app.frameSeq));
+        if (!current) { return true; }
+        int boldExtra = s.fontWeight >= 600 ? 1 : 0;
+        int x0 = bx - 4;
+        int y0 = by - 4;
+        int x1 = bx + bw + 4;
+        int y1 = by + bh + 4;
+        for (int i = 0; i < elRunCount; i = i + 1) {
+            ElementRun r = elRuns[i];
+            if (r == null) { continue; }
+            int ry = r.topY + r.drawOff;
+            int rh = r.h > 0 ? r.h : Canvas.FontHeight(r.fs);
+            if (r.x < x0 || r.x + r.w + boldExtra > x1 || ry < y0 || ry + rh > y1) { return false; }
+        }
+        return true;
+    }
+    internal override bool TryReplayTextLayout(App app) {
+        if (this.GetType().FullName != typeof(Element).FullName) { return false; }
+        LayoutCacheState lc = null;
+        if (!this.CanReplayCachedText(app, out lc)) { return false; }
+        if (this.SingleLeafTextOrNull() == null) { return false; }
+        int disp = this.StyleDisplay();
+        if (disp == 1 || disp == 4) { return false; }
+        if (!this.elRunsPlaced || this.arrangeCommitSeq == 0 || this.elRunsSeq != this.arrangeCommitSeq) { return false; }
+        Control par = this.parent;
+        int pDisp = par.StyleDisplay();
+        if (this.StylePosition() < 2 && pDisp != 1 && pDisp != 4
+            && (this.StyleInlineLevel() == 1 || this.StyleFloat() != 0)) { return false; }
+        int prevMeasW = this.measureWidth;
+        bool prevIntrinsic = this.measureIntrinsic;
+        int prevPrefW = this.prefW;
+        int prevPrefH = this.prefH;
+        bool prevFillW = this.fillW;
+        bool prevFillH = this.fillH;
+        bool prevDep = this.measureDependsOnWidth;
+        this.PrepareReplayMeasureWidth(lc);
+        int keepW = this.prefSet ? prevPrefW : 0;
+        int keepH = this.prefSet ? prevPrefH : 0;
+        this.prefW = keepW;
+        this.prefH = keepH;
+        this.fillW = false;
+        this.fillH = false;
+        bool canWrap = false;
+        bool ok = this.MeasureSimpleTextLeafFast(out canWrap);
+        if (this.prefSet) {
+            if (keepW > 0) { this.prefW = keepW; this.fillW = false; }
+            if (keepH > 0) { this.prefH = keepH; this.fillH = false; }
+        }
+        bool nextDep = canWrap || (this.computedStyle != null && this.computedStyle.aspect != 0);
+        if (ok && pDisp == 1 && par.StyleFlexDir() != 1 && par.StyleWrap() == 0 && (lc.dep || nextDep)) {
+            if (!lc.intrinsic || lc.dep != nextDep || !this.AllowUnwrappedGrowSkip(this.bw)) { ok = false; }
+        }
+        if (!ok || this.prefW != lc.prefW || this.prefH != lc.prefH
+            || this.fillW != lc.fillW || this.fillH != lc.fillH || nextDep != lc.dep) {
+            this.measureWidth = prevMeasW;
+            this.measureIntrinsic = prevIntrinsic;
+            this.prefW = prevPrefW;
+            this.prefH = prevPrefH;
+            this.fillW = prevFillW;
+            this.fillH = prevFillH;
+            this.measureDependsOnWidth = prevDep;
+            return false;
+        }
+        this.measureWidth = prevMeasW;
+        this.measureIntrinsic = prevIntrinsic;
+        this.measureDependsOnWidth = nextDep;
+        int innerPadL = this.StyleInsetL();
+        int innerPadT = this.StyleInsetT();
+        int innerPadR = this.StyleInsetR();
+        int cx = this.bx + innerPadL;
+        int cy = this.by + innerPadT;
+        int cw = this.bw - innerPadL - innerPadR;
+        if (cw < 0) { cw = 0; }
+        int align = this.computedStyle != null ? this.computedStyle.align : 0;
+        int savedSeq = this.arrangeCommitSeq;
+        if (!this.ArrangeSimpleTextLeafFast(cx, cy, cw, align)) { return false; }
+        if (savedSeq != 0) {
+            this.elRunsSeq = savedSeq;
+            this.arrangeCommitSeq = savedSeq;
+        }
+        app.layoutTextReplayHits = app.layoutTextReplayHits + 1;
+        return true;
+    }
     protected override string PropertySchemaId() { return "Element"; }
     public string TextContent { get { return this.elText; } set { this.SetText(value); } }
     public void SetText(string t) {
+        string next = t != null ? t : "";
+        bool droppedOrderText = false;
         if (elOrder != null) {
             for (int i = elOrder.Count - 1; i >= 0; i = i - 1) {
-                if (elOrder[i].kid == null) { elOrder.RemoveAt(i); }
+                if (elOrder[i].kid == null) { elOrder.RemoveAt(i); droppedOrderText = true; }
             }
         }
-        elText = t;
+        if (!droppedOrderText && elText == next) { return; }
+        elText = next;
+        App host = this.app != null ? this.app : this.FindApp();
+        if (host != null && this.TryReplayTextLayout(host)) {
+            if (this.layoutCache != null) { this.layoutCache.replayedOnWrite = true; }
+            this.Invalidate();
+            return;
+        }
         this.NoteLayoutChange(false);
+        this.Invalidate();
     }
     public string Text() { return elText; }
     public void AddText(string t) {

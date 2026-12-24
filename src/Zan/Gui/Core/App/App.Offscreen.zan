@@ -23,6 +23,16 @@ public partial class App {
             finally { this.loopTurnRoot = previousLoopRoot; }
         }
     }
+    internal bool offscreenPartialFrames;
+    internal bool offscreenHasFullFrame;
+    private int offscreenLastThemeGen = 0 - 1;
+    public void SetOffscreenPartialFrames(bool on) {
+        if (offscreenPartialFrames == on) { return; }
+        offscreenPartialFrames = on;
+        offscreenHasFullFrame = false;
+        if (Damage != null) { Damage.forceFullNext = true; }
+    }
+    public bool OffscreenPartialFrames() { return offscreenPartialFrames; }
     void ProcessOffscreenInput(int kind, int x, int y, int button,
             int key, int mods, int flag) {
         if (window.GetHandle() != 0) { return; }
@@ -30,6 +40,8 @@ public partial class App {
         int loopTurn = this.BeginLoopTurn();
         App currentLoopRoot = this.loopTurnRoot;
         try {
+            if (offscreenPartialFrames && (kind == 2 || kind == 3 || kind == 4 || kind == 5 || kind == 6
+                || kind == 15 || kind == 17 || kind == 18)) { inputNeedsFrame = true; }
             window.SetLocalEvent(kind, x, y, button, key, mods, flag);
             long dispatchSequence = window.EventSeq();
             if (!this.DispatchWindowInput(kind) || window.EventSeq() != dispatchSequence) { return; }
@@ -79,30 +91,119 @@ public partial class App {
             inputBlockPrevious = blocksInputBelow;
             blocksInputBelow = false;
             this.SyncSkin();
+            if (offscreenLastThemeGen != bgThemeGen) {
+                offscreenLastThemeGen = bgThemeGen;
+                offscreenHasFullFrame = false;
+            }
             Damage.CancelMultiClip();
-            Damage.partialFrame = false;
-            Damage.partialBlocked = false;
-            Damage.partialPending = false;
-            Damage.pendingRectCount = 0;
-            Damage.presentRectCount = 0;
-            Damage.forceFullNext = false;
-            Damage.glassDeferred = false;
             focus.ResetIds();
             Damage.glassRects.Clear();
+            if (Damage.glassPanels != null) { Damage.glassPanels.Clear(); }
             nativeLayers.Clear();
             nativeOccluders.Clear();
             nativeOccluderMarks.Clear();
             nativeClipStack.Clear();
             hitOnlyBlockers.Clear();
-            if (shapeMode != 0) {
-                canvas.Clear(0);
-            } else if (glassNative) {
-                canvas.Clear(this.CachedWindowGlassStyle().BgOr(0));
-            } else { canvas.Clear(this.CachedWindowBgStyle().BgOr(0)); }
+            bool canUsePartial = offscreenPartialFrames && offscreenLayoutReuse && offscreenHasFullFrame && partialFrames;
+            if (!canUsePartial) {
+                Damage.partialFrame = false;
+                Damage.partialBlocked = false;
+                Damage.partialPending = false;
+                Damage.pendingRectCount = 0;
+                Damage.presentRectCount = 0;
+                Damage.forceFullNext = false;
+                Damage.glassDeferred = false;
+                inputNeedsFrame = false;
+                wheelScrollInput = false;
+                if (shapeMode != 0) {
+                    canvas.Clear(0);
+                } else if (glassNative) {
+                    canvas.Clear(this.CachedWindowGlassStyle().BgOr(0));
+                } else { canvas.Clear(this.CachedWindowBgStyle().BgOr(0)); }
+                return;
+            }
+            if (Damage.glassRefreshOwe && !this.ScrollBurstActive() && Damage.glassRefreshArmedAt < 0) {
+                Damage.ArmDeferredGlassDamage();
+                needsRedraw = false;
+            }
+            if (Damage.partialPending && !inputNeedsFrame && !Damage.forceFullNext && Anim.animNextMs >= 0) {
+                Damage.IncludeAnimation();
+            }
+            Anim.BeginFrameReset();
+            bool allowAnimPartial = Damage.animDamageIncluded;
+            Damage.animDamageIncluded = false;
+            Damage.animPartialFrame = false;
+            Damage.partialFrame = false;
+            Damage.partialBlocked = false;
+            Damage.glassDeferred = false;
+            Damage.presentRectCount = 0;
+            if (inputNeedsFrame) { Damage.partialPending = false; Damage.pendingRectCount = 0; }
+            if (Damage.partialPending && Damage.dmgW > 0 && Damage.dmgH > 0
+                && (allowAnimPartial || this.PartialLayoutStable())) {
+                Damage.partialFrame = true;
+                Damage.animPartialFrame = allowAnimPartial;
+            }
+            Damage.partialPending = false;
+            if (Damage.forceFullNext) { Damage.partialFrame = false; Damage.forceFullNext = false; }
+            inputNeedsFrame = false;
+            wheelScrollInput = false;
+            if (Damage.partialFrame) {
+                Damage.presentX = Damage.dmgX;
+                Damage.presentY = Damage.dmgY;
+                Damage.presentW = Damage.dmgW;
+                Damage.presentH = Damage.dmgH;
+                int rc = Damage.pendingRectCount;
+                if (rc > 1) {
+                    int n = rc * 4;
+                    for (int i = 0; i < n; i = i + 1) { Damage.presentRects[i] = Damage.pendingRects[i]; }
+                    Damage.presentRectCount = rc;
+                } else {
+                    Damage.presentRects[0] = Damage.dmgX;
+                    Damage.presentRects[1] = Damage.dmgY;
+                    Damage.presentRects[2] = Damage.dmgW;
+                    Damage.presentRects[3] = Damage.dmgH;
+                    Damage.presentRectCount = 1;
+                }
+                Damage.pendingRectCount = 0;
+                bool multiClip = Damage.presentRectCount > 1
+                    && shapeMode == 0 && !isTransparent && !glassNative && theme.glass == 0
+                    && !GuiRuntime.IsRenderThreadActive()
+                    && GuiRuntime.BeginMultiClipCapture(canvas.surfaceId, Damage.presentRects, Damage.presentRectCount);
+                Damage.multiClipActive = multiClip;
+                if (!multiClip && Damage.presentRectCount > 1) {
+                    long totalArea = (long)canvas.Width() * (long)canvas.Height();
+                    if (totalArea > 0L && (long)Damage.presentW * (long)Damage.presentH * 10L > totalArea * 6L) {
+                        Damage.partialFrame = false;
+                        Damage.presentRectCount = 0;
+                    } else {
+                        Damage.presentRects[0] = Damage.presentX;
+                        Damage.presentRects[1] = Damage.presentY;
+                        Damage.presentRects[2] = Damage.presentW;
+                        Damage.presentRects[3] = Damage.presentH;
+                        Damage.presentRectCount = 1;
+                    }
+                }
+            } else { Damage.pendingRectCount = 0; }
+            if (!Damage.partialFrame) { Anim.animPrevValid = false; }
+            if (Damage.partialFrame) { canvas.PushClip(Damage.presentX, Damage.presentY, Damage.presentW, Damage.presentH); }
+            int clearCol = 0;
+            if (shapeMode == 0 && !isTransparent) {
+                clearCol = glassNative ? this.CachedWindowGlassStyle().BgOr(0) : this.CachedWindowBgStyle().BgOr(0);
+            }
+            if (Damage.partialFrame) {
+                this.ClearPartialDamage(clearCol);
+            } else {
+                canvas.Clear(clearCol);
+            }
         } catch (Exception ex) { this.CancelOffscreenFrame(); throw ex; }
     }
     void CancelOffscreenFrame() {
         if (!offscreenFrameActive) { return; }
+        if (Damage.partialFrame) {
+            canvas.PopClip();
+            if (Damage.multiClipActive) { Damage.multiClipActive = false; GuiRuntime.CancelMultiClipCapture(); }
+            Damage.partialFrame = false;
+        }
         Widget.Tooltip.Restore(offscreenTooltip);
         offscreenTooltip = null;
         App.SetFrameApp(offscreenFrameParent);
@@ -120,7 +221,30 @@ public partial class App {
             this.RenderFrameOverlays();
             if (!this.ContinuePreparedFrame()) { return; }
             NativeLayer.Flush(this);
+            bool wasPartial = Damage.partialFrame;
+            if (wasPartial) {
+                canvas.PopClip();
+                if (Damage.multiClipActive) { Damage.multiClipActive = false; GuiRuntime.EndMultiClipCapture(); }
+                int blurMiss = Canvas.TakeBlurPartialMiss();
+                if (blurMiss > 0) {
+                    Damage.blurMissStreak = Damage.blurMissStreak + 1;
+                    if (!this.Damage.WidenDamageToGlass() || Damage.blurMissStreak >= 2) {
+                        Damage.partialBlocked = true;
+                        Damage.forceFullNext = true;
+                        Damage.blurMissStreak = 0;
+                    }
+                    needsRedraw = true;
+                } else { Damage.blurMissStreak = 0; }
+            } else {
+                Canvas.TakeBlurPartialMiss();
+                offscreenHasFullFrame = true;
+            }
+            this.Damage.SettleGlassRefresh();
+            if (!wasPartial && !Damage.glassDeferred) { this.ReuseBackdrop(); }
+            Damage.partialFrame = false;
+            frameCount = frameCount + 1;
             focus.UpdateImeSession();
+            this.RefreshScrollHover();
             this.DiagFrameEnd();
             if (GuiRuntime.IsRenderThreadActive()) { GuiRuntime.FlushCommandStream(); }
         } finally { this.CancelOffscreenFrame(); }

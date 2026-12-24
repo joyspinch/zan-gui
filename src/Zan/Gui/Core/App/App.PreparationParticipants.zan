@@ -83,7 +83,22 @@ public partial class App {
         cleanHostShapeY = this.ShapeOffY();
         cleanHostClientW = this.ClientWidth();
         cleanHostClientH = this.ClientHeight();
-        cleanHostEpoch = GuiHostState.LayoutEpoch();
+        cleanHostEpoch = this.EffectiveLayoutEpoch();
+    }
+    private int ownLayoutEpoch;
+    private int ownAttributedLayoutEpoch;
+    internal int EffectiveLayoutEpoch() { return ownLayoutEpoch + GuiHostState.UnattachedLayoutEpoch(); }
+    internal int EffectiveAttributedLayoutEpoch() {
+        return ownAttributedLayoutEpoch + GuiHostState.UnattachedAttributedLayoutEpoch();
+    }
+    internal void NoteOwnLayoutMutation() {
+        ownLayoutEpoch = ownLayoutEpoch + 1;
+        GuiHostState.NoteLayoutMutation();
+    }
+    internal void NoteOwnAttributedLayoutMutation() {
+        ownLayoutEpoch = ownLayoutEpoch + 1;
+        ownAttributedLayoutEpoch = ownAttributedLayoutEpoch + 1;
+        GuiHostState.NoteAttributedLayoutMutation();
     }
     // 已提交布局的跨帧沿用——按宿主（Form）判定，不看登记票据与输入根：上次整树 Measure/Arrange 跑完后
     // 布局纪元（GuiHostState.LayoutEpoch）没动、事件序号只经"布局中性"输入推进（被框架滚动容器吃掉且
@@ -138,6 +153,7 @@ public partial class App {
     internal int layoutPassSerial;
     internal int layoutCacheMeasureHits;
     internal int layoutCacheArrangeHits;
+    internal int layoutTextReplayHits;
     private bool layoutCacheBaseValid;
     private weak Control layoutCacheBaseOwner;
     private int layoutCacheBaseEpoch;
@@ -145,9 +161,10 @@ public partial class App {
     private int layoutCacheBaseWrites;
     private long layoutCacheBaseEnv;
     private int layoutCacheTrustedPasses;
-    // 诊断/测试：节点缓存累计命中（测量取回、排版平移）与可信宿主布局次数。
+    // 诊断/测试：节点缓存累计命中（测量取回、排版平移、等尺寸文本约束重放）与可信宿主布局次数。
     public int LayoutCacheMeasureHits() { return layoutCacheMeasureHits; }
     public int LayoutCacheArrangeHits() { return layoutCacheArrangeHits; }
+    public int LayoutTextReplayHits() { return layoutTextReplayHits; }
     public int LayoutCacheTrustedPasses() { return layoutCacheTrustedPasses; }
     public void SetOffscreenLayoutReuse(bool on) { offscreenLayoutReuse = on; }
     public void SetInputLayoutReuse(bool on) { scrollLayoutReuse = on; }
@@ -156,11 +173,11 @@ public partial class App {
         cleanHostLayoutValid = false;
         // 框架派发输入期间（不在用户处理器里）的重绘请求来自事件目标自身的状态变化：归属到目标并标脏。
         if (inputAttributionDepth > 0 && !GuiHostState.InUserHandler()) {
-            GuiHostState.NoteAttributedLayoutMutation();
+            this.NoteOwnAttributedLayoutMutation();
             this.MarkInputTargetsDirty();
             return;
         }
-        GuiHostState.NoteLayoutMutation();
+        this.NoteOwnLayoutMutation();
     }
     internal int inputAttributionDepth;
     private bool InputLayoutReuseAllowed() {
@@ -184,7 +201,7 @@ public partial class App {
         lastLayoutFingerprint = fingerprint;
         lastLayoutFingerprintValid = true;
         committedLayoutValid = fixedPoint
-            && GuiHostState.LayoutEpoch() == epoch && BindingLiveReads.Count() == liveReads;
+            && this.EffectiveLayoutEpoch() == epoch && BindingLiveReads.Count() == liveReads;
         if (!committedLayoutValid) { return; }
         committedLayoutOwner = owner;
         committedEpoch = epoch;
@@ -232,11 +249,14 @@ public partial class App {
         return !isolateAppSheet && sheet != null && sheet.LayoutStructureSensitive();
     }
     // 两次宿主布局之间：纪元增量全部归属到已标脏的控件、没有绑定写入、布局环境没变、宿主没换。
+    internal bool CanReplayTextLayout() {
+        return !hostLayoutRunning && this.InputLayoutReuseAllowed() && !this.LayoutStyleStructureSensitive();
+    }
     private bool LayoutCacheTrusted(Control owner) {
         if (!layoutCacheBaseValid || owner == null || owner != layoutCacheBaseOwner) { return false; }
         if (!this.InputLayoutReuseAllowed()) { return false; }
-        if (GuiHostState.LayoutEpoch() - layoutCacheBaseEpoch
-            != GuiHostState.AttributedLayoutEpoch() - layoutCacheBaseAttributed) { return false; }
+        if (this.EffectiveLayoutEpoch() - layoutCacheBaseEpoch
+            != this.EffectiveAttributedLayoutEpoch() - layoutCacheBaseAttributed) { return false; }
         if (BindingLiveReads.Writes() != layoutCacheBaseWrites) { return false; }
         if (this.HostLayoutEnvHash() != layoutCacheBaseEnv) { return false; }
         return !this.LayoutStyleStructureSensitive();
@@ -254,8 +274,8 @@ public partial class App {
         }
         layoutCacheBaseValid = true;
         if (layoutCacheBaseOwner != owner) { layoutCacheBaseOwner = owner; }
-        layoutCacheBaseEpoch = GuiHostState.LayoutEpoch();
-        layoutCacheBaseAttributed = GuiHostState.AttributedLayoutEpoch();
+        layoutCacheBaseEpoch = this.EffectiveLayoutEpoch();
+        layoutCacheBaseAttributed = this.EffectiveAttributedLayoutEpoch();
         layoutCacheBaseWrites = BindingLiveReads.Writes();
         layoutCacheBaseEnv = this.HostLayoutEnvHash();
     }
@@ -269,7 +289,7 @@ public partial class App {
         if (!committedLayoutValid || !this.InputLayoutReuseAllowed() || canvas == null) { return false; }
         Control owner = this.HostLayoutOwner(ticket);
         return owner != null && owner == committedLayoutOwner
-            && GuiHostState.LayoutEpoch() == committedEpoch
+            && this.EffectiveLayoutEpoch() == committedEpoch
             && eventSequence == committedEventSeq
             && GuiHostState.UserHandlerRevision() == committedHandlerRev
             && Control.BindingStructureRevision() == committedStructure
@@ -291,7 +311,7 @@ public partial class App {
         if (kind != 13 && !(kind == 1 && !pointerDown)) { return; }
         wheelAccounting = true;
         wheelAccountKind = kind;
-        wheelAccountEpoch = GuiHostState.LayoutEpoch();
+        wheelAccountEpoch = this.EffectiveLayoutEpoch();
         wheelAccountHandlerRev = GuiHostState.UserHandlerRevision();
     }
     internal void EndInputAccounting() {
@@ -300,7 +320,7 @@ public partial class App {
         inputPrepReuse = false;
         if (!accounted) { return; }
         if (wheelAccountKind == 13 && !wheelScrolled) { return; }
-        if (pointerDown || GuiHostState.LayoutEpoch() != wheelAccountEpoch
+        if (pointerDown || this.EffectiveLayoutEpoch() != wheelAccountEpoch
             || GuiHostState.UserHandlerRevision() != wheelAccountHandlerRev) { return; }
         if (!this.HostLayoutCommittedAt(this.CurrentHostLayout(), window.EventSeq() - 1)) { return; }
         committedEventSeq = window.EventSeq();
@@ -330,7 +350,7 @@ public partial class App {
             && dpiScale == cleanHostDpi && this.ContentTop() == cleanHostTop
             && this.ShapeOffX() == cleanHostShapeX && this.ShapeOffY() == cleanHostShapeY
             && this.ClientWidth() == cleanHostClientW && this.ClientHeight() == cleanHostClientH
-            && GuiHostState.LayoutEpoch() == cleanHostEpoch;
+            && this.EffectiveLayoutEpoch() == cleanHostEpoch;
     }
     internal bool HostPhaseCurrent(AppLoopRegistration ticket, AppPreparationProof proof, int revision) {
         return hostLayoutRevision == revision && this.CurrentHostLayout() == ticket
@@ -381,6 +401,12 @@ public partial class App {
         }
         return null;
     }
+    internal bool PartialLayoutStable() {
+        AppLoopRegistration ticket = this.CurrentHostLayout();
+        if (ticket == null) { return true; }
+        return this.HostLayoutCommittedAt(ticket, window != null ? window.EventSeq() : 0L)
+            || this.PaintOnlyLayoutReusable(ticket);
+    }
     private bool SyncPreparationHostLayout(bool forInput) {
         AppLoopRegistration ticket = this.CurrentHostLayout();
         if (ticket == null) { return this.SyncModelHosts(); }
@@ -403,15 +429,19 @@ public partial class App {
         } else { proof = new AppPreparationProof(ticket); }
         AppLoopParticipant participant = ticket.participant;
         Control cacheOwner = this.HostLayoutOwner(ticket);
+        bool hadPriorFp = lastLayoutFingerprintValid && lastLayoutOwner == cacheOwner;
+        long priorFp = hadPriorFp ? lastLayoutFingerprint : 0L;
         bool trusted = this.LayoutCacheTrusted(cacheOwner);
         if (trusted && cacheOwner != null) { cacheOwner.SweepLayoutInputs(this); }
         if (layoutFingerprintShifted) {
             layoutFingerprintShifted = false;
             if (lastLayoutFingerprintValid && cacheOwner != null && lastLayoutOwner == cacheOwner) {
                 lastLayoutFingerprint = cacheOwner.LayoutFingerprint();
+                hadPriorFp = true;
+                priorFp = lastLayoutFingerprint;
             }
         }
-        int epoch = GuiHostState.LayoutEpoch();
+        int epoch = this.EffectiveLayoutEpoch();
         int liveReads = BindingLiveReads.Count();
         committedLayoutValid = false;
         layoutCommitSeq = layoutCommitSeq + 1;
@@ -434,7 +464,14 @@ public partial class App {
             this.FinishLayoutCachePass(cacheOwner, complete && recorded);
         }
         bool current = complete && this.HostPhaseCurrent(ticket, proof, revision);
-        if (current) { this.CommitHostLayout(ticket, epoch, liveReads, forInput); }
+        if (current) {
+            this.CommitHostLayout(ticket, epoch, liveReads, forInput);
+            if (!forInput && Damage != null && Damage.partialFrame && !Damage.animPartialFrame
+                && (!hadPriorFp || !lastLayoutFingerprintValid || lastLayoutFingerprint != priorFp)) {
+                Damage.RequireFullFrame();
+                needsRedraw = true;
+            }
+        }
         return current;
     }
     private bool PrepareRetainedLayout() {
