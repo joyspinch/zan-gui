@@ -5,6 +5,9 @@ using Zan.Gui.Backend;
 namespace Zan.Gui.Widget;
 public partial class TreeView {
     public override bool Templated() { return tpl != null || this.HasExtraNodes(); }
+    protected override bool CanRecycleRows() {
+        return fixedRowHeight > 0 && this.Templated() && (tpl == null || tplRecycle != null);
+    }
     public override int RowHeight(App app) {
         app = this.ResolveApp(app);
         if (fixedRowHeight > 0) { return app != null ? app.Scale(fixedRowHeight) : fixedRowHeight; }
@@ -26,6 +29,182 @@ public partial class TreeView {
         if (app == null) { return 26; }
         return app.Scale(26);
     }
+
+    private void EnsureShownIndex() {
+        if (data == null || data.Count == 0) {
+            shownCount = 0;
+            dirCount = 0;
+            idxDataRef = data;
+            idxDataCount = 0;
+            idxRevision = rowsRevision;
+            shownDirty = false;
+            return;
+        }
+        int n = data.Count;
+        bool structValid = idxDataRef == data && idxDataCount == n && idxRevision == rowsRevision && dirIndices != null;
+        if (structValid) {
+            for (int d = 0; d < dirCount; d = d + 1) {
+                int di = dirIndices[d];
+                TreeNode dn = data[di];
+                if (dn != dirNodes[d] || !dn.isDir) {
+                    structValid = false;
+                    break;
+                }
+                bool prevExp = ((dirExpandedBits[d >> 6] >> (d & 63)) & 1UL) != 0UL;
+                if (dn.expanded != prevExp) { shownDirty = true; }
+            }
+        }
+        if (!structValid) {
+            int countDirs = 0;
+            bool anyNull = false;
+            for (int i = 0; i < n; i = i + 1) {
+                TreeNode nd = data[i];
+                if (nd == null) { anyNull = true; }
+                else if (nd.isDir) { countDirs = countDirs + 1; }
+            }
+            idxHasNullNodes = anyNull;
+            if (dirIndices == null || dirIndices.Length < countDirs) {
+                int cap = countDirs > 16 ? countDirs : 16;
+                dirIndices = new int[cap];
+                dirNodes = new TreeNode[cap];
+                dirSubtreeEnds = new int[cap];
+            }
+            int words = (countDirs + 63) >> 6;
+            if (words < 1) { words = 1; }
+            if (dirExpandedBits == null || dirExpandedBits.Length < words) {
+                dirExpandedBits = new ulong[words];
+            }
+            if (openDirStack == null) { openDirStack = new int[64]; }
+            int sp = 0;
+            int dOut = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                TreeNode nd = data[i];
+                if (nd == null) { continue; }
+                int curDepth = nd.depth;
+                while (sp > 0) {
+                    int topDir = openDirStack[sp - 1];
+                    if (dirNodes[topDir].depth < curDepth) { break; }
+                    dirSubtreeEnds[topDir] = i;
+                    sp = sp - 1;
+                }
+                if (nd.isDir) {
+                    dirIndices[dOut] = i;
+                    dirNodes[dOut] = nd;
+                    if (sp >= openDirStack.Length) {
+                        int[] grown = new int[openDirStack.Length * 2];
+                        for (int k = 0; k < sp; k = k + 1) { grown[k] = openDirStack[k]; }
+                        openDirStack = grown;
+                    }
+                    openDirStack[sp] = dOut;
+                    sp = sp + 1;
+                    dOut = dOut + 1;
+                }
+            }
+            while (sp > 0) {
+                dirSubtreeEnds[openDirStack[sp - 1]] = n;
+                sp = sp - 1;
+            }
+            dirCount = dOut;
+            idxDataRef = data;
+            idxDataCount = n;
+            idxRevision = rowsRevision;
+            shownDirty = true;
+        }
+        if (!shownDirty && shownIndices != null) { return; }
+        if (shownIndices == null || shownIndices.Length < n) {
+            shownIndices = new int[n > 32 ? n : 32];
+        }
+        int wordsToClear = (dirCount + 63) >> 6;
+        for (int w = 0; w < wordsToClear; w = w + 1) { dirExpandedBits[w] = 0UL; }
+        int dCursor = 0;
+        int outPos = 0;
+        int row = 0;
+        if (!idxHasNullNodes) {
+            while (row < n) {
+                while (dCursor < dirCount && dirIndices[dCursor] < row) { dCursor = dCursor + 1; }
+                int nextDirRow = dCursor < dirCount ? dirIndices[dCursor] : n;
+                while (row < nextDirRow) {
+                    shownIndices[outPos] = row;
+                    outPos = outPos + 1;
+                    row = row + 1;
+                }
+                if (row < n && dCursor < dirCount && dirIndices[dCursor] == row) {
+                    shownIndices[outPos] = row;
+                    outPos = outPos + 1;
+                    if (dirNodes[dCursor].expanded) {
+                        dirExpandedBits[dCursor >> 6] = dirExpandedBits[dCursor >> 6] | (1UL << (dCursor & 63));
+                        row = row + 1;
+                    } else {
+                        row = dirSubtreeEnds[dCursor];
+                    }
+                    dCursor = dCursor + 1;
+                }
+            }
+        } else {
+            while (row < n) {
+                while (dCursor < dirCount && dirIndices[dCursor] < row) { dCursor = dCursor + 1; }
+                TreeNode node = data[row];
+                if (node == null) { row = row + 1; continue; }
+                shownIndices[outPos] = row;
+                outPos = outPos + 1;
+                if (dCursor < dirCount && dirIndices[dCursor] == row) {
+                    if (node.expanded) {
+                        dirExpandedBits[dCursor >> 6] = dirExpandedBits[dCursor >> 6] | (1UL << (dCursor & 63));
+                        row = row + 1;
+                    } else {
+                        row = dirSubtreeEnds[dCursor];
+                    }
+                    dCursor = dCursor + 1;
+                } else {
+                    row = row + 1;
+                }
+            }
+        }
+        shownCount = outPos;
+        shownDirty = false;
+    }
+
+    private int FindShownSlotAtOrAfter(int targetRow) {
+        int lo = 0;
+        int hi = shownCount;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (shownIndices[mid] < targetRow) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        return lo;
+    }
+
+    internal override int RowAtOffset(int offset, out int top) {
+        if (fixedRowHeight > 0) {
+            top = 0;
+            if (offset < 0 || data == null || data.Count == 0) { return -1; }
+            int rh = this.RowHeight();
+            if (rh <= 0) { return -1; }
+            this.EnsureShownIndex();
+            int slot = offset / rh;
+            if (slot < 0 || slot >= shownCount) { return -1; }
+            top = slot * rh;
+            return shownIndices[slot];
+        }
+        return base.RowAtOffset(offset, out top);
+    }
+
+    public override Rect RowAccessibleRect(int row) {
+        if (fixedRowHeight > 0) {
+            if (rowsBody == null || row < 0 || row >= this.RowCount()) { return new Rect(0, 0, 0, 0); }
+            Control realized = this.DataRow(row);
+            if (realized != null) { return new Rect(realized.bx, realized.by, realized.bw, realized.bh); }
+            this.EnsureShownIndex();
+            int slot = this.FindShownSlotAtOrAfter(row);
+            if (slot >= shownCount || shownIndices[slot] != row) { return new Rect(0, 0, 0, 0); }
+            Rect body = rowsBody.ScrollViewport();
+            int rh = this.RowHeight();
+            return new Rect(body.x, body.y - rowsBody.ScrollTop() + slot * rh, body.width, rh);
+        }
+        return base.RowAccessibleRect(row);
+    }
+
     internal override int NextShownRow(int previous) {
         int next = previous + 1;
         if (this.Has(previous) && data[previous].isDir && !data[previous].expanded) {
@@ -48,11 +227,16 @@ public partial class TreeView {
         return true;
     }
     public override int ContentHeight(App app) {
-        if (data == null) { return 0; }
+        if (data == null || data.Count == 0) { return 0; }
         app = this.ResolveApp(app);
         int rowH = this.RowHeight(app);
+        if (fixedRowHeight > 0) {
+            this.EnsureShownIndex();
+            long total = (long)shownCount * rowH;
+            return total > int.MaxValue ? int.MaxValue : (int)total;
+        }
         int h = 0;
-        bool variable = fixedRowHeight <= 0 && rowHost.Count() > 0;
+        bool variable = rowHost.Count() > 0;
         for (int k = this.NextShownRow(-1); k < data.Count; k = this.NextShownRow(k)) {
             Control row = variable ? this.DataRow(k) : null;
             h = h + (row != null ? this.RowExtent(app, row) : rowH);
@@ -63,36 +247,78 @@ public partial class TreeView {
         if (data == null || index < 0 || index >= data.Count) { return null; }
         TreeNode node = data[index];
         if (node == null) { return null; }
-        if (tpl != null) { return tpl(node); }
+        if (tpl != null) {
+            Control row = null;
+            if (tplRecycle != null) {
+                Control candidate = rowHost.TakeRecycledRow(index);
+                if (candidate != null) {
+                    if (candidate.Disabled.Get()) { candidate.Disabled.Set(false); }
+                    row = tplRecycle(candidate, node);
+                    if (row != candidate && candidate.parent == null) {
+                        rowHost.ReturnRecycledRow(index, candidate);
+                    }
+                } else {
+                    row = tpl(node);
+                }
+            } else {
+                row = tpl(node);
+            }
+            if (row != null && row.item == null) { row.item = node; }
+            return row;
+        }
         if (node.extra == null) { return null; }
-        Label rowLabel = new Label(node.label);
-        rowLabel.SetInlineStyleCss("min-width: 0; flex: 1;");
-        Row row = new Row {
-            AlignItems = "center",
-            Gap = 6,
-            Children = [
-                rowLabel,
-                node.extra
-            ]
-        };
-        return row;
+        Control recycled = rowHost.TakeRecycledRow(index);
+        if (recycled is TreeExtraRow) {
+            TreeExtraRow reused = (TreeExtraRow)recycled;
+            reused.Rebind(node.label, node.extra);
+            return reused;
+        }
+        return new TreeExtraRow(node.label, node.extra);
     }
     protected override void CollectWantedRows(App app, List<int> wanted) {
-        if (data == null) { return; }
+        if (data == null || data.Count == 0) { return; }
         int n = data.Count;
         if (fixedRowHeight <= 0) {
             // 变高行保留子控件，折叠时 LayoutBody 负责释放输入状态。
             for (int i = 0; i < n; i++) { if (data[i] != null) { wanted.Add(i); } }
             return;
         }
+        this.EnsureShownIndex();
+        if (shownCount <= 0) { return; }
         int height = this.RowHeight(app);
-        int offset = scroll != null ? scroll.Get() : 0;
-        int bottom = offset + this.ScrollViewport().height + height;
-        int top = 0;
-        for (int i = this.NextShownRow(-1); i < n && top < bottom; i = this.NextShownRow(i)) {
-            if (top + height > offset) { wanted.Add(i); }
-            top = top + height;
+        int firstSlot = 0;
+        int lastSlot = 0;
+        VisibleRowHost.ComputeVisibleWindow(
+            scroll != null ? scroll.Get() : 0, this.ScrollViewport().height,
+            height, shownCount, out firstSlot, out lastSlot);
+        for (int s = firstSlot; s < lastSlot; s = s + 1) {
+            wanted.Add(shownIndices[s]);
         }
+    }
+    protected override bool ArrangeCustomShownRows(App app, Rect view, int off, int width,
+                                                   int ticket, Control ownerParent) {
+        if (fixedRowHeight <= 0) { return false; }
+        this.EnsureShownIndex();
+        int height = this.RowHeight(app);
+        int firstSlot = 0;
+        int lastSlot = 0;
+        VisibleRowHost.ComputeVisibleWindow(off, view.height, height, shownCount, out firstSlot, out lastSlot);
+        int y = view.y - off + firstSlot * height;
+        for (int s = firstSlot; s < lastSlot; s = s + 1) {
+            int rowIndex = shownIndices[s];
+            Control row = this.DataRow(rowIndex);
+            bool onscreen = y + height > view.y && y < view.y + view.height;
+            if (row != null) {
+                if (!onscreen && app != null) { app.ReleaseInputSubtree(row); }
+                if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return true; }
+                if (row.parent == rowsBody) {
+                    row.Arrange(view.x, y, width, height);
+                    if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return true; }
+                }
+            }
+            y = y + height;
+        }
+        return true;
     }
     private void EnsureTreePaintStyles(App app) {
         if (tvRowSel != null && tvStamp != null && tvStamp.IsCurrent(app, Class)) { return; }
@@ -213,9 +439,49 @@ public partial class TreeView {
         if (checks) { checkCol = box + app.Scale(6); }
         int selRow = Value != null ? Value.Get() : 0 - 1;
         bool checkClick = false;
-        int y = rows.y - off;
         c.PushClip(rows.x, rows.y, rows.width, rows.height);
         try {
+            if (fixedRowHeight > 0) {
+                this.EnsureShownIndex();
+                int firstSlot = off > 0 ? (off / rowH) : 0;
+                if (firstSlot < 0) { firstSlot = 0; }
+                if (firstSlot > shownCount) { firstSlot = shownCount; }
+                int yFixed = rows.y - off + firstSlot * rowH;
+                if (dragNow && dropAt >= 0 && dropAt < data.Count) {
+                    int dropSlot = this.FindShownSlotAtOrAfter(dropAt);
+                    if (dropSlot < shownCount && shownIndices[dropSlot] == dropAt) {
+                        dropY = rows.y - off + dropSlot * rowH;
+                    }
+                }
+                bool checkRealized = this.Templated();
+                for (int s = firstSlot; s < shownCount && yFixed < rows.y + rows.height; s = s + 1) {
+                    int k = shownIndices[s];
+                    if (yFixed + rowH > rows.y) {
+                        if (this.rowBuf == null) {
+                            this.rowBuf = new Rect(rows.x, yFixed, rowW, rowH);
+                        } else { this.rowBuf.Set(rows.x, yFixed, rowW, rowH); }
+                        Rect rb = this.rowBuf;
+                        bool active = k == selRow || (multi && this.IsMarked(k));
+                        if (active) {
+                            c.FillRect(rb.x, rb.y, rowW, rowH, rowSelected.BgOr(0));
+                            c.FillRect(rb.x, rb.y, app.Scale(3), rowH, indicator.BgOr(0));
+                        } else if (this.IsRowHovered(k)) { c.FillRect(rb.x, rb.y, rowW, rowH, rowHover.BgOr(0)); }
+                        if (checks) {
+                            if (this.PaintCheck(app, k, rb.x + t.paddingSmall,
+                                                rb.y, rowH, box)) { checkClick = true; }
+                        }
+                        Control child = checkRealized ? this.DataRow(k) : null;
+                        if (child == null) { this.PaintRow(app, k, rb, checkCol, active); }
+                    }
+                    yFixed = yFixed + rowH;
+                }
+                if (dragNow) {
+                    if (dropY < 0) { dropY = rows.y - off + shownCount * rowH; }
+                    this.PaintDropLine(app, rows, dropY);
+                }
+                return;
+            }
+            int y = rows.y - off;
             for (int k = this.NextShownRow(-1); k < data.Count && y < rows.y + rows.height; k = this.NextShownRow(k)) {
                 int rh = rowH;
                 Control child = this.DataRow(k);
@@ -318,6 +584,38 @@ public partial class TreeView {
         while (j < end) {
             if (nodes[j] != null) { nodes[j].checked = target; }
             j = j + 1;
+        }
+    }
+}
+
+internal class TreeExtraRow : Row {
+    private Label rowLabel;
+    private Control extraChild;
+    internal TreeExtraRow(string label, Control extra) : base() {
+        this.gap = 6;
+        this.rowLabel = new Label(label != null ? label : "");
+        this.rowLabel.SetInlineStyleCss("min-width: 0; flex: 1;");
+        this.Add(this.rowLabel);
+        this.AttachExtra(extra);
+    }
+    internal void Rebind(string label, Control extra) {
+        if (this.Disabled.Get()) { this.Disabled.Set(false); }
+        this.rowLabel.SetText(label != null ? label : "");
+        this.AttachExtra(extra);
+    }
+    private void AttachExtra(Control extra) {
+        if (this.extraChild == extra && (extra == null || extra.parent == this)) { return; }
+        if (this.extraChild != null && this.extraChild.parent == this) {
+            this.Remove(this.extraChild);
+        }
+        this.extraChild = extra;
+        if (extra != null) { this.Add(extra); }
+    }
+    internal override void OnRetiredFromRowHost() {
+        if (this.extraChild != null) {
+            Control current = this.extraChild;
+            this.extraChild = null;
+            if (current.parent == this) { this.Remove(current); }
         }
     }
 }

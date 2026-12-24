@@ -5,6 +5,9 @@ using Zan.Gui.Backend;
 namespace Zan.Gui.Widget;
 public partial class ListView<T> {
     public override bool Templated() { return rowOf != null || this.HasSlotColumns(); }
+    protected override bool CanRecycleRows() {
+        return fixedRowHeight > 0 && this.Templated() && (rowOf == null || rowRecycle != null);
+    }
     public override int RowHeight(App app) {
         app = this.ResolveApp(app);
         if (fixedRowHeight > 0) { return app != null ? app.Scale(fixedRowHeight) : fixedRowHeight; }
@@ -28,11 +31,35 @@ public partial class ListView<T> {
         int ticket = rowsRevision;
         List<T> source = data;
         if (source == null || index < 0 || index >= source.Count) { return null; }
-        Control row = rowOf != null ? rowOf(source[index]) : this.BuildCompositeRow(source[index]);
+        T item = source[index];
+        Control row = null;
+        if (rowOf != null) {
+            if (rowRecycle != null) {
+                Control candidate = rowHost.TakeRecycledRow(index);
+                if (candidate != null) {
+                    if (candidate.Disabled.Get()) { candidate.Disabled.Set(false); }
+                    row = rowRecycle(candidate, item);
+                    if (row != candidate && candidate.parent == null) {
+                        rowHost.ReturnRecycledRow(index, candidate);
+                    }
+                } else {
+                    row = rowOf(item);
+                }
+            } else {
+                row = rowOf(item);
+            }
+        } else {
+            Control candidate = rowHost.TakeRecycledRow(index);
+            if (candidate is ListViewCompositeRow && this.MatchesCompositeSchema((ListViewCompositeRow)candidate)) {
+                row = this.RebindCompositeRow((ListViewCompositeRow)candidate, item);
+            } else {
+                row = this.BuildCompositeRow(item);
+            }
+        }
         if (ticket != rowsRevision || source != data) { return null; }
-        if (row != null && row.item == null) { row.item = source[index]; }
+        if (row != null && row.item == null) { row.item = item; }
         if (row != null && onlySelectable != null) {
-            bool selectable = onlySelectable(source[index]);
+            bool selectable = onlySelectable(item);
             if (ticket != rowsRevision || source != data) { return null; }
             if (!selectable) { row.Disabled.Set(true); }
         }

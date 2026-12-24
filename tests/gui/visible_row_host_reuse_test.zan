@@ -5,6 +5,8 @@ using Zan.Gui.Workplace;
 
 class VisibleRowCounter {
     public int created;
+    public int slotCreated;
+    public int treeCreated;
     public weak ListView<string> list;
     public bool refresh;
     public Control Build(string value) {
@@ -16,8 +18,44 @@ class VisibleRowCounter {
         }
         return new Input(value);
     }
+    public Control BuildRecycledRow(string value) {
+        if (value == "sparse-null") { return null; }
+        created = created + 1;
+        return new Label(value);
+    }
+    public Control RecycleRow(Control recycled, string value) {
+        if (value == "sparse-null") { return null; }
+        Label lbl = (Label)recycled;
+        lbl.SetText(value);
+        return lbl;
+    }
+    public Control BuildSlot(string value) {
+        slotCreated = slotCreated + 1;
+        return new Button(value);
+    }
+    public Control RecycleSlot(Control recycled, string value) {
+        Button btn = (Button)recycled;
+        btn.SetText(value);
+        return btn;
+    }
     public Control BuildAt(int index) { created = created + 1; return new Input(Convert.ToString(index)); }
     public Control BuildNode(TreeNode node) { created = created + 1; return new Input(node.label); }
+    public Control BuildRecycledNode(TreeNode node) {
+        if (node.label == "native-dir") { return null; }
+        treeCreated = treeCreated + 1;
+        Row r = new Row();
+        r.gap = 4;
+        r.Add(new Label(node.label));
+        r.Add(new Label(node.payload));
+        return r;
+    }
+    public Control RecycleNode(Control recycled, TreeNode node) {
+        if (node.label == "native-dir") { return null; }
+        Row r = (Row)recycled;
+        ((Label)r.ChildAt(0)).SetText(node.label);
+        ((Label)r.ChildAt(1)).SetText(node.payload);
+        return r;
+    }
 }
 class VisibleRowCancelThrow : Input {
     public bool fail = true;
@@ -30,6 +68,7 @@ class VisibleRowCancelThrow : Input {
 class VisibleRowWitness {
     public weak Control row;
     public weak Control owner;
+    public weak Control transientSlot;
 }
 class VisibleRowHostReuseTest {
     static void Check(bool value, string message) { if (!value) { throw new Exception(message); } }
@@ -75,6 +114,102 @@ class VisibleRowHostReuseTest {
         Check(!list.rowsStale&&list.ChildAt(0).ChildCount()<=bound,"reentrant recovery bounded");
         app.SetRootControl(null);app.canvas.Destroy();
     }
+    static void ListMultiColRecycleCase(VisibleRowWitness witness) {
+        App app = App.CreateOffscreen("visible-list-multicol", 360, 240);
+        VisibleRowCounter counter = new VisibleRowCounter();
+        List<string> data = new List<string>();
+        for (int i = 0; i < 1200; i = i + 1) { data.Add(i == 2 ? "disabled" : ("item-" + Convert.ToString(i))); }
+        ListView<string> list = new ListView<string>() { FixedRowHeight = 32 };
+        list.Column("Code", 1, (string s) => "C:" + s);
+        list.Column("Title", 2, (string s) => s);
+        list.SlotColumn("Action", 1, counter.BuildSlot, counter.RecycleSlot);
+        list.WithSelectable((string s) => s != "disabled");
+        list.Bind(data);
+        list.UseApp(app);
+        app.SetRootControl(list);
+        list.MeasureTree(app);
+        list.Arrange(0, 0, 320, 160);
+        int initialBuilt = counter.slotCreated;
+        Check(initialBuilt > 0 && initialBuilt <= 8, "initial multicol slot window bounded");
+        Check(list.RowControl(2) != null && list.RowControl(2).IsDisabled(), "disabled gate applied on composite row");
+        Control rowZero = list.RowControl(0);
+        Control labelZero = rowZero.ChildAt(0);
+        Control slotZero = rowZero.ChildAt(2);
+        for (int step = 1; step <= 25; step = step + 1) {
+            list.SetScrollTop(app.Scale(step * 32 * 5));
+            list.MeasureTree(app);
+            list.Arrange(0, 0, 320, 160);
+        }
+        Check(counter.slotCreated <= initialBuilt * 2, "multicol slot double-buffered recycle zero steady-state builds");
+        int curFirst = list.ScrollTop() / list.RowHeight(app);
+        Control curRow = list.RowControl(curFirst);
+        Check(curRow != null && !curRow.IsDisabled(), "recycled composite row resets Disabled state");
+        Check(((Label)curRow.ChildAt(1)).GetText() == data[curFirst]
+            && ((Button)curRow.ChildAt(2)).Label() == data[curFirst], "recycled composite row rebinds text and slot");
+        Check(rowZero.parent != null || (labelZero.parent == rowZero && slotZero.parent == rowZero),
+            "persistent text labels and recycled slot remain attached to pooled row");
+
+        ListView<string> legacy = new ListView<string>() { FixedRowHeight = 32 };
+        legacy.Column("Name", 2, (string s) => s);
+        legacy.SlotColumn("Once", 1, (string s) => new Label("once:" + s));
+        legacy.Bind(data);
+        legacy.UseApp(app);
+        app.SetRootControl(legacy);
+        legacy.MeasureTree(app);
+        legacy.Arrange(0, 0, 320, 128);
+        Control r0 = legacy.RowControl(0);
+        Control textLbl0 = r0.ChildAt(0);
+        witness.transientSlot = r0.ChildAt(1);
+        legacy.SetScrollTop(app.Scale(32 * 10));
+        legacy.MeasureTree(app);
+        legacy.Arrange(0, 0, 320, 128);
+        Check(r0.Parent() == null, "same-step departure stays detached");
+        legacy.SetScrollTop(app.Scale(32 * 20));
+        legacy.MeasureTree(app);
+        legacy.Arrange(0, 0, 320, 128);
+        bool reusedComposite = false;
+        for (int idx = 20; idx < 26; idx = idx + 1) {
+            if (legacy.RowControl(idx) == r0) {
+                reusedComposite = true;
+                Check(r0.ChildAt(0) == textLbl0 && ((Label)textLbl0).GetText() == data[idx],
+                    "legacy 1-arg SlotColumn still recycles composite Row and sibling text Labels");
+            }
+        }
+        Check(reusedComposite, "retired composite Row reused on next jump");
+        witness.owner = legacy;
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+    static void ListRowRecycleCase() {
+        App app = App.CreateOffscreen("visible-list-rowrecycle", 320, 240);
+        VisibleRowCounter counter = new VisibleRowCounter();
+        List<string> data = new List<string>();
+        for (int i = 0; i < 800; i = i + 1) {
+            data.Add(i % 7 == 0 ? "sparse-null" : ("row-" + Convert.ToString(i)));
+        }
+        ListView<string> list = new ListView<string>(counter.BuildRecycledRow, counter.RecycleRow) {
+            FixedRowHeight = 32
+        };
+        list.Bind(data);
+        list.UseApp(app);
+        app.SetRootControl(list);
+        list.MeasureTree(app);
+        list.Arrange(0, 0, 300, 128);
+        int bound = 128 / app.Scale(32) + 2;
+        Check(list.RowControl(0) == null && list.RowControl(1) != null, "sparse null preserved in recycled row mode");
+        for (int step = 1; step <= 20; step = step + 1) {
+            list.SetScrollTop(app.Scale(step * 32 * 4));
+            list.MeasureTree(app);
+            list.Arrange(0, 0, 300, 128);
+        }
+        Check(counter.created <= bound * 2, "ReturnRecycledRow preserves double-buffered pool across sparse null rows");
+        int probe = 20 * 4 + 1;
+        Control probeRow = list.RowControl(probe);
+        Check(probeRow != null && ((Label)probeRow).GetText() == data[probe] && (string)probeRow.DataContext == data[probe],
+            "recycled full row updates text and DataContext item");
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
     static void TreeCase(int count) {
         App app=App.CreateOffscreen("visible-tree",320,240);
         VisibleRowCounter counter=new VisibleRowCounter();
@@ -94,6 +229,79 @@ class VisibleRowHostReuseTest {
         Check(tree.RowControl(1)!=null&&tree.RowControl(count-1)==null,"expand builds visible original indices");
         int before=counter.created;Paint(app,tree);Check(counter.created==before,"tree paint read only");
         app.SetRootControl(null);app.canvas.Destroy();
+    }
+    static void TreePoolAndExpandCase() {
+        App app = App.CreateOffscreen("visible-tree-pool", 360, 240);
+        VisibleRowCounter counter = new VisibleRowCounter();
+        List<TreeNode> nodes = new List<TreeNode>();
+        for (int g = 0; g < 60; g = g + 1) {
+            TreeNode dir = TreeNode.Dir(g % 3 == 0 ? "native-dir" : ("dir-" + Convert.ToString(g)), 0, true);
+            dir.WithPayload("DIR");
+            nodes.Add(dir);
+            if (g == 1) { nodes.Add(null); }
+            for (int c = 0; c < 19; c = c + 1) {
+                TreeNode leaf = TreeNode.File("file-" + Convert.ToString(g) + "-" + Convert.ToString(c), 1);
+                leaf.WithPayload(Convert.ToString(c) + "KB");
+                nodes.Add(leaf);
+            }
+        }
+        TreeView tree = new TreeView(counter.BuildRecycledNode, counter.RecycleNode) { FixedRowHeight = 24 };
+        tree.Bind(nodes);
+        tree.UseApp(app);
+        app.SetRootControl(tree);
+        tree.MeasureTree(app);
+        tree.Arrange(0, 0, 320, 144);
+        int bound = 144 / app.Scale(24) + 2;
+        Check(tree.RowControl(0) == null && tree.RowControl(1) != null,
+            "sparse native-dir falls back to Canvas while leaves mount pooled rows");
+        for (int step = 1; step <= 20; step = step + 1) {
+            tree.SetScrollTop(app.Scale(step * 24 * 6));
+            tree.MeasureTree(app);
+            tree.Arrange(0, 0, 320, 144);
+        }
+        tree.CollapseAll();
+        tree.MeasureTree(app);
+        tree.Arrange(0, 0, 320, 144);
+        Check(tree.ContentHeight(app) == 60 * app.Scale(24), "collapsed content height ignores null and leaf nodes");
+        tree.ExpandAll();
+        tree.MeasureTree(app);
+        tree.Arrange(0, 0, 320, 144);
+        Check(tree.ContentHeight(app) == (nodes.Count - 1) * app.Scale(24), "expanded content height skips null slot");
+        Check(counter.treeCreated <= (bound + 1) * 2, "tree NodeRecycleOf double-buffered pool reuses subtrees across scroll and expand/collapse");
+
+        List<TreeNode> extraNodes = new List<TreeNode>();
+        Input firstExtra = new Input("e0");
+        for (int i = 0; i < 120; i = i + 1) {
+            TreeNode fn = TreeNode.File("extra-" + Convert.ToString(i), 0);
+            fn.Extra(i == 0 ? (Control)firstExtra : new Label("tag-" + Convert.ToString(i)));
+            extraNodes.Add(fn);
+        }
+        TreeView extraTree = new TreeView() { FixedRowHeight = 24 };
+        extraTree.Bind(extraNodes);
+        extraTree.UseApp(app);
+        app.SetRootControl(extraTree);
+        extraTree.MeasureTree(app);
+        extraTree.Arrange(0, 0, 320, 120);
+        Control wrapperZero = extraTree.RowControl(0);
+        Check(wrapperZero != null && firstExtra.parent == wrapperZero, "TreeExtraRow mounts node.extra");
+        firstExtra.Focus(app);
+        app.CapturePointer(firstExtra, true);
+        extraTree.SetScrollTop(app.Scale(24 * 20));
+        extraTree.MeasureTree(app);
+        extraTree.Arrange(0, 0, 320, 120);
+        Check(!firstExtra.IsFocused(app) && app.GetCapturedPointer() == null && firstExtra.parent == null
+            && wrapperZero.Parent() == null,
+            "retired TreeExtraRow cancels input, detaches node.extra, and stays detached on retiring step");
+        extraTree.SetScrollTop(app.Scale(24 * 40));
+        extraTree.MeasureTree(app);
+        extraTree.Arrange(0, 0, 320, 120);
+        bool reusedWrapper = false;
+        for (int k = 40; k < 47; k = k + 1) {
+            if (extraTree.RowControl(k) == wrapperZero) { reusedWrapper = true; }
+        }
+        Check(reusedWrapper, "retired TreeExtraRow wrapper is recycled on subsequent scroll step");
+        app.SetRootControl(null);
+        app.canvas.Destroy();
     }
     static void VirtualCase(int count) {
         App app=App.CreateOffscreen("visible-virtual",320,240);
@@ -142,7 +350,12 @@ class VisibleRowHostReuseTest {
         VisibleRowWitness witness=new VisibleRowWitness();
         ListCase(1000,witness);Check(witness.row==null&&witness.owner==null,"row host weak lifetime");
         ListCase(10000,witness);Check(witness.row==null&&witness.owner==null,"large row host weak lifetime");
-        TreeCase(1000);TreeCase(10000);VirtualCase(1000);VirtualCase(2000000);
+        ListMultiColRecycleCase(witness);
+        Check(witness.transientSlot == null && witness.owner == null, "transient multicol slot and list release");
+        ListRowRecycleCase();
+        TreeCase(1000);TreeCase(10000);
+        TreePoolAndExpandCase();
+        VirtualCase(1000);VirtualCase(2000000);
         VariableCase();RetirementRetry();
         IndexSelection selection = new IndexSelection();
         selection.marks.Add(7); selection.marks.Add(3); selection.marks.Add(7);

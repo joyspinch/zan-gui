@@ -78,6 +78,7 @@ public class RowListBase : Control {
     protected bool projectingScroll;
     protected bool layoutBodyActive;
     protected VisibleRowHost rowHost;
+    private List<int> wantedScratch;
     protected int fixedRowHeight;
     protected int rowsRevision;
     protected bool buildingRows;
@@ -87,6 +88,7 @@ public class RowListBase : Control {
         rowsBody = new RowsBodyPanel(this);
         base.Add(rowsBody);
         rowHost = new VisibleRowHost(this, rowsBody);
+        wantedScratch = new List<int>(64);
         Empty = "";
         multi = false;
         selection = new IndexSelection();
@@ -107,12 +109,18 @@ public class RowListBase : Control {
 
     public void WithFixedRowHeight(int height) { fixedRowHeight = height > 0 ? height : 0; this.RetireRows(); }
 
+    protected virtual void OnRowsRetired() { }
+
     protected void RetireRows() {
         this.ResetRange();
         rowsRevision = rowsRevision + 1;
         rowsStale = true;
         builtFor = -1;
-        if (rowHost != null) { rowHost.Reset(); }
+        this.OnRowsRetired();
+        if (rowHost != null) {
+            rowHost.Reset();
+            rowHost.ClearRecyclePool();
+        }
     }
 
     public void Refresh() {
@@ -135,6 +143,9 @@ public class RowListBase : Control {
     public virtual string RowAccessibleText(int row) { return ""; }
     // 列表可按行号直接定位。树和变高模板沿可见行顺序累计，跳过折叠子树。
     protected virtual bool UniformList() { return false; }
+    protected virtual bool CanRecycleRows() { return false; }
+    protected virtual bool ArrangeCustomShownRows(App app, Rect view, int off, int width,
+                                                  int ticket, Control ownerParent) { return false; }
     internal virtual int NextShownRow(int previous) {
         int index = previous + 1;
         int count = this.RowCount();
@@ -145,7 +156,7 @@ public class RowListBase : Control {
         Control row = this.DataRow(index);
         return row != null ? this.RowExtent(this.App, row) : this.FallbackRowHeight(this.App, true);
     }
-    internal int RowAtOffset(int offset, out int top) {
+    internal virtual int RowAtOffset(int offset, out int top) {
         top = 0;
         int n = this.RowCount();
         if (offset < 0) { return -1; }
@@ -233,9 +244,30 @@ public class RowListBase : Control {
                 || (host != null && host.rootControl != root)) { return; }
             int ticket = rowsRevision;
             n = this.RowCount();
-            List<int> wanted = new List<int>();
-            if (this.Templated()) { this.CollectWantedRows(app, wanted); }
-            if (!rowHost.Reconcile(wanted, this.CreateRowControl, app) || ticket != rowsRevision) { return; }
+            if (!this.Templated()) {
+                rowHost.DisableRecycling();
+                if (rowHost.Count() > 0) { rowHost.Reset(); }
+                if (ticket != rowsRevision) { return; }
+                rowsStale = false;
+                builtFor = n;
+                return;
+            }
+            List<int> wanted = wantedScratch;
+            wantedScratch = null;
+            if (wanted == null) { wanted = new List<int>(64); }
+            else { wanted.Clear(); }
+            this.CollectWantedRows(app, wanted);
+            if (this.CanRecycleRows()) {
+                int needed = wanted.Count * 2;
+                if (needed < 64) { needed = 64; }
+                rowHost.EnsureRecycleCapacity(needed);
+            } else {
+                rowHost.DisableRecycling();
+            }
+            bool reconciled = rowHost.Reconcile(wanted, this.CreateRowControl, app);
+            wanted.Clear();
+            wantedScratch = wanted;
+            if (!reconciled || ticket != rowsRevision) { return; }
             rowsStale = false;
             builtFor = n;
         } finally { buildingRows = false; }
@@ -337,6 +369,11 @@ public class RowListBase : Control {
                 if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent || rowsStale) { return; }
             }
             if (rowHost.Count() == 0) { this.BodyScrolled(); return; }
+            if (this.ArrangeCustomShownRows(app, view, off, width, ticket, ownerParent)) {
+                if (ticket != rowsRevision || this.FindApp() != app || parent != ownerParent) { return; }
+                this.BodyScrolled();
+                return;
+            }
             int y = view.y - off;
             int first = 0;
             int last = this.RowCount();
