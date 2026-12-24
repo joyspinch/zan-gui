@@ -1,0 +1,436 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core.Styling.Models;
+using Zan.Gui.Core.Styling.Selectors;
+
+namespace Zan.Gui;
+
+public partial class StyleSheet {
+    private static int s_baseTplVer = -1;
+    private static bool s_baseTplFastOk;
+    private static List<CssVarDecl> s_baseTplOwnVars;
+    private static CssDeclNode s_baseTplVarsNode;
+    private static List<string> s_baseTplLayerOrder;
+    private static Dict<string, CssKeyframeRule> s_baseTplKeyframes;
+    private static Dict<string, List<int>> s_baseTplByType;
+    private static Dict<string, List<int>> s_baseTplById;
+    private static Dict<string, List<int>> s_baseTplByClass;
+    private static List<int> s_baseTplAnyFallback;
+    private static List<int> s_baseTplImportantRules;
+    private static bool s_baseTplRelational;
+    private static bool s_baseTplHasImportant;
+    private static bool s_baseTplHasBeforePart;
+    private static bool s_baseTplHasAfterPart;
+    private static int s_baseTplContextDep;
+    private static List<Selector> s_baseTplContextDepRules;
+    private static List<int> s_baseTplContextDepLevels;
+    private static Dict<string, int> s_baseTplReferencedIds;
+
+    private static int s_baseTplRuleCount;
+    private static StyleRuleEntry[] s_baseTplStaticEntries;
+    private static string[] s_baseTplSelText;
+    private static Selector[] s_baseTplSelector;
+    private static int[] s_baseTplLayerIdx;
+    private static int[] s_baseTplNormStart;
+    private static int[] s_baseTplNormLen;
+    private static int[] s_baseTplImpStart;
+    private static int[] s_baseTplImpLen;
+
+    private static int[] s_baseTplDeclDynId;
+    private static CompiledDecl[] s_baseTplDeclStatic;
+
+    private static string[] s_baseTplUniqueRawVals;
+    private static string[] s_baseTplDynKey;
+    private static int[] s_baseTplDynValId;
+
+    private static int CollectRuleTemplateDecls(
+        CssDeclNode block, bool important,
+        List<int> outDynIds, List<CompiledDecl> outStaticDecls,
+        List<string> uniqueRawVals, Dict<string, int> rawValMap,
+        List<string> dynKeys, List<int> dynValIds, Dict<string, int> dynPairMap,
+        ref bool ruleHasDyn) {
+        if (block == null) { return 0; }
+        CssDeclNode values = important ? block.Get("__zan_important") : block;
+        if (values == null || !values.IsObject() || values.Count() == 0) { return 0; }
+        int added = 0;
+        int n = values.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            string rawKey = values.KeyAt(i);
+            if (!important && StyleSheet.InternalKey(rawKey)) { continue; }
+            string k = StyleSheet.StripVendor(StyleSheet.Lower(StyleSheet.Trim(rawKey)));
+            if (k == "" || StyleSheet.InertNormalized(k)) { continue; }
+            string rawVal = StyleSheet.ValStr(values.ValAt(i));
+            if (rawVal.IndexOf("var(") < 0) {
+                string plain = Css.HasImportant(rawVal) ? Css.StripImportant(rawVal) : rawVal;
+                string v = StyleSheet.Trim(plain);
+                if (v == "") { continue; }
+                CompiledDecl cd = StyleSheet.CompileSingle(k, v, Css.IsPrescaledResolved(plain));
+                outDynIds.Add(-1);
+                outStaticDecls.Add(cd);
+                added = added + 1;
+            } else {
+                ruleHasDyn = true;
+                int valId = -1;
+                if (!rawValMap.TryGetValue(rawVal, out valId)) {
+                    valId = uniqueRawVals.Count;
+                    uniqueRawVals.Add(rawVal);
+                    rawValMap.Add(rawVal, valId);
+                }
+                string pairKey = k + "\n" + Convert.ToString(valId);
+                int dynId = -1;
+                if (!dynPairMap.TryGetValue(pairKey, out dynId)) {
+                    dynId = dynKeys.Count;
+                    dynKeys.Add(k);
+                    dynValIds.Add(valId);
+                    dynPairMap.Add(pairKey, dynId);
+                }
+                outDynIds.Add(dynId);
+                outStaticDecls.Add(new CompiledDecl());
+                added = added + 1;
+            }
+        }
+        return added;
+    }
+
+    private static void EnsureBaseCssTemplate(string css, int ver) {
+        if (StyleSheet.s_baseTplVer == ver) { return; }
+        StyleSheet.s_baseTplVer = ver;
+        StyleSheet.s_baseTplFastOk = false;
+        string stripped = Css.StripComments(css);
+        List<CssVarDecl> ownVars = Css.CollectVarDecls(stripped);
+        StyleSheet rawSheet = new StyleSheet();
+        if (!Css.ParseRawTemplateInto(rawSheet, stripped)) { return; }
+        if (rawSheet.HasMedia() || rawSheet.atRulesDropped != 0 || rawSheet.atGuardsSkipped != 0) { return; }
+
+        CssDeclNode varsNode = CssDeclNode.NewObject();
+        for (int vi = 0; vi < ownVars.Count; vi = vi + 1) {
+            varsNode.Set(ownVars[vi].name, CssDeclNode.NewStr(ownVars[vi].val));
+        }
+
+        int plainTotal = rawSheet.rules == null ? 0 : rawSheet.rules.Count();
+        int layerTotal = rawSheet.layeredRules == null ? 0 : rawSheet.layeredRules.Count;
+        List<string> rawTexts = new List<string>();
+        List<Selector> rawSels = new List<Selector>();
+        List<CssDeclNode> rawBlocks = new List<CssDeclNode>();
+        List<int> rawLayers = new List<int>();
+        List<long> sortKeys = new List<long>();
+        bool relational = false;
+
+        for (int lr = 0; lr < layerTotal; lr = lr + 1) {
+            StyleLayerRule item = rawSheet.layeredRules[lr];
+            if (item == null || item.selector == null) { continue; }
+            Selector lp = Selector.Parse(item.selector);
+            if (lp == null) { continue; }
+            if (lp.Relational()) { relational = true; }
+            int lrank = item.layerIndex >= 0 ? item.layerIndex : 1000000;
+            rawTexts.Add(item.selector);
+            rawSels.Add(lp);
+            rawBlocks.Add(item.block);
+            rawLayers.Add(item.layerIndex);
+            sortKeys.Add((long)lrank * 1000000000L + (long)lp.Specificity());
+        }
+        for (int i = 0; i < plainTotal; i = i + 1) {
+            string sel = rawSheet.rules.KeyAt(i);
+            Selector p = Selector.Parse(sel);
+            if (p == null) { continue; }
+            if (p.Relational()) { relational = true; }
+            rawTexts.Add(sel);
+            rawSels.Add(p);
+            rawBlocks.Add(rawSheet.rules.ValAt(i));
+            rawLayers.Add(-1);
+            sortKeys.Add(1000000L * 1000000000L + (long)p.Specificity());
+        }
+
+        int ruleCount = rawTexts.Count;
+        int[] order = StyleSheet.StableOrder(sortKeys, ruleCount);
+
+        Dict<string, List<int>> byType = new Dict<string, List<int>>();
+        Dict<string, List<int>> byId = new Dict<string, List<int>>();
+        Dict<string, List<int>> byClass = new Dict<string, List<int>>();
+        List<int> anyFallback = new List<int>();
+        List<int> importantRules = new List<int>();
+        List<long> impKeys = null;
+        bool hasLayers = layerTotal > 0;
+        bool hasImportant = false;
+        bool hasBefore = false;
+        bool hasAfter = false;
+        int contextDep = 0;
+        List<Selector> contextDepRules = null;
+        List<int> contextDepLevels = null;
+        Dict<string, int> referencedIds = null;
+
+        StyleRuleEntry[] staticEntries = new StyleRuleEntry[ruleCount];
+        string[] selTextArr = new string[ruleCount];
+        Selector[] selArr = new Selector[ruleCount];
+        int[] layerArr = new int[ruleCount];
+        int[] normStartArr = new int[ruleCount];
+        int[] normLenArr = new int[ruleCount];
+        int[] impStartArr = new int[ruleCount];
+        int[] impLenArr = new int[ruleCount];
+
+        List<int> allDynIds = new List<int>();
+        List<CompiledDecl> allStaticDecls = new List<CompiledDecl>();
+        List<string> uniqueRawVals = new List<string>();
+        Dict<string, int> rawValMap = new Dict<string, int>();
+        List<string> dynKeys = new List<string>();
+        List<int> dynValIds = new List<int>();
+        Dict<string, int> dynPairMap = new Dict<string, int>();
+
+        for (int k = 0; k < ruleCount; k = k + 1) {
+            int srcIdx = order != null ? order[k] : k;
+            string sText = rawTexts[srcIdx];
+            Selector sel = rawSels[srcIdx];
+            CssDeclNode blk = rawBlocks[srcIdx];
+            int lIdx = rawLayers[srcIdx];
+
+            selTextArr[k] = sText;
+            selArr[k] = sel;
+            layerArr[k] = lIdx;
+
+            CssDeclNode impObj = blk != null ? blk.Get("__zan_important") : null;
+            if (impObj != null && impObj.IsObject() && impObj.Count() > 0) {
+                hasImportant = true;
+                importantRules.Add(k);
+                if (hasLayers) {
+                    if (impKeys == null) { impKeys = new List<long>(); }
+                    int rank = lIdx >= 0 ? lIdx : 1000000;
+                    int revRank = 1000000 - rank;
+                    impKeys.Add((long)revRank * 1000000000L + (long)sel.Specificity());
+                }
+            }
+
+            if (sel.part == "before") { hasBefore = true; }
+            else if (sel.part == "after") { hasAfter = true; }
+
+            if (sel.type != "") {
+                List<int> bucket;
+                if (!byType.TryGetValue(sel.type, out bucket)) { bucket = new List<int>(); byType.Add(sel.type, bucket); }
+                bucket.Add(k);
+            } else if (sel.id != "") {
+                List<int> bucket;
+                if (!byId.TryGetValue(sel.id, out bucket)) { bucket = new List<int>(); byId.Add(sel.id, bucket); }
+                bucket.Add(k);
+            } else if (sel.classList != null && sel.classList.Count > 0) {
+                string cKey = sel.classList[0];
+                List<int> bucket;
+                if (!byClass.TryGetValue(cKey, out bucket)) { bucket = new List<int>(); byClass.Add(cKey, bucket); }
+                bucket.Add(k);
+            } else { anyFallback.Add(k); }
+
+            StyleSheet.CollectSelectorIds(sel, ref referencedIds);
+            int dep = sel.ContextDep();
+            if (dep > 0) {
+                if (dep > contextDep) { contextDep = dep; }
+                if (contextDepRules == null) {
+                    contextDepRules = new List<Selector>();
+                    contextDepLevels = new List<int>();
+                }
+                contextDepRules.Add(sel);
+                contextDepLevels.Add(dep);
+            }
+
+            bool ruleHasDyn = false;
+            int nStart = allDynIds.Count;
+            int nLen = StyleSheet.CollectRuleTemplateDecls(
+                blk, false, allDynIds, allStaticDecls,
+                uniqueRawVals, rawValMap, dynKeys, dynValIds, dynPairMap, ref ruleHasDyn);
+            int iStart = allDynIds.Count;
+            int iLen = StyleSheet.CollectRuleTemplateDecls(
+                blk, true, allDynIds, allStaticDecls,
+                uniqueRawVals, rawValMap, dynKeys, dynValIds, dynPairMap, ref ruleHasDyn);
+
+            normStartArr[k] = nStart;
+            normLenArr[k] = nLen;
+            impStartArr[k] = iStart;
+            impLenArr[k] = iLen;
+
+            if (!ruleHasDyn) {
+                List<CompiledDecl> cNorm = null;
+                if (nLen > 0) {
+                    cNorm = new List<CompiledDecl>(nLen);
+                    for (int d = 0; d < nLen; d = d + 1) { cNorm.Add(allStaticDecls[nStart + d]); }
+                }
+                List<CompiledDecl> cImp = null;
+                if (iLen > 0) {
+                    cImp = new List<CompiledDecl>(iLen);
+                    for (int d = 0; d < iLen; d = d + 1) { cImp.Add(allStaticDecls[iStart + d]); }
+                }
+                staticEntries[k] = new StyleRuleEntry(sText, sel, lIdx, cNorm, cImp);
+            }
+        }
+
+        if (hasLayers && impKeys != null && importantRules.Count > 1) {
+            StyleSheet.StableSortInts(importantRules, impKeys);
+        }
+
+        int totalDecls = allDynIds.Count;
+        int[] declDynArr = new int[totalDecls];
+        CompiledDecl[] declStaticArr = new CompiledDecl[totalDecls];
+        for (int i = 0; i < totalDecls; i = i + 1) {
+            declDynArr[i] = allDynIds[i];
+            declStaticArr[i] = allStaticDecls[i];
+        }
+
+        int uValCount = uniqueRawVals.Count;
+        string[] uValArr = new string[uValCount];
+        for (int i = 0; i < uValCount; i = i + 1) { uValArr[i] = uniqueRawVals[i]; }
+
+        int dynCount = dynKeys.Count;
+        string[] dKeyArr = new string[dynCount];
+        int[] dValIdArr = new int[dynCount];
+        for (int i = 0; i < dynCount; i = i + 1) {
+            dKeyArr[i] = dynKeys[i];
+            dValIdArr[i] = dynValIds[i];
+        }
+
+        StyleSheet.s_baseTplOwnVars = ownVars;
+        StyleSheet.s_baseTplVarsNode = varsNode;
+        StyleSheet.s_baseTplLayerOrder = rawSheet.layerOrder;
+        StyleSheet.s_baseTplKeyframes = rawSheet.keyframes;
+        StyleSheet.s_baseTplByType = byType;
+        StyleSheet.s_baseTplById = byId;
+        StyleSheet.s_baseTplByClass = byClass;
+        StyleSheet.s_baseTplAnyFallback = anyFallback;
+        StyleSheet.s_baseTplImportantRules = importantRules;
+        StyleSheet.s_baseTplRelational = relational;
+        StyleSheet.s_baseTplHasImportant = hasImportant;
+        StyleSheet.s_baseTplHasBeforePart = hasBefore;
+        StyleSheet.s_baseTplHasAfterPart = hasAfter;
+        StyleSheet.s_baseTplContextDep = contextDep;
+        StyleSheet.s_baseTplContextDepRules = contextDepRules;
+        StyleSheet.s_baseTplContextDepLevels = contextDepLevels;
+        StyleSheet.s_baseTplReferencedIds = referencedIds;
+
+        StyleSheet.s_baseTplRuleCount = ruleCount;
+        StyleSheet.s_baseTplStaticEntries = staticEntries;
+        StyleSheet.s_baseTplSelText = selTextArr;
+        StyleSheet.s_baseTplSelector = selArr;
+        StyleSheet.s_baseTplLayerIdx = layerArr;
+        StyleSheet.s_baseTplNormStart = normStartArr;
+        StyleSheet.s_baseTplNormLen = normLenArr;
+        StyleSheet.s_baseTplImpStart = impStartArr;
+        StyleSheet.s_baseTplImpLen = impLenArr;
+        StyleSheet.s_baseTplDeclDynId = declDynArr;
+        StyleSheet.s_baseTplDeclStatic = declStaticArr;
+        StyleSheet.s_baseTplUniqueRawVals = uValArr;
+        StyleSheet.s_baseTplDynKey = dKeyArr;
+        StyleSheet.s_baseTplDynValId = dValIdArr;
+        StyleSheet.s_baseTplFastOk = true;
+    }
+
+    private static List<CompiledDecl> BuildInstantiatedDeclList(
+        int start, int len, int[] declDynIds, CompiledDecl[] declStatics,
+        CompiledDecl[] dynCompiled, bool[] dynValid) {
+        if (len <= 0) { return null; }
+        List<CompiledDecl> list = new List<CompiledDecl>(len);
+        for (int i = 0; i < len; i = i + 1) {
+            int at = start + i;
+            int dynId = declDynIds[at];
+            if (dynId < 0) {
+                list.Add(declStatics[at]);
+            } else if (dynValid[dynId]) {
+                list.Add(dynCompiled[dynId]);
+            }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    internal static StyleSheet InstantiateBaseCss(string css, int ver,
+                                                  List<CssVarDecl> extraVars, int physicalCount) {
+        StyleSheet.EnsureBaseCssTemplate(css, ver);
+        if (!StyleSheet.s_baseTplFastOk) {
+            return Css.ParseWithSources(css, extraVars, physicalCount);
+        }
+
+        List<CssVarDecl> ownVars = StyleSheet.s_baseTplOwnVars;
+        int extraCnt = extraVars != null ? extraVars.Count : 0;
+        List<CssVarDecl> allVars = new List<CssVarDecl>(extraCnt + ownVars.Count);
+        for (int ei = 0; ei < extraCnt; ei = ei + 1) { allVars.Add(extraVars[ei]); }
+        int externalCount = physicalCount < allVars.Count ? physicalCount : allVars.Count;
+        for (int vi = 0; vi < ownVars.Count; vi = vi + 1) { allVars.Add(ownVars[vi]); }
+        Dict<string, int> varIdx = Css.BuildVarIndex(allVars);
+
+        string[] uVals = StyleSheet.s_baseTplUniqueRawVals;
+        int uValCnt = uVals.Length;
+        string[] expandedVals = new string[uValCnt];
+        bool[] expandedPrescaled = new bool[uValCnt];
+        for (int v = 0; v < uValCnt; v = v + 1) {
+            string raw = uVals[v];
+            string resolved;
+            if (externalCount > 0) {
+                resolved = Css.StripImportant(Css.ExpandVarsWithSourcesIndexed(raw, allVars, varIdx, externalCount));
+            } else {
+                resolved = Css.StripImportant(Css.ExpandVarsIndexed(raw, allVars, varIdx));
+            }
+            expandedPrescaled[v] = Css.IsPrescaledResolved(resolved);
+            expandedVals[v] = StyleSheet.Trim(resolved);
+        }
+
+        string[] dynKeys = StyleSheet.s_baseTplDynKey;
+        int[] dynValIds = StyleSheet.s_baseTplDynValId;
+        int dynCnt = dynKeys.Length;
+        CompiledDecl[] dynCompiled = new CompiledDecl[dynCnt];
+        bool[] dynValid = new bool[dynCnt];
+        for (int d = 0; d < dynCnt; d = d + 1) {
+            int vid = dynValIds[d];
+            string ev = expandedVals[vid];
+            if (ev != "") {
+                dynCompiled[d] = StyleSheet.CompileSingle(dynKeys[d], ev, expandedPrescaled[vid]);
+                dynValid[d] = true;
+            }
+        }
+
+        int ruleCnt = StyleSheet.s_baseTplRuleCount;
+        List<StyleRuleEntry> entries = new List<StyleRuleEntry>(ruleCnt);
+        StyleRuleEntry[] staticEntries = StyleSheet.s_baseTplStaticEntries;
+        string[] selTexts = StyleSheet.s_baseTplSelText;
+        Selector[] sels = StyleSheet.s_baseTplSelector;
+        int[] layerIdxs = StyleSheet.s_baseTplLayerIdx;
+        int[] nStarts = StyleSheet.s_baseTplNormStart;
+        int[] nLens = StyleSheet.s_baseTplNormLen;
+        int[] iStarts = StyleSheet.s_baseTplImpStart;
+        int[] iLens = StyleSheet.s_baseTplImpLen;
+        int[] declDynIds = StyleSheet.s_baseTplDeclDynId;
+        CompiledDecl[] declStatics = StyleSheet.s_baseTplDeclStatic;
+
+        for (int r = 0; r < ruleCnt; r = r + 1) {
+            StyleRuleEntry st = staticEntries[r];
+            if (st != null) {
+                entries.Add(st);
+            } else {
+                List<CompiledDecl> cNorm = StyleSheet.BuildInstantiatedDeclList(
+                    nStarts[r], nLens[r], declDynIds, declStatics, dynCompiled, dynValid);
+                List<CompiledDecl> cImp = StyleSheet.BuildInstantiatedDeclList(
+                    iStarts[r], iLens[r], declDynIds, declStatics, dynCompiled, dynValid);
+                entries.Add(new StyleRuleEntry(selTexts[r], sels[r], layerIdxs[r], cNorm, cImp));
+            }
+        }
+
+        StyleSheet sheet = new StyleSheet();
+        sheet.vars = StyleSheet.s_baseTplVarsNode;
+        sheet.ruleEntries = entries;
+        sheet.layerOrder = StyleSheet.s_baseTplLayerOrder;
+        sheet.keyframes = StyleSheet.s_baseTplKeyframes;
+        sheet.byType = StyleSheet.s_baseTplByType;
+        sheet.byId = StyleSheet.s_baseTplById;
+        sheet.byClass = StyleSheet.s_baseTplByClass;
+        sheet.anyFallback = StyleSheet.s_baseTplAnyFallback;
+        sheet.importantRules = StyleSheet.s_baseTplImportantRules;
+        sheet.relational = StyleSheet.s_baseTplRelational;
+        sheet.hasImportant = StyleSheet.s_baseTplHasImportant;
+        sheet.hasBeforePart = StyleSheet.s_baseTplHasBeforePart;
+        sheet.hasAfterPart = StyleSheet.s_baseTplHasAfterPart;
+        sheet.indexedCount = 0;
+        sheet.indexedLayerCount = 0;
+        sheet.indexedMediaPartCount = 0;
+        sheet.contextRules = entries;
+        sheet.contextMediaCount = 0;
+        sheet.contextDependency = StyleSheet.s_baseTplContextDep;
+        sheet.contextDepRules = StyleSheet.s_baseTplContextDepRules;
+        sheet.contextDepLevels = StyleSheet.s_baseTplContextDepLevels;
+        sheet.referencedIds = StyleSheet.s_baseTplReferencedIds;
+        sheet.contextCached = true;
+        return sheet;
+    }
+}

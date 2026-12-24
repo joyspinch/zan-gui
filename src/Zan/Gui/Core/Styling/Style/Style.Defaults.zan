@@ -153,9 +153,9 @@ public partial class Style {
     static int baseSheetLruCount;
     static int baseSheetLruClock;
     static int baseSheetLruVer;
-    static string VarsFingerprint(List<CssVarDecl> vars) {
+    internal static string VarsFingerprint(List<CssVarDecl> vars) {
         if (vars == null || vars.Count == 0) { return ""; }
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(vars.Count * 28);
         for (int i = 0; i < vars.Count; i = i + 1) {
             sb.Append(vars[i].name);
             sb.Append("=");
@@ -175,6 +175,41 @@ public partial class Style {
                 if (valNode != null) { dst.Add(new CssVarDecl(k, valNode.AsString(""))); }
             }
         }
+    }
+    internal static StyleSheet LookupOrBuildBaseSheet(string css, int ver, List<CssVarDecl> vars, int physicalCount) {
+        if (Style.baseSheetLruKeys == null || Style.baseSheetLruVer != ver) {
+            Style.baseSheetLruKeys = new string[Style.BaseSheetLruCap];
+            Style.baseSheetLruVals = new StyleSheet[Style.BaseSheetLruCap];
+            Style.baseSheetLruTicks = new int[Style.BaseSheetLruCap];
+            Style.baseSheetLruCount = 0;
+            Style.baseSheetLruClock = 0;
+            Style.baseSheetLruVer = ver;
+        }
+        string fp = Style.VarsFingerprint(vars);
+        int hitIdx = -1;
+        for (int i = 0; i < Style.baseSheetLruCount; i = i + 1) {
+            if (Style.baseSheetLruKeys[i] == fp) { hitIdx = i; break; }
+        }
+        Style.baseSheetLruClock = Style.baseSheetLruClock + 1;
+        if (hitIdx >= 0) {
+            Style.baseSheetLruTicks[hitIdx] = Style.baseSheetLruClock;
+            return Style.baseSheetLruVals[hitIdx];
+        }
+        StyleSheet made = StyleSheet.InstantiateBaseCss(css, ver, vars, physicalCount);
+        int slot = 0;
+        if (Style.baseSheetLruCount < Style.BaseSheetLruCap) {
+            slot = Style.baseSheetLruCount;
+            Style.baseSheetLruCount = Style.baseSheetLruCount + 1;
+        } else {
+            int minTick = Style.baseSheetLruTicks[0];
+            for (int i = 1; i < Style.BaseSheetLruCap; i = i + 1) {
+                if (Style.baseSheetLruTicks[i] < minTick) { minTick = Style.baseSheetLruTicks[i]; slot = i; }
+            }
+        }
+        Style.baseSheetLruKeys[slot] = fp;
+        Style.baseSheetLruVals[slot] = made;
+        Style.baseSheetLruTicks[slot] = Style.baseSheetLruClock;
+        return made;
     }
     static StyleSheet BaseSheet(StyleHost app) {
         int gen = app.HostBgThemeGen();
@@ -200,44 +235,12 @@ public partial class Style {
             made = new StyleSheet();
         } else {
             int ver = Skin.BaseCssVersion();
-            if (Style.baseSheetLruKeys == null || Style.baseSheetLruVer != ver) {
-                Style.baseSheetLruKeys = new string[Style.BaseSheetLruCap];
-                Style.baseSheetLruVals = new StyleSheet[Style.BaseSheetLruCap];
-                Style.baseSheetLruTicks = new int[Style.BaseSheetLruCap];
-                Style.baseSheetLruCount = 0;
-                Style.baseSheetLruClock = 0;
-                Style.baseSheetLruVer = ver;
-            }
             List<CssVarDecl> vars = Style.VarsFromTheme(app.HostTheme());
             int physicalCount = vars.Count;
             if (!isolateApp) {
                 Style.AppendSkinTokenVars(vars, app.HostSheet());
             } else { Style.AppendSkinTokenVars(vars, app.HostSkinSheet()); }
-            string fp = Style.VarsFingerprint(vars);
-            int hitIdx = -1;
-            for (int i = 0; i < Style.baseSheetLruCount; i = i + 1) {
-                if (Style.baseSheetLruKeys[i] == fp) { hitIdx = i; break; }
-            }
-            Style.baseSheetLruClock = Style.baseSheetLruClock + 1;
-            if (hitIdx >= 0) {
-                made = Style.baseSheetLruVals[hitIdx];
-                Style.baseSheetLruTicks[hitIdx] = Style.baseSheetLruClock;
-            } else {
-                made = Css.ParseWithSources(css, vars, physicalCount);
-                int slot = 0;
-                if (Style.baseSheetLruCount < Style.BaseSheetLruCap) {
-                    slot = Style.baseSheetLruCount;
-                    Style.baseSheetLruCount = Style.baseSheetLruCount + 1;
-                } else {
-                    int minTick = Style.baseSheetLruTicks[0];
-                    for (int i = 1; i < Style.BaseSheetLruCap; i = i + 1) {
-                        if (Style.baseSheetLruTicks[i] < minTick) { minTick = Style.baseSheetLruTicks[i]; slot = i; }
-                    }
-                }
-                Style.baseSheetLruKeys[slot] = fp;
-                Style.baseSheetLruVals[slot] = made;
-                Style.baseSheetLruTicks[slot] = Style.baseSheetLruClock;
-            }
+            made = Style.LookupOrBuildBaseSheet(css, ver, vars, physicalCount);
         }
         baseSheets.Add(cacheKey, made);
         Style.lastBaseSheets = baseSheets;
@@ -691,6 +694,35 @@ public partial class Style {
             + "body { margin: 0; padding: 0; }\n"
             + "a { color: var(--primary); }\n"
             + "template { display: none; }\n";
+    }
+    static int[] s_uaCachePrimary;
+    static StyleSheet[] s_uaCacheSheets;
+    static int s_uaCacheCount;
+    static int s_uaCacheNext;
+    internal static StyleSheet UaSheetFor(Theme t, List<CssVarDecl> varList) {
+        int vCount = varList != null ? varList.Count : 0;
+        if (t == null) { return Css.ParseWithSources(Style.UaCss(), varList, vCount); }
+        int primary = t.primary;
+        if (Style.s_uaCacheSheets != null) {
+            for (int i = 0; i < Style.s_uaCacheCount; i = i + 1) {
+                if (Style.s_uaCachePrimary[i] == primary) { return Style.s_uaCacheSheets[i]; }
+            }
+        } else {
+            Style.s_uaCachePrimary = new int[16];
+            Style.s_uaCacheSheets = new StyleSheet[16];
+        }
+        StyleSheet built = Css.ParseWithSources(Style.UaCss(), varList, vCount);
+        int slot;
+        if (Style.s_uaCacheCount < 16) {
+            slot = Style.s_uaCacheCount;
+            Style.s_uaCacheCount = slot + 1;
+        } else {
+            slot = Style.s_uaCacheNext;
+            Style.s_uaCacheNext = (slot + 1) & 15;
+        }
+        Style.s_uaCachePrimary[slot] = primary;
+        Style.s_uaCacheSheets[slot] = built;
+        return built;
     }
     public static int FontFallback(StyleHost app, string size) {
         Theme t = app.HostTheme();

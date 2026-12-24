@@ -190,6 +190,72 @@ public partial class Css {
                                 Dict<string, int> varIdx, int externalCount, MediaCond outer) {
         Css.ParseRulesIntoMDepth(sheet, s, allVars, varIdx, externalCount, outer, "", 0);
     }
+    internal static bool ParseRawTemplateInto(StyleSheet sheet, string s) {
+        return Css.ParseRawTemplateDepth(sheet, s, "", 0);
+    }
+    private static bool ParseRawTemplateDepth(StyleSheet sheet, string s, string outerLayer, int depth) {
+        if (sheet == null || s == null || depth > 32) { return false; }
+        int searchEnd = s.LastIndexOf("");
+        int i = 0;
+        while (i < s.Length) {
+            int open = Css.FindByte(s, 123, i, searchEnd);
+            if (open < 0) { Css.ParseTrailingLayerStatements(sheet, s.Substring(i, s.Length - i), outerLayer); break; }
+            int close = Css.MatchBrace(s, open);
+            if (close < 0) { break; }
+            string selectors = Css.Trim(s.Substring(i, open - i));
+            string body = s.Substring(open + 1, close - open - 1);
+            i = close + 1;
+            while (selectors.Length > 0 && (selectors[0] & 255) == 64) {
+                int semi = Css.IndexFrom(selectors, ";", 0);
+                if (semi < 0) { break; }
+                string stmt = Css.Trim(selectors.Substring(0, semi));
+                if (Css.AtName(stmt) == "layer") { Css.RegisterLayerStatement(sheet, Css.AtPrelude(stmt), outerLayer); }
+                else { return false; }
+                selectors = Css.Trim(selectors.Substring(semi + 1, selectors.Length - semi - 1));
+            }
+            if (selectors.Length == 0) { continue; }
+            if ((selectors[0] & 255) == 64) {
+                string at = Css.AtName(selectors);
+                if (at == "layer") {
+                    string layerName = Css.Trim(Css.AtPrelude(selectors));
+                    string fullLayer = layerName == ""
+                        ? sheet.AllocAnonLayerName(outerLayer)
+                        : (outerLayer == "" ? layerName : (outerLayer + "." + layerName));
+                    sheet.EnsureLayer(fullLayer);
+                    if (!Css.ParseRawTemplateDepth(sheet, body, fullLayer, depth + 1)) { return false; }
+                } else if (at == "keyframes" || at == "-webkit-keyframes" || at == "-moz-keyframes") {
+                    if (body.IndexOf("var(") >= 0) { return false; }
+                    Css.ParseKeyframesInto(sheet, Css.AtPrelude(selectors), body, null, null, 0);
+                } else { return false; }
+                continue;
+            }
+            int activeLayer = outerLayer == "" ? (0 - 1) : sheet.EnsureLayer(outerLayer);
+            if (selectors.IndexOf(",") < 0) {
+                if (selectors == ":root") { continue; }
+                CssDeclNode singleBlock = Css.ParseRawBlockForTemplate(body);
+                if (singleBlock.Count() == 0) { continue; }
+                if (activeLayer >= 0) {
+                    sheet.AddLayeredRule(selectors, singleBlock, activeLayer);
+                } else { Css.MergeIntoOwned(sheet, selectors, singleBlock); }
+                continue;
+            }
+            List<string> sels = Css.SplitTopTrim(selectors, ",");
+            CssDeclNode block = Css.ParseRawBlockForTemplate(body);
+            if (block.Count() == 0) { continue; }
+            int k = 0;
+            while (k < sels.Count) {
+                string sel = sels[k];
+                k = k + 1;
+                if (sel.Length == 0 || sel == ":root") { continue; }
+                if (activeLayer >= 0) {
+                    sheet.AddLayeredRule(sel, k == sels.Count ? block : block.Clone(), activeLayer);
+                } else if (k == sels.Count) {
+                    Css.MergeIntoOwned(sheet, sel, block);
+                } else { Css.MergeInto(sheet, sel, block); }
+            }
+        }
+        return true;
+    }
     static void RegisterLayerStatement(StyleSheet sheet, string prelude, string outerLayer) {
         if (sheet == null || prelude == null) { return; }
         List<string> names = Css.SplitTopTrim(prelude, ",");

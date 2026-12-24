@@ -123,6 +123,57 @@ public class Skin {
         return Skin.Load(key);
     }
     bool IsLoaded() { return loaded; }
+    private string[] cachedVarsFp;
+    private StyleSheet[] cachedSkinSheets;
+    private StyleSheet[] cachedMergedAppSheets;
+    private int cachedSheetCount;
+    private int cachedSheetNext;
+
+    internal void GetCachedDefaultSheets(Theme activeTheme, List<CssVarDecl> vars, int physicalCount,
+                                         out StyleSheet outSkinSheet, out StyleSheet outAppSheet) {
+        if (cssText == "" || resolvedPalette != "") {
+            outSkinSheet = this.SheetWithVars(vars, physicalCount);
+            StyleSheet fallback = new StyleSheet();
+            fallback.MergeSheet(Style.UaSheetFor(activeTheme, vars));
+            fallback.MergeSheet(outSkinSheet);
+            fallback.Index();
+            outAppSheet = fallback;
+            return;
+        }
+        string fp = Style.VarsFingerprint(vars);
+        if (this.cachedVarsFp != null) {
+            for (int i = 0; i < this.cachedSheetCount; i = i + 1) {
+                if (this.cachedVarsFp[i] == fp) {
+                    outSkinSheet = this.cachedSkinSheets[i];
+                    outAppSheet = this.cachedMergedAppSheets[i];
+                    return;
+                }
+            }
+        } else {
+            this.cachedVarsFp = new string[4];
+            this.cachedSkinSheets = new StyleSheet[4];
+            this.cachedMergedAppSheets = new StyleSheet[4];
+        }
+        StyleSheet builtSkin = Css.ParseWithSources(cssText, vars, physicalCount);
+        StyleSheet builtApp = new StyleSheet();
+        builtApp.MergeSheet(Style.UaSheetFor(activeTheme, vars));
+        builtApp.MergeSheet(builtSkin);
+        builtApp.Index();
+        int slot;
+        if (this.cachedSheetCount < 4) {
+            slot = this.cachedSheetCount;
+            this.cachedSheetCount = slot + 1;
+        } else {
+            slot = this.cachedSheetNext;
+            this.cachedSheetNext = (slot + 1) & 3;
+        }
+        this.cachedVarsFp[slot] = fp;
+        this.cachedSkinSheets[slot] = builtSkin;
+        this.cachedMergedAppSheets[slot] = builtApp;
+        outSkinSheet = builtSkin;
+        outAppSheet = builtApp;
+    }
+
     StyleSheet SheetWithVars(List<CssVarDecl> vars, int physicalCount) {
         if (cssText == "") { return sheet; }
         if (resolvedPalette != "") {
@@ -145,6 +196,12 @@ public class Skin {
         if (theme != null && theme.glass != 0) { return "glass"; }
         return "";
     }
+    internal void PrewarmFinishes() {
+        if (sheet == null) { return; }
+        StyleBox.PrewarmMaterialName(Css.Lower(Css.Trim(Skin.Unquote(sheet.Var("--card-material")))));
+        StyleBox.PrewarmMaterialName(Css.Lower(Css.Trim(Skin.Unquote(sheet.Var("--btn-material")))));
+        StyleBox.PrewarmMaterialName(Css.Lower(Css.Trim(Skin.Unquote(sheet.Var("--field-material")))));
+    }
     Theme NewTheme() {
         if (theme == null) { return null; }
         Theme t = Skin.ThemeOf(sheet);
@@ -153,6 +210,7 @@ public class Skin {
     }
     void Apply(StyleHost app) {
         if (app == null) { return; }
+        this.PrewarmFinishes();
         app.HostSetSheet(sheet);
         app.HostSetSkinName(name);
         Theme fresh = this.NewTheme();

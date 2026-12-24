@@ -568,13 +568,19 @@ public partial class StyleBox {
         if (tileAlphaPm <= 0) { return; }
         int tileAlpha = (tileAlphaPm * 255 + 500) / 1000;
         if (tileAlpha <= 0) { return; }
-        string key = "mem:zan/style/paper";
-        if (material == 3) { key = "mem:zan/style/stoneware"; }
-        else if (material == 6) { key = "mem:zan/style/metal"; }
-        else if (material == 8) { key = "mem:zan/style/silk"; }
-        else if (material == 9) { key = "mem:zan/style/rock"; }
-        else if (material == 10) { key = "mem:zan/style/ink"; }
-        if (Canvas.MemImageWidth(key) == 0 && !this.RegisterMaterialTile(key)) { return; }
+        string key = StyleBox.MaterialTileKey(material);
+        int passSeq = Style.chainActiveSeq;
+        int matBit = (material >= 0 && material < 16) ? (1 << material) : 0;
+        if (passSeq == 0 || StyleBox.s_tileReadySeq != passSeq || (StyleBox.s_tileReadyMask & matBit) == 0) {
+            if (Canvas.MemImageWidth(key) == 0 && !this.RegisterMaterialTile(key)) { return; }
+            if (passSeq != 0 && matBit != 0) {
+                if (StyleBox.s_tileReadySeq != passSeq) {
+                    StyleBox.s_tileReadySeq = passSeq;
+                    StyleBox.s_tileReadyMask = 0;
+                }
+                StyleBox.s_tileReadyMask = StyleBox.s_tileReadyMask | matBit;
+            }
+        }
         int pitch = StyleBox.MaterialTilePitch(app.HostDpiScale(), material);
         int tileWidth = MaterialTileWidth * pitch;
         int tileHeight = MaterialTileHeight * pitch;
@@ -606,79 +612,191 @@ public partial class StyleBox {
         }
     }
 
-    private bool RegisterMaterialTile(string key) {
-        int[] pixels = new int[MaterialTileWidth * MaterialTileHeight];
-        int seed = 71;
-        if (material == 6 || material == 10) {
-            // Short horizontal brushing on metal, longer vertical dry strokes on ink.
-            bool metal = material == 6;
-            int count = metal ? 840 : 340;
-            for (int i = 0; i < count; i = i + 1) {
-                seed = StyleBox.MaterialRandom(seed);
-                int x = seed % MaterialTileWidth;
-                seed = StyleBox.MaterialRandom(seed);
-                int y = seed % MaterialTileHeight;
-                int length = 4 + ((seed >> 8) % (metal ? 19 : 41));
-                int tint = metal ? 0x00DCEBFF : 0x00ACDEBC;
-                bool light = (seed & 128) != 0;
-                int intensity = light ? (metal ? 10 : 8) : 24;
-                for (int j = 0; j < length; j = j + 1) {
-                    int px = metal ? (x + j) % MaterialTileWidth : x;
-                    int py = metal ? y : (y + j) % MaterialTileHeight;
-                    int alpha = intensity * Math.Min(j + 1, length - j) * 2 / length;
-                    pixels[py * MaterialTileWidth + px] = ColorMath.WithAlpha(light ? tint : 0, alpha);
-                }
-            }
-        } else if (material == 4) {
-            // Short irregular threads with both long and diagonal fibers.
-            for (int i = 0; i < 620; i = i + 1) {
-                seed = StyleBox.MaterialRandom(seed);
-                int x = seed % MaterialTileWidth;
-                seed = StyleBox.MaterialRandom(seed);
-                int y = seed % MaterialTileHeight;
-                int length = 2 + ((seed >> 9) % 8);
-                int slope = ((seed >> 14) % 3) - 1;
-                int ink = (seed & 256) == 0 ? 0x00483A2B : 0x00FFFFFF;
-                for (int j = 0; j < length; j = j + 1) {
-                    int py = (y + j * slope / 4 + MaterialTileHeight) % MaterialTileHeight;
-                    int alpha = 4 + Math.Min(j + 1, length - j) * 4;
-                    pixels[py * MaterialTileWidth + (x + j) % MaterialTileWidth] = ColorMath.WithAlpha(ink, alpha);
-                }
-            }
+    static int s_tileReadySeq;
+    static int s_tileReadyMask;
+    static int[] s_rockGrainLut;
+
+    static string MaterialTileKey(int mat) {
+        if (mat == 3) { return "mem:zan/style/stoneware"; }
+        if (mat == 6) { return "mem:zan/style/metal"; }
+        if (mat == 8) { return "mem:zan/style/silk"; }
+        if (mat == 9) { return "mem:zan/style/rock"; }
+        if (mat == 10) { return "mem:zan/style/ink"; }
+        return "mem:zan/style/paper";
+    }
+
+    internal static int GrainedMaterialCode(string name) {
+        if (name == null || name == "") { return 0; }
+        if (name == "stoneware") { return 3; }
+        if (name == "paper") { return 4; }
+        if (name == "metal") { return 6; }
+        if (name == "silk") { return 8; }
+        if (name == "rock") { return 9; }
+        if (name == "ink") { return 10; }
+        return 0;
+    }
+
+    public static bool PrewarmMaterialTile(int mat) {
+        if (mat != 3 && mat != 4 && mat != 6 && mat != 8 && mat != 9 && mat != 10) { return false; }
+        string key = StyleBox.MaterialTileKey(mat);
+        if (Canvas.MemImageWidth(key) != 0) { return true; }
+        return StyleBox.RegisterMaterialTileFor(mat, key);
+    }
+
+    public static bool PrewarmMaterialName(string name) {
+        int code = StyleBox.GrainedMaterialCode(name);
+        return code != 0 && StyleBox.PrewarmMaterialTile(code);
+    }
+
+    public static void PrewarmMaterialTiles() {
+        StyleBox.PrewarmMaterialTile(3);
+        StyleBox.PrewarmMaterialTile(4);
+        StyleBox.PrewarmMaterialTile(6);
+        StyleBox.PrewarmMaterialTile(8);
+        StyleBox.PrewarmMaterialTile(9);
+        StyleBox.PrewarmMaterialTile(10);
+    }
+
+    private static int[] EnsureRockLut() {
+        int[] lut = StyleBox.s_rockGrainLut;
+        if (lut != null) { return lut; }
+        lut = new int[44];
+        for (int g = 0; g < 44; g = g + 1) {
+            int rawAlpha = g < 9 ? g * 3 : (g - 9) * 2 / 3;
+            int scaledA = (rawAlpha * 720) / 1000;
+            int mineral = g < 9 ? 0x00FFFFFF : 0x00384550;
+            lut[g] = (scaledA << 24) | mineral;
         }
-        for (int y = 0; y < MaterialTileHeight; y = y + 1) {
-            for (int x = 0; x < MaterialTileWidth; x = x + 1) {
-                int at = y * MaterialTileWidth + x;
-                int value = pixels[at];
-                if (material == 3) {
-                    // Sparse fired-clay inclusions, with a lighter rim on the larger pores.
+        StyleBox.s_rockGrainLut = lut;
+        return lut;
+    }
+
+    private bool RegisterMaterialTile(string key) {
+        return StyleBox.RegisterMaterialTileFor(this.material, key);
+    }
+
+    internal static bool RegisterMaterialTileFor(int mat, string key) {
+        const int totalPixels = MaterialTileWidth * MaterialTileHeight;
+        const int totalBytes = totalPixels * 4;
+        nint buf = NativeMemory.Alloc(totalBytes);
+        if (buf == 0) { return false; }
+        try {
+            Span<int> pixels = new Span<int>(buf, totalPixels);
+            int seed = 71;
+            if (mat == 6 || mat == 10) {
+                NativeMemory.Fill(buf, 0, totalBytes);
+                bool metal = mat == 6;
+                int count = metal ? 840 : 340;
+                int spanMod = metal ? 19 : 41;
+                int tint = metal ? 0x00DCEBFF : 0x00ACDEBC;
+                int lightBase = metal ? 10 : 8;
+                for (int i = 0; i < count; i = i + 1) {
+                    seed = StyleBox.MaterialRandom(seed);
+                    int x = seed % MaterialTileWidth;
+                    seed = StyleBox.MaterialRandom(seed);
+                    int y = seed % MaterialTileHeight;
+                    int length = 4 + ((seed >> 8) % spanMod);
+                    bool light = (seed & 128) != 0;
+                    int intensity = light ? lightBase : 24;
+                    int rgb = light ? tint : 0;
+                    if (metal) {
+                        int rowOff = y * MaterialTileWidth;
+                        for (int j = 0; j < length; j = j + 1) {
+                            int px = x + j;
+                            if (px >= MaterialTileWidth) { px = px % MaterialTileWidth; }
+                            int alpha = intensity * Math.Min(j + 1, length - j) * 2 / length;
+                            pixels[rowOff + px] = (((alpha * 720) / 1000) << 24) | rgb;
+                        }
+                    } else {
+                        for (int j = 0; j < length; j = j + 1) {
+                            int py = y + j;
+                            if (py >= MaterialTileHeight) { py = py % MaterialTileHeight; }
+                            int alpha = intensity * Math.Min(j + 1, length - j) * 2 / length;
+                            pixels[py * MaterialTileWidth + x] = (((alpha * 720) / 1000) << 24) | rgb;
+                        }
+                    }
+                }
+            } else if (mat == 4) {
+                NativeMemory.Fill(buf, 0, totalBytes);
+                for (int i = 0; i < 620; i = i + 1) {
+                    seed = StyleBox.MaterialRandom(seed);
+                    int x = seed % MaterialTileWidth;
+                    seed = StyleBox.MaterialRandom(seed);
+                    int y = seed % MaterialTileHeight;
+                    int length = 2 + ((seed >> 9) % 8);
+                    int slope = ((seed >> 14) % 3) - 1;
+                    int ink = (seed & 256) == 0 ? 0x00483A2B : 0x00FFFFFF;
+                    for (int j = 0; j < length; j = j + 1) {
+                        int py = (y + j * slope / 4 + MaterialTileHeight) % MaterialTileHeight;
+                        int px = x + j;
+                        if (px >= MaterialTileWidth) { px = px % MaterialTileWidth; }
+                        int alpha = 4 + Math.Min(j + 1, length - j) * 4;
+                        pixels[py * MaterialTileWidth + px] = (((alpha * 720) / 1000) << 24) | ink;
+                    }
+                }
+            } else if (mat == 8) {
+                // Silk has exact 24x16 period across 192x64 (8 horizontal x 4 vertical tiles).
+                for (int wy = 0; wy < 16; wy = wy + 1) {
+                    int weft = wy & 3;
+                    int ty3 = (wy <= 8 ? wy : 16 - wy) * 3;
+                    int rowBase = wy * MaterialTileWidth;
+                    for (int wx = 0; wx < 24; wx = wx + 1) {
+                        int tx2 = (wx <= 12 ? wx : 24 - wx) * 2;
+                        int slub = tx2 + ty3;
+                        int scaled = 0;
+                        if (wx % 3 == 0) {
+                            int a = ((weft == 0 ? 9 : 16) + slub / 12) * 720 / 1000;
+                            scaled = (a << 24) | 0x006B4C3C;
+                        } else if (weft == 0) {
+                            int a = (8 + slub / 16) * 720 / 1000;
+                            scaled = (a << 24) | 0x006B4C3C;
+                        } else if (weft == 1) {
+                            int a = (44 + slub / 2) * 720 / 1000;
+                            scaled = (a << 24) | 0x00FFFFFF;
+                        }
+                        pixels[rowBase + wx] = scaled;
+                        pixels[rowBase + wx + 24] = scaled;
+                        pixels[rowBase + wx + 48] = scaled;
+                        pixels[rowBase + wx + 72] = scaled;
+                        pixels[rowBase + wx + 96] = scaled;
+                        pixels[rowBase + wx + 120] = scaled;
+                        pixels[rowBase + wx + 144] = scaled;
+                        pixels[rowBase + wx + 168] = scaled;
+                    }
+                }
+                const int quarterBytes = 16 * MaterialTileWidth * 4;
+                NativeMemory.Copy(buf + quarterBytes, buf, quarterBytes);
+                NativeMemory.Copy(buf + quarterBytes * 2, buf, quarterBytes * 2);
+            } else if (mat == 9) {
+                int[] lut = StyleBox.EnsureRockLut();
+                for (int at = 0; at < totalPixels; at = at + 1) {
+                    seed = StyleBox.MaterialRandom(seed);
+                    pixels[at] = lut[(seed >> 4) % 44];
+                }
+            } else if (mat == 3) {
+                NativeMemory.Fill(buf, 0, totalBytes);
+                for (int at = 0; at < totalPixels; at = at + 1) {
+                    int value = pixels[at];
                     seed = StyleBox.MaterialRandom(seed);
                     int grain = (seed >> 8) % 100;
-                    if (grain < 12) { value = ColorMath.WithAlpha(0x00824824, 9 + grain * 2); }
-                    if (grain == 11) { pixels[(at + MaterialTileWidth) % pixels.Length] = 0x66FFF9EE; }
-                } else if (material == 8) {
-                    // Fine straight threads with seamless periodic slub lustre modulation across 192x64.
-                    int warp = x % 3;
-                    int weft = y % 4;
-                    int wx = x % 24;
-                    int wy = y % 16;
-                    int tx = wx <= 12 ? wx : 24 - wx;
-                    int ty = wy <= 8 ? wy : 16 - wy;
-                    int slub = tx * 2 + ty * 3;
-                    if (warp == 0) { value = ColorMath.WithAlpha(0x006B4C3C, (weft == 0 ? 9 : 16) + slub / 12); }
-                    else if (weft == 0) { value = ColorMath.WithAlpha(0x006B4C3C, 8 + slub / 16); }
-                    else if (weft == 1) { value = ColorMath.WithAlpha(0x00FFFFFF, 44 + slub / 2); }
-                } else if (material == 9) {
-                    // Angular, unpolished mineral grains on a low-contrast base.
-                    seed = StyleBox.MaterialRandom(seed);
-                    int grain = (seed >> 4) % 44;
-                    int mineral = grain < 9 ? 0x00FFFFFF : 0x00384550;
-                    value = ColorMath.WithAlpha(mineral, grain < 9 ? grain * 3 : (grain - 9) * 2 / 3);
+                    if (grain < 12) {
+                        int scaledA = ((9 + grain * 2) * 720) / 1000;
+                        pixels[at] = (scaledA << 24) | 0x00824824;
+                        if (grain == 11) {
+                            int nextAt = at + MaterialTileWidth;
+                            if (nextAt >= totalPixels) { nextAt = nextAt - totalPixels; }
+                            pixels[nextAt] = 0x66FFF9EE;
+                        }
+                    } else if (value != 0) {
+                        // Rim written from previous row (0x66FFF9EE -> alpha 102 * 720 / 1000 = 73 = 0x49)
+                        pixels[at] = 0x49FFF9EE;
+                    }
                 }
-                pixels[at] = ColorMath.ScaleAlpha(value, 720);
+            } else {
+                NativeMemory.Fill(buf, 0, totalBytes);
             }
-        }
-        return Canvas.ImageRegisterArgb(key, pixels, MaterialTileWidth, MaterialTileHeight) == MaterialTileWidth;
+            return Canvas.ImageRegisterArgbPtr(key, buf, MaterialTileWidth, MaterialTileHeight) == MaterialTileWidth;
+        } finally { NativeMemory.Free(buf); }
     }
 
     private static int MaterialRandom(int seed) { return (int)(((long)seed * 48271) % 2147483647L); }

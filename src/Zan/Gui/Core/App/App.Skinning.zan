@@ -81,7 +81,19 @@ public partial class App {
     public bool cssPendingApply;
     public int cssApplyCount;
     public List<string> precompiledMounts;
+    private int prewarmedDpi;
+    private int prewarmedDensity;
+    private int prewarmedUserDensity;
+    private int prewarmedFx;
+    private int prewarmedSkinCount;
+    private bool prewarmedHasUserWp;
     private void ResetSkinning() {
+        this.prewarmedDpi = 0;
+        this.prewarmedDensity = -1;
+        this.prewarmedUserDensity = -1;
+        this.prewarmedFx = -999;
+        this.prewarmedSkinCount = 0;
+        this.prewarmedHasUserWp = false;
         this.themeNames = new List<string>();
         this.themeMenuModel = 0;
         this.themeMenuOpen = false;
@@ -295,9 +307,25 @@ public partial class App {
         if (cssDeferDepth > 0) { cssPendingApply = true; return; }
         cssPendingApply = false;
         cssApplyCount = cssApplyCount + 1;
-        StyleSheet fresh = new StyleSheet();
         List<CssVarDecl> varList = Style.VarsFromTheme(this.theme);
-        fresh.MergeSheet(Css.ParseWithSources(Style.UaCss(), varList, varList.Count));
+        bool noExtraMounts = this.precompiledMounts == null || this.precompiledMounts.Count == 0;
+        if (skinName != "" && appCss == "" && noExtraMounts) {
+            Skin fastSkin = Skin.Load(skinName);
+            if (fastSkin.IsLoaded()) {
+                bool hasCustom = (paletteName != "" && paletteName != "default")
+                    || accentOverride != 0 || fastSkin.ResolvedPalette() != "";
+                if (!hasCustom) {
+                    StyleSheet cachedSkin = null;
+                    StyleSheet cachedApp = null;
+                    fastSkin.GetCachedDefaultSheets(this.theme, varList, varList.Count, out cachedSkin, out cachedApp);
+                    this.skinSheet = cachedSkin;
+                    this.sheet = cachedApp;
+                    return;
+                }
+            }
+        }
+        StyleSheet fresh = new StyleSheet();
+        fresh.MergeSheet(Style.UaSheetFor(this.theme, varList));
         this.skinSheet = null;
         if (skinName != "") {
             Skin s = Skin.Load(skinName);
@@ -309,20 +337,92 @@ public partial class App {
                 fresh.MergeSheet(this.skinSheet);
             }
         } else if (useCssSheet != null) { fresh.MergeSheet(useCssSheet); }
-        int themeVarCount = varList.Count;
-        if (fresh.vars != null) {
-            for (int i = 0; i < fresh.vars.Count(); i = i + 1) {
-                CssDeclNode valNode = fresh.vars.ValAt(i);
-                if (valNode != null) { varList.Add(new CssVarDecl(fresh.vars.KeyAt(i), valNode.AsString(""))); }
+        if (appCss != "") {
+            int themeVarCount = varList.Count;
+            if (fresh.vars != null) {
+                for (int i = 0; i < fresh.vars.Count(); i = i + 1) {
+                    CssDeclNode valNode = fresh.vars.ValAt(i);
+                    if (valNode != null) { varList.Add(new CssVarDecl(fresh.vars.KeyAt(i), valNode.AsString(""))); }
+                }
             }
+            fresh.MergeSheet(Css.ParseWithSources(appCss, varList, themeVarCount));
         }
-        if (appCss != "") { fresh.MergeSheet(Css.ParseWithSources(appCss, varList, themeVarCount)); }
-        if (this.precompiledMounts != null) {
+        if (!noExtraMounts) {
             for (int mi = 0; mi < this.precompiledMounts.Count; mi = mi + 1) {
                 StyleSheetBinary.MergePrecompiledEmbedded(fresh, this.precompiledMounts[mi]);
             }
         }
         this.sheet = fresh;
+    }
+
+    private void PrewarmSingleSkinVariant(Skin s, ThemeMetricsSnapshot snap, int targetDensity,
+                                          string baseCss, int baseVer) {
+        Theme t = s.NewTheme();
+        if (t == null) { return; }
+        t.ApplyDensitySnapshot(snap, Math.Clamp(targetDensity, 0, 2));
+        t.ScaleByDpi(this.dpiScale);
+        if (!this.HasUserWallpaper()) {
+            if (s.ArtPath() != "") {
+                t.ApplyTranslucency(180, 168, 156);
+            } else {
+                int activeFx = this.Backdrop != null ? this.Backdrop.EffectiveFxForTheme(t) : t.fx;
+                if (t.glass != 0) {
+                    bool light = t.IsLightBg();
+                    t.ApplyTranslucency(light ? 168 : 148, light ? 156 : 136, light ? 144 : 124);
+                } else if (activeFx > 0) {
+                    bool light = t.IsLightBg();
+                    t.ApplyTranslucency(light ? 186 : 176, light ? 178 : 168, light ? 170 : 160);
+                } else if (t.gradient != 0) {
+                    t.ApplyTranslucency(225, 215, 205);
+                }
+            }
+        }
+        List<CssVarDecl> vars = Style.VarsFromTheme(t);
+        int physicalCount = vars.Count;
+        StyleSheet preSkin = null;
+        StyleSheet preApp = null;
+        s.GetCachedDefaultSheets(t, vars, physicalCount, out preSkin, out preApp);
+        if (baseCss != "") {
+            Style.AppendSkinTokenVars(vars, this.isolateAppSheet ? preSkin : preApp);
+            Style.LookupOrBuildBaseSheet(baseCss, baseVer, vars, physicalCount);
+        }
+    }
+
+    public void PrewarmSkins() {
+        StyleBox.PrewarmMaterialTiles();
+        List<string> names = (this.skinPacks != null && this.skinPacks.Count > 0)
+            ? this.skinPacks : Skin.BuiltInNames();
+        int curDensity = Math.Clamp(this.density, 0, 2);
+        int curUserDensity = Math.Clamp(this.userDensity, 0, 2);
+        bool hasWp = this.HasUserWallpaper();
+        int fxKey = this.Backdrop != null ? (this.Backdrop.FxEnabled() ? this.Backdrop.FxKindOverride() : -2) : -3;
+        if (this.prewarmedDpi == this.dpiScale
+            && this.prewarmedDensity == curDensity
+            && this.prewarmedUserDensity == curUserDensity
+            && this.prewarmedHasUserWp == hasWp
+            && this.prewarmedFx == fxKey
+            && this.prewarmedSkinCount == names.Count) { return; }
+        string baseCss = Skin.BaseCss();
+        int baseVer = Skin.BaseCssVersion();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            Skin s = Skin.Load(names[i]);
+            if (!s.IsLoaded()) { continue; }
+            Theme baseT = s.NewTheme();
+            if (baseT == null) { continue; }
+            ThemeMetricsSnapshot snap = baseT.Snapshot();
+            this.PrewarmSingleSkinVariant(s, snap, curDensity, baseCss, baseVer);
+            int sd = Skin.DensityOf(s.sheet);
+            int applyDensity = Math.Clamp(sd >= 0 ? sd : curUserDensity, 0, 2);
+            if (applyDensity != curDensity) {
+                this.PrewarmSingleSkinVariant(s, snap, applyDensity, baseCss, baseVer);
+            }
+        }
+        this.prewarmedDpi = this.dpiScale;
+        this.prewarmedDensity = curDensity;
+        this.prewarmedUserDensity = curUserDensity;
+        this.prewarmedHasUserWp = hasWp;
+        this.prewarmedFx = fxKey;
+        this.prewarmedSkinCount = names.Count;
     }
 
     public void UseSheet(StyleSheet s) {
@@ -408,6 +508,7 @@ public partial class App {
         if (this.theme != null) {
             if (densitySnapshot != null) { this.theme.ApplyDensitySnapshot(densitySnapshot, density); }
             this.theme.ScaleByDpi(this.dpiScale);
+            this.ApplySurfaceTranslucency();
             this.ApplyAppCss();
             this.bgThemeGen = this.bgThemeGen + 1;
             this.backdropDirty = true;
