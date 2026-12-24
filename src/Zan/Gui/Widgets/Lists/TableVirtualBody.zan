@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+namespace Zan.Gui.Widget;
+
+internal class TableVirtualBody : Control {
+    public override string Kind() { return "TableVirtualBody"; }
+    private weak Table owner;
+    private VisibleRowHost rowHost;
+    private List<int> wantedScratch;
+    private RowAt rowAt;
+    private RowRecycleAt rowRecycleAt;
+    private int rowCount;
+    private int logicalRowH;
+    private bool rowsStale = true;
+    private bool arranging;
+    private int builtFirst = -1;
+    private int builtLast = -1;
+    private int layoutScrollY;
+
+    internal TableVirtualBody(Table table) {
+        this.InitControl("table-virtual-body");
+        owner = table;
+        rowHost = new VisibleRowHost(this, this);
+        wantedScratch = new List<int>(64);
+    }
+
+    public override StyleBox ResolveStyle(App app, int state) {
+        StyleBox box = base.ResolveStyle(app, state);
+        if (box.overflowCss == -1 && (box.overflowY != 2 || box.overflow != 1)) {
+            box = this.EnsureMutableComputedStyle();
+            box.overflowY = 2;
+            box.overflow = 1;
+        }
+        return box;
+    }
+
+    internal int ResolveRowH(App app) {
+        app = this.ResolveApp(app);
+        int h = logicalRowH > 0 ? logicalRowH : 36;
+        return app != null ? app.Scale(h) : h;
+    }
+
+    public override void OnMeasure(App app) {
+        prefW = app != null ? app.Scale(240) : 240;
+        int rh = this.ResolveRowH(app);
+        int vis = rowCount < 8 ? rowCount : 8;
+        if (vis < 1) { vis = 1; }
+        prefH = vis * rh;
+    }
+
+    internal void Configure(int count, int rowHeight, RowAt build, RowRecycleAt recycle) {
+        rowCount = count > 0 ? count : 0;
+        logicalRowH = rowHeight > 0 ? rowHeight : 36;
+        rowAt = build;
+        rowRecycleAt = build != null ? recycle : null;
+        if (rowRecycleAt == null) { rowHost.DisableRecycling(); }
+        else { rowHost.EnsureRecycleCapacity(64); }
+        this.ReleaseRows();
+    }
+
+    internal void ReleaseRows() {
+        rowsStale = true;
+        builtFirst = -1;
+        builtLast = -1;
+        rowHost.Reset();
+        this.MarkLayoutDirty(false);
+        this.RequestRedraw();
+    }
+
+    internal Control RowControl(int index) { return rowHost.Row(index); }
+
+    internal void SetBodyScrollTop(int y) {
+        this.SetScrollTop(y);
+        if (layoutScrollY != scrollY && bw > 0 && bh > 0) {
+            this.Arrange(bx, by, bw, bh);
+            Table tbl = owner;
+            if (tbl != null) { tbl.NotifyVirtualBodyScrolled(); }
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        this.ScrollWheel(e);
+        if (layoutScrollY != scrollY) {
+            this.Arrange(bx, by, bw, bh);
+            Table tbl = owner;
+            if (tbl != null) { tbl.NotifyVirtualBodyScrolled(); }
+        }
+    }
+
+    public override void OnScrollChanged() {
+        if (!arranging && layoutScrollY != scrollY && bw > 0 && bh > 0) {
+            this.Arrange(bx, by, bw, bh);
+            Table tbl = owner;
+            if (tbl != null) { tbl.NotifyVirtualBodyScrolled(); }
+        }
+    }
+
+    private Control CreateRow(int index) {
+        RowAt build = rowAt;
+        if (build == null) { return Panel.Root("trow"); }
+        RowRecycleAt recycle = rowRecycleAt;
+        Control row = null;
+        if (recycle != null) {
+            for (int attempt = 0; attempt < 4; attempt = attempt + 1) {
+                Control candidate = rowHost.TakeRecycledRow(index);
+                if (candidate == null) { break; }
+                if (candidate.SelfDisabled()) { candidate.Disabled.Set(false); }
+                Control tried = recycle(candidate, index);
+                if (tried == candidate) {
+                    row = tried;
+                    break;
+                }
+                if (candidate.parent == null) {
+                    rowHost.ReturnRecycledRow(index, candidate);
+                }
+                if (tried != null) {
+                    row = tried;
+                    break;
+                }
+            }
+        }
+        if (row == null) { row = build(index); }
+        if (row is TableRow) {
+            ((TableRow)row).SwitchClass("table-row-last", index == rowCount - 1);
+        }
+        return row != null ? row : Panel.Root("trow");
+    }
+
+    public override void Arrange(int x, int y, int w, int h) {
+        bx = x;
+        by = y;
+        bw = w > 0 ? w : 0;
+        bh = h > 0 ? h : 0;
+        if (arranging) { return; }
+        arranging = true;
+        try {
+            App app = this.FindApp();
+            int rh = Math.Max(1, this.ResolveRowH(app));
+            Rect view = this.ScrollViewport();
+            long extent = (long)rowCount * rh;
+            scrollExtent = extent > int.MaxValue ? int.MaxValue : (int)extent;
+            scrollExtentX = view.width;
+            int maxOff = Math.Max(0, scrollExtent - view.height);
+            if (scrollY > maxOff) { scrollY = maxOff; }
+            if (scrollY < 0) { scrollY = 0; }
+            layoutScrollY = scrollY;
+            int first = 0;
+            int last = 0;
+            VisibleRowHost.ComputeVisibleWindow(scrollY, view.height, rh, rowCount, out first, out last);
+            if (app != null) {
+                if (rowsStale || first != builtFirst || last != builtLast || this.ChildCount() != rowHost.Count()) {
+                    int span = last - first;
+                    if (rowRecycleAt != null) {
+                        int needed = span > 0 ? span * 2 : 64;
+                        if (needed < 64) { needed = 64; }
+                        rowHost.EnsureRecycleCapacity(needed);
+                    }
+                    List<int> wanted = wantedScratch;
+                    wantedScratch = null;
+                    if (wanted == null) { wanted = new List<int>(span > 16 ? span : 16); }
+                    else { wanted.Clear(); }
+                    for (int i = first; i < last; i = i + 1) { wanted.Add(i); }
+                    bool ok = rowHost.Reconcile(wanted, this.CreateRow, app);
+                    wanted.Clear();
+                    wantedScratch = wanted;
+                    if (!ok) { return; }
+                    builtFirst = first;
+                    builtLast = last;
+                    rowsStale = false;
+                }
+            }
+            bool hasBar = this.StyleOverflowY() == 3 || (this.StyleOverflowY() == 2 && scrollExtent > view.height);
+            int reserve = app != null ? app.Scale(12) : 12;
+            int rowW = Math.Max(0, view.width - (hasBar ? reserve : 0));
+            int ticket = rowHost.Revision();
+            for (int i = first; i < last; i = i + 1) {
+                Control row = rowHost.Row(i);
+                if (row != null) {
+                    if (app != null && row.prefW == 0 && row.prefH == 0) { row.MeasureTree(app, rowW); }
+                    row.bx = view.x;
+                    row.by = view.y + i * rh - scrollY;
+                    row.bw = rowW;
+                    row.bh = rh;
+                }
+                if (ticket != rowHost.Revision()) { return; }
+            }
+        } finally {
+            arranging = false;
+        }
+    }
+}

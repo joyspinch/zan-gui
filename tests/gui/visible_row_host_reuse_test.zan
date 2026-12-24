@@ -7,6 +7,7 @@ class VisibleRowCounter {
     public int created;
     public int slotCreated;
     public int treeCreated;
+    public int tableCreated;
     public weak ListView<string> list;
     public bool refresh;
     public Control Build(string value) {
@@ -39,6 +40,39 @@ class VisibleRowCounter {
         return btn;
     }
     public Control BuildAt(int index) { created = created + 1; return new Input(Convert.ToString(index)); }
+    public Control BuildVirtualRecycled(int index) {
+        if (index % 11 == 0) { return new Panel(); }
+        created = created + 1;
+        Label lbl = new Label("v-" + Convert.ToString(index));
+        if (index == 2) { lbl.Disabled.Set(true); }
+        return lbl;
+    }
+    public Control RecycleVirtualRow(Control recycled, int index) {
+        if (index == 22) { return new Panel(); }
+        if (index % 11 == 0) { return recycled is Panel ? recycled : null; }
+        if (recycled is Label) {
+            Label lbl = (Label)recycled;
+            lbl.SetText("v-" + Convert.ToString(index));
+            if (index == 2) { lbl.Disabled.Set(true); }
+            return lbl;
+        }
+        return null;
+    }
+    public Control BuildTableVirtRow(int index) {
+        tableCreated = tableCreated + 1;
+        TableRow r = new TableRow();
+        r.SetStriped(index % 2 == 1);
+        r.AddCell("svc-" + Convert.ToString(index));
+        r.AddCell("ok-" + Convert.ToString(index), 90);
+        return r;
+    }
+    public Control RecycleTableVirtRow(Control recycled, int index) {
+        TableRow r = (TableRow)recycled;
+        r.SetStriped(index % 2 == 1);
+        ((TableCell)r.ChildAt(0)).SetText("svc-" + Convert.ToString(index));
+        ((TableCell)r.ChildAt(1)).SetText("ok-" + Convert.ToString(index));
+        return r;
+    }
     public Control BuildNode(TreeNode node) { created = created + 1; return new Input(node.label); }
     public Control BuildRecycledNode(TreeNode node) {
         if (node.label == "native-dir") { return null; }
@@ -318,6 +352,158 @@ class VisibleRowHostReuseTest {
         }
         app.SetRootControl(null);app.canvas.Destroy();
     }
+    static VirtualList FindVirtualListInTree(Control root) {
+        if (root == null) { return null; }
+        if (root is VirtualList) { return (VirtualList)root; }
+        for (int i = 0; i < root.ChildCount(); i = i + 1) {
+            VirtualList found = FindVirtualListInTree(root.ChildAt(i));
+            if (found != null) { return found; }
+        }
+        return null;
+    }
+    static void VirtualListRecycleAtCase() {
+        App app = App.CreateOffscreen("visible-virtual-recycle", 320, 240);
+        VisibleRowCounter counter = new VisibleRowCounter();
+        VirtualList list = new VirtualList();
+        list.SetRowHeight(32);
+        list.SetRows(2000, counter.BuildVirtualRecycled, counter.RecycleVirtualRow);
+        list.UseApp(app);
+        app.SetRootControl(list);
+        list.MeasureTree(app);
+        list.Arrange(0, 0, 300, 128);
+        int bound = 128 / app.Scale(32) + 2;
+        Check(list.RowControl(2) != null && list.RowControl(2).IsDisabled(), "virtual custom row disabled state applied");
+        for (int step = 1; step <= 25; step = step + 1) {
+            list.SetScrollTop(app.Scale(step * 32 * 5));
+            list.Arrange(0, 0, 300, 128);
+        }
+        Check(counter.created <= (bound + 1) * 2, "VirtualList 3-arg SetRows recycles custom rows across sparse heterogenous replacements");
+        int probe = 25 * 5 + 1;
+        Control probeRow = list.RowControl(probe);
+        Check(probeRow is Label && !probeRow.IsDisabled() && ((Label)probeRow).GetText() == "v-" + Convert.ToString(probe),
+            "recycled VirtualList custom row resets Disabled and updates label");
+        list.SetRows(100, counter.BuildAt);
+        list.SetScrollTop(0);
+        list.Arrange(0, 0, 300, 128);
+        Check(list.RowControl(0) is Input, "switching back to 2-arg SetRows disables old recycle pool cleanly");
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+    static void SelectBoxLargePoolCase() {
+        App app = App.CreateOffscreen("visible-selectbox-pool", 480, 360);
+        Panel root = Panel.Column();
+        SelectBox sb = new SelectBox("Pick");
+        sb.Filterable(true);
+        sb.MaxVisibleRows = 8;
+        for (int i = 0; i < 2000; i = i + 1) {
+            if (i % 25 == 0) {
+                sb.AddGroup("Group-" + Convert.ToString(i));
+            } else {
+                sb.AddOption("Opt-" + Convert.ToString(i));
+                if (i == 3) { sb.opts[i].disabled = true; }
+            }
+        }
+        sb.SetIndex(4);
+        root.Add(sb);
+        root.UseApp(app);
+        app.SetRootControl(root);
+        root.MeasureTree(app);
+        root.Arrange(0, 0, 480, 360);
+        Paint(app, root);
+        sb.SetOpen(true);
+        Paint(app, root);
+        app.RunOverlays();
+        Control pop = app.overlayHost.ActiveRoot();
+        VirtualList win = FindVirtualListInTree(pop);
+        if (win == null) { throw new Exception("large SelectBox mounts VirtualList window"); }
+        Check(win.RowControl(0) is Label && win.RowControl(1) is SelectBoxOptionButton,
+            "group header Label and SelectBoxOptionButton coexist");
+        Control rowThree = win.RowControl(3);
+        Check(rowThree != null && rowThree.IsDisabled(), "disabled SelectOption reflected on button");
+        Control rowFour = win.RowControl(4);
+        Check(rowFour != null && rowFour.HasClass("is-selected"), "selected SelectOption carries is-selected");
+        SelectBoxOptionButton btnOne = (SelectBoxOptionButton)win.RowControl(1)!;
+        int rh = win.ResolveRowH(app);
+        win.SetScrollTop(rh * 30);
+        win.Arrange(win.bx, win.by, win.bw, win.bh);
+        Check(btnOne.Parent() == null, "retired SelectBoxOptionButton stays detached on departing step");
+        win.SetScrollTop(rh * 60);
+        win.Arrange(win.bx, win.by, win.bw, win.bh);
+        bool reusedBtn = false;
+        SelectBoxOptionButton targetBtn = null;
+        for (int idx = 60; idx < 72; idx = idx + 1) {
+            Control rc = win.RowControl(idx);
+            if (rc == btnOne) {
+                reusedBtn = true;
+                targetBtn = (SelectBoxOptionButton)rc;
+                Check(targetBtn.OptionIndex == idx && targetBtn.Label() == "Opt-" + Convert.ToString(idx)
+                    && !targetBtn.IsDisabled() && !targetBtn.HasClass("is-selected"),
+                    "recycled SelectBoxOptionButton rebinds OptionIndex, text, disabled, and selection");
+            }
+        }
+        if (!reusedBtn || targetBtn == null) { throw new Exception("retired SelectBoxOptionButton reused from double-buffered pool"); }
+        int committedIdx = targetBtn.OptionIndex;
+        targetBtn.CommitKey(app);
+        Check(sb.Value.Get() == committedIdx, "recycled SelectBoxOptionButton commits rebound OptionIndex");
+        sb.SetOpen(true);
+        Paint(app, root);
+        app.RunOverlays();
+        sb.SetFilterText("__no_such_option__");
+        Paint(app, root);
+        app.RunOverlays();
+        VirtualList emptyWin = FindVirtualListInTree(app.overlayHost.ActiveRoot());
+        if (emptyWin == null) { throw new Exception("filtered empty SelectBox mounts VirtualList"); }
+        Check(emptyWin.Count() == 1 && emptyWin.RowControl(0) is Label,
+            "filtered empty SelectBox renders pooled empty Label");
+        sb.SetOpen(false);
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+    static void TableVirtualPoolCase() {
+        App app = App.CreateOffscreen("visible-table-virtual", 480, 320);
+        VisibleRowCounter counter = new VisibleRowCounter();
+        Table tbl = new Table();
+        TableRow head = new TableRow(true);
+        head.AddCell("Service");
+        head.AddCell("State", 90);
+        tbl.AddRow(head);
+        tbl.SetVirtualRows(5000, 32, counter.BuildTableVirtRow, counter.RecycleTableVirtRow);
+        tbl.UseApp(app);
+        app.SetRootControl(tbl);
+        tbl.MeasureTree(app);
+        tbl.Arrange(0, 0, 440, 224);
+        int rh = app.Scale(32);
+        int bound = 224 / rh + 2;
+        int initBuilt = counter.tableCreated;
+        Check(initBuilt > 0 && initBuilt <= bound, "initial Table virtual row builds bounded");
+        Control r0 = tbl.VirtualRowControl(0);
+        if (r0 == null) { throw new Exception("initial virtual TableRow mounted"); }
+        Check(r0 is TableRow && r0.ChildAt(0).bw == head.ChildAt(0).bw && r0.ChildAt(1).bx == head.ChildAt(1).bx,
+            "virtual TableRow columns align horizontally with TableRow header tracks");
+        for (int step = 1; step <= 25; step = step + 1) {
+            tbl.SetVirtualScrollTop(step * rh * 6);
+        }
+        Check(counter.tableCreated <= (bound + 1) * 2, "Table.SetVirtualRows double-buffered pool allocates zero steady-state rows");
+        int curFirst = tbl.VirtualScrollTop() / rh;
+        Control curCtrl = tbl.VirtualRowControl(curFirst);
+        if (curCtrl == null) { throw new Exception("scrolled virtual TableRow mounted"); }
+        TableRow curRow = (TableRow)curCtrl;
+        Check(!curRow.HasClass("table-row-last")
+            && ((TableCell)curRow.ChildAt(0)).Text() == "svc-" + Convert.ToString(curFirst)
+            && curRow.ChildAt(1).bx == head.ChildAt(1).bx,
+            "scrolled virtual TableRow updates cells and maintains header track alignment");
+        tbl.SetVirtualScrollTop(tbl.VirtualScrollExtent());
+        Control lastCtrl = tbl.VirtualRowControl(4999);
+        if (lastCtrl == null) { throw new Exception("final virtual TableRow mounted"); }
+        TableRow lastRow = (TableRow)lastCtrl;
+        Check(lastRow.HasClass("table-row-last"), "final virtual TableRow receives table-row-last marker");
+        tbl.SetVirtualRows(0, 32, null);
+        tbl.MeasureTree(app);
+        tbl.Arrange(0, 0, 440, 224);
+        Check(tbl.VirtualRowControl(0) == null && tbl.ChildCount() == 1, "clearing SetVirtualRows removes virtual body cleanly");
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
     static void VariableCase() {
         App app=App.CreateOffscreen("variable-rows",320,240);
         List<string> data=new List<string>();data.Add("a");data.Add("b");
@@ -356,6 +542,9 @@ class VisibleRowHostReuseTest {
         TreeCase(1000);TreeCase(10000);
         TreePoolAndExpandCase();
         VirtualCase(1000);VirtualCase(2000000);
+        VirtualListRecycleAtCase();
+        SelectBoxLargePoolCase();
+        TableVirtualPoolCase();
         VariableCase();RetirementRetry();
         IndexSelection selection = new IndexSelection();
         selection.marks.Add(7); selection.marks.Add(3); selection.marks.Add(7);

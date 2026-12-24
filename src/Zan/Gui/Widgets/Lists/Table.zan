@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Gui;
 namespace Zan.Gui.Widget;
 public class Table : Control {
@@ -8,12 +9,35 @@ public class Table : Control {
     public override int StyleFlexDir() { return 1; } // Column
     public Binding<string> Size;
     public override Binding<string> SizeOf() { return Size; }
+    private List<TableRow> rowsScratch;
+    private List<int> colWScratch;
+    private List<int> naturalScratch;
+    private bool arrangedOnce;
+    private int lastArrangedChildCount = -1;
+    private int lastArrangedLayoutEpoch = -1;
+    private int lastArrangedThemeGen = -1;
+    private int lastArrangedScale = -1;
+    private int lastArrangedDpi = -1;
+    private bool lastArrangedHasPopupTrigger;
+    private TableVirtualBody virtualBody;
+
     public Table() {
         this.InitControl("table");
         this.ClassName = "table col";
         Size = "medium";
     }
+
     private void SyncLastRowClass(App app) {
+        if (virtualBody != null) {
+            for (int i = 0; i < this.ChildCount(); i = i + 1) {
+                Control child = this.ChildAt(i);
+                if (child is TableRow && child.HasClass("table-row-last")) {
+                    child.SwitchClass("table-row-last", false);
+                    if (app != null) { child.MeasureTree(app, Math.Max(0, this.WrapContentWidth())); }
+                }
+            }
+            return;
+        }
         int lastIdx = -1;
         for (int i = 0; i < this.ChildCount(); i = i + 1) {
             if (this.ChildAt(i) is TableRow && this.ChildAt(i).StyleVisible()) { lastIdx = i; }
@@ -28,11 +52,94 @@ public class Table : Control {
             }
         }
     }
+
+    private static bool SubtreeHasPopupTrigger(Control node) {
+        if (node.IsPopupTrigger()) { return true; }
+        int n = node.ChildCount();
+        for (int i = 0; i < n; i = i + 1) {
+            if (Table.SubtreeHasPopupTrigger(node.ChildAt(i))) { return true; }
+        }
+        return false;
+    }
+
     public override void SyncBinding() { base.SyncBinding(); this.ApplySizeClass(); }
-    public override void OnMeasure(App app) { this.SyncLastRowClass(app); base.OnMeasure(app); }
-    public override void Arrange(int x, int y, int width, int height) { base.Arrange(x, y, width, height); this.AlignColumns(); }
+    public override void OnMeasure(App app) { arrangedOnce = false; this.SyncLastRowClass(app); base.OnMeasure(app); }
+    public override void Arrange(int x, int y, int width, int height) {
+        if (virtualBody != null) {
+            this.ArrangeVirtualTable(x, y, width, height);
+            return;
+        }
+        App host = this.FindApp();
+        if (arrangedOnce && width == bw && height == bh
+            && this.ChildCount() == lastArrangedChildCount
+            && Zan.Gui.Backend.GuiHostState.LayoutEpoch() == lastArrangedLayoutEpoch
+            && !lastArrangedHasPopupTrigger
+            && (host == null || (host.bgThemeGen == lastArrangedThemeGen
+                && host.metricsScale == lastArrangedScale
+                && host.dpiScale == lastArrangedDpi))) {
+            int dx = x - bx;
+            int dy = y - by;
+            if (dx != 0 || dy != 0) { this.ShiftTree(dx, dy); }
+            return;
+        }
+        base.Arrange(x, y, width, height);
+        this.AlignColumns();
+        arrangedOnce = true;
+        lastArrangedChildCount = this.ChildCount();
+        lastArrangedLayoutEpoch = Zan.Gui.Backend.GuiHostState.LayoutEpoch();
+        lastArrangedThemeGen = host != null ? host.bgThemeGen : 0;
+        lastArrangedScale = host != null ? host.metricsScale : 100;
+        lastArrangedDpi = host != null ? host.dpiScale : 100;
+        lastArrangedHasPopupTrigger = Table.SubtreeHasPopupTrigger(this);
+    }
+
+    private void ArrangeVirtualTable(int x, int y, int width, int height) {
+        bx = x;
+        by = y;
+        bw = width > 0 ? width : 0;
+        bh = height > 0 ? height : 0;
+        App app = this.FindApp();
+        int inL = this.StyleInsetL();
+        int inT = this.StyleInsetT();
+        int inR = this.StyleInsetR();
+        int inB = this.StyleInsetB();
+        int gap = this.StyleGap();
+        int innerX = bx + inL;
+        int curY = by + inT;
+        int innerW = Math.Max(0, bw - inL - inR);
+        int bottomY = by + bh - inB;
+        for (int i = 0; i < this.ChildCount(); i = i + 1) {
+            Control child = this.ChildAt(i);
+            if (child == virtualBody || !child.StyleVisible()) { continue; }
+            int rh = child.StyleHeight();
+            if (rh <= 0) { rh = child.prefH; }
+            if (rh < 0) { rh = 0; }
+            child.Arrange(innerX, curY, innerW, rh);
+            curY = curY + rh + gap;
+        }
+        int bodyH = Math.Max(0, bottomY - curY);
+        virtualBody.Arrange(innerX, curY, innerW, bodyH);
+        this.AlignColumns();
+        arrangedOnce = true;
+        lastArrangedChildCount = this.ChildCount();
+    }
+
+    private static int CountVisibleCells(TableRow row) {
+        int cols = 0;
+        for (int j = 0; j < row.ChildCount(); j = j + 1) {
+            if (row.ChildAt(j).StyleVisible()) { cols = cols + 1; }
+        }
+        return cols;
+    }
+
+    internal void NotifyVirtualBodyScrolled() {
+        if (virtualBody != null) { this.AlignColumns(); }
+    }
+
     private void AlignColumns() {
-        List<TableRow> rows = new List<TableRow>();
+        if (rowsScratch == null) { rowsScratch = new List<TableRow>(32); }
+        else { rowsScratch.Clear(); }
+        List<TableRow> rows = rowsScratch;
         int maxCols = 0;
         // A shared track must fit every row, including headers with different insets.
         int left = bx;
@@ -42,10 +149,7 @@ public class Table : Control {
             Control child = this.ChildAt(i);
             if (child is TableRow && child.StyleVisible()) {
                 TableRow row = (TableRow)child;
-                int cols = 0;
-                for (int j = 0; j < row.ChildCount(); j = j + 1) {
-                    if (row.ChildAt(j).StyleVisible()) { cols = cols + 1; }
-                }
+                int cols = Table.CountVisibleCells(row);
                 if (cols == 0) { continue; }
                 rows.Add(row);
                 left = Math.Max(left, row.bx + row.StyleInsetL());
@@ -54,14 +158,33 @@ public class Table : Control {
                 if (cols > maxCols) { maxCols = cols; }
             }
         }
-        if (rows.Count == 0 || maxCols <= 0) { return; }
+        if (virtualBody != null && virtualBody.StyleVisible()) {
+            for (int vi = 0; vi < virtualBody.ChildCount(); vi = vi + 1) {
+                Control vchild = virtualBody.ChildAt(vi);
+                if (vchild is TableRow && vchild.StyleVisible()) {
+                    TableRow vrow = (TableRow)vchild;
+                    int cols = Table.CountVisibleCells(vrow);
+                    if (cols == 0) { continue; }
+                    rows.Add(vrow);
+                    left = Math.Max(left, vrow.bx + vrow.StyleInsetL());
+                    right = Math.Min(right, vrow.bx + vrow.bw - vrow.StyleInsetR());
+                    if (cols > 1) { spacing = Math.Max(spacing, vrow.StyleColGap(vrow.StyleGap())); }
+                    if (cols > maxCols) { maxCols = cols; }
+                }
+            }
+        }
+        if (rows.Count == 0 || maxCols <= 0) { rows.Clear(); return; }
         int available = Math.Max(0, right - left);
         if (maxCols > 1) { spacing = Math.Min(spacing, available / maxCols); }
         int rowW = available - spacing * (maxCols - 1);
 
         App host = this.FindApp();
-        List<int> colW = new List<int>();
-        List<int> natural = new List<int>();
+        if (colWScratch == null) { colWScratch = new List<int>(maxCols); }
+        else { colWScratch.Clear(); }
+        if (naturalScratch == null) { naturalScratch = new List<int>(maxCols); }
+        else { naturalScratch.Clear(); }
+        List<int> colW = colWScratch;
+        List<int> natural = naturalScratch;
         for (int c = 0; c < maxCols; c = c + 1) { colW.Add(0); natural.Add(0); }
         for (int r = 0; r < rows.Count; r = r + 1) {
             TableRow row = rows[r];
@@ -124,9 +247,67 @@ public class Table : Control {
                 c = c + 1;
             }
         }
+        rows.Clear();
     }
+
     public void AddRow(TableRow row) {
-        if (row != null) { this.Add(row); this.SyncLastRowClass(null); }
+        if (row != null) {
+            arrangedOnce = false;
+            if (virtualBody == null) {
+                // O(1) incremental last-row marker update during bulk AddRow loops.
+                for (int i = this.ChildCount() - 1; i >= 0; i = i - 1) {
+                    Control prev = this.ChildAt(i);
+                    if (prev is TableRow && prev.HasClass("table-row-last")) {
+                        prev.SwitchClass("table-row-last", false);
+                        break;
+                    }
+                }
+                this.Add(row);
+                if (row.StyleVisible()) { row.SwitchClass("table-row-last", true); }
+                else { this.SyncLastRowClass(null); }
+            } else {
+                int bodyAt = this.IndexOf(virtualBody);
+                if (bodyAt >= 0) { this.InsertAt(bodyAt, row); }
+                else { this.Add(row); }
+            }
+        }
+    }
+
+    public void SetVirtualRows(int count, int rowHeight, RowAt build) {
+        this.SetVirtualRows(count, rowHeight, build, null);
+    }
+
+    public void SetVirtualRows(int count, int rowHeight, RowAt build, RowRecycleAt recycle) {
+        arrangedOnce = false;
+        if (build == null || count < 0) {
+            if (virtualBody != null) {
+                virtualBody.ReleaseRows();
+                if (virtualBody.parent == this) { this.Remove(virtualBody); }
+                virtualBody = null;
+                this.SyncLastRowClass(this.FindApp());
+            }
+            return;
+        }
+        if (virtualBody == null) {
+            virtualBody = new TableVirtualBody(this);
+            virtualBody.GrowFill = true;
+            this.Add(virtualBody);
+            this.SyncLastRowClass(this.FindApp());
+        }
+        virtualBody.Configure(count, rowHeight, build, recycle);
+    }
+
+    public void SetVirtualScrollTop(int y) {
+        if (virtualBody != null) { virtualBody.SetBodyScrollTop(y); }
+    }
+    public int VirtualScrollTop() {
+        return virtualBody != null ? virtualBody.ScrollTop() : 0;
+    }
+    public int VirtualScrollExtent() {
+        return virtualBody != null ? virtualBody.ScrollExtent() : 0;
+    }
+    public Control VirtualRowControl(int index) {
+        return virtualBody != null ? virtualBody.RowControl(index) : null;
     }
 
     protected override List<PropSpec> DefineProps() {

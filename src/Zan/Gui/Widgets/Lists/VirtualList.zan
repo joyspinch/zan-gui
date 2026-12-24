@@ -15,6 +15,7 @@ public class VirtualList : Control {
     [Event]
     public UiEvent Activate;
     private RowAt rowAt;
+    private RowRecycleAt rowRecycleAt;
     private int rowCount;
     private bool rowsStale;
     private int builtFirst;
@@ -35,6 +36,7 @@ public class VirtualList : Control {
         Select = new UiEvent();
         Activate = new UiEvent();
         this.rowAt = null;
+        this.rowRecycleAt = null;
         this.rowCount = 0;
         this.rowsStale = true;
         this.builtFirst = 0 - 1;
@@ -126,6 +128,7 @@ public class VirtualList : Control {
     public void SetItems(List<string> rows) {
         items = rows != null ? rows : new List<string>();
         rowAt = null;
+        rowRecycleAt = null;
         rowCount = 0;
         if (selected >= items.Count) { selected = -1; }
         rowHost.EnsureRecycleCapacity(64);
@@ -137,12 +140,17 @@ public class VirtualList : Control {
         this.MarkLayoutDirty(false); this.RequestRedraw();
     }
     public void SetRows(int count, RowAt build) {
+        this.SetRows(count, build, null);
+    }
+    public void SetRows(int count, RowAt build, RowRecycleAt recycle) {
         if (count < 0) { count = 0; }
-        if (build != rowAt || count != rowCount) {
+        RowRecycleAt effRecycle = build != null ? recycle : null;
+        if (build != rowAt || effRecycle != rowRecycleAt || count != rowCount) {
             rowAt = build;
+            rowRecycleAt = effRecycle;
             rowCount = count;
             selected = -1;
-            if (build != null) { rowHost.DisableRecycling(); }
+            if (build != null && rowRecycleAt == null) { rowHost.DisableRecycling(); }
             else { rowHost.EnsureRecycleCapacity(64); }
             this.ReleaseRows();
         }
@@ -237,6 +245,7 @@ public class VirtualList : Control {
         this.Arrange(bx, by, bw, bh);
         return rowHost.Row(index);
     }
+    public Control RowControl(int index) { return rowHost.Row(index); }
     private Control CreateRow(int index) {
         RowAt build = rowAt;
         if (build == null) {
@@ -252,7 +261,28 @@ public class VirtualList : Control {
             if (isSelected) { fresh.AddClass("selected"); }
             return fresh;
         }
-        Control row = build(index);
+        RowRecycleAt recycle = rowRecycleAt;
+        Control row = null;
+        if (recycle != null) {
+            for (int attempt = 0; attempt < 4; attempt = attempt + 1) {
+                Control candidate = rowHost.TakeRecycledRow(index);
+                if (candidate == null) { break; }
+                if (candidate.SelfDisabled()) { candidate.Disabled.Set(false); }
+                Control tried = recycle(candidate, index);
+                if (tried == candidate) {
+                    row = tried;
+                    break;
+                }
+                if (candidate.parent == null) {
+                    rowHost.ReturnRecycledRow(index, candidate);
+                }
+                if (tried != null) {
+                    row = tried;
+                    break;
+                }
+            }
+        }
+        if (row == null) { row = build(index); }
         return row != null ? row : Panel.Root("vrow");
     }
     private bool BuildVisible(App app, int first, int last) {
@@ -265,7 +295,7 @@ public class VirtualList : Control {
             if (complete) { this.SyncStringRows(); return true; }
         }
         int span = last - first;
-        if (rowAt == null) {
+        if (rowAt == null || rowRecycleAt != null) {
             int needed = span > 0 ? span * 2 : 64;
             if (needed < 64) { needed = 64; }
             rowHost.EnsureRecycleCapacity(needed);
