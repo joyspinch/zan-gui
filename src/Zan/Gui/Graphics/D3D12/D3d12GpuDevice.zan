@@ -88,7 +88,10 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private const int ProgMips = 5;
     private const int ProgStroke = 6;
     private const int ProgUnion = 7;
-    internal const int ProgCount = ProgUnion + 1;
+    private const int ProgOpaque = 8;
+    private const int ProgBitmap = 9;
+    private const int ProgText1 = 10;
+    internal const int ProgCount = ProgText1 + 1;
     private const int PipelineFormats = 3;
     private const int PipelineBlends = 8;
     internal const int FastPipelineCap = ProgCount * PipelineFormats * PipelineBlends;
@@ -509,10 +512,13 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         vsNames[ProgMips] = "zmips_vs";     psNames[ProgMips] = "zmips_fs";
         psNames[ProgStroke] = "zstroke_fs";
         psNames[ProgUnion] = "zunion_fs";
+        psNames[ProgOpaque] = "zopaque_fs";
+        psNames[ProgBitmap] = "zbitmap_fs";
+        psNames[ProgText1] = "ztext1_fs";
 
         for (int i = 0; i < ProgCount; i = i + 1) {
             string ce = "";
-            if (i == ProgStroke || i == ProgUnion) {
+            if (i == ProgStroke || i == ProgUnion || i == ProgOpaque || i == ProgBitmap || i == ProgText1) {
                 this.vsBlobs[i] = this.vsBlobs[ProgShape];
             } else if (i == ProgCmat) {
                 // 复用 zblur_vs
@@ -972,7 +978,8 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
 
     public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
         if (!this.ready) { return 0U; }
-        D3d12Tex t = this.CreateInternalTex(width, height, format, minFilter, magFilter, 1);
+        int mips = (minFilter == GpuFilter.LinearMipmapLinear && (width > 1 || height > 1)) ? ComputeMipLevels(width, height) : 1;
+        D3d12Tex t = this.CreateInternalTex(width, height, format, minFilter, magFilter, mips);
         if (t == null) { return 0U; }
         uint h = this.nextTex;
         this.nextTex = this.nextTex + 1U;
@@ -1502,6 +1509,61 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         return true;
     }
 
+    // 高频批次分类：全批纯不透明矩形 / 未旋转位图 / R8 字形且落在裁剪框内时，切换零 discard 单源快速通道。
+    private int ClassifyFastBatch(nint data, int count, out int blendOut) {
+        blendOut = this.wantBlend;
+        if (this.wantBlend != GpuBlend.SrcAlpha && this.wantBlend != GpuBlend.Premul && this.wantBlend != GpuBlend.Off) {
+            return ProgShape;
+        }
+        bool allOpaque = this.wantBlend == GpuBlend.SrcAlpha || this.wantBlend == GpuBlend.Off;
+        bool allBitmap = this.wantBlend == GpuBlend.SrcAlpha || this.wantBlend == GpuBlend.Premul;
+        bool allText1 = this.wantBlend == GpuBlend.SrcAlpha || this.wantBlend == GpuBlend.Premul;
+        for (int i = 0; i < count; i = i + 1) {
+            long o = (long)i * 38L;
+            if (NativeMemory.At<float>(data, o + 0L) < NativeMemory.At<float>(data, o + 30L)
+                || NativeMemory.At<float>(data, o + 1L) < NativeMemory.At<float>(data, o + 31L)
+                || NativeMemory.At<float>(data, o + 2L) > NativeMemory.At<float>(data, o + 32L)
+                || NativeMemory.At<float>(data, o + 3L) > NativeMemory.At<float>(data, o + 33L)) {
+                return ProgShape;
+            }
+            int kind = (int)NativeMemory.At<float>(data, o + 14L);
+            if (allOpaque) {
+                if (kind != 0 || NativeMemory.At<float>(data, o + 12L) > 0.0f
+                    || NativeMemory.At<float>(data, o + 13L) > 0.0f
+                    || NativeMemory.At<float>(data, o + 17L) >= -0.5f
+                    || NativeMemory.At<float>(data, o + 21L) < 0.9999f) {
+                    allOpaque = false;
+                }
+            }
+            if (allBitmap) {
+                if (kind != 10
+                    || NativeMemory.At<float>(data, o + 15L) > 0.5f
+                    || NativeMemory.At<float>(data, o + 16L) < 0.9999f
+                    || NativeMemory.At<float>(data, o + 17L) < -0.0001f
+                    || NativeMemory.At<float>(data, o + 17L) > 0.0001f) {
+                    allBitmap = false;
+                }
+            }
+            if (allText1 && kind != 5) {
+                allText1 = false;
+            }
+            if (!allOpaque && !allBitmap && !allText1) { return ProgShape; }
+        }
+        if (allOpaque) {
+            blendOut = GpuBlend.Off;
+            return ProgOpaque;
+        }
+        if (allBitmap) {
+            blendOut = GpuBlend.SrcAlpha;
+            return ProgBitmap;
+        }
+        if (allText1) {
+            blendOut = GpuBlend.SrcAlpha;
+            return ProgText1;
+        }
+        return ProgShape;
+    }
+
     public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
         if (quadCount <= 0 || instances == (nint)0 || !this.ready) { return; }
         long bytes = (long)quadCount * (long)BytesPerQuad;
@@ -1513,12 +1575,17 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         D3d12Tex t = this.BeginDraw(5);
         if (t == null) { return; }
         int prog = ProgShape;
-        if (!straightOver && this.wantBlend == GpuBlend.Max && t.DxgiFmt == DxgiR8 && IsStrokeBatch(instances, quadCount)) {
-            prog = ProgStroke;
-        } else if (!straightOver && this.wantBlend == GpuBlend.SrcAlpha && quadCount == 1 && NativeMemory.At<float>(instances, 14L) == 7.0f) {
-            prog = ProgUnion;
+        int effBlend = this.wantBlend;
+        if (!straightOver) {
+            if (this.wantBlend == GpuBlend.Max && t.DxgiFmt == DxgiR8 && IsStrokeBatch(instances, quadCount)) {
+                prog = ProgStroke;
+            } else if (this.wantBlend == GpuBlend.SrcAlpha && quadCount == 1 && NativeMemory.At<float>(instances, 14L) == 7.0f) {
+                prog = ProgUnion;
+            } else {
+                prog = this.ClassifyFastBatch(instances, quadCount, out effBlend);
+            }
         }
-        this.UsePsoAndTopo(prog, t.DxgiFmt, this.wantBlend, 5u); // TRIANGLESTRIP
+        this.UsePsoAndTopo(prog, t.DxgiFmt, effBlend, 5u); // TRIANGLESTRIP
         nint rc = this.scratch + (nint)16;
         NativeMemory.Write<float>(rc + (nint)0, vpW);
         NativeMemory.Write<float>(rc + (nint)4, vpH);
@@ -1919,7 +1986,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             for (int i = 0; i < this.fastPipelines.Length; i = i + 1) { this.fastPipelines[i] = (nint)0; }
         }
         for (int i = 0; i < ProgCount; i = i + 1) {
-            if (i != ProgCmat && i != ProgStroke && i != ProgUnion) { D3d12Api.Release(ref this.vsBlobs[i]); }
+            if (i != ProgCmat && i != ProgStroke && i != ProgUnion && i != ProgOpaque && i != ProgBitmap && i != ProgText1) { D3d12Api.Release(ref this.vsBlobs[i]); }
             else { this.vsBlobs[i] = (nint)0; }
             D3d12Api.Release(ref this.psBlobs[i]);
         }
