@@ -150,10 +150,16 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
     private int vpH;
     private uint[] wantTex;
     private int wantBlend;
+    private bool wantScissor;
+    private int wantScX0;
+    private int wantScY0;
+    private int wantScX1;
+    private int wantScY1;
 
     // 当前渲染编码器里已设下的状态
     private nint encPipe;
     private bool encVpValid;
+    private bool encScValid;
     private int encVpX;
     private int encVpY;
     private int encVpW;
@@ -624,6 +630,7 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
     private void ResetEncoderCache() {
         this.encPipe = (nint)0;
         this.encVpValid = false;
+        this.encScValid = false;
         for (int i = 0; i < 5; i = i + 1) {
             this.encTex[i] = (nint)(-1);
             this.encSamp[i] = (nint)(-1);
@@ -958,6 +965,7 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         this.encUVpW = -1.0f;
         NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, this.renc, this.selDraw, 3L, 0L, 3L);
         this.SetScissor(0, 0, t.Width, t.Height);
+        this.encScValid = false;
     }
 
     public void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h) {
@@ -1080,6 +1088,18 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         this.wantBlend = blend;
     }
 
+    public void SetDrawScissor(bool enabled, int x0, int y0, int x1, int y1) {
+        if (this.wantScissor == enabled && (!enabled || (this.wantScX0 == x0 && this.wantScY0 == y0 && this.wantScX1 == x1 && this.wantScY1 == y1))) {
+            return;
+        }
+        this.wantScissor = enabled;
+        this.wantScX0 = x0;
+        this.wantScY0 = y0;
+        this.wantScX1 = x1;
+        this.wantScY1 = y1;
+        this.encScValid = false;
+    }
+
     private void SetViewportRaw(int x, int y, int w, int h) {
         if (this.encVpValid && this.encVpX == x && this.encVpY == y && this.encVpW == w && this.encVpH == h) { return; }
         Marshal.WriteInt64(this.scratch, 128, NativeMemory.AsI64((double)x));
@@ -1124,6 +1144,20 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         }
         if (!this.BeginPass(th)) { return null; }
         this.SetViewportRaw(this.vpX, this.vpY, this.vpW, this.vpH);
+        if (!this.encScValid) {
+            if (this.wantScissor) {
+                int sx0 = this.wantScX0 < 0 ? 0 : this.wantScX0;
+                int sy0 = this.wantScY0 < 0 ? 0 : this.wantScY0;
+                int sx1 = this.wantScX1 > t.Width ? t.Width : this.wantScX1;
+                int sy1 = this.wantScY1 > t.Height ? t.Height : this.wantScY1;
+                if (sx1 < sx0) { sx1 = sx0; }
+                if (sy1 < sy0) { sy1 = sy0; }
+                this.SetScissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            } else {
+                this.SetScissor(0, 0, t.Width, t.Height);
+            }
+            this.encScValid = true;
+        }
         nint defaultSamp = this.Sampler(GpuFilter.Nearest, GpuFilter.Nearest);
         for (int i = 0; i < unitsUsed; i = i + 1) {
             uint u = this.wantTex[i];

@@ -107,6 +107,8 @@ public class GuiGlBatcher : IDisposable {
     public bool ForceShaderOver;
     // 矢量图块共享图集：绑定纹理是它时，Flush 先把脏区上传。
     public GuiGlTileAtlas TileAtlas;
+    // 引擎级自动瓦片帧差分记录器（可选，由 GuiGlBackend 挂载）。
+    internal GuiGlFrameDiff FrameDiff;
     // 调用方已逐像素证明新的强制 shader-over 四边形与本批所有 shader-over 四边形无共同
     // 落墨像素时置位，跳过矩形重叠判定（本批若有固定功能四边形仍会先提交）。
     public bool SkipOverOverlapCheck;
@@ -224,6 +226,9 @@ public class GuiGlBatcher : IDisposable {
     public void ClearClip() { this.hasClipScissor = false; }
 
     internal void FlushBeforeOverwrite(uint textureId) {
+        if (textureId != 0U && this.FrameDiff != null && this.FrameDiff.IsRecording) {
+            this.FrameDiff.Abort(this.context);
+        }
         if (textureId != 0U && textureId == this.boundTexture && this.samplesBitmap && this.floatCount > 0) { Flush(); }
     }
 
@@ -1772,6 +1777,25 @@ public class GuiGlBatcher : IDisposable {
             return;
         }
 
+        // 若自动瓦片帧差分正在录制当前目标：先尝试零分配录进帧命令缓冲，跳过即时 GPU 提交；
+        // 遇到不支持的混合模式/外部特性时立即中止并回放已录批次，再无缝走原路径。
+        if (this.FrameDiff != null && this.FrameDiff.IsRecordingFor(t.SurfaceId)) {
+            bool canRecord = this.mode == ModeBlend && !this.hasShaderOver &&
+                             this.boundTextureU == 0U && this.boundTextureV == 0U &&
+                             (this.TileAtlas == null || this.boundTexture == 0U || this.boundTexture != this.TileAtlas.Texture);
+            if (canRecord && this.FrameDiff.TryRecordBatch(
+                    t, this.verts, quadCount, this.boundTexture,
+                    this.context.Atlas1Texture, this.context.Atlas4Texture,
+                    this.context.Atlas1Epoch, this.context.Atlas4Epoch, lcd)) {
+                this.targetSurface.Painted = true;
+                this.floatCount = 0;
+                this.hasShaderOver = false;
+                this.pendAny = false;
+                return;
+            }
+            this.FrameDiff.Abort(this.context);
+        }
+
         // 大块不透明底色用设备清除，余下实例保持顺序和原批次。小图元不拆批。
         int first = 0;
         if (background != 0U) {
@@ -1933,6 +1957,7 @@ public class GuiGlBatcher : IDisposable {
         ReleaseGlResources();
         this.floatCount = 0;
         this.targetSurface = null;
+        this.FrameDiff = null;
         this.context = null;
         this.disposed = true;
     }

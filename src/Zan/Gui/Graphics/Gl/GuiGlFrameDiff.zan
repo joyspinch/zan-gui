@@ -1,0 +1,519 @@
+// GuiGlFrameDiff.zan: Engine-level automatic tile-based frame diffing & scissored dirty-region replay.
+// Records immediate-mode batches after a full opaque ClearRect, hashes each 32x16 screen tile's
+// draw commands, skips zero-change frames completely, and replays only dirty-region quads with
+// hardware scissoring + DXGI/Metal partial-region presentation.
+
+using System;
+using Zan.Gui.Graphics.Gpu;
+
+namespace Zan.Gui.Graphics.Gl;
+
+internal class GuiGlFrameDiff {
+    public const int GridCols = 32;
+    public const int GridRows = 16;
+    public const int TileCount = GridCols * GridRows;
+    private const int FloatsPerQuad = GuiGlBatcher.FloatsPerQuad;
+    private const int MaxRecordedQuads = 65536;
+    private const ulong FnvOffset = 0xCBF29CE484222325UL;
+    private const ulong FnvPrime = 0x100000001B3UL;
+
+    private bool recording;
+    private int surfaceId;
+    private GuiGlSurfaceTarget activeTarget;
+    private int frameW;
+    private int frameH;
+    private uint clearColor;
+    private float clearR;
+    private float clearG;
+    private float clearB;
+    private float clearA;
+    private bool clearOpaque;
+
+    // Zero-allocation reusable frame buffers
+    private float[] quadBuf;
+    private int quadCount;
+    private float[] replayBuf;
+    private ulong[] curHash;
+
+    // Parallel primitive batch metadata arrays
+    private int[] bQuadStart;
+    private int[] bQuadCount;
+    private uint[] bTex;
+    private uint[] bAtlas1;
+    private uint[] bAtlas4;
+    private ulong[] bEp1;
+    private ulong[] bEp4;
+    private bool[] bLcd;
+    private int batchCount;
+
+    public GuiGlFrameDiff() {
+        this.quadBuf = new float[2048 * FloatsPerQuad];
+        this.replayBuf = new float[1024 * FloatsPerQuad];
+        this.curHash = new ulong[TileCount];
+        this.AllocBatchArrays(64);
+    }
+
+    private void AllocBatchArrays(int cap) {
+        this.bQuadStart = new int[cap];
+        this.bQuadCount = new int[cap];
+        this.bTex = new uint[cap];
+        this.bAtlas1 = new uint[cap];
+        this.bAtlas4 = new uint[cap];
+        this.bEp1 = new ulong[cap];
+        this.bEp4 = new ulong[cap];
+        this.bLcd = new bool[cap];
+    }
+
+    private void EnsureBatchCapacity(int need) {
+        if (need <= this.bQuadStart.Length) { return; }
+        int cap = this.bQuadStart.Length * 2;
+        while (cap < need) { cap = cap * 2; }
+        int[] ns = new int[cap];
+        int[] nc = new int[cap];
+        uint[] nt = new uint[cap];
+        uint[] na1 = new uint[cap];
+        uint[] na4 = new uint[cap];
+        ulong[] ne1 = new ulong[cap];
+        ulong[] ne4 = new ulong[cap];
+        bool[] nl = new bool[cap];
+        int n = this.batchCount;
+        for (int i = 0; i < n; i = i + 1) {
+            ns[i] = this.bQuadStart[i];
+            nc[i] = this.bQuadCount[i];
+            nt[i] = this.bTex[i];
+            na1[i] = this.bAtlas1[i];
+            na4[i] = this.bAtlas4[i];
+            ne1[i] = this.bEp1[i];
+            ne4[i] = this.bEp4[i];
+            nl[i] = this.bLcd[i];
+        }
+        this.bQuadStart = ns;
+        this.bQuadCount = nc;
+        this.bTex = nt;
+        this.bAtlas1 = na1;
+        this.bAtlas4 = na4;
+        this.bEp1 = ne1;
+        this.bEp4 = ne4;
+        this.bLcd = nl;
+    }
+
+    private void EnsureQuadCapacity(int needQuads) {
+        int needFloats = needQuads * FloatsPerQuad;
+        if (needFloats <= this.quadBuf.Length) { return; }
+        int capFloats = this.quadBuf.Length * 2;
+        while (capFloats < needFloats) { capFloats = capFloats * 2; }
+        float[] next = new float[capFloats];
+        if (this.quadCount > 0) {
+            NativeMemory.Copy((nint)next, (nint)this.quadBuf, (nint)((long)this.quadCount * (long)FloatsPerQuad * 4L));
+        }
+        this.quadBuf = next;
+    }
+
+    private void EnsureReplayCapacity(int needQuads) {
+        int needFloats = needQuads * FloatsPerQuad;
+        if (needFloats <= this.replayBuf.Length) { return; }
+        int capFloats = this.replayBuf.Length * 2;
+        while (capFloats < needFloats) { capFloats = capFloats * 2; }
+        this.replayBuf = new float[capFloats];
+    }
+
+    public bool IsRecording { get { return this.recording; } }
+
+    public bool IsRecordingFor(int sid) { return this.recording && this.surfaceId == sid; }
+
+    public void BeginFrame(GuiGlSurfaceTarget t, uint color, float r, float g, float b, float a, bool opaque) {
+        this.recording = true;
+        this.surfaceId = t.SurfaceId;
+        this.activeTarget = t;
+        this.frameW = t.Width;
+        this.frameH = t.Height;
+        this.clearColor = color;
+        this.clearR = r;
+        this.clearG = g;
+        this.clearB = b;
+        this.clearA = a;
+        this.clearOpaque = opaque;
+        this.quadCount = 0;
+        this.batchCount = 0;
+        t.CpuAhead = false;
+        t.OpaqueDst = opaque;
+        t.ResetBaseClear(color);
+    }
+
+    public bool TryRecordBatch(
+        GuiGlSurfaceTarget t,
+        float[] verts,
+        int qCount,
+        uint boundTex,
+        uint atlas1Tex,
+        uint atlas4Tex,
+        ulong ep1,
+        ulong ep4,
+        bool lcd
+    ) {
+        if (!this.recording || t == null || t.SurfaceId != this.surfaceId ||
+            t.Width != this.frameW || t.Height != this.frameH) { return false; }
+        if (qCount <= 0) { return true; }
+        if (this.quadCount + qCount > MaxRecordedQuads) { return false; }
+        this.EnsureQuadCapacity(this.quadCount + qCount);
+        this.EnsureBatchCapacity(this.batchCount + 1);
+
+        int dstFloatOff = this.quadCount * FloatsPerQuad;
+        NativeMemory.Copy(
+            (nint)this.quadBuf + (nint)((long)dstFloatOff * 4L),
+            (nint)verts,
+            (nint)((long)qCount * (long)FloatsPerQuad * 4L)
+        );
+
+        int bi = this.batchCount;
+        this.bQuadStart[bi] = this.quadCount;
+        this.bQuadCount[bi] = qCount;
+        this.bTex[bi] = boundTex;
+        this.bAtlas1[bi] = atlas1Tex;
+        this.bAtlas4[bi] = atlas4Tex;
+        this.bEp1[bi] = ep1;
+        this.bEp4[bi] = ep4;
+        this.bLcd[bi] = lcd;
+        this.batchCount = bi + 1;
+        this.quadCount = this.quadCount + qCount;
+        return true;
+    }
+
+    public void DiscardForSurface(int sid) {
+        if (!this.recording || this.surfaceId != sid) { return; }
+        this.recording = false;
+        this.activeTarget = null;
+        this.surfaceId = 0;
+        this.quadCount = 0;
+        this.batchCount = 0;
+    }
+
+    public void Abort(GuiGlContext ctx) {
+        if (!this.recording) { return; }
+        GuiGlSurfaceTarget t = this.activeTarget;
+        uint cc = this.clearColor;
+        float r = this.clearR;
+        float g = this.clearG;
+        float b = this.clearB;
+        float a = this.clearA;
+        bool opaque = this.clearOpaque;
+        int bc = this.batchCount;
+
+        this.recording = false;
+        this.activeTarget = null;
+        this.surfaceId = 0;
+
+        if (t == null || t.Fbo == 0U || ctx == null || !ctx.IsReady) {
+            this.quadCount = 0;
+            this.batchCount = 0;
+            return;
+        }
+        t.TileDiffValid = false;
+        this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+        this.quadCount = 0;
+        this.batchCount = 0;
+    }
+
+    [AlwaysInline]
+    private static int FloorInt(float v) { int i = (int)v; return (float)i > v ? i - 1 : i; }
+
+    [AlwaysInline]
+    private static int CeilInt(float v) { int i = (int)v; return (float)i < v ? i + 1 : i; }
+
+    [AlwaysInline]
+    private static void ComputeQuadBounds(
+        float[] qbuf,
+        int o,
+        out float bx0,
+        out float by0,
+        out float bx1,
+        out float by1
+    ) {
+        if (qbuf[o + 14] == (float)GuiGlBatcher.KindBitmap) {
+            float sinA = qbuf[o + 17];
+            if (sinA > 0.0001f || sinA < -0.0001f) {
+                float cosA = qbuf[o + 16];
+                float absC = cosA < 0.0f ? -cosA : cosA;
+                float absS = sinA < 0.0f ? -sinA : sinA;
+                float cx = qbuf[o + 8];
+                float cy = qbuf[o + 9];
+                float hw = qbuf[o + 10];
+                float hh = qbuf[o + 11];
+                float extX = hw * absC + hh * absS;
+                float extY = hw * absS + hh * absC;
+                float x0 = cx - extX;
+                float y0 = cy - extY;
+                float x1 = cx + extX;
+                float y1 = cy + extY;
+                float clX0 = qbuf[o + 30];
+                float clY0 = qbuf[o + 31];
+                float clX1 = qbuf[o + 32];
+                float clY1 = qbuf[o + 33];
+                bx0 = x0 > clX0 ? x0 : clX0;
+                by0 = y0 > clY0 ? y0 : clY0;
+                bx1 = x1 < clX1 ? x1 : clX1;
+                by1 = y1 < clY1 ? y1 : clY1;
+                return;
+            }
+        }
+        bx0 = qbuf[o + 0];
+        by0 = qbuf[o + 1];
+        bx1 = qbuf[o + 2];
+        by1 = qbuf[o + 3];
+    }
+
+    private void ReplayFull(
+        IGpuDevice dev,
+        GuiGlSurfaceTarget t,
+        uint cc,
+        float r,
+        float g,
+        float b,
+        float a,
+        bool opaque,
+        int bc
+    ) {
+        dev.SetDrawScissor(false, 0, 0, 0, 0);
+        dev.Clear(t.Fbo, false, 0, 0, 0, 0, r, g, b, a);
+        t.NoteFullClear(cc, opaque);
+        if (bc <= 0) { return; }
+        nint basePtr = (nint)this.quadBuf;
+        float fw = (float)t.Width;
+        float fh = (float)t.Height;
+        for (int bi = 0; bi < bc; bi = bi + 1) {
+            int qCnt = this.bQuadCount[bi];
+            if (qCnt <= 0) { continue; }
+            int qStart = this.bQuadStart[bi];
+            if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
+            if (this.bTex[bi] != 0U) { dev.BindTexture(2, this.bTex[bi]); }
+            dev.BindTexture(3, this.bAtlas1[bi]);
+            dev.BindTexture(4, this.bAtlas4[bi]);
+            dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
+            dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
+            dev.DrawShapes(basePtr + (nint)((long)qStart * (long)FloatsPerQuad * 4L), qCnt, fw, fh, false);
+        }
+        t.GpuDirtyAll = true;
+        t.GpuAhead = true;
+    }
+
+    private void ReplayScissored(
+        IGpuDevice dev,
+        GuiGlSurfaceTarget t,
+        float r,
+        float g,
+        float b,
+        float a,
+        bool opaque,
+        int bc,
+        int dx0,
+        int dy0,
+        int dx1,
+        int dy1
+    ) {
+        int glY0 = t.Height - dy1;
+        int glY1 = t.Height - dy0;
+        dev.Clear(t.Fbo, true, dx0, glY0, dx1, glY1, r, g, b, a);
+        dev.SetDrawScissor(true, dx0, glY0, dx1, glY1);
+
+        float fdx0 = (float)dx0;
+        float fdy0 = (float)dy0;
+        float fdx1 = (float)dx1;
+        float fdy1 = (float)dy1;
+        float[] qbuf = this.quadBuf;
+        nint srcBase = (nint)qbuf;
+        float fw = (float)t.Width;
+        float fh = (float)t.Height;
+
+        for (int bi = 0; bi < bc; bi = bi + 1) {
+            int qCnt = this.bQuadCount[bi];
+            if (qCnt <= 0) { continue; }
+            int qStart = this.bQuadStart[bi];
+            this.EnsureReplayCapacity(qCnt);
+            nint dstBase = (nint)this.replayBuf;
+            int kept = 0;
+            for (int i = 0; i < qCnt; i = i + 1) {
+                int o = (qStart + i) * FloatsPerQuad;
+                float qx0 = 0.0f; float qy0 = 0.0f; float qx1 = 0.0f; float qy1 = 0.0f;
+                ComputeQuadBounds(qbuf, o, out qx0, out qy0, out qx1, out qy1);
+                if (qx1 <= fdx0 || qx0 >= fdx1 || qy1 <= fdy0 || qy0 >= fdy1) { continue; }
+                NativeMemory.Copy(
+                    dstBase + (nint)((long)kept * (long)FloatsPerQuad * 4L),
+                    srcBase + (nint)((long)o * 4L),
+                    (nint)(FloatsPerQuad * 4)
+                );
+                kept = kept + 1;
+            }
+            if (kept <= 0) { continue; }
+            if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
+            if (this.bTex[bi] != 0U) { dev.BindTexture(2, this.bTex[bi]); }
+            dev.BindTexture(3, this.bAtlas1[bi]);
+            dev.BindTexture(4, this.bAtlas4[bi]);
+            dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
+            dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
+            dev.DrawShapes(dstBase, kept, fw, fh, false);
+        }
+
+        dev.SetDrawScissor(false, 0, 0, 0, 0);
+        t.CpuAhead = false;
+        t.OpaqueDst = opaque;
+        t.HasReadbackClear = false;
+        t.NoteGpuWrite(dx0, dy0, dx1, dy1);
+        t.GpuAhead = true;
+        t.PresentDirtyAll = false;
+    }
+
+    // Returns: 0 = not recording for t, 1 = zero-change skip, 2 = replayed (partial or full).
+    public int CommitAndReplay(GuiGlContext ctx, GuiGlSurfaceTarget t, bool allowZeroSkip) {
+        if (!this.recording || t == null || t.SurfaceId != this.surfaceId) { return 0; }
+        uint cc = this.clearColor;
+        float r = this.clearR;
+        float g = this.clearG;
+        float b = this.clearB;
+        float a = this.clearA;
+        bool opaque = this.clearOpaque;
+        int bc = this.batchCount;
+
+        this.recording = false;
+        this.activeTarget = null;
+        this.surfaceId = 0;
+
+        int w = t.Width;
+        int h = t.Height;
+        if (w <= 0 || h <= 0 || w != this.frameW || h != this.frameH || ctx == null || !ctx.IsReady) {
+            t.TileDiffValid = false;
+            if (ctx != null && ctx.IsReady && t.Fbo != 0U) {
+                this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+            }
+            this.quadCount = 0;
+            this.batchCount = 0;
+            return 2;
+        }
+
+        // 1. Seed 32x16 tile hashes with clear color
+        ulong seed = (FnvOffset ^ (((ulong)cc << 1) | (opaque ? 1UL : 0UL))) * FnvPrime;
+        ulong[] ch = this.curHash;
+        for (int i = 0; i < TileCount; i = i + 1) { ch[i] = seed; }
+
+        int tileW = (w + GridCols - 1) / GridCols;
+        int tileH = (h + GridRows - 1) / GridRows;
+        if (tileW < 1) { tileW = 1; }
+        if (tileH < 1) { tileH = 1; }
+
+        // 2. Hash every recorded quad into all tiles its screen bbox overlaps
+        float[] qbuf = this.quadBuf;
+        nint quadBasePtr = (nint)qbuf;
+        for (int bi = 0; bi < bc; bi = bi + 1) {
+            int qCnt = this.bQuadCount[bi];
+            if (qCnt <= 0) { continue; }
+            ulong bk = FnvOffset;
+            bk = (bk ^ (ulong)this.bTex[bi]) * FnvPrime;
+            bk = (bk ^ (ulong)this.bAtlas1[bi]) * FnvPrime;
+            bk = (bk ^ (ulong)this.bAtlas4[bi]) * FnvPrime;
+            bk = (bk ^ this.bEp1[bi]) * FnvPrime;
+            bk = (bk ^ this.bEp4[bi]) * FnvPrime;
+            if (this.bLcd[bi]) { bk = (bk ^ 1UL) * FnvPrime; }
+            if (t.PremultipliedAlpha) { bk = (bk ^ 2UL) * FnvPrime; }
+
+            int qStart = this.bQuadStart[bi];
+            for (int i = 0; i < qCnt; i = i + 1) {
+                int o = (qStart + i) * FloatsPerQuad;
+                float qx0 = 0.0f; float qy0 = 0.0f; float qx1 = 0.0f; float qy1 = 0.0f;
+                ComputeQuadBounds(qbuf, o, out qx0, out qy0, out qx1, out qy1);
+                int ix0 = FloorInt(qx0);
+                int iy0 = FloorInt(qy0);
+                int ix1 = CeilInt(qx1);
+                int iy1 = CeilInt(qy1);
+                if (ix0 < 0) { ix0 = 0; }
+                if (iy0 < 0) { iy0 = 0; }
+                if (ix1 > w) { ix1 = w; }
+                if (iy1 > h) { iy1 = h; }
+                if (ix1 <= ix0 || iy1 <= iy0) { continue; }
+
+                ulong qh = bk;
+                nint qp = quadBasePtr + (nint)((long)o * 4L);
+                for (int k = 0; k < 19; k = k + 1) {
+                    qh = (qh ^ NativeMemory.At<ulong>(qp, (long)k)) * FnvPrime;
+                }
+
+                int tx0 = ix0 / tileW;
+                int tx1 = (ix1 - 1) / tileW;
+                int ty0 = iy0 / tileH;
+                int ty1 = (iy1 - 1) / tileH;
+                if (tx1 >= GridCols) { tx1 = GridCols - 1; }
+                if (ty1 >= GridRows) { ty1 = GridRows - 1; }
+                for (int ty = ty0; ty <= ty1; ty = ty + 1) {
+                    int row = ty * GridCols;
+                    for (int tx = tx0; tx <= tx1; tx = tx + 1) {
+                        ch[row + tx] = (ch[row + tx] ^ qh) * FnvPrime;
+                    }
+                }
+            }
+        }
+
+        // 3. Diff against previous frame's tile hashes
+        bool hadPrev = t.TileDiffValid && t.PrevTileHash != null && t.TileDiffW == w && t.TileDiffH == h;
+        if (t.PrevTileHash == null || t.PrevTileHash.Length < TileCount) { t.PrevTileHash = new ulong[TileCount]; }
+        ulong[] prev = t.PrevTileHash;
+        int dtx0 = GridCols;
+        int dty0 = GridRows;
+        int dtx1 = -1;
+        int dty1 = -1;
+        int dirtyTiles = 0;
+        if (hadPrev) {
+            for (int ty = 0; ty < GridRows; ty = ty + 1) {
+                int row = ty * GridCols;
+                for (int tx = 0; tx < GridCols; tx = tx + 1) {
+                    int idx = row + tx;
+                    ulong nh = ch[idx];
+                    if (prev[idx] != nh) {
+                        prev[idx] = nh;
+                        dirtyTiles = dirtyTiles + 1;
+                        if (tx < dtx0) { dtx0 = tx; }
+                        if (tx > dtx1) { dtx1 = tx; }
+                        if (ty < dty0) { dty0 = ty; }
+                        if (ty > dty1) { dty1 = ty; }
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < TileCount; i = i + 1) { prev[i] = ch[i]; }
+        }
+        t.TileDiffW = w;
+        t.TileDiffH = h;
+        t.TileDiffValid = true;
+
+        // 4. Dispatch zero-skip, partial scissored replay, or full replay
+        if (!hadPrev) {
+            this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+            this.quadCount = 0;
+            this.batchCount = 0;
+            return 2;
+        }
+        if (dirtyTiles == 0) {
+            this.quadCount = 0;
+            this.batchCount = 0;
+            if (allowZeroSkip) { return 1; }
+            // Target FBO already holds identical pixels; let Present copy to backbuffer.
+            t.PresentDirtyAll = true;
+            return 2;
+        }
+
+        int dx0 = dtx0 * tileW;
+        int dy0 = dty0 * tileH;
+        int dx1 = (dtx1 + 1) * tileW;
+        int dy1 = (dty1 + 1) * tileH;
+        if (dx1 > w) { dx1 = w; }
+        if (dy1 > h) { dy1 = h; }
+
+        long dirtyArea = (long)(dx1 - dx0) * (long)(dy1 - dy0);
+        long fullArea = (long)w * (long)h;
+        if (dirtyArea * 4L >= fullArea * 3L) {
+            this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+        } else {
+            this.ReplayScissored(ctx.Device, t, r, g, b, a, opaque, bc, dx0, dy0, dx1, dy1);
+        }
+        this.quadCount = 0;
+        this.batchCount = 0;
+        return 2;
+    }
+}
