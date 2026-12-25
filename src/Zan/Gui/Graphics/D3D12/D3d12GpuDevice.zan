@@ -89,17 +89,9 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private const int ProgMips = 5;
     private const int ProgStroke = 6;
     private const int ProgUnion = 7;
-    private const int ProgOpaque = 8;
-    private const int ProgBitmap = 9;
-    private const int ProgText1 = 10;
-    private const int ProgText4 = 11;
-    private const int ProgRound = 12;
-    private const int ProgRadial = 13;
-    private const int ProgCircle = 14;
-    private const int ProgGrad = 15;
-    private const int ProgPoly = 16;
-    private const int ProgCapsule = 17;
-    internal const int ProgCount = ProgCapsule + 1;
+    private const int ProgFast = 8;
+    private const int ProgFastLcd = 9;
+    internal const int ProgCount = ProgFastLcd + 1;
     private const int PipelineFormats = 3;
     private const int PipelineBlends = 8;
     internal const int FastPipelineCap = ProgCount * PipelineFormats * PipelineBlends;
@@ -212,6 +204,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private int statsFrames;
     private int statsDirty;
     private long statsDraws;
+    private long statsBatches;
     private long statsSubmits;
     private long statsFastQuads;
     private long statsUberQuads;
@@ -220,6 +213,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private long statsStartUs;
 
     public static long DrawCalls = 0L;
+    public static long Batches = 0L;
     public static long Submits = 0L;
     public static long FastQuads = 0L;
     public static long UberQuads = 0L;
@@ -561,23 +555,15 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         vsNames[ProgMips] = "zmips_vs";     psNames[ProgMips] = "zmips_fs";
         psNames[ProgStroke] = "zstroke_fs";
         psNames[ProgUnion] = "zunion_fs";
-        vsNames[ProgOpaque] = "zfast_vs";   psNames[ProgOpaque] = "zopaque_fs";
-        psNames[ProgBitmap] = "zbitmap_fs";
-        psNames[ProgText1] = "ztext1_fs";
-        psNames[ProgText4] = "ztext4_fs";
-        vsNames[ProgRound] = "zround_vs";   psNames[ProgRound] = "zround_fs";
-        vsNames[ProgRadial] = "zradial_vs"; psNames[ProgRadial] = "zradial_fs";
-        vsNames[ProgCircle] = "zcircle_vs"; psNames[ProgCircle] = "zcircle_fs";
-        vsNames[ProgGrad] = "zgrad_vs";     psNames[ProgGrad] = "zgrad_fs";
-        vsNames[ProgPoly] = "zpoly_vs";     psNames[ProgPoly] = "zpoly_fs";
-        vsNames[ProgCapsule] = "zcapsule_vs"; psNames[ProgCapsule] = "zcapsule_fs";
+        vsNames[ProgFast] = "zfast_all_vs"; psNames[ProgFast] = "zfast_all_fs";
+        psNames[ProgFastLcd] = "zfast_all_lcd_fs";
 
         for (int i = 0; i < ProgCount; i = i + 1) {
             string ce = "";
             if (i == ProgStroke || i == ProgUnion) {
                 this.vsBlobs[i] = this.vsBlobs[ProgShape];
-            } else if (i == ProgBitmap || i == ProgText1 || i == ProgText4) {
-                this.vsBlobs[i] = this.vsBlobs[ProgOpaque];
+            } else if (i == ProgFastLcd) {
+                this.vsBlobs[i] = this.vsBlobs[ProgFast];
             } else if (i == ProgCmat) {
                 // 复用 zblur_vs
                 this.vsBlobs[i] = this.vsBlobs[ProgBlur];
@@ -1579,7 +1565,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         return true;
     }
 
-    // 逐 Quad 轻量快路径分类：混合批次可按连续子段直接分流到轻量着色器，彻底摆脱整批回落 uber 着色器。
+    // 逐 Quad 轻量快路径分类：所有轻量图元统一走 ProgFast/ProgFastLcd 超级轻量着色器，整批合为单次 DrawInstanced。
     private static int ClassifyFastQuad(nint data, int idx, int wantBlend, out int blendOut) {
         blendOut = wantBlend;
         long o = (long)idx * 38L;
@@ -1590,42 +1576,28 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             return ProgShape;
         }
         int kind = (int)NativeMemory.At<float>(data, o + 14L);
+        if (wantBlend == GpuBlend.Premul) {
+            return kind == 6 ? ProgFastLcd : ProgShape;
+        }
         if (kind == 0) {
             float gdir = NativeMemory.At<float>(data, o + 17L);
             if (gdir < -0.5f) {
                 if (NativeMemory.At<float>(data, o + 12L) <= 0.0f && NativeMemory.At<float>(data, o + 13L) <= 0.0f) {
-                    if (NativeMemory.At<float>(data, o + 21L) >= 0.9999f) {
-                        blendOut = GpuBlend.Off;
-                        return ProgOpaque;
-                    }
-                    if (wantBlend != GpuBlend.Off) {
-                        blendOut = GpuBlend.SrcAlpha;
-                        return ProgOpaque;
+                    if (wantBlend != GpuBlend.Off || NativeMemory.At<float>(data, o + 21L) >= 0.9999f) {
+                        return ProgFast;
                     }
                 } else if (wantBlend != GpuBlend.Off) {
-                    blendOut = GpuBlend.SrcAlpha;
-                    return ProgRound;
+                    return ProgFast;
                 }
             } else if (NativeMemory.At<float>(data, o + 16L) <= 0.5f) {
-                if (NativeMemory.At<float>(data, o + 12L) <= 0.0f && NativeMemory.At<float>(data, o + 13L) <= 0.0f
-                    && NativeMemory.At<float>(data, o + 21L) >= 0.9999f && NativeMemory.At<float>(data, o + 25L) >= 0.9999f) {
-                    blendOut = GpuBlend.Off;
-                    return ProgGrad;
-                }
-                if (wantBlend != GpuBlend.Off) {
-                    blendOut = GpuBlend.SrcAlpha;
-                    return ProgGrad;
+                if (wantBlend != GpuBlend.Off
+                    || (NativeMemory.At<float>(data, o + 12L) <= 0.0f && NativeMemory.At<float>(data, o + 13L) <= 0.0f
+                        && NativeMemory.At<float>(data, o + 21L) >= 0.9999f && NativeMemory.At<float>(data, o + 25L) >= 0.9999f)) {
+                    return ProgFast;
                 }
             }
-        } else if (kind == 1 && wantBlend != GpuBlend.Off) {
-            blendOut = GpuBlend.SrcAlpha;
-            return ProgCircle;
-        } else if (kind == 2 && wantBlend != GpuBlend.Off) {
-            blendOut = GpuBlend.SrcAlpha;
-            return ProgRadial;
-        } else if (kind == 19 && wantBlend != GpuBlend.Off) {
-            blendOut = GpuBlend.SrcAlpha;
-            return ProgPoly;
+        } else if ((kind == 1 || kind == 2 || kind == 19) && wantBlend != GpuBlend.Off) {
+            return ProgFast;
         } else if (kind == 4 && wantBlend != GpuBlend.Off && NativeMemory.At<float>(data, o + 15L) <= 0.5f) {
             float pad = NativeMemory.At<float>(data, o + 12L) + 1.5f;
             float sx0 = NativeMemory.At<float>(data, o + 34L);
@@ -1638,23 +1610,17 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             float cy1 = NativeMemory.At<float>(data, o + 33L);
             if (sx0 - pad >= cx0 && sx1 - pad >= cx0 && sy0 - pad >= cy0 && sy1 - pad >= cy0
                 && sx0 + pad <= cx1 && sx1 + pad <= cx1 && sy0 + pad <= cy1 && sy1 + pad <= cy1) {
-                blendOut = GpuBlend.SrcAlpha;
-                return ProgCapsule;
+                return ProgFast;
             }
         } else if (kind == 10 && wantBlend != GpuBlend.Off) {
             if (NativeMemory.At<float>(data, o + 15L) <= 0.5f
                 && NativeMemory.At<float>(data, o + 16L) >= 0.9999f
                 && NativeMemory.At<float>(data, o + 17L) >= -0.0001f
                 && NativeMemory.At<float>(data, o + 17L) <= 0.0001f) {
-                blendOut = GpuBlend.SrcAlpha;
-                return ProgBitmap;
+                return ProgFast;
             }
         } else if (kind == 5 && wantBlend != GpuBlend.Off) {
-            blendOut = GpuBlend.SrcAlpha;
-            return ProgText1;
-        } else if (kind == 6 && wantBlend == GpuBlend.Premul) {
-            blendOut = GpuBlend.Premul;
-            return ProgText4;
+            return ProgFast;
         }
         return ProgShape;
     }
@@ -1669,6 +1635,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
 
         D3d12Tex t = this.BeginDraw(5);
         if (t == null) { return; }
+        D3d12GpuDevice.Batches = D3d12GpuDevice.Batches + 1L;
         nint rc = this.scratch + (nint)16;
         NativeMemory.Write<float>(rc + (nint)0, vpW);
         NativeMemory.Write<float>(rc + (nint)4, vpH);
@@ -2034,6 +2001,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
                 long elapsedUs = nowUs - this.statsStartUs;
                 int fps = elapsedUs > 0L ? (int)(60000000L / elapsedUs) : 0;
                 long dDraws = D3d12GpuDevice.DrawCalls - this.statsDraws;
+                long dBatches = D3d12GpuDevice.Batches - this.statsBatches;
                 long dSub = D3d12GpuDevice.Submits - this.statsSubmits;
                 long dFast = D3d12GpuDevice.FastQuads - this.statsFastQuads;
                 long dUber = D3d12GpuDevice.UberQuads - this.statsUberQuads;
@@ -2043,6 +2011,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
                     + " res=" + Convert.ToString(width) + "x" + Convert.ToString(height)
                     + " dirty=" + Convert.ToString(this.statsDirty) + "/60"
                     + " draws/f=" + Convert.ToString(dDraws / 60L)
+                    + " batches/f=" + Convert.ToString(dBatches / 60L)
                     + " submits/f=" + Convert.ToString(dSub / 60L)
                     + " fastQ/f=" + Convert.ToString(dFast / 60L)
                     + " uberQ/f=" + Convert.ToString(dUber / 60L)
@@ -2053,6 +2022,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
                 this.statsDirty = 0;
                 this.statsStartUs = nowUs;
                 this.statsDraws = D3d12GpuDevice.DrawCalls;
+                this.statsBatches = D3d12GpuDevice.Batches;
                 this.statsSubmits = D3d12GpuDevice.Submits;
                 this.statsFastQuads = D3d12GpuDevice.FastQuads;
                 this.statsUberQuads = D3d12GpuDevice.UberQuads;
@@ -2143,7 +2113,7 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             for (int i = 0; i < this.fastPipelines.Length; i = i + 1) { this.fastPipelines[i] = (nint)0; }
         }
         for (int i = 0; i < ProgCount; i = i + 1) {
-            if (i != ProgCmat && i != ProgStroke && i != ProgUnion && i != ProgBitmap && i != ProgText1 && i != ProgText4) { D3d12Api.Release(ref this.vsBlobs[i]); }
+            if (i != ProgCmat && i != ProgStroke && i != ProgUnion && i != ProgFastLcd) { D3d12Api.Release(ref this.vsBlobs[i]); }
             else { this.vsBlobs[i] = (nint)0; }
             D3d12Api.Release(ref this.psBlobs[i]);
         }
