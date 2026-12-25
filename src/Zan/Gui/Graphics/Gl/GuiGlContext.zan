@@ -805,6 +805,7 @@ public class GuiGlContext : IDisposable {
         if (!MakeCurrent()) { return 0U; }
         bool reuseTransient = serial == 0UL && this.transientBitmapTex != 0U;
         uint tex = 0U;
+        bool wantMip = serial != 0UL && (width > 1 || height > 1);
         if (reuseTransient) {
             tex = this.transientBitmapTex;
             if (this.transientWidth != width || this.transientHeight != height) {
@@ -814,12 +815,15 @@ public class GuiGlContext : IDisposable {
             }
         } else {
             // 放大取最近邻（与 CPU BlitPixels 契约一致）：线性放大会在裁源矩形边上混进矩形外的纹素。
-            tex = this.device.CreateTexture(width, height, GpuFormat.Color, GpuFilter.Linear, GpuFilter.Nearest);
+            // 常驻缓存纹理直接按 LinearMipmapLinear 分配 mipmap 存储，避免 Metal 端二次分配与拷贝。
+            int minF = wantMip ? GpuFilter.LinearMipmapLinear : GpuFilter.Linear;
+            tex = this.device.CreateTexture(width, height, GpuFormat.Color, minF, GpuFilter.Nearest);
         }
         if (tex == 0U) { return 0U; }
         this.device.UploadTexture(tex, 0, 0, width, height, pixelsPtr, stridePixels);
         // 常驻图片（有序号的缓存纹理）建 mipmap：缩略图/图标缩小绘制时不再出现双线性的锯齿与闪烁。
-        bool mipped = serial != 0UL && (width > 1 || height > 1) && this.device.GenerateMipmaps(tex);
+        bool mipped = wantMip && this.device.GenerateMipmaps(tex);
+        if (wantMip && !mipped) { this.device.SetTextureFilter(tex, GpuFilter.Linear, GpuFilter.Nearest); }
         if (this.device.TakeError()) {
             if (!reuseTransient) { this.device.DestroyTexture(tex); }
             return 0U;
