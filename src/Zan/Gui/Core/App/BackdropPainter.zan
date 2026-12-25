@@ -18,16 +18,25 @@ public class BackdropPainter {
     private int fxEnabledState = 0 - 1;
     private int fxKindOverride = 0 - 1;
     public UiEvent FxChanged = new UiEvent();
+    internal static Action<App, Canvas, int, int, int, int, int, int, Theme, int> fxPaintHook;
+    internal static Func<int, int> fxIntervalHook;
+    internal static void EnsureFxHooks() {
+        if (BackdropPainter.fxPaintHook == null) {
+            BackdropPainter.fxPaintHook = BackdropFx.PaintFx;
+            BackdropPainter.fxIntervalHook = BackdropFx.IntervalMs;
+        }
+    }
+
     // 同时切换播放状态和效果，只失效一次底图，避免发出中间状态。
-    public void PlayFx(int kind) { this.UpdateFx(1, kind, true); }
+    public void PlayFx(int kind) { BackdropPainter.EnsureFxHooks(); this.UpdateFx(1, kind, true); }
     public int FxEnabledState() { return fxEnabledState; }
     private bool HasLiveWindow() { App host = app; return host != null && host.window != null && host.window.GetHandle() != 0; }
     public bool IsStaticSkinFx() {
         return fxEnabledState == StaticSkin || (fxEnabledState < 0 && fxKindOverride < 0 && this.HasLiveWindow());
     }
-    public void SetStaticSkinFx() { this.UpdateFx(StaticSkin, -1, true); }
-    public void SetFxEnabled(bool on) { this.UpdateFx(on ? 1 : 0, fxKindOverride, true); }
-    public void SetFxKind(int kind) { this.UpdateFx(fxEnabledState, kind, true); }
+    public void SetStaticSkinFx() { BackdropPainter.EnsureFxHooks(); this.UpdateFx(StaticSkin, -1, true); }
+    public void SetFxEnabled(bool on) { if (on) { BackdropPainter.EnsureFxHooks(); } this.UpdateFx(on ? 1 : 0, fxKindOverride, true); }
+    public void SetFxKind(int kind) { if (kind >= 0) { BackdropPainter.EnsureFxHooks(); } this.UpdateFx(fxEnabledState, kind, true); }
     public void FollowParent(BackdropPainter src) {
         if (src == null) { return; }
         this.ApplyFollowedFx(src.fxEnabledState, src.fxKindOverride);
@@ -64,6 +73,7 @@ public class BackdropPainter {
     // 按指定相位（毫秒）把当前动态背景画到整个画布（异形窗口为轮廓内切矩形）；
     // 供确定性像素用例与自定义驱动使用，不排动画帧。
     public void PaintFxAt(int phaseMs) {
+        BackdropPainter.EnsureFxHooks();
         App host = app;
         if (host == null || host.canvas == null || host.theme == null || !this.FxActive()) { return; }
         int x = 0;
@@ -71,7 +81,9 @@ public class BackdropPainter {
         int w = host.canvas.Width();
         int h = host.canvas.Height();
         if (!this.FxBounds(ref x, ref y, ref w, ref h)) { return; }
-        BackdropFx.PaintFx(host, host.canvas, this.EffectiveFx(), x, y, w, h, phaseMs, host.theme, host.dpiScale);
+        if (BackdropPainter.fxPaintHook != null) {
+            BackdropPainter.fxPaintHook(host, host.canvas, this.EffectiveFx(), x, y, w, h, phaseMs, host.theme, host.dpiScale);
+        }
     }
     // 异形窗口把效果区域收进轮廓内切矩形；不支持的轮廓返回 false。
     private bool FxBounds(ref int x, ref int y, ref int w, ref int h) {
@@ -112,18 +124,19 @@ public class BackdropPainter {
     // 不产生接缝。减弱动效时绘制静止首帧且不再请求动画帧；最小化/隐藏窗口停止排帧，
     // 失焦窗口自动降频至低功耗节拍，避免后台持续占用 CPU/GPU。
     private void PaintSkinFx(int x, int y, int w, int h) {
+        if (BackdropPainter.fxPaintHook == null) { return; }
         App host = app;
         if (host == null || host.canvas == null || w <= 0 || h <= 0 || !this.FxActive()) { return; }
         if (!this.FxBounds(ref x, ref y, ref w, ref h)) { return; }
         int kind = this.EffectiveFx();
         if (this.IsStaticSkinFx()) {
-            BackdropFx.PaintFx(host, host.canvas, kind, x, y, w, h, 0, host.theme, host.dpiScale);
+            BackdropPainter.fxPaintHook(host, host.canvas, kind, x, y, w, h, 0, host.theme, host.dpiScale);
             return;
         }
         bool liveWin = this.HasLiveWindow();
         // 隐藏期间也可能预热静态快照，避免缓存一张缺少首帧的底图。
         if (liveWin && !host.reducedMotion && !BackendWindow.frozenTick && !host.window.IsVisible()) { return; }
-        int interval = BackdropFx.IntervalMs(kind);
+        int interval = BackdropPainter.fxIntervalHook != null ? BackdropPainter.fxIntervalHook(kind) : 33;
         if (interval < 16) { interval = 16; }
         bool unfocusedPause = liveWin && !BackendWindow.frozenTick && !host.window.IsFocused();
         bool still = host.reducedMotion;
@@ -138,7 +151,7 @@ public class BackdropPainter {
             paintedFxPhase = (host.nowMs / interval) * interval;
             nextFxMs = BackendWindow.GetTickMs() + interval;
         }
-        BackdropFx.PaintFx(host, host.canvas, kind, x, y, w, h, paintedFxPhase, host.theme, host.dpiScale);
+        BackdropPainter.fxPaintHook(host, host.canvas, kind, x, y, w, h, paintedFxPhase, host.theme, host.dpiScale);
         if (!still && !unfocusedPause) {
             // 动态背景每帧推进相位，通知毛玻璃缓存重采样底图，并以 paintOnly 跳过整树重排。
             host.backdropDirty = true;
@@ -153,22 +166,9 @@ public class BackdropPainter {
         App host = app;
         if (host == null || host.canvas == null || host.bgImagePath == null || host.bgImagePath == "") { return; }
         if (w <= 0 || h <= 0) { return; }
-        if (host.userWallpaperDraw != null) {
-            if (!host.userWallpaperDraw(host.canvas, host.bgImagePath, x, y, w, h)) { return; }
-        } else {
-            int iw = Canvas.BasicImageWidth(host.bgImagePath);
-            int ih = Canvas.BasicImageHeight(host.bgImagePath);
-            if (iw <= 0 || ih <= 0) { return; }
-            int sw = iw;
-            int sh = ih;
-            if ((long)iw * (long)h > (long)w * (long)ih) {
-                sw = (int)((long)w * (long)ih / (long)h);
-            } else { sh = (int)((long)h * (long)iw / (long)w); }
-            if (sw < 1) { sw = 1; }
-            if (sh < 1) { sh = 1; }
-            host.canvas.BlitBasicImage(host.bgImagePath, x, y, w, h,
-                (iw - sw) / 2, (ih - sh) / 2, sw, sh);
-        }
+        Func<Canvas, string, int, int, int, int, bool> drawFn = host.userWallpaperDraw != null
+            ? host.userWallpaperDraw : host.bgImageDraw;
+        if (drawFn == null || !drawFn(host.canvas, host.bgImagePath, x, y, w, h)) { return; }
         int fade = 100 - host.WallpaperOpacity();
         if (fade > 0 && !host.SkinArtWallpaper()) {
             StyleBox fadeStyle = Style.Part(host, "windowbg", "fade", "", "", "", Style.SNormal());

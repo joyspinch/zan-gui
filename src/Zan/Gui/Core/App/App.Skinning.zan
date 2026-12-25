@@ -78,6 +78,7 @@ public partial class App {
     public string userWallpaperPath;
     public int userWallpaperOpacity;
     public Func<Canvas, string, int, int, int, int, bool> userWallpaperDraw;
+    internal Func<Canvas, string, int, int, int, int, bool> bgImageDraw;
     public bool bgImagePickWanted;
     public int cssDeferDepth;
     public bool cssPendingApply;
@@ -717,17 +718,27 @@ public partial class App {
         this.needsRedraw = true;
     }
 
-    public void SetWallpaper(string path, int opacity) {
+    internal static Func<Canvas, string, int, int, int, int, bool> wallpaperDrawHook;
+    internal static Action<string> wallpaperEvictHook;
+
+    internal void SetWallpaperCore(string path, int opacity, Func<Canvas, string, int, int, int, int, bool> drawFn) {
         int op = opacity;
         op = Math.Clamp(op, 10, 100);
-        if (bgImagePath != "" && bgImagePath != path) { Canvas.EvictImage(bgImagePath); }
+        if (bgImagePath != "" && bgImagePath != path && App.wallpaperEvictHook != null) { App.wallpaperEvictHook(bgImagePath); }
         bgImagePath = path;
         bgImageOpacity = op;
+        this.bgImageDraw = (path != null && path != "") ? drawFn : null;
         this.bgThemeGen = this.bgThemeGen + 1;
         this.needsRedraw = true;
         this.theme.MakeSurfacesOpaque();
         this.ApplySurfaceTranslucency();
         this.ApplyAppCss();
+    }
+
+    public void SetWallpaper(string path, int opacity) {
+        App.wallpaperDrawHook = App.DrawFullWallpaper;
+        App.wallpaperEvictHook = Canvas.EvictImage;
+        this.SetWallpaperCore(path, opacity, App.DrawFullWallpaper);
     }
 
     public string UserWallpaperPath() { return userWallpaperPath; }
@@ -745,7 +756,7 @@ public partial class App {
         if (path == "") {
             this.userWallpaperDraw = null;
             if (skinArt != "") { this.SetWallpaper(skinArt, skinArtOpacity); }
-            else { this.SetWallpaper("", op); }
+            else { this.SetWallpaperCore("", op, null); }
             return;
         }
         this.userWallpaperDraw = App.DrawFullWallpaper;
@@ -753,8 +764,8 @@ public partial class App {
     }
 
     private static bool DrawFullWallpaper(Canvas c, string path, int x, int y, int w, int h) {
-        int iw = Canvas.ImageWidth(path);
-        int ih = Canvas.ImageHeight(path);
+        int iw = Canvas.BasicImageWidth(path);
+        int ih = Canvas.BasicImageHeight(path);
         if (iw <= 0 || ih <= 0 || w <= 0 || h <= 0) { return false; }
         int sw = iw;
         int sh = ih;
@@ -763,7 +774,7 @@ public partial class App {
         } else { sh = (int)((long)h * (long)iw / (long)w); }
         if (sw < 1) { sw = 1; }
         if (sh < 1) { sh = 1; }
-        c.BlitImage(path, x, y, w, h, (iw - sw) / 2, (ih - sh) / 2, sw, sh);
+        c.BlitBasicImage(path, x, y, w, h, (iw - sw) / 2, (ih - sh) / 2, sw, sh);
         return true;
     }
 
@@ -844,8 +855,8 @@ public partial class App {
         userWallpaperPath = "";
         userWallpaperOpacity = bgImageOpacity > 0 ? bgImageOpacity : 100;
         userWallpaperDraw = null;
-        if (skinArt != "") { this.SetWallpaper(skinArt, skinArtOpacity); }
-        else { this.SetWallpaper("", userWallpaperOpacity); }
+        if (skinArt != "") { this.SetWallpaperCore(skinArt, skinArtOpacity, App.wallpaperDrawHook); }
+        else { this.SetWallpaperCore("", userWallpaperOpacity, null); }
     }
     public string WallpaperPath() { return bgImagePath; }
 
