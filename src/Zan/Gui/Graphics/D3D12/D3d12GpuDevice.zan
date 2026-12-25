@@ -210,7 +210,16 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     private long statsUberQuads;
     private long statsBlits;
     private long statsUploads;
+    private long statsQuadPixels;
     private long statsStartUs;
+    private nint statsTsHeap;
+    private nint statsTsBuf;
+    private nint statsTsMap;
+    private long statsTsFreq;
+    private bool[] statsTsPending;
+    private long statsGpuDrawUs;
+    private long statsGpuPresUs;
+    private int statsGpuSamples;
 
     public static long DrawCalls = 0L;
     public static long Batches = 0L;
@@ -219,11 +228,13 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
     public static long UberQuads = 0L;
     public static long Blits = 0L;
     public static long UploadBytes = 0L;
+    public static long QuadPixels = 0L;
 
     public D3d12GpuDevice() {
         this.lastError = "";
         this.adapterName = "Direct3D 12";
         this.cmdAlloc = new nint[RingSlots];
+        this.statsTsPending = new bool[RingSlots];
         this.slotFence = new ulong[RingSlots];
         this.vsBlobs = new nint[ProgCount];
         this.psBlobs = new nint[ProgCount];
@@ -307,7 +318,28 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             return false;
         }
         this.statsStartUs = Stopwatch.GetMicroseconds();
-        if (this.gpuStats) { this.LogGpuStats("D3D12_INIT ok=1 adapter=" + this.adapterName); }
+        if (this.gpuStats) {
+            long hz = 0L;
+            if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.cmdQueue, 16), this.cmdQueue, ref hz) >= 0 && hz > 0L) {
+                this.statsTsFreq = hz;
+                NativeMemory.Write<int>(this.scratch + (nint)0, 1);
+                NativeMemory.Write<int>(this.scratch + (nint)4, RingSlots * 3);
+                NativeMemory.Write<int>(this.scratch + (nint)8, 0);
+                nint qh = (nint)0;
+                if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.device, 39), this.device, this.scratch,
+                        D3d12Api.IidD3D12QueryHeap, ref qh) >= 0 && qh != (nint)0) {
+                    this.statsTsHeap = qh;
+                    this.statsTsBuf = D3d12Api.CreateCommittedBuffer(this.device, 3u, (ulong)(RingSlots * 24), 0x400u);
+                    if (this.statsTsBuf != (nint)0) {
+                        nint mp = (nint)0;
+                        if (NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.statsTsBuf, 8), this.statsTsBuf, 0u, (nint)0, ref mp) >= 0) {
+                            this.statsTsMap = mp;
+                        }
+                    }
+                }
+            }
+            this.LogGpuStats("D3D12_INIT ok=1 adapter=" + this.adapterName + " tsHz=" + Convert.ToString(this.statsTsFreq));
+        }
         this.ready = true;
         return true;
     }
@@ -794,6 +826,20 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         hr = NativeMemory.Invoke<int>(D3d12Api.VtblSlot(this.cmdList, 10), this.cmdList, alloc, (nint)0); // Reset
         if (hr < 0) { return false; }
         this.cmdOpen = true;
+        if (this.statsTsMap != (nint)0) {
+            if (this.statsTsPending[this.ringIdx]) {
+                this.statsTsPending[this.ringIdx] = false;
+                long t0 = NativeMemory.Read<long>(this.statsTsMap + (nint)(this.ringIdx * 24 + 0));
+                long t1 = NativeMemory.Read<long>(this.statsTsMap + (nint)(this.ringIdx * 24 + 8));
+                long t2 = NativeMemory.Read<long>(this.statsTsMap + (nint)(this.ringIdx * 24 + 16));
+                if (t1 >= t0 && t2 >= t1 && this.statsTsFreq > 0L) {
+                    this.statsGpuDrawUs = this.statsGpuDrawUs + (t1 - t0) * 1000000L / this.statsTsFreq;
+                    this.statsGpuPresUs = this.statsGpuPresUs + (t2 - t1) * 1000000L / this.statsTsFreq;
+                    this.statsGpuSamples = this.statsGpuSamples + 1;
+                }
+            }
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 53), this.cmdList, this.statsTsHeap, 2u, (uint)(this.ringIdx * 3 + 0));
+        }
 #if ZAN_FRAME_TRACE && !ZAN_GUI_D3D12_ONLY && !ZAN_GUI_CPU_ONLY
         if (GuiFrameTrace.DxgiGpu) {
             if (this.gpuTrace == null) { this.gpuTrace = new D3d12GpuTrace(this.device, this.cmdQueue, RingSlots); }
@@ -1636,6 +1682,16 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         D3d12Tex t = this.BeginDraw(5);
         if (t == null) { return; }
         D3d12GpuDevice.Batches = D3d12GpuDevice.Batches + 1L;
+        if (this.gpuStats) {
+            long pxSum = 0L;
+            for (int qi = 0; qi < quadCount; qi = qi + 1) {
+                long qo = (long)qi * 38L;
+                float qw = NativeMemory.At<float>(instances, qo + 2L) - NativeMemory.At<float>(instances, qo + 0L);
+                float qh = NativeMemory.At<float>(instances, qo + 3L) - NativeMemory.At<float>(instances, qo + 1L);
+                if (qw > 0.0f && qh > 0.0f) { pxSum = pxSum + (long)(qw * qh); }
+            }
+            D3d12GpuDevice.QuadPixels = D3d12GpuDevice.QuadPixels + pxSum;
+        }
         nint rc = this.scratch + (nint)16;
         NativeMemory.Write<float>(rc + (nint)0, vpW);
         NativeMemory.Write<float>(rc + (nint)4, vpH);
@@ -1913,6 +1969,9 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
 #if ZAN_FRAME_TRACE && !ZAN_GUI_D3D12_ONLY && !ZAN_GUI_CPU_ONLY
         if (trace != null && this.gpuTrace != null) { this.gpuTrace.Mark(this.cmdList, this.ringIdx, 1); }
 #endif
+        if (this.statsTsMap != (nint)0) {
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 53), this.cmdList, this.statsTsHeap, 2u, (uint)(this.ringIdx * 3 + 1));
+        }
         this.TransitionRaw(bb, StatePresent, StateRenderTarget);
 
         int srvIdx = this.gpuSrvCursor; this.gpuSrvCursor = this.gpuSrvCursor + 1;
@@ -1949,6 +2008,12 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
         NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 12), this.cmdList, 3u, 1u, 0u, 0u);
 
         this.TransitionRaw(bb, StateRenderTarget, StatePresent);
+        if (this.statsTsMap != (nint)0) {
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 53), this.cmdList, this.statsTsHeap, 2u, (uint)(this.ringIdx * 3 + 2));
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.cmdList, 54), this.cmdList, this.statsTsHeap, 2u, (uint)(this.ringIdx * 3), 3u,
+                this.statsTsBuf, (ulong)(this.ringIdx * 24));
+            this.statsTsPending[this.ringIdx] = true;
+        }
         this.ResetEncCache();
 #if ZAN_FRAME_TRACE && !ZAN_GUI_D3D12_ONLY && !ZAN_GUI_CPU_ONLY
         if (trace != null && this.gpuTrace != null) { this.gpuTrace.Resolve(this.cmdList, this.ringIdx, trace, at); }
@@ -2007,15 +2072,18 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
                 long dUber = D3d12GpuDevice.UberQuads - this.statsUberQuads;
                 long dBlits = D3d12GpuDevice.Blits - this.statsBlits;
                 long dUp = D3d12GpuDevice.UploadBytes - this.statsUploads;
+                long dPx = D3d12GpuDevice.QuadPixels - this.statsQuadPixels;
+                long avgDrawUs = this.statsGpuSamples > 0 ? this.statsGpuDrawUs / (long)this.statsGpuSamples : -1L;
+                long avgPresUs = this.statsGpuSamples > 0 ? this.statsGpuPresUs / (long)this.statsGpuSamples : -1L;
                 this.LogGpuStats("D3D12_STATS 60f fps=" + Convert.ToString(fps)
                     + " res=" + Convert.ToString(width) + "x" + Convert.ToString(height)
-                    + " dirty=" + Convert.ToString(this.statsDirty) + "/60"
                     + " draws/f=" + Convert.ToString(dDraws / 60L)
                     + " batches/f=" + Convert.ToString(dBatches / 60L)
-                    + " submits/f=" + Convert.ToString(dSub / 60L)
                     + " fastQ/f=" + Convert.ToString(dFast / 60L)
                     + " uberQ/f=" + Convert.ToString(dUber / 60L)
-                    + " blits/f=" + Convert.ToString(dBlits / 60L)
+                    + " kpix/f=" + Convert.ToString(dPx / 60000L)
+                    + " gpuDrawUs=" + Convert.ToString(avgDrawUs)
+                    + " gpuPresUs=" + Convert.ToString(avgPresUs)
                     + " uploadKB/f=" + Convert.ToString(dUp / 61440L)
                     + " adapter=" + this.adapterName);
                 this.statsFrames = 0;
@@ -2028,6 +2096,10 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
                 this.statsUberQuads = D3d12GpuDevice.UberQuads;
                 this.statsBlits = D3d12GpuDevice.Blits;
                 this.statsUploads = D3d12GpuDevice.UploadBytes;
+                this.statsQuadPixels = D3d12GpuDevice.QuadPixels;
+                this.statsGpuDrawUs = 0L;
+                this.statsGpuPresUs = 0L;
+                this.statsGpuSamples = 0;
             }
         }
         return ok;
@@ -2143,6 +2215,12 @@ public class D3d12GpuDevice : IGpuDevice, IDisposable {
             NativeMemory.Invoke<int>(D3d12Api.FnCloseHandle, this.fenceEvent);
             this.fenceEvent = (nint)0;
         }
+        if (this.statsTsMap != (nint)0 && this.statsTsBuf != (nint)0) {
+            NativeMemory.InvokeVoid(D3d12Api.VtblSlot(this.statsTsBuf, 9), this.statsTsBuf, 0u, (nint)0);
+            this.statsTsMap = (nint)0;
+        }
+        D3d12Api.Release(ref this.statsTsBuf);
+        D3d12Api.Release(ref this.statsTsHeap);
         D3d12Api.Release(ref this.fence);
         D3d12Api.Release(ref this.cmdList);
         D3d12Api.Release(ref this.cmdQueue);
