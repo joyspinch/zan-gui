@@ -1,0 +1,61 @@
+using System;
+using System.Collections.Generic;
+namespace Zan.Gui.Graphics.Font;
+
+public sealed class CffIndex {
+    public int Count;
+    public int OffSize;
+    public int OffsetsStart;
+    public int DataBase;
+    public int End;
+
+    public CffIndex() {
+        this.Count = 0;
+        this.OffSize = 1;
+        this.OffsetsStart = 0;
+        this.DataBase = 0;
+        this.End = 0;
+    }
+
+    private static int ReadOffset(byte[] d, int pos, int size) {
+        int v = 0;
+        for (int i = 0; i < size; i = i + 1) { v = (v << 8) | (d[pos + i] & 255); }
+        return v;
+    }
+
+    // CFF INDEX：count(u16，CFF2 为 u32)、offSize、(count+1) 个 1 基偏移、数据。
+    public static CffIndex Read(byte[] d, int pos, int limit, bool cff2) {
+        CffIndex idx = new CffIndex();
+        int countBytes = cff2 ? 4 : 2;
+        if (pos < 0 || pos + countBytes > limit) { return null; }
+        long count = 0L;
+        for (int i = 0; i < countBytes; i = i + 1) { count = (count << 8) | (long)(d[pos + i] & 255); }
+        if (count == 0L) { idx.End = pos + countBytes; return idx; }
+        if (count > 1000000L || pos + countBytes + 1 > limit) { return null; }
+        int offSize = d[pos + countBytes] & 255;
+        if (offSize < 1 || offSize > 4) { return null; }
+        idx.Count = (int)count;
+        idx.OffSize = offSize;
+        idx.OffsetsStart = pos + countBytes + 1;
+        long offEnd = (long)idx.OffsetsStart + (count + 1L) * (long)offSize;
+        if (offEnd > (long)limit) { return null; }
+        idx.DataBase = (int)offEnd - 1;
+        int last = CffIndex.ReadOffset(d, idx.OffsetsStart + idx.Count * offSize, offSize);
+        long end = (long)idx.DataBase + (long)last;
+        if (last < 1 || end > (long)limit) { return null; }
+        idx.End = (int)end;
+        return idx;
+    }
+
+    public bool Range(byte[] d, int i, out int start, out int length) {
+        start = 0;
+        length = 0;
+        if (i < 0 || i >= this.Count) { return false; }
+        int a = CffIndex.ReadOffset(d, this.OffsetsStart + i * this.OffSize, this.OffSize);
+        int b = CffIndex.ReadOffset(d, this.OffsetsStart + (i + 1) * this.OffSize, this.OffSize);
+        if (a < 1 || b < a) { return false; }
+        start = this.DataBase + a;
+        length = b - a;
+        return start + length <= this.End;
+    }
+}

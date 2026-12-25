@@ -1,0 +1,98 @@
+using System;
+using System.Threading;
+using Zan.Gui.Graphics;
+using Zan.Gui.Engine.Core;
+namespace Zan.Gui.Graphics.Vector;
+
+public class VectorClipRegion {
+    private int surfaceId;
+    private CoverageMask mask;
+    private GuiSavedRegion saved;
+    private GuiSavedRegion[] cornerSaved;
+    private byte[][] cornerMasks;
+    private int[] cornerRects;
+    private int cornerCount;
+    private int boxX;
+    private int boxY;
+    private int boxW;
+    private int boxH;
+
+    internal VectorClipRegion(int surfaceId, CoverageMask mask) {
+        this.surfaceId = surfaceId;
+        this.mask = mask;
+        this.cornerCount = 0;
+        this.boxX = mask != null ? mask.X : 0;
+        this.boxY = mask != null ? mask.Y : 0;
+        this.boxW = mask != null ? mask.W : 0;
+        this.boxH = mask != null ? mask.H : 0;
+    }
+
+    internal VectorClipRegion(int surfaceId, int x, int y, int w, int h,
+                              byte[][] cornerMasks, int[] cornerRects, int cornerCount) {
+        this.surfaceId = surfaceId;
+        this.mask = null;
+        this.saved = null;
+        this.cornerMasks = cornerMasks;
+        this.cornerRects = cornerRects;
+        this.cornerCount = cornerCount;
+        this.boxX = x;
+        this.boxY = y;
+        this.boxW = w;
+        this.boxH = h;
+    }
+
+    public int SurfaceId { get { return this.surfaceId; } }
+    public int X { get { return this.boxX; } }
+    public int Y { get { return this.boxY; } }
+    public int Width { get { return this.boxW; } }
+    public int Height { get { return this.boxH; } }
+
+    // 界面线程只计算裁剪几何。快照与还原在同一命令队列中包住子树绘制，
+    // 中途换批仍保持顺序，只有回放线程读写保存的像素或纹理。
+    private bool HasCoverage() { return this.cornerCount > 0 || (this.mask != null && this.boxW > 0 && this.boxH > 0); }
+
+    internal void Capture() {
+        if (!this.HasCoverage()) { return; }
+        if (GuiRuntime.IsRenderThreadActive()) { GuiRuntime.EnqueueRenderJob(this.SavePixels); }
+        else { this.SavePixels(); }
+    }
+
+    private void SavePixels() {
+        if (this.cornerCount == 0) {
+            this.saved = GuiRuntime.SaveRegion(this.surfaceId, this.boxX, this.boxY, this.boxW, this.boxH);
+            return;
+        }
+        this.cornerSaved = new GuiSavedRegion[this.cornerCount];
+        for (int i = 0; i < this.cornerCount; i++) {
+            int off = i * 4;
+            this.cornerSaved[i] = GuiRuntime.SaveRegion(this.surfaceId, this.cornerRects[off], this.cornerRects[off + 1],
+                this.cornerRects[off + 2], this.cornerRects[off + 3]);
+        }
+    }
+
+    public void Restore() {
+        if (!this.HasCoverage()) { return; }
+        if (GuiRuntime.IsRenderThreadActive()) { GuiRuntime.EnqueueRenderJob(this.RestorePixels); }
+        else { this.RestorePixels(); }
+    }
+
+    private void RestorePixels() {
+        if (this.cornerSaved != null) {
+            for (int i = 0; i < this.cornerCount; i = i + 1) {
+                GuiSavedRegion reg = this.cornerSaved[i];
+                if (reg != null) {
+                    int off = i * 4;
+                    GuiRuntime.RestoreMasked(this.surfaceId, reg, this.cornerMasks[i],
+                        this.cornerRects[off], this.cornerRects[off + 1],
+                        this.cornerRects[off + 2], this.cornerRects[off + 3]);
+                }
+            }
+            this.cornerSaved = null;
+            return;
+        }
+        if (this.saved != null && this.mask != null && this.mask.W > 0 && this.mask.H > 0) {
+            GuiRuntime.RestoreMasked(this.surfaceId, this.saved, this.mask.Cov, this.mask.X, this.mask.Y, this.mask.W, this.mask.H);
+        }
+        this.saved = null;
+    }
+}

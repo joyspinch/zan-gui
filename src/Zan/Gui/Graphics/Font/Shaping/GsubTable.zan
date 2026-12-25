@@ -1,0 +1,514 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Graphics.Font;
+namespace Zan.Gui.Graphics.Font.Shaping;
+
+public class GsubTable {
+    public const uint FeatCcmp = 0x63636D70U;
+    public const uint FeatLiga = 0x6C696761U;
+    public const uint FeatClig = 0x636C6967U;
+    public const uint FeatRlig = 0x726C6967U;
+    public const uint FeatIsol = 0x69736F6CU;
+    public const uint FeatInit = 0x696E6974U;
+    public const uint FeatMedi = 0x6D656469U;
+    public const uint FeatFina = 0x66696E61U;
+
+    public const uint ScriptDflt = 0x44464C54U;
+    public const uint ScriptArab = 0x61726162U;
+    public const uint ScriptDeva = 0x64657661U;
+    public const uint ScriptDev2 = 0x64657632U;
+
+    public const int FormIsol = 0;
+    public const int FormInit = 1;
+    public const int FormMedi = 2;
+    public const int FormFina = 3;
+
+    public const int Deleted = 0xFFFF;
+    private const int MaxNesting = 6;
+    private const int MaxContext = 64;
+
+    private byte[] data;
+    private int scriptList;
+    private int lookupList;
+    private int lookupCount;
+    private uint[] featTags;
+    private int[][] featLookups;
+    private int[] ligatureLookups;
+    private int[][] formLookups;
+    private int gdefClassDef = -1;
+    private Dictionary<string, GsubPlan> plans;
+
+    private GsubTable() { this.plans = new Dictionary<string, GsubPlan>(); }
+
+    public static GsubTable Parse(byte[] data, int off, int len) {
+        if (data == null || off < 0 || len < 10 || (long)off + (long)len > (long)data.Length) { return null; }
+        GsubTable t = new GsubTable();
+        t.data = data;
+        int major = FontFileReader.U16Safe(data, off);
+        if (major != 1) { return null; }
+        t.scriptList = off + FontFileReader.U16Safe(data, off + 4);
+        int featureList = off + FontFileReader.U16Safe(data, off + 6);
+        t.lookupList = off + FontFileReader.U16Safe(data, off + 8);
+        t.lookupCount = FontFileReader.U16Safe(data, t.lookupList);
+        int fc = FontFileReader.U16Safe(data, featureList);
+        t.featTags = new uint[fc];
+        t.featLookups = new int[fc][];
+        for (int i = 0; i < fc; i = i + 1) {
+            int rec = featureList + 2 + i * 6;
+            t.featTags[i] = FontFileReader.U32Safe(data, rec);
+            int ft = featureList + FontFileReader.U16Safe(data, rec + 4);
+            int n = FontFileReader.U16Safe(data, ft + 2);
+            int[] idx = new int[n];
+            for (int k = 0; k < n; k = k + 1) { idx[k] = FontFileReader.U16Safe(data, ft + 4 + k * 2); }
+            t.featLookups[i] = idx;
+        }
+        t.ligatureLookups = t.CollectLookups(GsubTable.FeatCcmp, GsubTable.FeatLiga, GsubTable.FeatClig, GsubTable.FeatRlig);
+        t.formLookups = new int[4][];
+        t.formLookups[GsubTable.FormIsol] = t.CollectLookups(GsubTable.FeatIsol, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormInit] = t.CollectLookups(GsubTable.FeatInit, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormMedi] = t.CollectLookups(GsubTable.FeatMedi, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormFina] = t.CollectLookups(GsubTable.FeatFina, 0U, 0U, 0U);
+        return t;
+    }
+
+    public static GsubTable FromBytes(byte[] gsub) { return gsub != null ? GsubTable.Parse(gsub, 0, gsub.Length) : null; }
+
+    // GDEF 字形类（1 基字 2 连字 3 标记 4 组件）：查找标志 IgnoreBase/Ligatures/Marks 用。
+    public void SetGdef(byte[] fontData, int gdefOff, int gdefLen) {
+        if (fontData != this.data || gdefOff < 0 || gdefLen < 6) { return; }
+        int cd = FontFileReader.U16Safe(this.data, gdefOff + 4);
+        this.gdefClassDef = cd != 0 ? gdefOff + cd : -1;
+    }
+
+    public int FeatureCount { get { return this.featTags.Length; } }
+    public int LookupCount { get { return this.lookupCount; } }
+    public int[] LigatureLookups { get { return this.ligatureLookups; } }
+    public bool HasLigatures { get { return this.ligatureLookups.Length > 0; } }
+    public bool HasJoiningForms {
+        get { return this.formLookups[GsubTable.FormInit].Length > 0 || this.formLookups[GsubTable.FormFina].Length > 0; }
+    }
+
+    public int[] FormLookups(int form) { return form >= 0 && form < 4 ? this.formLookups[form] : new int[0]; }
+
+    // 指定特性（最多 4 个，0 = 空位）引用的查找序号并集，升序去重（不分脚本）。
+    public int[] CollectLookups(uint a, uint b, uint c, uint d) {
+        List<int> acc = new List<int>();
+        for (int i = 0; i < this.featTags.Length; i = i + 1) {
+            uint tag = this.featTags[i];
+            if (tag == 0U || (tag != a && tag != b && tag != c && tag != d)) { continue; }
+            int[] ls = this.featLookups[i];
+            for (int k = 0; k < ls.Length; k = k + 1) {
+                if (ls[k] < this.lookupCount && !acc.Contains(ls[k])) { acc.Add(ls[k]); }
+            }
+        }
+        acc.Sort();
+        return acc.ToArray();
+    }
+
+    // 脚本的默认语言系统所含特性序号；脚本缺席时依次退到 DFLT，再缺席返回 null（= 全部特性）。
+    public int[] ScriptFeatures(uint script) {
+        int count = FontFileReader.U16Safe(this.data, this.scriptList);
+        int found = -1;
+        int dflt = -1;
+        for (int i = 0; i < count; i = i + 1) {
+            int rec = this.scriptList + 2 + i * 6;
+            uint tag = FontFileReader.U32Safe(this.data, rec);
+            int st = this.scriptList + FontFileReader.U16Safe(this.data, rec + 4);
+            if (tag == script) { found = st; }
+            if (tag == GsubTable.ScriptDflt) { dflt = st; }
+        }
+        int s = found >= 0 ? found : dflt;
+        if (s < 0) { return null; }
+        int ls = FontFileReader.U16Safe(this.data, s);
+        if (ls == 0) {
+            if (FontFileReader.U16Safe(this.data, s + 2) == 0) { return null; }
+            ls = FontFileReader.U16Safe(this.data, s + 4 + 4);
+        }
+        int lsOff = s + ls;
+        int req = FontFileReader.U16Safe(this.data, lsOff + 2);
+        int n = FontFileReader.U16Safe(this.data, lsOff + 4);
+        List<int> fs = new List<int>();
+        if (req != 0xFFFF) { fs.Add(req); }
+        for (int k = 0; k < n; k = k + 1) { fs.Add(FontFileReader.U16Safe(this.data, lsOff + 6 + k * 2)); }
+        return fs.ToArray();
+    }
+
+    public bool HasScript(uint script) {
+        int count = FontFileReader.U16Safe(this.data, this.scriptList);
+        for (int i = 0; i < count; i = i + 1) {
+            if (FontFileReader.U32Safe(this.data, this.scriptList + 2 + i * 6) == script) { return true; }
+        }
+        return false;
+    }
+
+    // 按脚本挑特性组成执行计划：tags[k] 的查找带掩码 masks[k]（0 = 全部位置）；同一查找取最宽掩码。
+    public GsubPlan Plan(string key, uint script, uint[] tags, int[] masks) {
+        GsubPlan cached = null;
+        if (this.plans.TryGetValue(key, out cached)) { return cached; }
+        int[] allowed = this.ScriptFeatures(script);
+        Dictionary<int, int> lm = new Dictionary<int, int>();
+        for (int fi = 0; fi < this.featTags.Length; fi = fi + 1) {
+            if (allowed != null && Array.IndexOf(allowed, fi) < 0) { continue; }
+            for (int k = 0; k < tags.Length; k = k + 1) {
+                if (this.featTags[fi] != tags[k]) { continue; }
+                int[] ls = this.featLookups[fi];
+                for (int j = 0; j < ls.Length; j = j + 1) {
+                    if (ls[j] >= this.lookupCount) { continue; }
+                    int prev = 0;
+                    if (lm.TryGetValue(ls[j], out prev)) {
+                        lm[ls[j]] = (prev == 0 || masks[k] == 0) ? 0 : (prev | masks[k]);
+                    } else { lm[ls[j]] = masks[k]; }
+                }
+            }
+        }
+        List<int> keys = new List<int>();
+        foreach (int lk in lm) { keys.Add(lk); }
+        keys.Sort();
+        int[] lookups = keys.ToArray();
+        int[] lmasks = new int[lookups.Length];
+        for (int i = 0; i < lookups.Length; i = i + 1) { lmasks[i] = lm[lookups[i]]; }
+        GsubPlan p = new GsubPlan(lookups, lmasks);
+        this.plans[key] = p;
+        return p;
+    }
+
+    // 对单个字形依次套用查找里的单替换（类型 1/7→1）。
+    public int ApplySingle(int[] lookups, int glyph) {
+        int[] g = new int[1];
+        g[0] = glyph;
+        int[] noMask = new int[1];
+        for (int i = 0; i < lookups.Length; i = i + 1) { this.ApplyLookup(lookups[i], g, noMask, 0, 1, 0); }
+        return g[0];
+    }
+
+    // 兼容入口：按查找顺序套用并压缩掉被连字吞掉的位置，返回新长度。
+    public int Apply(int[] lookups, int[] glyphs, int n) {
+        int[] noMask = new int[n];
+        for (int i = 0; i < lookups.Length; i = i + 1) { this.ApplyLookup(lookups[i], glyphs, noMask, 0, n, 0); }
+        int m = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (glyphs[i] != GsubTable.Deleted) { glyphs[m] = glyphs[i]; m = m + 1; }
+        }
+        return m;
+    }
+
+    // 槽位式执行计划：长度不变，被吞位置写 Deleted；slotMask 与查找掩码按位与非零才作用。
+    public void ApplyPlan(GsubPlan plan, int[] g, int[] slotMask, int n) {
+        for (int i = 0; i < plan.Lookups.Length; i = i + 1) {
+            this.ApplyLookup(plan.Lookups[i], g, slotMask, plan.Masks[i], n, 0);
+        }
+    }
+
+    private int LookupTable(int li) { return this.lookupList + FontFileReader.U16Safe(this.data, this.lookupList + 2 + li * 2); }
+
+    private void ApplyLookup(int li, int[] g, int[] slotMask, int reqMask, int n, int depth) {
+        if (li < 0 || li >= this.lookupCount) { return; }
+        int lt = this.LookupTable(li);
+        int flag = FontFileReader.U16Safe(this.data, lt + 2);
+        int pos = 0;
+        while (pos < n) {
+            if (g[pos] != GsubTable.Deleted && !this.Ignored(flag, g[pos])
+                && (reqMask == 0 || (slotMask[pos] & reqMask) != 0)) { this.ApplyAt(lt, g, n, pos, depth); }
+            pos = pos + 1;
+        }
+    }
+
+    // 查找 lt 在 pos 处试各子表，首个命中即停。
+    private bool ApplyAt(int lt, int[] g, int n, int pos, int depth) {
+        int type = FontFileReader.U16Safe(this.data, lt);
+        int flag = FontFileReader.U16Safe(this.data, lt + 2);
+        int subCount = FontFileReader.U16Safe(this.data, lt + 4);
+        for (int s = 0; s < subCount; s = s + 1) {
+            int st = lt + FontFileReader.U16Safe(this.data, lt + 6 + s * 2);
+            int realType = type;
+            if (type == 7) { realType = FontFileReader.U16Safe(this.data, st + 2); st = st + (int)FontFileReader.U32Safe(this.data, st + 4); }
+            if (this.ApplySubtable(realType, st, flag, g, n, pos, depth)) { return true; }
+        }
+        return false;
+    }
+
+    private bool ApplySubtable(int type, int st, int flag, int[] g, int n, int pos, int depth) {
+        if (type == 1) {
+            int r = this.Single(st, g[pos]);
+            if (r < 0) { return false; }
+            g[pos] = r;
+            return true;
+        }
+        if (type == 2) {
+            if (FontFileReader.U16Safe(this.data, st) != 1) { return false; }
+            int ci = this.Coverage(st + FontFileReader.U16Safe(this.data, st + 2), g[pos]);
+            if (ci < 0 || ci >= FontFileReader.U16Safe(this.data, st + 4)) { return false; }
+            int seq = st + FontFileReader.U16Safe(this.data, st + 6 + ci * 2);
+            int cnt = FontFileReader.U16Safe(this.data, seq);
+            if (cnt == 0) { g[pos] = GsubTable.Deleted; return true; }
+            if (cnt == 1) { g[pos] = FontFileReader.U16Safe(this.data, seq + 2); return true; }
+            return false;
+        }
+        if (type == 4) { return this.Ligature(st, flag, g, n, pos); }
+        if (type == 5 || type == 6) {
+            if (depth >= GsubTable.MaxNesting) { return false; }
+            return this.Context(type, st, flag, g, n, pos, depth);
+        }
+        return false;
+    }
+
+    private int GlyphClass(int glyph) { return this.gdefClassDef >= 0 ? this.ClassDef(this.gdefClassDef, glyph) : 0; }
+
+    private bool Ignored(int flag, int glyph) {
+        if ((flag & 0x000E) == 0 || this.gdefClassDef < 0) { return false; }
+        int c = this.GlyphClass(glyph);
+        if (c == 1 && (flag & 0x0002) != 0) { return true; }
+        if (c == 2 && (flag & 0x0004) != 0) { return true; }
+        if (c == 3 && (flag & 0x0008) != 0) { return true; }
+        return false;
+    }
+
+    private int NextIndex(int[] g, int n, int from, int flag) {
+        int i = from + 1;
+        while (i < n) {
+            if (g[i] != GsubTable.Deleted && !this.Ignored(flag, g[i])) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private int PrevIndex(int[] g, int from, int flag) {
+        int i = from - 1;
+        while (i >= 0) {
+            if (g[i] != GsubTable.Deleted && !this.Ignored(flag, g[i])) { return i; }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    private int Single(int st, int glyph) {
+        int format = FontFileReader.U16Safe(this.data, st);
+        int ci = this.Coverage(st + FontFileReader.U16Safe(this.data, st + 2), glyph);
+        if (ci < 0) { return -1; }
+        if (format == 1) { int delta = FontFileReader.U16Safe(this.data, st + 4); return (glyph + delta) & 0xFFFF; }
+        if (format == 2) {
+            int count = FontFileReader.U16Safe(this.data, st + 4);
+            return ci < count ? FontFileReader.U16Safe(this.data, st + 6 + ci * 2) : -1;
+        }
+        return -1;
+    }
+
+    private bool Ligature(int st, int flag, int[] g, int n, int pos) {
+        if (FontFileReader.U16Safe(this.data, st) != 1) { return false; }
+        int ci = this.Coverage(st + FontFileReader.U16Safe(this.data, st + 2), g[pos]);
+        if (ci < 0 || ci >= FontFileReader.U16Safe(this.data, st + 4)) { return false; }
+        int ls = st + FontFileReader.U16Safe(this.data, st + 6 + ci * 2);
+        int ligCount = FontFileReader.U16Safe(this.data, ls);
+        int[] at = new int[GsubTable.MaxContext];
+        for (int i = 0; i < ligCount; i = i + 1) {
+            int lo = ls + FontFileReader.U16Safe(this.data, ls + 2 + i * 2);
+            int comp = FontFileReader.U16Safe(this.data, lo + 2);
+            if (comp < 1 || comp > GsubTable.MaxContext) { continue; }
+            bool ok = true;
+            int p = pos;
+            for (int k = 1; k < comp; k = k + 1) {
+                p = this.NextIndex(g, n, p, flag);
+                if (p < 0 || g[p] != FontFileReader.U16Safe(this.data, lo + 4 + (k - 1) * 2)) { ok = false; break; }
+                at[k] = p;
+            }
+            if (ok) {
+                g[pos] = FontFileReader.U16Safe(this.data, lo);
+                for (int k = 1; k < comp; k = k + 1) { g[at[k]] = GsubTable.Deleted; }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 上下文（5）/ 链式上下文（6）替换，格式 1/2/3。
+    private bool Context(int type, int st, int flag, int[] g, int n, int pos, int depth) {
+        int format = FontFileReader.U16Safe(this.data, st);
+        int[] inPos = new int[GsubTable.MaxContext];
+        if (format == 3) {
+            int p = st + 2;
+            int bc = 0;
+            if (type == 6) {
+                bc = FontFileReader.U16Safe(this.data, p);
+                int q = pos;
+                for (int k = 0; k < bc; k = k + 1) {
+                    q = this.PrevIndex(g, q, flag);
+                    if (q < 0 || this.Coverage(st + FontFileReader.U16Safe(this.data, p + 2 + k * 2), g[q]) < 0) { return false; }
+                }
+                p = p + 2 + bc * 2;
+            }
+            int ic = FontFileReader.U16Safe(this.data, p);
+            int substCount = 0;
+            int covBase = p + 2;
+            if (type == 5) { substCount = FontFileReader.U16Safe(this.data, p + 2); covBase = p + 4; }
+            if (ic < 1 || ic > GsubTable.MaxContext) { return false; }
+            int cur = pos;
+            for (int k = 0; k < ic; k = k + 1) {
+                if (k > 0) { cur = this.NextIndex(g, n, cur, flag); }
+                if (cur < 0 || this.Coverage(st + FontFileReader.U16Safe(this.data, covBase + k * 2), g[cur]) < 0) { return false; }
+                inPos[k] = cur;
+            }
+            int records = covBase + ic * 2;
+            if (type == 6) {
+                int la = records;
+                int lc = FontFileReader.U16Safe(this.data, la);
+                int q = cur;
+                for (int k = 0; k < lc; k = k + 1) {
+                    q = this.NextIndex(g, n, q, flag);
+                    if (q < 0 || this.Coverage(st + FontFileReader.U16Safe(this.data, la + 2 + k * 2), g[q]) < 0) { return false; }
+                }
+                substCount = FontFileReader.U16Safe(this.data, la + 2 + lc * 2);
+                records = la + 4 + lc * 2;
+            }
+            this.ApplyRecords(records, substCount, inPos, ic, g, n, depth);
+            return true;
+        }
+        int ci = this.Coverage(st + FontFileReader.U16Safe(this.data, st + 2), g[pos]);
+        if (ci < 0) { return false; }
+        if (format == 1) {
+            int setCountOff = type == 5 ? st + 4 : st + 4;
+            if (ci >= FontFileReader.U16Safe(this.data, setCountOff)) { return false; }
+            int rs = st + FontFileReader.U16Safe(this.data, setCountOff + 2 + ci * 2);
+            return this.MatchRuleSet(type, rs, 0, -1, -1, -1, flag, g, n, pos, depth, inPos);
+        }
+        if (format == 2) {
+            if (type == 5) {
+                int cd = st + FontFileReader.U16Safe(this.data, st + 4);
+                int cls = this.ClassDef(cd, g[pos]);
+                if (cls >= FontFileReader.U16Safe(this.data, st + 6)) { return false; }
+                int so = FontFileReader.U16Safe(this.data, st + 8 + cls * 2);
+                if (so == 0) { return false; }
+                return this.MatchRuleSet(type, st + so, 1, -1, cd, -1, flag, g, n, pos, depth, inPos);
+            }
+            int bcd = st + FontFileReader.U16Safe(this.data, st + 4);
+            int icd = st + FontFileReader.U16Safe(this.data, st + 6);
+            int lcd = st + FontFileReader.U16Safe(this.data, st + 8);
+            int cls2 = this.ClassDef(icd, g[pos]);
+            if (cls2 >= FontFileReader.U16Safe(this.data, st + 10)) { return false; }
+            int so2 = FontFileReader.U16Safe(this.data, st + 12 + cls2 * 2);
+            if (so2 == 0) { return false; }
+            return this.MatchRuleSet(type, st + so2, 1, bcd, icd, lcd, flag, g, n, pos, depth, inPos);
+        }
+        return false;
+    }
+
+    // 规则集：byClass=0 按字形比较，1 按类比较（bcd/icd/lcd 为三段 ClassDef）。
+    private bool MatchRuleSet(int type, int rs, int byClass, int bcd, int icd, int lcd, int flag,
+                              int[] g, int n, int pos, int depth, int[] inPos) {
+        int ruleCount = FontFileReader.U16Safe(this.data, rs);
+        for (int r = 0; r < ruleCount; r = r + 1) {
+            int rule = rs + FontFileReader.U16Safe(this.data, rs + 2 + r * 2);
+            int p = rule;
+            bool ok = true;
+            if (type == 6) {
+                int bc = FontFileReader.U16Safe(this.data, p);
+                int q = pos;
+                for (int k = 0; k < bc && ok; k = k + 1) {
+                    q = this.PrevIndex(g, q, flag);
+                    ok = q >= 0 && this.Matches(byClass, bcd, g[q], FontFileReader.U16Safe(this.data, p + 2 + k * 2));
+                }
+                p = p + 2 + bc * 2;
+            }
+            if (!ok) { continue; }
+            int ic = FontFileReader.U16Safe(this.data, p);
+            int substCount = 0;
+            int inBase = p + 2;
+            if (type == 5) { substCount = FontFileReader.U16Safe(this.data, p + 2); inBase = p + 4; }
+            if (ic < 1 || ic > GsubTable.MaxContext) { continue; }
+            inPos[0] = pos;
+            int cur = pos;
+            for (int k = 1; k < ic && ok; k = k + 1) {
+                cur = this.NextIndex(g, n, cur, flag);
+                ok = cur >= 0 && this.Matches(byClass, icd, g[cur], FontFileReader.U16Safe(this.data, inBase + (k - 1) * 2));
+                inPos[k] = cur;
+            }
+            if (!ok) { continue; }
+            int records = inBase + (ic - 1) * 2;
+            if (type == 6) {
+                int lc = FontFileReader.U16Safe(this.data, records);
+                int q = cur;
+                for (int k = 0; k < lc && ok; k = k + 1) {
+                    q = this.NextIndex(g, n, q, flag);
+                    ok = q >= 0 && this.Matches(byClass, lcd, g[q], FontFileReader.U16Safe(this.data, records + 2 + k * 2));
+                }
+                if (!ok) { continue; }
+                substCount = FontFileReader.U16Safe(this.data, records + 2 + lc * 2);
+                records = records + 4 + lc * 2;
+            }
+            this.ApplyRecords(records, substCount, inPos, ic, g, n, depth);
+            return true;
+        }
+        return false;
+    }
+
+    private bool Matches(int byClass, int classDef, int glyph, int value) {
+        return byClass == 0 ? glyph == value : this.ClassDef(classDef, glyph) == value;
+    }
+
+    private void ApplyRecords(int records, int count, int[] inPos, int ic, int[] g, int n, int depth) {
+        for (int k = 0; k < count; k = k + 1) {
+            int seqIndex = FontFileReader.U16Safe(this.data, records + k * 4);
+            int li = FontFileReader.U16Safe(this.data, records + k * 4 + 2);
+            if (seqIndex >= ic || li >= this.lookupCount) { continue; }
+            int p = inPos[seqIndex];
+            if (p < 0 || p >= n || g[p] == GsubTable.Deleted) { continue; }
+            this.ApplyAt(this.LookupTable(li), g, n, p, depth + 1);
+        }
+    }
+
+    // ClassDef 表：字形 → 类（缺省 0）。
+    private int ClassDef(int cd, int glyph) {
+        int format = FontFileReader.U16Safe(this.data, cd);
+        if (format == 1) {
+            int start = FontFileReader.U16Safe(this.data, cd + 2);
+            int count = FontFileReader.U16Safe(this.data, cd + 4);
+            int k = glyph - start;
+            return k >= 0 && k < count ? FontFileReader.U16Safe(this.data, cd + 6 + k * 2) : 0;
+        }
+        if (format == 2) {
+            int lo = 0;
+            int hi = FontFileReader.U16Safe(this.data, cd + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = cd + 4 + mid * 6;
+                int s = FontFileReader.U16Safe(this.data, rec);
+                int e = FontFileReader.U16Safe(this.data, rec + 2);
+                if (glyph < s) { hi = mid - 1; }
+                else if (glyph > e) { lo = mid + 1; }
+                else { return FontFileReader.U16Safe(this.data, rec + 4); }
+            }
+        }
+        return 0;
+    }
+
+    // Coverage 表：字形 → 覆盖序号，不在表内返回 -1。
+    private int Coverage(int cov, int glyph) {
+        int format = FontFileReader.U16Safe(this.data, cov);
+        if (format == 1) {
+            int lo = 0;
+            int hi = FontFileReader.U16Safe(this.data, cov + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int gg = FontFileReader.U16Safe(this.data, cov + 4 + mid * 2);
+                if (gg == glyph) { return mid; }
+                if (gg < glyph) { lo = mid + 1; } else { hi = mid - 1; }
+            }
+            return -1;
+        }
+        if (format == 2) {
+            int lo = 0;
+            int hi = FontFileReader.U16Safe(this.data, cov + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = cov + 4 + mid * 6;
+                int start = FontFileReader.U16Safe(this.data, rec);
+                int end = FontFileReader.U16Safe(this.data, rec + 2);
+                if (glyph < start) { hi = mid - 1; }
+                else if (glyph > end) { lo = mid + 1; }
+                else { return FontFileReader.U16Safe(this.data, rec + 4) + glyph - start; }
+            }
+        }
+        return -1;
+    }
+
+    // 越界读返回 0（畸形表不抛异常、不出界）。
+}
