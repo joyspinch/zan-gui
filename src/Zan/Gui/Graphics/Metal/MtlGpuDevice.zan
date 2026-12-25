@@ -77,7 +77,9 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
     private const int ProgShapeSingle = 5;
     private const int ProgBackdrop = 6;
     private const int ProgOpaque = 7;
-    private const int ProgCount = 8;
+    private const int ProgBitmap = 8;
+    private const int ProgText1 = 9;
+    private const int ProgCount = 10;
     private const int FastTexCap = 4096;
     private const int FastTargetCap = 1024;
     private const int FastPipeCap = 256;
@@ -88,6 +90,13 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
     private nint device;
     private nint queue;
     private nint library;
+    private nint fastLibrary;
+    private bool gpuStats;
+    private int statsFrames;
+    private long statsDraws;
+    private long statsPasses;
+    private long statsBlits;
+    private long statsUploads;
     private nint[] vfn;
     private nint[] ffn;
     private Dictionary<long, nint> pipelines;
@@ -275,9 +284,10 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
             return false;
         }
         nint opts = MtlObjc.Msg(MtlObjc.Msg(MtlObjc.Cls("MTLCompileOptions"), "alloc"), "init");
+        nint fastOpts = MtlObjc.Msg(MtlObjc.Msg(MtlObjc.Cls("MTLCompileOptions"), "alloc"), "init");
         nint errBox = (nint)0;
         try {
-            // 精确数学：MTLMathModeSafe（macOS 15+），老系统退回 fastMathEnabled = NO。
+            // 精确数学：MTLMathModeSafe（macOS 15+），老系统退回 fastMathEnabled = NO，仅用于 uber zshape_fs/zshape_single_fs。
             if ((NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, opts, MtlObjc.Sel("respondsToSelector:"), MtlObjc.Sel("setMathMode:")) & 255) != 0) {
                 MtlObjc.SetLong(opts, "setMathMode:", 0L);
             } else {
@@ -288,34 +298,48 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
                 this.lastError = "Metal errBox alloc failed.";
                 return false;
             }
+            nint srcNs = MtlObjc.NsString(MtlShaders.Source());
             Marshal.WriteIntPtr(errBox, 0, (nint)0);
             this.library = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
-                MtlObjc.Sel("newLibraryWithSource:options:error:"), MtlObjc.NsString(MtlShaders.Source()), opts, errBox);
+                MtlObjc.Sel("newLibraryWithSource:options:error:"), srcNs, opts, errBox);
             nint err = Marshal.ReadIntPtr(errBox, 0);
             if (this.library == (nint)0) {
                 this.lastError = "Metal shader compile failed: " + MtlObjc.ErrorText(err);
                 return false;
             }
+            // 快路径着色器库（默认 fast-math）：用于顶点着色器、纯不透明/位图/单通道字形与模糊等高频路径。
+            Marshal.WriteIntPtr(errBox, 0, (nint)0);
+            this.fastLibrary = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, this.device,
+                MtlObjc.Sel("newLibraryWithSource:options:error:"), srcNs, fastOpts, errBox);
+            if (this.fastLibrary == (nint)0) {
+                MtlObjc.Retain(this.library);
+                this.fastLibrary = this.library;
+            }
         } finally {
             if (errBox != (nint)0) { NativeMemory.Free(errBox); }
             MtlObjc.Release(opts);
+            MtlObjc.Release(fastOpts);
         }
-        this.vfn[ProgShape] = this.Function("zshape_vs");
+        this.vfn[ProgShape] = this.FastFunction("zshape_vs");
         this.ffn[ProgShape] = this.Function("zshape_fs");
-        this.vfn[ProgBlur] = this.Function("zblur_vs");
-        this.ffn[ProgBlur] = this.Function("zblur_fs");
-        this.vfn[ProgBcomp] = this.Function("zbcomp_vs");
-        this.ffn[ProgBcomp] = this.Function("zbcomp_fs");
-        this.vfn[ProgClear] = this.Function("zclear_vs");
-        this.ffn[ProgClear] = this.Function("zclear_fs");
-        this.vfn[ProgCmat] = this.Function("zblur_vs");
-        this.ffn[ProgCmat] = this.Function("zcmat_fs");
-        this.vfn[ProgShapeSingle] = this.Function("zshape_vs");
+        this.vfn[ProgBlur] = this.FastFunction("zblur_vs");
+        this.ffn[ProgBlur] = this.FastFunction("zblur_fs");
+        this.vfn[ProgBcomp] = this.FastFunction("zbcomp_vs");
+        this.ffn[ProgBcomp] = this.FastFunction("zbcomp_fs");
+        this.vfn[ProgClear] = this.FastFunction("zclear_vs");
+        this.ffn[ProgClear] = this.FastFunction("zclear_fs");
+        this.vfn[ProgCmat] = this.FastFunction("zblur_vs");
+        this.ffn[ProgCmat] = this.FastFunction("zcmat_fs");
+        this.vfn[ProgShapeSingle] = this.FastFunction("zshape_vs");
         this.ffn[ProgShapeSingle] = this.Function("zshape_single_fs");
-        this.vfn[ProgBackdrop] = this.Function("zbackdrop_vs");
-        this.ffn[ProgBackdrop] = this.Function("zbackdrop_fs");
-        this.vfn[ProgOpaque] = this.Function("zshape_vs");
-        this.ffn[ProgOpaque] = this.Function("zopaque_fs");
+        this.vfn[ProgBackdrop] = this.FastFunction("zbackdrop_vs");
+        this.ffn[ProgBackdrop] = this.FastFunction("zbackdrop_fs");
+        this.vfn[ProgOpaque] = this.FastFunction("zshape_vs");
+        this.ffn[ProgOpaque] = this.FastFunction("zopaque_fs");
+        this.vfn[ProgBitmap] = this.FastFunction("zshape_vs");
+        this.ffn[ProgBitmap] = this.FastFunction("zbitmap_fs");
+        this.vfn[ProgText1] = this.FastFunction("zshape_vs");
+        this.ffn[ProgText1] = this.FastFunction("ztext1_fs");
         for (int i = 0; i < ProgCount; i = i + 1) {
             if (this.vfn[i] == (nint)0 || this.ffn[i] == (nint)0) {
                 this.lastError = "Metal shader entry point missing.";
@@ -333,10 +357,13 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         this.Pipeline(ProgBackdrop, PixBgra8, GpuBlend.SrcAlpha);
         this.Pipeline(ProgBackdrop, PixR8, GpuBlend.Max);
         this.Pipeline(ProgOpaque, PixBgra8, GpuBlend.Off);
+        this.Pipeline(ProgBitmap, PixBgra8, GpuBlend.SrcAlpha);
+        this.Pipeline(ProgText1, PixBgra8, GpuBlend.SrcAlpha);
         this.Pipeline(ProgBlur, PixBgra8, GpuBlend.Off);
         this.Pipeline(ProgBcomp, PixBgra8, GpuBlend.SrcAlpha);
         this.Pipeline(ProgClear, PixBgra8, GpuBlend.Off);
         this.Pipeline(ProgCmat, PixBgra8, GpuBlend.Off);
+        this.gpuStats = Environment.GetEnvironmentVariable("ZAN_GUI_GPU_STATS") == "1";
         this.selSetPipe = MtlObjc.Sel("setRenderPipelineState:");
         this.selSetVbuf = MtlObjc.Sel("setVertexBuffer:offset:atIndex:");
         this.selSetVbufOff = MtlObjc.Sel("setVertexBufferOffset:atIndex:");
@@ -382,6 +409,10 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
 
     private nint Function(string name) {
         return MtlObjc.Msg1(this.library, "newFunctionWithName:", MtlObjc.NsString(name));
+    }
+
+    private nint FastFunction(string name) {
+        return MtlObjc.Msg1(this.fastLibrary, "newFunctionWithName:", MtlObjc.NsString(name));
     }
 
     [AlwaysInline]
@@ -720,7 +751,8 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
     }
 
     public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
-        nint obj = this.NewTextureObj(format, width, height, false);
+        bool mipped = minFilter == GpuFilter.LinearMipmapLinear && (width > 1 || height > 1);
+        nint obj = this.NewTextureObj(format, width, height, mipped);
         if (obj == (nint)0) { return 0U; }
         MtlTex t = new MtlTex();
         t.Obj = obj;
@@ -729,6 +761,7 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         t.Height = height;
         t.MinFilter = minFilter;
         t.MagFilter = magFilter;
+        t.Mipped = mipped;
         uint h = this.nextTex;
         this.nextTex = this.nextTex + 1U;
         this.textures[h] = t;
@@ -1083,13 +1116,28 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
             return ProgShapeSingle;
         }
         if (this.wantBlend == GpuBlend.Premul) {
-            return ProgShape;
+            // 单通道 R8 字形（KindText1）且几何已落在裁剪框内：降级到单源硬件混合 + 零 discard 专用着色器。
+            for (int i = 0; i < count; i = i + 1) {
+                long o = (long)i * 38L;
+                int kind = (int)NativeMemory.At<float>(data, o + 14L);
+                if (kind != 5
+                    || NativeMemory.At<float>(data, o + 0L) < NativeMemory.At<float>(data, o + 30L)
+                    || NativeMemory.At<float>(data, o + 1L) < NativeMemory.At<float>(data, o + 31L)
+                    || NativeMemory.At<float>(data, o + 2L) > NativeMemory.At<float>(data, o + 32L)
+                    || NativeMemory.At<float>(data, o + 3L) > NativeMemory.At<float>(data, o + 33L)) {
+                    return ProgShape;
+                }
+            }
+            blendOut = GpuBlend.SrcAlpha;
+            return ProgText1;
         }
         bool coverage = this.wantBlend == GpuBlend.Max;
         if (!coverage && this.wantBlend != GpuBlend.SrcAlpha) {
             return ProgShapeSingle;
         }
         bool allOpaqueRect = !coverage;
+        bool allBitmap = !coverage;
+        bool allText1 = !coverage;
         bool canBackdrop = true;
         bool backdropUseful = false;
         bool hasRadial = false;
@@ -1108,6 +1156,28 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
                     }
                 }
             }
+            if (allBitmap) {
+                if (kind != 10
+                    || NativeMemory.At<float>(data, o + 15L) > 0.5f
+                    || NativeMemory.At<float>(data, o + 16L) < 0.9999f
+                    || NativeMemory.At<float>(data, o + 17L) < -0.0001f
+                    || NativeMemory.At<float>(data, o + 17L) > 0.0001f
+                    || NativeMemory.At<float>(data, o + 0L) < NativeMemory.At<float>(data, o + 30L)
+                    || NativeMemory.At<float>(data, o + 1L) < NativeMemory.At<float>(data, o + 31L)
+                    || NativeMemory.At<float>(data, o + 2L) > NativeMemory.At<float>(data, o + 32L)
+                    || NativeMemory.At<float>(data, o + 3L) > NativeMemory.At<float>(data, o + 33L)) {
+                    allBitmap = false;
+                }
+            }
+            if (allText1) {
+                if (kind != 5
+                    || NativeMemory.At<float>(data, o + 0L) < NativeMemory.At<float>(data, o + 30L)
+                    || NativeMemory.At<float>(data, o + 1L) < NativeMemory.At<float>(data, o + 31L)
+                    || NativeMemory.At<float>(data, o + 2L) > NativeMemory.At<float>(data, o + 32L)
+                    || NativeMemory.At<float>(data, o + 3L) > NativeMemory.At<float>(data, o + 33L)) {
+                    allText1 = false;
+                }
+            }
             if (canBackdrop) {
                 if (coverage) {
                     if (kind != 4 || NativeMemory.At<float>(data, o + 15L) <= 0.5f) { canBackdrop = false; }
@@ -1122,11 +1192,17 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
                 else if (kind == 13 && NativeMemory.At<float>(data, o + 17L) > 0.5f) { backdropUseful = true; }
                 else { canBackdrop = false; }
             }
-            if (!allOpaqueRect && !canBackdrop) { break; }
+            if (!allOpaqueRect && !allBitmap && !allText1 && !canBackdrop) { break; }
         }
         if (allOpaqueRect) {
             blendOut = GpuBlend.Off;
             return ProgOpaque;
+        }
+        if (allBitmap) {
+            return ProgBitmap;
+        }
+        if (allText1) {
+            return ProgText1;
         }
         if (canBackdrop && backdropUseful) {
             if (hasRadial) { vertCountOut = 8L; }
@@ -1145,7 +1221,8 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         long off = this.RingAlloc(bytes);
         if (off < 0L) { return; }
         NativeMemory.Copy((nint)((long)this.ringPtr[this.ringIdx] + off), instances, (int)bytes);
-        MtlTex t = this.BeginDraw(prog == ProgOpaque ? 0 : (prog == ProgBackdrop ? 3 : 5));
+        int units = prog == ProgOpaque ? 0 : (prog == ProgBackdrop || prog == ProgBitmap ? 3 : (prog == ProgText1 ? 4 : 5));
+        MtlTex t = this.BeginDraw(units);
         if (t == null) { return; }
         this.UsePipeline(prog, PixelFormatOf(t.Format), effBlend);
         nint buf = this.ringBuf[this.ringIdx];
@@ -1413,6 +1490,24 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
             MtlObjc.Release(fence);
         }
         MtlPresentHost.Show(hostWindow, slot.Idx == 0 ? slot.Surf0 : slot.Surf1);
+        if (this.gpuStats) {
+            this.statsFrames = this.statsFrames + 1;
+            if (this.statsFrames >= 60) {
+                long dDraws = MtlGpuDevice.DrawCalls - this.statsDraws;
+                long dPasses = MtlGpuDevice.Passes - this.statsPasses;
+                long dBlits = MtlGpuDevice.Blits - this.statsBlits;
+                long dUp = MtlGpuDevice.UploadBytes - this.statsUploads;
+                Console.WriteLine("MTL_STATS 60f draws/f=" + Convert.ToString(dDraws / 60L)
+                    + " passes/f=" + Convert.ToString(dPasses / 60L)
+                    + " blits/f=" + Convert.ToString(dBlits / 60L)
+                    + " uploadKB/f=" + Convert.ToString(dUp / 61440L));
+                this.statsFrames = 0;
+                this.statsDraws = MtlGpuDevice.DrawCalls;
+                this.statsPasses = MtlGpuDevice.Passes;
+                this.statsBlits = MtlGpuDevice.Blits;
+                this.statsUploads = MtlGpuDevice.UploadBytes;
+            }
+        }
         return true;
     }
 
@@ -1461,10 +1556,12 @@ public class MtlGpuDevice : IGpuDevice, IDisposable {
         this.passDesc = (nint)0;
         this.passColorAtt0 = (nint)0;
         MtlObjc.Release(this.dummyTex);
+        MtlObjc.Release(this.fastLibrary);
         MtlObjc.Release(this.library);
         MtlObjc.Release(this.queue);
         MtlObjc.Release(this.device);
         this.dummyTex = (nint)0;
+        this.fastLibrary = (nint)0;
         this.library = (nint)0;
         this.queue = (nint)0;
         this.device = (nint)0;
