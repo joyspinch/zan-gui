@@ -58,6 +58,10 @@ internal class GuiGlFrameDiff {
     private bool[] bLcd;
     private bool[] bShaderOver;
     private bool[] bSkipOverlap;
+    private float[] bMinX;
+    private float[] bMinY;
+    private float[] bMaxX;
+    private float[] bMaxY;
     private int batchCount;
 
     public GuiGlFrameDiff() {
@@ -88,6 +92,10 @@ internal class GuiGlFrameDiff {
         this.bLcd = new bool[cap];
         this.bShaderOver = new bool[cap];
         this.bSkipOverlap = new bool[cap];
+        this.bMinX = new float[cap];
+        this.bMinY = new float[cap];
+        this.bMaxX = new float[cap];
+        this.bMaxY = new float[cap];
     }
 
     private void EnsureBatchCapacity(int need) {
@@ -105,6 +113,10 @@ internal class GuiGlFrameDiff {
         bool[] nl = new bool[cap];
         bool[] nso = new bool[cap];
         bool[] nsk = new bool[cap];
+        float[] nminx = new float[cap];
+        float[] nminy = new float[cap];
+        float[] nmaxx = new float[cap];
+        float[] nmaxy = new float[cap];
         int n = this.batchCount;
         for (int i = 0; i < n; i = i + 1) {
             ns[i] = this.bQuadStart[i];
@@ -118,6 +130,10 @@ internal class GuiGlFrameDiff {
             nl[i] = this.bLcd[i];
             nso[i] = this.bShaderOver[i];
             nsk[i] = this.bSkipOverlap[i];
+            nminx[i] = this.bMinX[i];
+            nminy[i] = this.bMinY[i];
+            nmaxx[i] = this.bMaxX[i];
+            nmaxy[i] = this.bMaxY[i];
         }
         this.bQuadStart = ns;
         this.bQuadCount = nc;
@@ -130,6 +146,10 @@ internal class GuiGlFrameDiff {
         this.bLcd = nl;
         this.bShaderOver = nso;
         this.bSkipOverlap = nsk;
+        this.bMinX = nminx;
+        this.bMinY = nminy;
+        this.bMaxX = nmaxx;
+        this.bMaxY = nmaxy;
     }
 
     private void EnsureQuadCapacity(int needQuads) {
@@ -427,7 +447,28 @@ internal class GuiGlFrameDiff {
         for (int bi = 0; bi < bc; bi = bi + 1) {
             int qCnt = this.bQuadCount[bi];
             if (qCnt <= 0) { continue; }
+            if (this.bMaxX[bi] <= fdx0 || this.bMinX[bi] >= fdx1 ||
+                this.bMaxY[bi] <= fdy0 || this.bMinY[bi] >= fdy1) { continue; }
             int qStart = this.bQuadStart[bi];
+            if (!this.bShaderOver[bi] &&
+                this.bMinX[bi] >= fdx0 && this.bMaxX[bi] <= fdx1 &&
+                this.bMinY[bi] >= fdy0 && this.bMaxY[bi] <= fdy1) {
+                int qOff = 0;
+                if (bi == 0 && !this.bLcd[bi]) {
+                    while (qOff < qCnt && TryClearBatchLeadingRect(dev, t, qbuf, qStart + qOff, dx0, dy0, dx1, dy1)) {
+                        qOff = qOff + 1;
+                    }
+                    if (qOff >= qCnt) { continue; }
+                }
+                if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
+                if (this.bTex[bi] != 0U) { dev.BindTexture(2, this.bTex[bi]); }
+                dev.BindTexture(3, this.bAtlas1[bi]);
+                dev.BindTexture(4, this.bAtlas4[bi]);
+                dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
+                dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
+                dev.DrawShapes(srcBase + (nint)((long)(qStart + qOff) * (long)FloatsPerQuad * 4L), qCnt - qOff, fw, fh, false);
+                continue;
+            }
             this.EnsureReplayCapacity(qCnt);
             nint dstBase = (nint)this.replayBuf;
             int kept = 0;
@@ -686,13 +727,22 @@ internal class GuiGlFrameDiff {
         int tileH = (h + GridRows - 1) / GridRows;
         if (tileW < 1) { tileW = 1; }
         if (tileH < 1) { tileH = 1; }
+        bool fastDiv = w <= 32768 && h <= 32768;
+        long invTileW = fastDiv ? (((1L << 32) + (long)tileW - 1L) / (long)tileW) : 0L;
+        long invTileH = fastDiv ? (((1L << 32) + (long)tileH - 1L) / (long)tileH) : 0L;
+        float fwLimit = (float)w;
+        float fhLimit = (float)h;
 
         // 2. Hash every recorded quad into all tiles its screen bbox overlaps
         float[] qbuf = this.quadBuf;
         nint quadBasePtr = (nint)qbuf;
         for (int bi = 0; bi < bc; bi = bi + 1) {
             int qCnt = this.bQuadCount[bi];
-            if (qCnt <= 0) { continue; }
+            if (qCnt <= 0) {
+                this.bMinX[bi] = fwLimit; this.bMinY[bi] = fhLimit;
+                this.bMaxX[bi] = 0.0f; this.bMaxY[bi] = 0.0f;
+                continue;
+            }
             ulong bk = FnvOffset;
             bk = (bk ^ (ulong)this.bTex[bi]) * FnvPrime;
             bk = (bk ^ (ulong)this.bAtlas1[bi]) * FnvPrime;
@@ -703,7 +753,10 @@ internal class GuiGlFrameDiff {
             if (this.bLcd[bi]) { bk = (bk ^ 1UL) * FnvPrime; }
             if (t.PremultipliedAlpha) { bk = (bk ^ 2UL) * FnvPrime; }
             if (this.bShaderOver[bi]) { bk = (bk ^ 4UL) * FnvPrime; }
+            ulong bk1 = FnvOffset ^ bk;
 
+            float bminx = fwLimit; float bminy = fhLimit;
+            float bmaxx = 0.0f; float bmaxy = 0.0f;
             int qStart = this.bQuadStart[bi];
             for (int i = 0; i < qCnt; i = i + 1) {
                 int o = (qStart + i) * FloatsPerQuad;
@@ -718,17 +771,25 @@ internal class GuiGlFrameDiff {
                 if (ix1 > w) { ix1 = w; }
                 if (iy1 > h) { iy1 = h; }
                 if (ix1 <= ix0 || iy1 <= iy0) { continue; }
+                if (qx0 < bminx) { bminx = qx0; }
+                if (qy0 < bminy) { bminy = qy0; }
+                if (qx1 > bmaxx) { bmaxx = qx1; }
+                if (qy1 > bmaxy) { bmaxy = qy1; }
 
-                ulong qh = bk;
+                ulong h0 = bk;
+                ulong h1 = bk1;
                 nint qp = quadBasePtr + (nint)((long)o * 4L);
-                for (int k = 0; k < 19; k = k + 1) {
-                    qh = (qh ^ NativeMemory.At<ulong>(qp, (long)k)) * FnvPrime;
+                for (int k = 0; k < 18; k = k + 2) {
+                    h0 = (h0 ^ NativeMemory.At<ulong>(qp, (long)k)) * FnvPrime;
+                    h1 = (h1 ^ NativeMemory.At<ulong>(qp, (long)(k + 1))) * FnvPrime;
                 }
+                h0 = (h0 ^ NativeMemory.At<ulong>(qp, 18L)) * FnvPrime;
+                ulong qh = (h0 ^ (h1 * FnvPrime)) * FnvPrime;
 
-                int tx0 = ix0 / tileW;
-                int tx1 = (ix1 - 1) / tileW;
-                int ty0 = iy0 / tileH;
-                int ty1 = (iy1 - 1) / tileH;
+                int tx0 = fastDiv ? (int)(((long)ix0 * invTileW) >> 32) : (ix0 / tileW);
+                int tx1 = fastDiv ? (int)(((long)(ix1 - 1) * invTileW) >> 32) : ((ix1 - 1) / tileW);
+                int ty0 = fastDiv ? (int)(((long)iy0 * invTileH) >> 32) : (iy0 / tileH);
+                int ty1 = fastDiv ? (int)(((long)(iy1 - 1) * invTileH) >> 32) : ((iy1 - 1) / tileH);
                 if (tx1 >= GridCols) { tx1 = GridCols - 1; }
                 if (ty1 >= GridRows) { ty1 = GridRows - 1; }
                 for (int ty = ty0; ty <= ty1; ty = ty + 1) {
@@ -738,6 +799,10 @@ internal class GuiGlFrameDiff {
                     }
                 }
             }
+            this.bMinX[bi] = bminx;
+            this.bMinY[bi] = bminy;
+            this.bMaxX[bi] = bmaxx;
+            this.bMaxY[bi] = bmaxy;
         }
 
         // 3. Diff against previous frame's tile hashes
