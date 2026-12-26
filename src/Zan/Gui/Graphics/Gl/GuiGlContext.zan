@@ -54,10 +54,12 @@ internal class GuiGlSurfaceTarget {
     public int PrevPresentY1;
     public int FullPresentCountdown;
     // 自动瓦片帧差分（32×16 瓦片哈希）：让所有即时模式应用/游戏自动享受局部重绘与 Present1 脏区上屏。
-    public ulong[] PrevTileHash;
+    public ulong[] PrevTileHash = new ulong[0];
     public int TileDiffW;
     public int TileDiffH;
     public bool TileDiffValid;
+    public int TileDiffFullStreak;
+    public int TileDiffCooldown;
     public nint LastPresentWindow;
     // CPU 侧：上次同步后 surface.DirtyRect 被清零，CpuDirtyTrusted 表示其后所有 CPU 写入都经
     // MarkDirty 记了账，上传只比对/上传与之相交的瓦片；否则（新建目标）全面比对影子。
@@ -161,7 +163,7 @@ internal class GuiGlSurfaceTarget {
     // 预乘 Alpha 目标标志：开启后半透明绘制直接走硬件固定管线混合，
     // 消除每个半透明四边形触发的 EnsureDestinationSnapshot (glBlitFramebuffer) 管线停顿。
     public bool PremultipliedAlpha;
-    public uint[] ShadowPixels;
+    public uint[] ShadowPixels = new uint[0];
     public bool ShadowValid;
 
     public int BaseKind; // 0=unknown, 1=clear_color, 2=snapshot, 3=solid_region
@@ -387,7 +389,7 @@ public class GuiGlContext : IDisposable {
     private Dictionary<int, GuiGlSurfaceTarget> targets;
     private GuiGlSurfaceTarget[] fastTargets;
     private int lastTargetId;
-    private GuiGlSurfaceTarget lastTarget;
+    private GuiGlSurfaceTarget? lastTarget = null;
     private Dictionary<int, GuiGlSnapshotSlot> snapshots;
     private Dictionary<ulong, GuiGlBitmapCacheEntry> bitmapCache;
     private ulong lastBitmapSerial;
@@ -398,7 +400,12 @@ public class GuiGlContext : IDisposable {
     private int transientWidth;
     private int transientHeight;
     internal uint TransientTexture { get { return this.transientBitmapTex; } }
-    internal Action OnBeforeDestroyTexture;
+    internal weak GuiGlBackend? OwnerBackend;
+
+    private void NotifyBeforeDestroyTexture() {
+        GuiGlBackend? b = this.OwnerBackend;
+        if (b != null) { b.FlushBeforeDestroyTexture(); }
+    }
     private const int StreamPoolSize = 32;
     private uint[] streamTexIds;
     private ulong[] streamSerials;
@@ -616,17 +623,17 @@ public class GuiGlContext : IDisposable {
     // ---- Per-GuiSurface FBO / color-attachment / coverage / depth-stencil management ----
 
     [AlwaysInline]
-    private GuiGlSurfaceTarget LookupTarget(int surfaceId) {
+    private GuiGlSurfaceTarget? LookupTarget(int surfaceId) {
         if (surfaceId <= 0) { return null; }
         if (surfaceId < FastSurfaceTargetCap) { return this.fastTargets[surfaceId]; }
-        GuiGlSurfaceTarget t = null;
+        GuiGlSurfaceTarget t;
         return this.targets.TryGetValue(surfaceId, out t) ? t : null;
     }
 
-    internal GuiGlSurfaceTarget EnsureTarget(GuiSurface surface) {
+    internal GuiGlSurfaceTarget? EnsureTarget(GuiSurface surface) {
         if (!this.IsReady || surface == null || !surface.IsValid()) { return null; }
         int sid = surface.Id;
-        GuiGlSurfaceTarget t = this.lastTarget;
+        GuiGlSurfaceTarget? t = this.lastTarget;
         if (t != null && this.lastTargetId == sid) {
             if (t.Fbo != 0U && t.Width == surface.Width && t.Height == surface.Height) { return t; }
             if (t.Fbo != 0U) { DestroyTargetGlResources(t); }
@@ -657,7 +664,7 @@ public class GuiGlContext : IDisposable {
         t.Fbo = fbo;
         t.Width = surface.Width;
         t.Height = surface.Height;
-        t.ShadowPixels = null;
+        t.ShadowPixels = new uint[0];
         t.ShadowValid = false;
         t.GpuAhead = false;
         t.ResetGpuDirty();
@@ -665,6 +672,8 @@ public class GuiGlContext : IDisposable {
         t.PresentDirtyAll = true;
         t.FullPresentCountdown = 2;
         t.TileDiffValid = false;
+        t.TileDiffFullStreak = 0;
+        t.TileDiffCooldown = 0;
         t.LastPresentWindow = (nint)0;
         t.CpuDirtyTrusted = false;
         t.OpaqueDst = false;
@@ -683,12 +692,12 @@ public class GuiGlContext : IDisposable {
         return true;
     }
 
-    private GuiGlSurfaceTarget lastCoverageTarget;
+    private GuiGlSurfaceTarget? lastCoverageTarget = null;
 
     internal bool EnsureCoverageTarget(GuiGlSurfaceTarget t) {
         if (!this.IsReady || t == null || t.Width <= 0 || t.Height <= 0) { return false; }
         // Polybatch 在清除前和合成后均已提交。等尺寸目标可转移遮罩所有权，无需保存旧像素。
-        GuiGlSurfaceTarget prev = this.lastCoverageTarget;
+        GuiGlSurfaceTarget? prev = this.lastCoverageTarget;
         if (t.CovFbo != 0U) { this.lastCoverageTarget = t; return true; }
         if (prev != null && prev.Width == t.Width && prev.Height == t.Height) {
             t.CovFbo = prev.CovFbo;
@@ -723,12 +732,14 @@ public class GuiGlContext : IDisposable {
         t.CovTex = 0U;
         t.Width = 0;
         t.Height = 0;
-        t.ShadowPixels = null;
+        t.ShadowPixels = new uint[0];
         t.ShadowValid = false;
         t.GpuAhead = false;
         t.CpuAhead = false;
         t.OpaqueDst = false;
         t.TileDiffValid = false;
+        t.TileDiffFullStreak = 0;
+        t.TileDiffCooldown = 0;
         t.LastPresentWindow = (nint)0;
         t.InvalidateBase();
     }
@@ -755,14 +766,14 @@ public class GuiGlContext : IDisposable {
 
     public void ResizeSurface(GuiSurface surface) {
         if (surface == null) { return; }
-        GuiGlSurfaceTarget t = this.LookupTarget(surface.Id);
+        GuiGlSurfaceTarget? t = this.LookupTarget(surface.Id);
         if (t == null) { return; }
         if (t.Width == surface.Width && t.Height == surface.Height) { return; }
         DestroyTargetGlResources(t);
     }
 
     public void DropSurface(int surfaceId) {
-        GuiGlSurfaceTarget t = this.LookupTarget(surfaceId);
+        GuiGlSurfaceTarget? t = this.LookupTarget(surfaceId);
         if (t == null) { return; }
         DestroyTargetGlResources(t);
         this.targets.Remove(surfaceId);
@@ -798,7 +809,7 @@ public class GuiGlContext : IDisposable {
         if (serial != 0UL) {
             if (this.lastBitmapSerial == serial && this.lastBitmapTex != 0U &&
                 this.lastBitmapW == width && this.lastBitmapH == height) { return this.lastBitmapTex; }
-            GuiGlBitmapCacheEntry hit = null;
+            GuiGlBitmapCacheEntry hit;
             if (this.bitmapCache.TryGetValue(serial, out hit) && hit != null) {
                 if (hit.TextureId != 0U && hit.Width == width && hit.Height == height) {
                     this.bitmapTick = this.bitmapTick + 1UL;
@@ -1037,10 +1048,10 @@ public class GuiGlContext : IDisposable {
     }
 
     public void EvictBitmapTexture(ulong serial) {
-        GuiGlBitmapCacheEntry e = null;
+        GuiGlBitmapCacheEntry e;
         if (!this.bitmapCache.TryGetValue(serial, out e) || e == null) { return; }
         if (e.TextureId != 0U && this.IsReady) {
-            if (this.OnBeforeDestroyTexture != null) { this.OnBeforeDestroyTexture(); }
+            this.NotifyBeforeDestroyTexture();
             this.device.DestroyTexture(e.TextureId);
         }
         this.bitmapCacheBytes = this.bitmapCacheBytes - e.Bytes;
@@ -1102,7 +1113,7 @@ public class GuiGlContext : IDisposable {
         this.TrimBitmapCache(bitmapTargetBytes);
         if (this.IsReady && this.MakeCurrent()) {
             if (this.transientBitmapTex != 0U) {
-                if (this.OnBeforeDestroyTexture != null) { this.OnBeforeDestroyTexture(); }
+                this.NotifyBeforeDestroyTexture();
                 this.device.DestroyTexture(this.transientBitmapTex);
                 this.transientBitmapTex = 0U;
             }
@@ -1113,7 +1124,7 @@ public class GuiGlContext : IDisposable {
             foreach (int sid in this.targets) {
                 GuiGlSurfaceTarget t = this.targets[sid];
                 if (t != null && t.ShadowPixels != null && (!t.ShadowValid || t.GpuAhead)) {
-                    t.ShadowPixels = null;
+                    t.ShadowPixels = new uint[0];
                     t.ShadowValid = false;
                 }
             }
@@ -1122,7 +1133,7 @@ public class GuiGlContext : IDisposable {
 
     public void ClearBitmapCache() {
         if (this.IsReady) {
-            if (this.OnBeforeDestroyTexture != null) { this.OnBeforeDestroyTexture(); }
+            this.NotifyBeforeDestroyTexture();
             foreach (ulong key in this.bitmapCache) {
                 GuiGlBitmapCacheEntry entry = this.bitmapCache[key];
                 if (entry.TextureId != 0U) { this.device.DestroyTexture(entry.TextureId); }
@@ -1237,10 +1248,12 @@ public class GuiGlContext : IDisposable {
         if (atlas.TextureId == 0U) { return false; }
         int atlasKind = isMsdf ? GuiGlBatcher.KindTextMsdf : (tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5));
         ulong key = ((ulong)tile.Id << 32) | (ulong)tile.Rev;
-        GuiGlGlyphSlot existing = null;
-        if (tile.Id != 0U && atlas.Slots.TryGetValue(key, out existing) && existing != null) {
-            if (existing.Width == tile.Width && existing.Height == tile.Height && existing.AtlasKind == atlasKind) {
-                return false;
+        if (tile.Id != 0U) {
+            GuiGlGlyphSlot existing;
+            if (atlas.Slots.TryGetValue(key, out existing)) {
+                if (existing != null && existing.Width == tile.Width && existing.Height == tile.Height && existing.AtlasKind == atlasKind) {
+                    return false;
+                }
             }
         }
         int penY = atlas.PenY;
@@ -1277,11 +1290,13 @@ public class GuiGlContext : IDisposable {
         if (tile.Width > maxTile - 2 || tile.Height > maxTile - 2) { return false; }
         int atlasKind = isMsdf ? GuiGlBatcher.KindTextMsdf : (tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5));
         ulong key = ((ulong)tile.Id << 32) | (ulong)tile.Rev;
-        GuiGlGlyphSlot slot = null;
-        GuiGlGlyphSlot existing = null;
-        if (tile.Id != 0U && atlas.Slots.TryGetValue(key, out existing) && existing != null) {
-            if (existing.Width == tile.Width && existing.Height == tile.Height && existing.AtlasKind == atlasKind) {
-                slot = existing;
+        GuiGlGlyphSlot? slot = null;
+        if (tile.Id != 0U) {
+            GuiGlGlyphSlot existing;
+            if (atlas.Slots.TryGetValue(key, out existing)) {
+                if (existing != null && existing.Width == tile.Width && existing.Height == tile.Height && existing.AtlasKind == atlasKind) {
+                    slot = existing;
+                }
             }
         }
 
@@ -1365,7 +1380,7 @@ public class GuiGlContext : IDisposable {
     public void SyncFromCpu(GuiSurface surface) {
         if (!this.IsReady || surface == null || !surface.IsValid()) { return; }
         if (!this.MakeCurrent()) { return; }
-        GuiGlSurfaceTarget t = EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = EnsureTarget(surface);
         if (t == null || !t.CpuAhead) { return; }
         if (t.ShadowPixels == null) { t.ShadowPixels = new uint[surface.Width * surface.Height]; t.ShadowValid = false; }
         int rx0 = 0;
@@ -1430,7 +1445,7 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || surface == null || !surface.IsValid()) { return false; }
         // 只读同步（含关闭 GPU）无须给从未绘制的表面创建纹理和帧缓冲。
         if (!writable && (this.lastTarget == null || this.lastTargetId != surface.Id) && this.LookupTarget(surface.Id) == null) { return true; }
-        GuiGlSurfaceTarget t = EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = EnsureTarget(surface);
         if (t == null) { return false; }
         if (t.GpuAhead) {
             ReadbackTarget(surface, t);
@@ -1590,11 +1605,11 @@ public class GuiGlContext : IDisposable {
         int rh = y1 - y0;
         if (rw <= 0 || rh <= 0) { return; }
 
-        GuiGlSurfaceTarget t = EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = EnsureTarget(surface);
         if (t == null) { return; }
         if (t.CpuAhead) { SyncFromCpu(surface); }
 
-        GuiGlSnapshotSlot c = null;
+        GuiGlSnapshotSlot c;
         if (!this.snapshots.TryGetValue(slot, out c)) { c = new GuiGlSnapshotSlot(); this.snapshots[slot] = c; }
         if (c.Fbo == 0U || c.Width != rw || c.Height != rh) {
             DropSnapshotSlot(c);
@@ -1618,10 +1633,10 @@ public class GuiGlContext : IDisposable {
     }
 
     internal void PatchSnapshot(GuiSurface surface, int x, int y, int w, int h, int slot) {
-        GuiGlSnapshotSlot c = null;
+        GuiGlSnapshotSlot c;
         if (!this.IsReady || surface == null || !this.snapshots.TryGetValue(slot, out c)) { return; }
         if (c.Fbo == 0U || c.SurfaceId != surface.Id) { return; }
-        GuiGlSurfaceTarget t = EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = EnsureTarget(surface);
         if (t == null) { return; }
         if (t.CpuAhead) { SyncFromCpu(surface); }
 
@@ -1638,10 +1653,10 @@ public class GuiGlContext : IDisposable {
     }
 
     internal bool RestoreSnapshot(GuiSurface surface, int x, int y, int w, int h, int slot, bool subRect) {
-        GuiGlSnapshotSlot c = null;
+        GuiGlSnapshotSlot c;
         if (!this.IsReady || surface == null || !this.snapshots.TryGetValue(slot, out c)) { return false; }
         if (c.Fbo == 0U || c.SurfaceId != surface.Id) { return false; }
-        GuiGlSurfaceTarget t = EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = EnsureTarget(surface);
         if (t == null) { return false; }
         if (t.CpuAhead) { SyncFromCpu(surface); }
 
@@ -1750,7 +1765,7 @@ public class GuiGlContext : IDisposable {
         this.lastTarget = null;
         this.lastBitmapSerial = 0UL;
         this.lastBitmapTex = 0U;
-        this.OnBeforeDestroyTexture = null;
+        this.OwnerBackend = null;
         this.disposed = true;
     }
 }

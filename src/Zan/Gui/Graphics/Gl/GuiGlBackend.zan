@@ -15,36 +15,36 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
     private const int GradVertical = 0;
     private const int MaxCleanupHooks = 8;
 
-    private GuiGlContext context;
-    private GuiGlBatcher batcher;
-    private GuiGlFrameDiff frameDiff;
+    private GuiGlContext context = new GuiGlContext();
+    private GuiGlBatcher batcher = new GuiGlBatcher();
+    private GuiGlFrameDiff frameDiff = new GuiGlFrameDiff();
     private bool tileDiffEnabled;
-    internal IGuiBackend cpuFallback;
+    internal IGuiBackend? cpuFallback = null;
     private int[] polyPtsNativeScratch;
     private int[] polyCountsNativeScratch;
     private bool gpuEnabled;
     private bool gpuTried;
     private bool disposed;
 
-    private List<Action<int>> cleanupHooks;
+    private List<Action<int>> cleanupHooks = new List<Action<int>>();
 
-    private uint[] blurTex;
-    private uint[] blurFbo;
-    private int[] singlePolyCount;
+    private uint[] blurTex = new uint[0];
+    private uint[] blurFbo = new uint[0];
+    private int[] singlePolyCount = new int[0];
     private int blurCapW;
     private int blurCapH;
     private IGpuDevice Dev { get { return this.context.Device; } }
 
-    private IGuiBackend Cpu() { return this.cpuFallback; }
+    private IGuiBackend? Cpu() { return this.cpuFallback; }
 
     public GuiGlBackend() { InitBackend(true, null); }
 
     public GuiGlBackend(bool enableGpu) { InitBackend(enableGpu, null); }
 
     // 指定设备（如嵌入裸 GL 时强制 GlGpuDevice）；null = 按 ZAN_GUI_BACKEND / 平台默认选。
-    public GuiGlBackend(bool enableGpu, IGpuDevice device) { InitBackend(enableGpu, device); }
+    public GuiGlBackend(bool enableGpu, IGpuDevice? device) { InitBackend(enableGpu, device); }
 
-    private void InitBackend(bool enableGpu, IGpuDevice device) {
+    private void InitBackend(bool enableGpu, IGpuDevice? device) {
         this.context = device != null ? new GuiGlContext(device) : new GuiGlContext();
         this.batcher = new GuiGlBatcher();
         this.frameDiff = new GuiGlFrameDiff();
@@ -65,6 +65,11 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         if (this.frameDiff != null && this.frameDiff.IsRecording) {
             this.frameDiff.Abort(this.context, this.batcher, reason);
         }
+    }
+
+    internal void FlushBeforeDestroyTexture() {
+        this.AbortFrameDiff(14);
+        this.batcher.Flush();
     }
 
     public string Name() { return "gl"; }
@@ -100,7 +105,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
 
         if (!this.context.Initialize()) { return false; }
         if (!this.batcher.InitializeGl(this.context)) { this.context.Dispose(); return false; }
-        this.context.OnBeforeDestroyTexture = () => { this.AbortFrameDiff(14); this.batcher.Flush(); };
+        this.context.OwnerBackend = this;
         this.SyncPresentCapabilities();
         return true;
     }
@@ -148,17 +153,21 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         bool full = CoversFullSurface(surface, x, y, w, h);
 
         if (full && this.IsGpuActive && this.context.MakeCurrent()) {
-            GuiGlSurfaceTarget t0 = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t0 = this.context.EnsureTarget(surface);
             if (t0 != null) {
                 this.batcher.DiscardPendingForSurface(surface);
                 this.frameDiff.DiscardForSurface(surface.Id);
                 if (t0.PremultipliedAlpha && !opaque) { color = GuiColorOps.Premultiply(color); }
                 if (this.tileDiffEnabled && opaque && this.PartialPresentEnabled &&
                     t0.LastPresentWindow != (nint)0 && !t0.CpuAhead && !this.frameDiff.IsRecording) {
-                    this.frameDiff.BeginFrame(t0, color, ChannelR(color), ChannelG(color), ChannelB(color), ChannelA(color), opaque);
-                    this.batcher.InvalidateState();
-                    surface.Painted = true;
-                    return;
+                    if (t0.TileDiffCooldown > 0) {
+                        t0.TileDiffCooldown = t0.TileDiffCooldown - 1;
+                    } else {
+                        this.frameDiff.BeginFrame(t0, color, ChannelR(color), ChannelG(color), ChannelB(color), ChannelA(color), opaque);
+                        this.batcher.InvalidateState();
+                        surface.Painted = true;
+                        return;
+                    }
                 }
                 this.Dev.Clear(t0.Fbo, false, 0, 0, 0, 0, ChannelR(color), ChannelG(color), ChannelB(color), ChannelA(color));
                 t0.NoteFullClear(color, opaque);
@@ -171,7 +180,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
 
         int wantMode = opaque ? GuiGlBatcher.ModeBlend : GuiGlBatcher.ModeReplace;
         if (!BeginGpuBatch(surface, wantMode)) { this.Cpu()?.ClearRect(surface, x, y, w, h, color); return; }
-        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
         if (t != null) {
             if (!opaque) {
                 t.OpaqueDst = false;
@@ -190,7 +199,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
 
         bool fullOpaque = alpha == 255U && CoversFullSurface(surface, x, y, w, h);
         if (this.IsGpuActive) {
-            GuiGlSurfaceTarget t0 = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t0 = this.context.EnsureTarget(surface);
             if (t0 != null && alpha == 255U && !t0.CpuAhead && t0.BaseKind == 1 && t0.BaseColor == color) {
                 int cx0 = x > surface.ClipX0 ? x : surface.ClipX0;
                 int cy0 = y > surface.ClipY0 ? y : surface.ClipY0;
@@ -274,7 +283,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         bool opaque = (top >> 24) == 255U && (bottom >> 24) == 255U;
         bool fullOpaque = opaque && radius <= 0 && CoversFullSurface(surface, x, y, w, h);
         if (fullOpaque && this.IsGpuActive) {
-            GuiGlSurfaceTarget t0 = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t0 = this.context.EnsureTarget(surface);
             if (t0 != null) { t0.CpuAhead = false; }
         }
         if (!BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
@@ -282,7 +291,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
             return;
         }
         if (fullOpaque) {
-            GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
             if (t != null) { t.OpaqueDst = true; }
         }
         this.batcher.PushRectQuad(surface, x, y, w, h, radius, corners, 0, GradVertical, top, bottom, 0U, opaque);
@@ -308,7 +317,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
                           (via == 0U || ((via >> 24) & 255U) == 255U) &&
                           CoversFullSurface(surface, x, y, w, h);
         if (fullOpaque && this.IsGpuActive) {
-            GuiGlSurfaceTarget t0 = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t0 = this.context.EnsureTarget(surface);
             if (t0 != null) { t0.CpuAhead = false; }
         }
         if (!BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
@@ -316,7 +325,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
             return;
         }
         if (fullOpaque) {
-            GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+            GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
             if (t != null) { t.OpaqueDst = true; }
         }
         this.batcher.PushRectQuad(surface, x, y, w, h, radius, corners, 0, dir, from, to, via, false);
@@ -650,7 +659,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
 
         this.AbortFrameDiff(10);
         this.batcher.Flush();
-        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
         if (t == null || !this.context.EnsureCoverageTarget(t)) {
             SyncToCpu(surface);
             this.Cpu()?.Polybatch(surface, pts, counts, pathCount, color, thickness, fx);
@@ -744,11 +753,11 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         return n;
     }
 
-    private GuiGlBlurSlot EnsureBlurSlotTexture(int slot, int bw, int bh) {
+    private GuiGlBlurSlot? EnsureBlurSlotTexture(int slot, int bw, int bh) {
         long bytes = (long)bw * (long)bh * 4L;
         if (bytes > GuiGlBackend.MaxBlurSlotBytes) { return null; }
         if (this.blurSlots == null) { this.blurSlots = new Dictionary<int, GuiGlBlurSlot>(); }
-        GuiGlBlurSlot cs = null;
+        GuiGlBlurSlot cs;
         if (!this.blurSlots.TryGetValue(slot, out cs) || cs == null) { cs = new GuiGlBlurSlot(); this.blurSlots[slot] = cs; }
         if (cs.Tex != 0U && cs.TexW == bw && cs.TexH == bh) { return cs; }
         this.ReleaseBlurSlot(cs);
@@ -797,7 +806,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
 
     private void EvictStaleBlurSlots() {
         if (this.blurSlots == null || this.blurSlots.Count <= 12) { return; }
-        List<int> stale = null;
+        List<int>? stale = null;
         foreach (int k in this.blurSlots) {
             GuiGlBlurSlot cs = this.blurSlots[k];
             if (cs == null || (this.blurTick > cs.LastUseTick && this.blurTick - cs.LastUseTick > 128UL)) {
@@ -808,7 +817,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         if (stale == null) { return; }
         for (int i = 0; i < stale.Count; i = i + 1) {
             int k = stale[i];
-            GuiGlBlurSlot cs = null;
+            GuiGlBlurSlot cs;
             if (this.blurSlots.TryGetValue(k, out cs) && cs != null) { this.ReleaseBlurSlot(cs); }
             this.blurSlots.Remove(k);
         }
@@ -840,7 +849,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         }
         this.AbortFrameDiff(11);
         this.batcher.Flush();
-        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
         if (t == null) { this.Cpu()?.Blur(surface, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask); return; }
         if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
 
@@ -868,12 +877,12 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         }
         this.blurTick = this.blurTick + 1UL;
         if ((this.blurTick & 63UL) == 0UL) { this.EvictStaleBlurSlots(); }
-        GuiGlBlurSlot cs = null;
-        if (useCache && this.blurSlots != null) { this.blurSlots.TryGetValue(slot, out cs); }
+        GuiGlBlurSlot? cs = null;
+        if (useCache && this.blurSlots != null) { GuiGlBlurSlot csFound; if (this.blurSlots.TryGetValue(slot, out csFound)) { cs = csFound; } }
         bool geomOk = cs != null && cs.Valid && cs.Tex != 0U && cs.SurfaceId == surface.Id && cs.TargetGen == t.ColorTex
             && cs.X == x && cs.Y == y && cs.W == w && cs.H == h && cs.Radius == radius
             && cs.Sx0 <= sx0 && cs.Sy0 <= sy0 && cs.Sx1 >= sx1 && cs.Sy1 >= sy1;
-        if (geomOk && dirty == 0) {
+        if (cs != null && geomOk && dirty == 0) {
             cs.LastUseTick = this.blurTick;
             this.BlurCacheHits = this.BlurCacheHits + 1;
             int csw = cs.Sx1 - cs.Sx0;
@@ -931,7 +940,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         int cur = 0;
         // 即使卡片被滚动视口部分裁剪（!covers）也要缓存本次纯净模糊底，
         // 否则紧随其后的 PaintShadow + 二次复贴（dirty=0）会缓存未命中，把暗色外阴影糊进玻璃卡片内部！
-        GuiGlBlurSlot dst = useCache ? this.EnsureBlurSlotTexture(slot, bw, bh) : null;
+        GuiGlBlurSlot? dst = useCache ? this.EnsureBlurSlotTexture(slot, bw, bh) : null;
         bool lastIntoSlot = false;
         for (int p = 0; p < passes; p = p + 1) {
             int nxt = 1 - cur;
@@ -1031,7 +1040,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
         }
         this.AbortFrameDiff(11);
         this.batcher.Flush();
-        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiGlSurfaceTarget? t = this.context.EnsureTarget(surface);
         if (t == null) { this.Cpu()?.ColorMatrix(surface, x, y, w, h, m); return; }
         if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
         int x0 = x < 0 ? 0 : x;
@@ -1114,7 +1123,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
     public bool Restore(GuiSurface surface, int x, int y, int w, int h, int slot, bool subRect) {
         if (surface == null || !surface.IsValid()) { return false; }
         if (!this.IsGpuActive || !this.context.MakeCurrent()) {
-            IGuiBackend fb = this.Cpu(); return fb != null && fb.Restore(surface, x, y, w, h, slot, subRect);
+            IGuiBackend? fb = this.Cpu(); return fb != null && fb.Restore(surface, x, y, w, h, slot, subRect);
         }
         this.AbortFrameDiff(12);
         this.batcher.Flush();
@@ -1126,7 +1135,7 @@ public partial class GuiGlBackend : IGuiBackend, IDisposable {
     // GPU 合成本身够快且回读昂贵：GPU 激活时不做终帧缓存，退回 CPU 时沿用 CPU 后端的缓存。
     public bool BeginStaticGlass(GuiSurface surface, int slot, int x, int y, int w, int h, int[] key, bool dirty) {
         if (surface == null || !surface.IsValid() || this.IsGpuActive) { return false; }
-        IGuiBackend fb = this.Cpu(); return fb != null && fb.BeginStaticGlass(surface, slot, x, y, w, h, key, dirty);
+        IGuiBackend? fb = this.Cpu(); return fb != null && fb.BeginStaticGlass(surface, slot, x, y, w, h, key, dirty);
     }
 
     public void EndStaticGlass(GuiSurface surface, int slot) {
