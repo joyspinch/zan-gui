@@ -12,6 +12,8 @@ internal class GuiGlFrameDiff {
     public const int GridCols = 32;
     public const int GridRows = 16;
     public const int TileCount = GridCols * GridRows;
+    private const int MaxRawRects = 256;
+    private const int MaxDirtyRects = 6;
     private const int FloatsPerQuad = GuiGlBatcher.FloatsPerQuad;
     private const int MaxRecordedQuads = 65536;
     private const ulong FnvOffset = 0xCBF29CE484222325UL;
@@ -34,6 +36,15 @@ internal class GuiGlFrameDiff {
     private int quadCount;
     private float[] replayBuf;
     private ulong[] curHash;
+    private byte[] dirtyMask;
+    private int[] rTx0;
+    private int[] rTy0;
+    private int[] rTx1;
+    private int[] rTy1;
+    private int[] pX0;
+    private int[] pY0;
+    private int[] pX1;
+    private int[] pY1;
 
     // Parallel primitive batch metadata arrays
     private int[] bQuadStart;
@@ -53,6 +64,15 @@ internal class GuiGlFrameDiff {
         this.quadBuf = new float[2048 * FloatsPerQuad];
         this.replayBuf = new float[1024 * FloatsPerQuad];
         this.curHash = new ulong[TileCount];
+        this.dirtyMask = new byte[TileCount];
+        this.rTx0 = new int[MaxRawRects];
+        this.rTy0 = new int[MaxRawRects];
+        this.rTx1 = new int[MaxRawRects];
+        this.rTy1 = new int[MaxRawRects];
+        this.pX0 = new int[MaxDirtyRects];
+        this.pY0 = new int[MaxDirtyRects];
+        this.pX1 = new int[MaxDirtyRects];
+        this.pY1 = new int[MaxDirtyRects];
         this.AllocBatchArrays(64);
     }
 
@@ -385,26 +405,16 @@ internal class GuiGlFrameDiff {
         t.GpuAhead = true;
     }
 
-    private void ReplayScissored(
+    private void ReplayBatchesInRect(
         IGpuDevice dev,
         GuiGlBatcher batcher,
         GuiGlSurfaceTarget t,
-        float r,
-        float g,
-        float b,
-        float a,
-        bool opaque,
         int bc,
         int dx0,
         int dy0,
         int dx1,
         int dy1
     ) {
-        int glY0 = t.Height - dy1;
-        int glY1 = t.Height - dy0;
-        dev.Clear(t.Fbo, true, dx0, glY0, dx1, glY1, r, g, b, a);
-        dev.SetDrawScissor(true, dx0, glY0, dx1, glY1);
-
         float fdx0 = (float)dx0;
         float fdy0 = (float)dy0;
         float fdx1 = (float)dx1;
@@ -468,7 +478,28 @@ internal class GuiGlFrameDiff {
             dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
             dev.DrawShapes(dstBase + (nint)((long)rOff * (long)FloatsPerQuad * 4L), kept - rOff, fw, fh, false);
         }
+    }
 
+    private void ReplayScissored(
+        IGpuDevice dev,
+        GuiGlBatcher batcher,
+        GuiGlSurfaceTarget t,
+        float r,
+        float g,
+        float b,
+        float a,
+        bool opaque,
+        int bc,
+        int dx0,
+        int dy0,
+        int dx1,
+        int dy1
+    ) {
+        int glY0 = t.Height - dy1;
+        int glY1 = t.Height - dy0;
+        dev.Clear(t.Fbo, true, dx0, glY0, dx1, glY1, r, g, b, a);
+        dev.SetDrawScissor(true, dx0, glY0, dx1, glY1);
+        this.ReplayBatchesInRect(dev, batcher, t, bc, dx0, dy0, dx1, dy1);
         dev.SetDrawScissor(false, 0, 0, 0, 0);
         t.CpuAhead = false;
         t.OpaqueDst = opaque;
@@ -476,6 +507,147 @@ internal class GuiGlFrameDiff {
         t.NoteGpuWrite(dx0, dy0, dx1, dy1);
         t.GpuAhead = true;
         t.PresentDirtyAll = false;
+    }
+
+    private void ReplayMultiScissored(
+        IGpuDevice dev,
+        GuiGlBatcher batcher,
+        GuiGlSurfaceTarget t,
+        float r,
+        float g,
+        float b,
+        float a,
+        bool opaque,
+        int bc,
+        int rectCount,
+        int unionDx0,
+        int unionDy0,
+        int unionDx1,
+        int unionDy1
+    ) {
+        for (int ri = 0; ri < rectCount; ri = ri + 1) {
+            int rx0 = this.pX0[ri];
+            int ry0 = this.pY0[ri];
+            int rx1 = this.pX1[ri];
+            int ry1 = this.pY1[ri];
+            int glY0 = t.Height - ry1;
+            int glY1 = t.Height - ry0;
+            dev.Clear(t.Fbo, true, rx0, glY0, rx1, glY1, r, g, b, a);
+            dev.SetDrawScissor(true, rx0, glY0, rx1, glY1);
+            this.ReplayBatchesInRect(dev, batcher, t, bc, rx0, ry0, rx1, ry1);
+        }
+        dev.SetDrawScissor(false, 0, 0, 0, 0);
+        t.CpuAhead = false;
+        t.OpaqueDst = opaque;
+        t.HasReadbackClear = false;
+        t.NoteGpuWrite(unionDx0, unionDy0, unionDx1, unionDy1);
+        t.GpuAhead = true;
+        t.PresentDirtyAll = false;
+    }
+
+    private void MergeRectPair(ref int cnt, int i, int j) {
+        if (this.rTx0[j] < this.rTx0[i]) { this.rTx0[i] = this.rTx0[j]; }
+        if (this.rTy0[j] < this.rTy0[i]) { this.rTy0[i] = this.rTy0[j]; }
+        if (this.rTx1[j] > this.rTx1[i]) { this.rTx1[i] = this.rTx1[j]; }
+        if (this.rTy1[j] > this.rTy1[i]) { this.rTy1[i] = this.rTy1[j]; }
+        cnt = cnt - 1;
+        if (j < cnt) {
+            this.rTx0[j] = this.rTx0[cnt];
+            this.rTy0[j] = this.rTy0[cnt];
+            this.rTx1[j] = this.rTx1[cnt];
+            this.rTy1[j] = this.rTy1[cnt];
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            int k = 0;
+            while (k < cnt) {
+                if (k != i &&
+                    this.rTx0[i] <= this.rTx1[k] && this.rTx1[i] >= this.rTx0[k] &&
+                    this.rTy0[i] <= this.rTy1[k] && this.rTy1[i] >= this.rTy0[k]) {
+                    if (this.rTx0[k] < this.rTx0[i]) { this.rTx0[i] = this.rTx0[k]; }
+                    if (this.rTy0[k] < this.rTy0[i]) { this.rTy0[i] = this.rTy0[k]; }
+                    if (this.rTx1[k] > this.rTx1[i]) { this.rTx1[i] = this.rTx1[k]; }
+                    if (this.rTy1[k] > this.rTy1[i]) { this.rTy1[i] = this.rTy1[k]; }
+                    cnt = cnt - 1;
+                    if (k < cnt) {
+                        this.rTx0[k] = this.rTx0[cnt];
+                        this.rTy0[k] = this.rTy0[cnt];
+                        this.rTx1[k] = this.rTx1[cnt];
+                        this.rTy1[k] = this.rTy1[cnt];
+                        if (i == cnt) { i = k; }
+                    }
+                    changed = true;
+                } else {
+                    k = k + 1;
+                }
+            }
+        }
+    }
+
+    private int ExtractDisjointDirtyRects(int dtx0, int dty0, int dtx1, int dty1) {
+        byte[] mask = this.dirtyMask;
+        int cnt = 0;
+        for (int ty = dty0; ty <= dty1; ty = ty + 1) {
+            int row = ty * GridCols;
+            int tx = dtx0;
+            while (tx <= dtx1) {
+                if (mask[row + tx] == (byte)0) {
+                    tx = tx + 1;
+                    continue;
+                }
+                int rx0 = tx;
+                while (tx <= dtx1 && mask[row + tx] != (byte)0) { tx = tx + 1; }
+                int rx1 = tx - 1;
+                int merged = -1;
+                for (int k = cnt - 1; k >= 0; k = k - 1) {
+                    if (this.rTy1[k] == ty - 1 && this.rTx0[k] == rx0 && this.rTx1[k] == rx1) {
+                        merged = k;
+                        break;
+                    }
+                }
+                if (merged >= 0) {
+                    this.rTy1[merged] = ty;
+                } else {
+                    this.rTx0[cnt] = rx0;
+                    this.rTy0[cnt] = ty;
+                    this.rTx1[cnt] = rx1;
+                    this.rTy1[cnt] = ty;
+                    cnt = cnt + 1;
+                }
+            }
+        }
+        while (cnt > 1) {
+            int bestI = -1;
+            int bestJ = -1;
+            int bestWaste = 0x7FFFFFFF;
+            for (int i = 0; i < cnt; i = i + 1) {
+                int ax0 = this.rTx0[i]; int ay0 = this.rTy0[i];
+                int ax1 = this.rTx1[i]; int ay1 = this.rTy1[i];
+                int areaA = (ax1 - ax0 + 1) * (ay1 - ay0 + 1);
+                for (int j = i + 1; j < cnt; j = j + 1) {
+                    int bx0 = this.rTx0[j]; int by0 = this.rTy0[j];
+                    int bx1 = this.rTx1[j]; int by1 = this.rTy1[j];
+                    int areaB = (bx1 - bx0 + 1) * (by1 - by0 + 1);
+                    int ux0 = ax0 < bx0 ? ax0 : bx0;
+                    int uy0 = ay0 < by0 ? ay0 : by0;
+                    int ux1 = ax1 > bx1 ? ax1 : bx1;
+                    int uy1 = ay1 > by1 ? ay1 : by1;
+                    int waste = (ux1 - ux0 + 1) * (uy1 - uy0 + 1) - areaA - areaB;
+                    if (waste < bestWaste) {
+                        bestWaste = waste;
+                        bestI = i;
+                        bestJ = j;
+                        if (waste <= 0) { break; }
+                    }
+                }
+                if (bestWaste <= 0) { break; }
+            }
+            if (bestI < 0) { break; }
+            if (cnt <= MaxDirtyRects && bestWaste > 2) { break; }
+            this.MergeRectPair(ref cnt, bestI, bestJ);
+        }
+        return cnt;
     }
 
     // Returns: 0 = not recording for t, 1 = zero-change skip, 2 = replayed (partial or full).
@@ -572,6 +744,7 @@ internal class GuiGlFrameDiff {
         bool hadPrev = t.TileDiffValid && t.PrevTileHash != null && t.TileDiffW == w && t.TileDiffH == h;
         if (t.PrevTileHash == null || t.PrevTileHash.Length < TileCount) { t.PrevTileHash = new ulong[TileCount]; }
         ulong[] prev = t.PrevTileHash;
+        byte[] mask = this.dirtyMask;
         int dtx0 = GridCols;
         int dty0 = GridRows;
         int dtx1 = -1;
@@ -585,11 +758,14 @@ internal class GuiGlFrameDiff {
                     ulong nh = ch[idx];
                     if (prev[idx] != nh) {
                         prev[idx] = nh;
+                        mask[idx] = (byte)1;
                         dirtyTiles = dirtyTiles + 1;
                         if (tx < dtx0) { dtx0 = tx; }
                         if (tx > dtx1) { dtx1 = tx; }
                         if (ty < dty0) { dty0 = ty; }
                         if (ty > dty1) { dty1 = ty; }
+                    } else {
+                        mask[idx] = (byte)0;
                     }
                 }
             }
@@ -600,7 +776,7 @@ internal class GuiGlFrameDiff {
         t.TileDiffH = h;
         t.TileDiffValid = true;
 
-        // 4. Dispatch zero-skip, partial scissored replay, or full replay
+        // 4. Dispatch zero-skip, partial (single or multi-rect) scissored replay, or full replay
         if (!hadPrev) {
             GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
             this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
@@ -618,24 +794,56 @@ internal class GuiGlFrameDiff {
             return 2;
         }
 
-        int dx0 = dtx0 * tileW;
-        int dy0 = dty0 * tileH;
-        int dx1 = (dtx1 + 1) * tileW;
-        int dy1 = (dty1 + 1) * tileH;
-        if (dx1 > w) { dx1 = w; }
-        if (dy1 > h) { dy1 = h; }
+        int unionDx0 = dtx0 * tileW;
+        int unionDy0 = dty0 * tileH;
+        int unionDx1 = (dtx1 + 1) * tileW;
+        int unionDy1 = (dty1 + 1) * tileH;
+        if (unionDx1 > w) { unionDx1 = w; }
+        if (unionDy1 > h) { unionDy1 = h; }
 
-        long dirtyArea = (long)(dx1 - dx0) * (long)(dy1 - dy0);
+        int bboxTiles = (dtx1 - dtx0 + 1) * (dty1 - dty0 + 1);
+        int rectCount = 1;
+        if (dirtyTiles * 100 >= bboxTiles * 70) {
+            this.pX0[0] = unionDx0;
+            this.pY0[0] = unionDy0;
+            this.pX1[0] = unionDx1;
+            this.pY1[0] = unionDy1;
+        } else {
+            rectCount = this.ExtractDisjointDirtyRects(dtx0, dty0, dtx1, dty1);
+            for (int ri = 0; ri < rectCount; ri = ri + 1) {
+                int px0 = this.rTx0[ri] * tileW;
+                int py0 = this.rTy0[ri] * tileH;
+                int px1 = (this.rTx1[ri] + 1) * tileW;
+                int py1 = (this.rTy1[ri] + 1) * tileH;
+                if (px1 > w) { px1 = w; }
+                if (py1 > h) { py1 = h; }
+                this.pX0[ri] = px0;
+                this.pY0[ri] = py0;
+                this.pX1[ri] = px1;
+                this.pY1[ri] = py1;
+            }
+        }
+
+        long dirtyArea = 0L;
+        for (int ri = 0; ri < rectCount; ri = ri + 1) {
+            dirtyArea = dirtyArea + (long)(this.pX1[ri] - this.pX0[ri]) * (long)(this.pY1[ri] - this.pY0[ri]);
+        }
         long fullArea = (long)w * (long)h;
         int dPct = fullArea > 0L ? (int)(dirtyArea * 100L / fullArea) : 100;
-        GpuFrameDiffStats.DirtyPctSum = GpuFrameDiffStats.DirtyPctSum + dPct;
-        GpuFrameDiffStats.DirtySamples = GpuFrameDiffStats.DirtySamples + 1;
+        int tPct = dirtyTiles * 100 / TileCount;
+        GpuFrameDiffStats.DirtyPctSum = GpuFrameDiffStats.DirtyPctSum + (long)dPct;
+        GpuFrameDiffStats.TilePctSum = GpuFrameDiffStats.TilePctSum + (long)tPct;
+        GpuFrameDiffStats.DirtyRectsSum = GpuFrameDiffStats.DirtyRectsSum + (long)rectCount;
+        GpuFrameDiffStats.DirtySamples = GpuFrameDiffStats.DirtySamples + 1L;
         if (dirtyArea * 4L >= fullArea * 3L) {
             GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
             this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
+        } else if (rectCount == 1) {
+            GpuFrameDiffStats.Partials = GpuFrameDiffStats.Partials + 1L;
+            this.ReplayScissored(ctx.Device, batcher, t, r, g, b, a, opaque, bc, this.pX0[0], this.pY0[0], this.pX1[0], this.pY1[0]);
         } else {
             GpuFrameDiffStats.Partials = GpuFrameDiffStats.Partials + 1L;
-            this.ReplayScissored(ctx.Device, batcher, t, r, g, b, a, opaque, bc, dx0, dy0, dx1, dy1);
+            this.ReplayMultiScissored(ctx.Device, batcher, t, r, g, b, a, opaque, bc, rectCount, unionDx0, unionDy0, unionDx1, unionDy1);
         }
         this.quadCount = 0;
         this.batchCount = 0;
