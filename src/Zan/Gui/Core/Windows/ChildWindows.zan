@@ -7,8 +7,9 @@ namespace Zan.Gui;
 public class ChildWindows {
     static ChildWindowManager Mgr() {
         GuiCoreState state = GuiCoreState.Current();
-        if (state.childWindows == null) { state.childWindows = new ChildWindowManager(); }
-        return state.childWindows;
+        ChildWindowManager? m = state.childWindows;
+        if (m == null) { m = new ChildWindowManager(); state.childWindows = m; }
+        return m;
     }
     // 单帧子窗渲染总预算（毫秒）。0 = 不限（回退到"每帧全画"）。
     public static void SetRenderBudgetMs(int ms) { ChildWindows.Mgr().renderBudgetMs = ms < 0 ? 0 : ms; }
@@ -19,7 +20,7 @@ public class ChildWindows {
     // 当前耗时告警阈值（毫秒）。
     public static int SlowRenderWarnMs() { return ChildWindows.Mgr().slowRenderWarnMs; }
     // 接管告警出口（传 null 恢复打控制台）。
-    public static void SetSlowRenderSink(Action<string> s) { ChildWindows.Mgr().slowSink = s; }
+    public static void SetSlowRenderSink(Action<string>? s) { ChildWindows.Mgr().slowSink = s; }
     // 最近一次子窗渲染耗时（毫秒）。
     public static int LastRenderMs() { return ChildWindows.Mgr().lastRenderMs; }
     // 超阈值告警累计次数。
@@ -38,7 +39,8 @@ public class ChildWindows {
         if (w != null) { title = w.Title(); }
         string msg = "UIWATCHDOG stall stage=child-window blocked=" + "" + ms
             + "ms title=" + title;
-        if (m.slowSink != null) { m.slowSink(msg); return; }
+        Action<string>? sink = m.slowSink;
+        if (sink != null) { sink(msg); return; }
         Console.WriteLine(msg);
     }
     // 注册表（惰性创建）。
@@ -66,7 +68,8 @@ public class ChildWindows {
             ChildWindowBase w = all[i];
             if (w == null || !w.IsOpen()) { continue; }
             w.OnLanguageChanged(lang);
-            if (w.host != null) { w.host.SetWindowTitle(w.Title()); }
+            App? wh = w.host;
+            if (wh != null) { wh.SetWindowTitle(w.Title()); }
         }
     }
     public static void RegisterPicker(IModalWindow p) { ChildWindows.RegisterComponentPicker(p); }
@@ -166,8 +169,10 @@ public class ChildWindows {
         List<ChildWindowBase> all = ChildWindows.All();
         for (int i = 0; i < all.Count; i = i + 1) {
             ChildWindowBase child = all[i];
-            if (child == null || !child.IsOpen() || child.host != app || child.parentApp == null || child.parentApp == app) { continue; }
-            return ChildWindows.LoopRootDepth(child.parentApp, depth + 1);
+            if (child == null || !child.IsOpen() || child.host != app) { continue; }
+            App? pa = child.parentApp;
+            if (pa == null || pa == app) { continue; }
+            return ChildWindows.LoopRootDepth(pa, depth + 1);
         }
         return app;
     }
@@ -177,9 +182,11 @@ public class ChildWindows {
         List<ChildWindowBase> all = ChildWindows.All();
         for (int i = 0; i < all.Count; i = i + 1) {
             ChildWindowBase child = all[i];
-            if (child == null || !child.IsOpen() || child.parentApp != parent || child.host == null || child.host == parent) { continue; }
-            int due = child.host.MinLoopDeadline();
-            due = ChildWindows.LoopDeadlineDepth(child.host, due, depth + 1);
+            if (child == null || !child.IsOpen() || child.parentApp != parent) { continue; }
+            App? ch = child.host;
+            if (ch == null || ch == parent) { continue; }
+            int due = ch.MinLoopDeadline();
+            due = ChildWindows.LoopDeadlineDepth(ch, due, depth + 1);
             if (due >= 0 && (deadline < 0 || due < deadline)) { deadline = due; }
         }
         return deadline;
@@ -190,7 +197,7 @@ public class ChildWindows {
         for (int i = 0; i < all.Count; i = i + 1) {
             ChildWindowBase child = all[i];
             if (child == null || !child.IsOpen() || child.host != childApp) { continue; }
-            App parent = child.parentApp;
+            App? parent = child.parentApp;
             if (parent != null) { parent.WakeLoopParticipants(); }
             return;
         }
@@ -215,12 +222,14 @@ public class ChildWindows {
             List<ChildWindowBase> all = ChildWindows.All();
             for (int i = 0; i < all.Count; i = i + 1) {
                 ChildWindowBase child = all[i];
-                if (child == null || !child.IsOpen() || child.parentApp != parent || child.host == null || child.host == parent) { continue; }
-                child.host.SyncSurface();
-                child.host.DrainPosts();
-                if (!child.IsOpen() || !child.host.isRunning) { continue; }
-                child.host.TickLoopParticipantsForTurn(turn, now);
-                if (child.IsOpen()) { ChildWindows.ServiceLoopParticipantsDepth(child.host, turn, now, depth + 1); }
+                if (child == null || !child.IsOpen() || child.parentApp != parent) { continue; }
+                App? ch = child.host;
+                if (ch == null || ch == parent) { continue; }
+                ch.SyncSurface();
+                ch.DrainPosts();
+                if (!child.IsOpen() || !ch.isRunning) { continue; }
+                ch.TickLoopParticipantsForTurn(turn, now);
+                if (child.IsOpen()) { ChildWindows.ServiceLoopParticipantsDepth(ch, turn, now, depth + 1); }
             }
         } finally { m.pumpingDepth = m.pumpingDepth - 1; }
         if (depth == 0 && m.pumpingDepth == 0) { ChildWindows.Prune(); }
@@ -241,16 +250,17 @@ public class ChildWindows {
             ChildWindowBase w = all[i];
             if (w == null) { continue; }
             w.TickInputGestures();
-            if (w.host != null) {
-                bool animDue = w.host.Anim.animNextMs >= 0 && now >= w.host.Anim.animNextMs;
-                bool frameWakeDue = w.host.wakeFrameNextMs >= 0 && now >= w.host.wakeFrameNextMs;
-                if (animDue || frameWakeDue) { w.host.TakeDueFrame(now); }
+            App? wh = w.host;
+            if (wh != null) {
+                bool animDue = wh.Anim.animNextMs >= 0 && now >= wh.Anim.animNextMs;
+                bool frameWakeDue = wh.wakeFrameNextMs >= 0 && now >= wh.wakeFrameNextMs;
+                if (animDue || frameWakeDue) { wh.TakeDueFrame(now); }
             }
         }
     }
-    private static ChildWindowBase LookupByHwnd(ChildWindowManager m, nint hwnd) {
+    private static ChildWindowBase? LookupByHwnd(ChildWindowManager m, nint hwnd) {
         if (hwnd == 0) { return null; }
-        ChildWindowBase hit = null;
+        ChildWindowBase hit;
         if (m.byHwnd != null && m.byHwnd.TryGetValue(hwnd, out hit)) {
             if (hit != null && hit.OwnsWindow(hwnd)) { return hit; }
             m.byHwnd.Remove(hwnd);
@@ -271,7 +281,7 @@ public class ChildWindows {
         if (seq == m.routedSeq) { return m.routedHandled; }
         m.routedSeq = seq;
         m.routedHandled = false;
-        ChildWindowBase w = ChildWindows.LookupByHwnd(m, hwnd);
+        ChildWindowBase? w = ChildWindows.LookupByHwnd(m, hwnd);
         if (w != null) {
             w.ApplyEvent(hwnd);
             m.routedHandled = true;
@@ -293,9 +303,10 @@ public class ChildWindows {
     }
     static bool PaintForResize(nint hwnd) {
         ChildWindowManager m = ChildWindows.Mgr();
-        ChildWindowBase w = ChildWindows.LookupByHwnd(m, hwnd);
+        ChildWindowBase? w = ChildWindows.LookupByHwnd(m, hwnd);
         if (w != null) {
-            if (w.host != null) { w.host.SyncSurface(); }
+            App? wh = w.host;
+            if (wh != null) { wh.SyncSurface(); }
             w.Render();
             return true;
         }
@@ -389,15 +400,15 @@ public class ChildWindows {
 }
 
 internal class ChildWindowManager {
-    internal List<ChildWindowBase> wins;
-    internal Dict<nint, ChildWindowBase> byHwnd;
-    internal List<IModalWindow> pickers;
+    internal List<ChildWindowBase> wins = new List<ChildWindowBase>();
+    internal Dict<nint, ChildWindowBase> byHwnd = new Dict<nint, ChildWindowBase>();
+    internal List<IModalWindow> pickers = new List<IModalWindow>();
     internal int pumpingDepth;
     internal long routedSeq;
     internal bool routedHandled;
     internal int renderBudgetMs = 50;
     internal int slowRenderWarnMs = 200;
-    internal Action<string> slowSink = null;
+    internal Action<string>? slowSink = null;
     internal int renderCursor = 0;
     internal int lastRenderMs = 0;
     internal int slowRenderCount = 0;

@@ -22,14 +22,14 @@ internal sealed class GuiRenderThread {
     private const int JobStop = 4;
     private const int JobDraw = 5;
 
-    private GuiHost host;
+    private GuiHost? host;
     private GuiCommandStream[] streams = new GuiCommandStream[3];
     private int recIdx;
     private bool running;
     private long renderTid;
     // 仅提交端访问。交给渲染线程后，只有同步栅栏能把上下文交回。
     private bool mainMayOwnContext;
-    public TrueTypeFont RecordingFont;
+    public TrueTypeFont? RecordingFont;
     public bool MainOwnsHost { get { return this.mainMayOwnContext; } }
 
     private const int SlotEmpty = 0;
@@ -48,9 +48,9 @@ internal sealed class GuiRenderThread {
     public long Presents { get { return Atomic.Load(ref this.presents, MemoryOrder.Acquire); } }
 
     // 仅渲染线程持有借用画布和回调。生产端只读已发布的表面编号并合并唤醒。
-    private Canvas layerCanvas;
-    private Func<Canvas, bool, bool> layerDraw;
-    private Action<Exception> layerFailed;
+    private Canvas? layerCanvas;
+    private Func<Canvas, bool, bool>? layerDraw;
+    private Action<Exception>? layerFailed;
     private int layerSurface;
     private int presentingSurface;
     private nint layerWindow;
@@ -127,12 +127,15 @@ internal sealed class GuiRenderThread {
 #if ZAN_FRAME_TRACE && !ZAN_GUI_CPU_ONLY && !ZAN_GUI_D3D12_ONLY
         if (redraw) { GuiFrameTrace.LayerSignal = 0L; }
 #endif
-        try { return this.layerDraw(this.layerCanvas, redraw); }
+        Func<Canvas, bool, bool>? draw = this.layerDraw;
+        Canvas? canvas = this.layerCanvas;
+        if (draw == null || canvas == null) { return false; }
+        try { return draw(canvas, redraw); }
         catch (Exception error) {
             // 不能让绘制异常杀死工作线程，否则窗口销毁时会永远等不到同步栅栏。
-            Action<Exception> report = this.layerFailed;
+            Action<Exception>? report = this.layerFailed;
             this.DropLayer();
-            report(error);
+            if (report != null) { report(error); }
             return false;
         }
     }
@@ -146,9 +149,9 @@ internal sealed class GuiRenderThread {
         this.layerFailed = null;
     }
 
-    private Semaphore slotSem;
-    private Semaphore workSem;
-    private Semaphore doneSem;
+    private Semaphore slotSem = new Semaphore(0, 1);
+    private Semaphore workSem = new Semaphore(0, 1);
+    private Semaphore doneSem = new Semaphore(0, 1);
 
     public GuiRenderThread() {
         for (int i = 0; i < 3; i++) { this.streams[i] = new GuiCommandStream(); }
@@ -193,7 +196,7 @@ internal sealed class GuiRenderThread {
 
     private void ReleaseMainContext() {
 #if !ZAN_GUI_CPU_ONLY
-        GuiHost h = this.host;
+        GuiHost? h = this.host;
         if (h != null && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null) {
             h.GpuBackend.Context.ReleaseCurrent();
         }
@@ -201,7 +204,8 @@ internal sealed class GuiRenderThread {
     }
 
     public bool CanReplacePending(int sid, nint win) {
-        GuiSurface s = this.host.GetSurface(sid, false);
+        GuiHost? h = this.host;
+        GuiSurface? s = h != null ? h.GetSurface(sid, false) : null;
         this.replacePending = s != null && Atomic.Load(ref s.PaintConfirmed, MemoryOrder.Acquire) != 0
             && this.jobRedraw && this.jobSurfaceId == sid && this.jobWindow == win
             && this.RecordingStream.Count == 0 && Atomic.Load(ref this.lastPresentOk, MemoryOrder.Acquire) != 0
@@ -232,7 +236,8 @@ internal sealed class GuiRenderThread {
         if (this.HasPendingJob() && Atomic.CompareExchangeBool(ref this.slot, pending, -pending,
                 MemoryOrder.AcqRel, MemoryOrder.Acquire)) { this.slotSem.WaitOne(); }
         if (this.mainMayOwnContext) {
-            this.RecordingFont = GuiRuntime.FontForRecording(this.host);
+            GuiHost? h = this.host;
+            if (h != null) { this.RecordingFont = GuiRuntime.FontForRecording(h); }
             this.ReleaseMainContext();
             this.mainMayOwnContext = false;
         }
@@ -253,8 +258,9 @@ internal sealed class GuiRenderThread {
 
     // 提交端独写上一批的描述。首帧还没确认时，同一画布的完整下一帧也可以排队。
     public bool CanSubmitClear(int sid) {
+        GuiHost? h = this.host;
         return (this.mainMayOwnContext || (this.jobKind == JobPresent && this.jobSurfaceId == sid))
-            && this.RecordingStream.StartsWithClear(sid) && this.host.IsGpuActive;
+            && this.RecordingStream.StartsWithClear(sid) && h != null && h.IsGpuActive;
     }
 
     public int SubmitPresentAsync(int surfaceId, nint nativeWindow) {
@@ -298,14 +304,16 @@ internal sealed class GuiRenderThread {
 
 #if !ZAN_GUI_CPU_ONLY
     private bool Present(int sid, nint win) {
-        GuiSurface s = this.host.GetSurface(sid);
+        GuiHost? h = this.host;
+        if (h == null) { return false; }
+        GuiSurface? s = h.GetSurface(sid);
         bool ok = s != null && s.IsValid();
 #if WINDOWS
         // 首批绘制可能仍在批处理器中。回放后确有像素才允许上屏，录制清屏本身不算确认。
-        if (ok && !s.Painted) { this.host.GpuBackend.Batcher.Flush(); ok = s.Painted; }
+        if (ok && s != null && !s.Painted && h.GpuBackend != null) { h.GpuBackend.Batcher.Flush(); ok = s.Painted; }
 #endif
-        if (ok) { ok = this.host.GpuBackend.Present(s, win); }
-        if (ok && Atomic.Load(ref s.PaintConfirmed, MemoryOrder.Relaxed) == 0) {
+        if (ok && s != null && h.GpuBackend != null) { ok = h.GpuBackend.Present(s, win); }
+        if (ok && s != null && Atomic.Load(ref s.PaintConfirmed, MemoryOrder.Relaxed) == 0) {
             Atomic.Store(ref s.PaintConfirmed, 1, MemoryOrder.Release);
         }
         if (ok) { Atomic.FetchAdd(ref this.presents, 1L, MemoryOrder.Release); }
@@ -377,7 +385,7 @@ internal sealed class GuiRenderThread {
             if (taken < 0) { this.slotSem.Release(); taken = -taken; }
             GuiCommandStream stream = this.streams[taken - 1];
             bool barrier = kind == JobSync || kind == JobStop;
-            GuiHost h = this.host;
+            GuiHost? h = this.host;
             if (h != null && !h.IsDisposed) {
 #if !ZAN_GUI_CPU_ONLY
                 if (!ownsContext && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null
@@ -388,7 +396,7 @@ internal sealed class GuiRenderThread {
 #if !ZAN_GUI_CPU_ONLY
                 if (this.presentingSurface != 0) {
                     if (h.IsGpuActive && h.GpuBackend != null && this.Present(sid, win)
-                            && ownsContext && this.layerCanvas != null && this.layerCanvas.SurfaceId() == sid) {
+                            && ownsContext && this.layerCanvas != null && ((Canvas)this.layerCanvas).SurfaceId() == sid) {
                         this.layerWindow = win;
                         this.layerSurface = sid;
                         Atomic.FetchOr(ref this.layerSignals, CanDisplay, MemoryOrder.Release);

@@ -66,18 +66,18 @@ public class GuiGlBatcher : IDisposable {
     public const int KindTextMsdf = 18;
     public const int KindConvexPoly = 19;
 
-    private GuiGlContext context;
+    private GuiGlContext context = new GuiGlContext();
     private bool glReady;
     private bool disposed;
 
     // CPU staging buffer
-    private float[] verts;
+    private float[] verts = new float[0];
     private int floatCount;
     private int maxQuadsPerBatch;
 
     // Current batch state
-    private GuiSurface targetSurface;
-    private GuiGlSurfaceTarget boundTarget;
+    private GuiSurface? targetSurface = null;
+    private GuiGlSurfaceTarget? boundTarget = null;
     private int mode;
     // Unit 2 can change under pending solids and atlas text. Once a quad
     // samples that unit, preserve its binding until this batch is submitted.
@@ -106,9 +106,9 @@ public class GuiGlBatcher : IDisposable {
     // 矢量图块要求两端逐位一致，固定管线混合按四舍五入、CPU 按截断，不能混用。
     public bool ForceShaderOver;
     // 矢量图块共享图集：绑定纹理是它时，Flush 先把脏区上传。
-    public GuiGlTileAtlas TileAtlas;
+    public GuiGlTileAtlas? TileAtlas = null;
     // 引擎级自动瓦片帧差分记录器（可选，由 GuiGlBackend 挂载）。
-    internal GuiGlFrameDiff FrameDiff;
+    internal GuiGlFrameDiff? FrameDiff = null;
     // 调用方已逐像素证明新的强制 shader-over 四边形与本批所有 shader-over 四边形无共同
     // 落墨像素时置位，跳过矩形重叠判定（本批若有固定功能四边形仍会先提交）。
     public bool SkipOverOverlapCheck;
@@ -226,8 +226,9 @@ public class GuiGlBatcher : IDisposable {
     public void ClearClip() { this.hasClipScissor = false; }
 
     internal void FlushBeforeOverwrite(uint textureId) {
-        if (textureId != 0U && this.FrameDiff != null && this.FrameDiff.IsRecording) {
-            this.FrameDiff.Abort(this.context, this, 13);
+        GuiGlFrameDiff? fd = this.FrameDiff;
+        if (textureId != 0U && fd != null && fd.IsRecording) {
+            fd.Abort(this.context, this, 13);
         }
         if (textureId != 0U && textureId == this.boundTexture && this.samplesBitmap && this.floatCount > 0) { Flush(); }
     }
@@ -275,7 +276,7 @@ public class GuiGlBatcher : IDisposable {
         if (this.floatCount > 0 && (this.targetSurface != surface || this.mode != batchMode)) { Flush(); }
         if (this.IsGlReady) {
             if (!this.context.MakeCurrent()) { return false; }
-            GuiGlSurfaceTarget t = this.boundTarget;
+            GuiGlSurfaceTarget? t = this.boundTarget;
             if (t == null || t.SurfaceId != surface.Id || t.Fbo == 0U ||
                 t.Width != surface.Width || t.Height != surface.Height) {
                 t = this.context.EnsureTarget(surface);
@@ -340,7 +341,7 @@ public class GuiGlBatcher : IDisposable {
         // 读目标快照的图元独立成批。普通图元若沿用上一张遮罩的合成方式，
         // 一个角落的遮罩加上远处的面板就会触发近乎全屏的快照拷贝。
         if (this.IsGlReady && this.mode == ModeBlend) {
-            GuiGlSurfaceTarget t = this.boundTarget;
+            GuiGlSurfaceTarget? t = this.boundTarget;
             if (t == null || t.SurfaceId != surface.Id) { t = this.context.EnsureTarget(surface); this.boundTarget = t; }
             if (t != null) {
                 int qx0 = FloorInt(x0);
@@ -1135,7 +1136,7 @@ public class GuiGlBatcher : IDisposable {
     // 常规不透明目标上的批量直写字形入口：整串一次裁剪/颜色解包，免逐字形 AllocQuadSlot 与 MarkDirty。
     public bool CanFastOpaqueBatch(GuiSurface surface) {
         if (!this.IsGlReady || this.mode != ModeBlend || this.ForceShaderOver || this.hasShaderOver) { return false; }
-        GuiGlSurfaceTarget t = this.boundTarget;
+        GuiGlSurfaceTarget? t = this.boundTarget;
         if (t == null || t.SurfaceId != surface.Id) { t = this.context.EnsureTarget(surface); this.boundTarget = t; }
         return t != null && (t.OpaqueDst || t.PremultipliedAlpha);
     }
@@ -1216,7 +1217,7 @@ public class GuiGlBatcher : IDisposable {
 
     [AlwaysInline]
     public void MarkTargetDirtyRect(GuiSurface surface, float x0, float y0, float x1, float y1) {
-        GuiGlSurfaceTarget t = this.boundTarget;
+        GuiGlSurfaceTarget? t = this.boundTarget;
         if (t != null && t.SurfaceId == surface.Id && t.BaseKind == 1) {
             t.MarkDirty(FloorInt(x0), FloorInt(y0), CeilInt(x1), CeilInt(y1));
         }
@@ -1765,10 +1766,17 @@ public class GuiGlBatcher : IDisposable {
             return;
         }
 
-        GuiGlSurfaceTarget t = this.boundTarget;
-        if (t == null || t.SurfaceId != this.targetSurface.Id || t.Fbo == 0U ||
-            t.Width != this.targetSurface.Width || t.Height != this.targetSurface.Height) {
-            t = this.context.EnsureTarget(this.targetSurface);
+        GuiSurface? surf = this.targetSurface;
+        if (surf == null) {
+            this.pendAny = false;
+            this.floatCount = 0;
+            this.hasShaderOver = false;
+            return;
+        }
+        GuiGlSurfaceTarget? t = this.boundTarget;
+        if (t == null || t.SurfaceId != surf.Id || t.Fbo == 0U ||
+            t.Width != surf.Width || t.Height != surf.Height) {
+            t = this.context.EnsureTarget(surf);
             this.boundTarget = t;
         }
         if (t == null) {
@@ -1780,27 +1788,29 @@ public class GuiGlBatcher : IDisposable {
 
         // 若自动瓦片帧差分正在录制当前目标：先尝试零分配录进帧命令缓冲，跳过即时 GPU 提交；
         // 遇到不支持的混合模式/外部特性时立即中止并回放已录批次，再无缝走原路径。
-        if (this.FrameDiff != null && this.FrameDiff.IsRecordingFor(t.SurfaceId)) {
-            bool isTileAtlas = hadBmp && this.TileAtlas != null && this.boundTexture != 0U &&
-                               this.boundTexture == this.TileAtlas.Texture;
+        GuiGlFrameDiff? fd = this.FrameDiff;
+        GuiGlTileAtlas? atlas = this.TileAtlas;
+        if (fd != null && fd.IsRecordingFor(t.SurfaceId)) {
+            bool isTileAtlas = hadBmp && atlas != null && this.boundTexture != 0U &&
+                               this.boundTexture == atlas.Texture;
             bool canRecord = this.mode == ModeBlend &&
                              this.boundTextureU == 0U && this.boundTextureV == 0U;
             if (canRecord) {
-                if (isTileAtlas) { this.TileAtlas.UploadDirty(this.context.Device); }
-                ulong tileEp = isTileAtlas ? this.TileAtlas.Epoch : 0UL;
-                if (this.FrameDiff.TryRecordBatch(
+                if (isTileAtlas && atlas != null) { atlas.UploadDirty(this.context.Device); }
+                ulong tileEp = (isTileAtlas && atlas != null) ? atlas.Epoch : 0UL;
+                if (fd.TryRecordBatch(
                         t, this.verts, quadCount, hadBmp ? this.boundTexture : 0U,
                         this.context.Atlas1Texture, this.context.Atlas4Texture,
                         this.context.Atlas1Epoch, this.context.Atlas4Epoch,
                         tileEp, lcd, this.hasShaderOver, this.skippedOverlapCheck)) {
-                    this.targetSurface.Painted = true;
+                    surf.Painted = true;
                     this.floatCount = 0;
                     this.hasShaderOver = false;
                     this.pendAny = false;
                     return;
                 }
             }
-            this.FrameDiff.Abort(this.context, this, 1);
+            fd.Abort(this.context, this, 1);
         }
 
         // 大块不透明底色用设备清除，余下实例保持顺序和原批次。小图元不拆批。
@@ -1818,7 +1828,7 @@ public class GuiGlBatcher : IDisposable {
             t.NoteGpuWrite((int)Math.Floor((double)this.pendX0), (int)Math.Floor((double)this.pendY0),
                            (int)Math.Ceiling((double)this.pendX1), (int)Math.Ceiling((double)this.pendY1));
             t.GpuAhead = true;
-            this.targetSurface.Painted = true;
+            surf.Painted = true;
         }
         this.floatCount = 0;
         this.hasShaderOver = false;
@@ -1836,7 +1846,7 @@ public class GuiGlBatcher : IDisposable {
         this.context.Device.Clear(t.Fbo, true, x0, t.Height - y1, x1, t.Height - y0, v[18], v[19], v[20], 1.0f);
         t.NoteGpuWrite(x0, y0, x1, y1);
         t.GpuAhead = true;
-        this.targetSurface.Painted = true;
+        GuiSurface? rs = this.targetSurface; if (rs != null) { rs.Painted = true; }
         t.ResetBackground(color, (int)v[0], (int)v[1], (int)v[2], (int)v[3]);
     }
 
@@ -1853,8 +1863,9 @@ public class GuiGlBatcher : IDisposable {
         IGpuDevice dev = this.context.Device;
         uint wantFbo = this.mode == ModeUnion ? t.CovFbo : t.Fbo;
 
-        if (this.TileAtlas != null && this.boundTexture != 0U && this.boundTexture == this.TileAtlas.Texture) {
-            this.TileAtlas.UploadDirty(dev);
+        GuiGlTileAtlas? atlas = this.TileAtlas;
+        if (atlas != null && this.boundTexture != 0U && this.boundTexture == atlas.Texture) {
+            atlas.UploadDirty(dev);
         }
 
         // Bind coverage / destination / bitmap texture units
@@ -2004,7 +2015,6 @@ public class GuiGlBatcher : IDisposable {
         this.floatCount = 0;
         this.targetSurface = null;
         this.FrameDiff = null;
-        this.context = null;
         this.disposed = true;
     }
 }

@@ -15,11 +15,11 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
     public int ChordTimeoutMs;
     List<KeyStroke> pending;
     int pendingDeadline;
-    KeyBinding pendingFallback;
+    KeyBinding? pendingFallback;
     List<string> globalNames;
     List<KeyActionHandler> globalHandlers;
-    weak App host;
-    weak AppLoopRegistration loopTicket; // 登记反向强持本对象，这里必须弱引用
+    weak App? host;
+    weak AppLoopRegistration? loopTicket; // 登记反向强持本对象，这里必须弱引用
     public int DispatchCount;
     public string LastAction;
 
@@ -35,9 +35,9 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
         this.LastAction = "";
     }
     // App 的分发器（没有就装一个带默认文本键位的）。
-    public static KeyDispatcher For(App app) {
+    public static KeyDispatcher? For(App? app) {
         if (app == null) { return null; }
-        IKeyRouter r = app.KeyRouter();
+        IKeyRouter? r = app.KeyRouter();
         if (r != null && r is KeyDispatcher) { return (KeyDispatcher)r; }
         Keymap km = new Keymap();
         TextActions.AddDefaults(km);
@@ -70,13 +70,13 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
     }
 
     // 焦点链（根 → 焦点）；无焦点时只有输入根。
-    public static List<Control> FocusPath(Control focused, Control inputRoot) {
+    public static List<Control> FocusPath(Control? focused, Control inputRoot) {
         List<Control> up = new List<Control>();
-        Control c = focused != null ? focused : inputRoot;
+        Control? c = focused != null ? focused : inputRoot;
         while (c != null) {
             up.Add(c);
             if (c == inputRoot) { break; }
-            c = c.Parent();
+            Control curC = c; c = curC.Parent();
         }
         List<Control> path = new List<Control>();
         for (int i = up.Count - 1; i >= 0; i = i - 1) { path.Add(up[i]); }
@@ -93,7 +93,7 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
         return stack;
     }
 
-    public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
+    public bool RouteKeyDown(App app, Control? focused, Control inputRoot, int keyCode, int mods) {
         if (KeyStroke.IsModifierKey(keyCode) || keyCode <= 0) { return false; }
         this.EnsureLoop(app);
         int now = BackendWindow.GetTickMs();
@@ -108,19 +108,19 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
             KeyMatchResult cr = KeyMatcher.Match(this.Keymap, chord, stack);
             if (cr.Pending) {
                 this.pending.Add(ks);
-                this.pendingFallback = cr.Complete != null && !cr.Complete.IsUnbind() ? cr.Complete : null;
+                KeyBinding? crC = cr.Complete; this.pendingFallback = crC != null && !crC.IsUnbind() ? crC : null;
                 this.pendingDeadline = now + this.ChordTimeoutMs;
                 this.RescheduleLoop();
                 return true;
             }
             if (cr.Complete != null) {
                 this.ClearPending();
-                if (cr.Complete.IsUnbind()) { return true; }
-                this.Dispatch(app, path, cr.Complete, keyCode, mods);
+                KeyBinding? crC2 = cr.Complete; if (crC2 != null && crC2.IsUnbind()) { return true; }
+                if (crC2 != null) { this.Dispatch(app, path, crC2, keyCode, mods); }
                 return true;
             }
             // 和弦断了：前缀若本身有完整键位先执行它，再把这一键当作新输入。
-            KeyBinding fb = this.pendingFallback;
+            KeyBinding? fb = this.pendingFallback;
             this.ClearPending();
             if (fb != null) { this.Dispatch(app, path, fb, 0, 0); }
         }
@@ -129,13 +129,13 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
         KeyMatchResult r = KeyMatcher.Match(this.Keymap, single, stack);
         if (r.Pending) {
             this.pending.Add(ks);
-            this.pendingFallback = r.Complete != null && !r.Complete.IsUnbind() ? r.Complete : null;
+            KeyBinding? rC = r.Complete; this.pendingFallback = rC != null && !rC.IsUnbind() ? rC : null;
             this.pendingDeadline = now + this.ChordTimeoutMs;
             this.RescheduleLoop();
             return true;
         }
-        if (r.Complete == null || r.Complete.IsUnbind()) { return false; }
-        return this.Dispatch(app, path, r.Complete, keyCode, mods);
+        KeyBinding? rC2 = r.Complete; if (rC2 == null || rC2.IsUnbind()) { return false; }
+        return this.Dispatch(app, path, rC2, keyCode, mods);
     }
 
     bool Dispatch(App app, List<Control> path, KeyBinding b, int keyCode, int mods) {
@@ -145,7 +145,7 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
         return this.DispatchAlong(app, path, e);
     }
     // 程序化分发（菜单、命令面板）：沿当前焦点链执行动作，返回是否有处理者接住。
-    public bool DispatchAction(App app, string action, string argsJson) {
+    public bool DispatchAction(App? app, string action, string argsJson) {
         if (app == null) { app = this.host; }
         if (app == null) { return false; }
         List<Control> path = KeyDispatcher.FocusPath(app.FocusedControl(), app.KeyboardInputRoot());
@@ -175,31 +175,31 @@ public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
         return false;
     }
     void FlushPending(App app, List<Control> path) {
-        KeyBinding fb = this.pendingFallback;
+        KeyBinding? fb = this.pendingFallback;
         this.ClearPending();
         if (fb != null && app != null) { this.Dispatch(app, path, fb, 0, 0); app.RequestRedraw(); }
     }
 
     // 菜单显示：动作在当前焦点上下文下的快捷键文本（平台写法），无则 ""。
     public string ShortcutFor(string action) {
-        App app = this.host;
-        List<KeyContext> stack = null;
+        App? app = this.host;
+        List<KeyContext>? stack = null;
         if (app != null) {
             stack = KeyDispatcher.ContextStack(KeyDispatcher.FocusPath(app.FocusedControl(), app.KeyboardInputRoot()));
         }
-        KeyBinding b = this.Keymap.BindingFor(action, stack);
+        KeyBinding? b = this.Keymap.BindingFor(action, stack);
         return b != null ? b.Display(this.Keymap.Apple) : "";
     }
 
     void EnsureLoop(App app) {
         if (app == null) { return; }
         if (this.host == null) { this.host = app; }
-        if (this.loopTicket != null && this.loopTicket.active) { return; }
+        AppLoopRegistration? lt = this.loopTicket; if (lt != null && lt.active) { return; }
         try { this.loopTicket = app.RegisterLoopParticipant(this, this); }
         catch (Exception) { this.loopTicket = null; }
     }
     void RescheduleLoop() {
-        if (this.loopTicket != null) { this.loopTicket.Reschedule(); }
+        AppLoopRegistration? lt = this.loopTicket; if (lt != null) { lt.Reschedule(); }
     }
     public void Tick(App app, int now) {
         if (this.pending.Count == 0 || this.pendingDeadline < 0 || now < this.pendingDeadline) { return; }

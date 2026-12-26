@@ -4,16 +4,16 @@ using System.Threading;
 using Zan.Gui.Backend;
 namespace Zan.Gui;
 public partial class App : AppLoopOwner {
-    List<AppLoopRegistration> loopParticipants;
+    List<AppLoopRegistration> loopParticipants = new List<AppLoopRegistration>();
     internal int loopMutationRev;
     bool tickingLoopParticipants;
     int loopGeneration;
     int lastLoopTurn;
-    weak App lastLoopRoot;
+    weak App? lastLoopRoot;
     int loopTurnSequence;
     int loopTurnDepth;
     long loopThreadId;
-    weak App loopTurnRoot;
+    weak App? loopTurnRoot;
     void CheckLoopThread() {
         long current = Thread.CurrentId();
         if (loopThreadId == 0) { loopThreadId = current; }
@@ -32,7 +32,7 @@ public partial class App : AppLoopOwner {
         return root.loopTurnSequence;
     }
     void EndLoopTurn(int turn) { this.EndLoopTurnForRoot(turn, this.loopTurnRoot); }
-    void EndLoopTurnForRoot(int turn, App root) {
+    void EndLoopTurnForRoot(int turn, App? root) {
         if (root == null) { return; }
         if (root.loopTurnDepth > 1) { root.loopTurnDepth = root.loopTurnDepth - 1; return; }
         try {
@@ -56,14 +56,14 @@ public partial class App : AppLoopOwner {
     public AppLoopRegistration RegisterLoopParticipant(AppLoopOwner owner, AppLoopParticipant participant) {
         return this.RegisterOrReuseLoopParticipant(owner, participant, null);
     }
-    internal AppLoopRegistration TryRegisterLoopParticipant(
+    internal AppLoopRegistration? TryRegisterLoopParticipant(
             AppLoopOwner owner, AppLoopParticipant participant, string context) {
         try {
             return this.RegisterOrReuseLoopParticipant(owner, participant, null);
         } catch (Exception failure) { this.NoteFrameError(context, failure); return null; }
     }
     public AppLoopRegistration RegisterOrReuseLoopParticipant(
-            AppLoopOwner owner, AppLoopParticipant participant, AppLoopRegistration scratch) {
+            AppLoopOwner owner, AppLoopParticipant participant, AppLoopRegistration? scratch) {
         this.CheckLoopThread();
         if (owner == null || participant == null) { throw new ArgumentException("loop owner and participant required"); }
         if (!this.isRunning) { throw new InvalidOperationException("App loop has stopped"); }
@@ -119,7 +119,7 @@ public partial class App : AppLoopOwner {
         if (ticket.active) { this.StopParticipant(ticket); }
     }
     private void StopParticipant(AppLoopRegistration ticket) {
-        AppLoopParticipant participant = ticket.participant;
+        AppLoopParticipant? participant = ticket.participant;
         bool notify = ticket.active && participant is AppLoopStopped;
         // Retire first so reentrant shutdown cannot notify this ticket twice.
         ticket.Retire();
@@ -138,7 +138,7 @@ public partial class App : AppLoopOwner {
             AppLoopRegistration ticket = loopParticipants[i];
             if (!LiveLoopRegistration(ticket)) { continue; }
             try {
-                int due = ticket.participant.NextDeadline();
+                AppLoopParticipant? p = ticket.participant; int due = p != null ? p.NextDeadline() : -1;
                 if (ticket.active && due >= 0 && (deadline < 0 || due < deadline)) { deadline = due; }
             } catch (Exception failure) { this.FailParticipant(ticket, "deadline", failure); }
             catch { this.FailParticipant(ticket, "deadline"); }
@@ -155,7 +155,8 @@ public partial class App : AppLoopOwner {
                 if (generation != loopGeneration || loopParticipants == null || i >= loopParticipants.Count) { break; }
                 AppLoopRegistration ticket = loopParticipants[i];
                 if (!LiveLoopRegistration(ticket)) { continue; }
-                AppLoopParticipant participant = ticket.participant;
+                AppLoopParticipant? participant = ticket.participant;
+            if (participant == null) { continue; }
                 // 到期的参与者（定时器、任务泵……）会跑任意代码：作废已提交布局。
                 int due = -1;
                 try {
@@ -179,12 +180,12 @@ public partial class App : AppLoopOwner {
             if (!LiveLoopRegistration(loopParticipants[i])) { loopParticipants.RemoveAt(i); }
         }
     }
-    public AppLoopParticipant FindLoopService(string key) {
+    public AppLoopParticipant? FindLoopService(string key) {
         if (loopParticipants == null) { return null; }
         for (int i = 0; i < loopParticipants.Count; i = i + 1) {
             AppLoopRegistration ticket = loopParticipants[i];
             if (!LiveLoopRegistration(ticket)) { continue; }
-            AppLoopParticipant participant = ticket.participant;
+            AppLoopParticipant? participant = ticket.participant;
             if (participant is AppLoopService) {
                 AppLoopService service = (AppLoopService)participant;
                 if (service.ServiceKey() == key) { return participant; }
@@ -198,8 +199,8 @@ public partial class App : AppLoopOwner {
     }
     void ClearLoopParticipants() {
         loopGeneration = loopGeneration + 1;
-        List<AppLoopRegistration> previous = loopParticipants;
-        loopParticipants = null;
+        List<AppLoopRegistration>? previous = loopParticipants;
+        loopParticipants = new List<AppLoopRegistration>();
         if (previous == null) { return; }
         for (int i = 0; i < previous.Count; i = i + 1) {
             AppLoopRegistration ticket = previous[i];

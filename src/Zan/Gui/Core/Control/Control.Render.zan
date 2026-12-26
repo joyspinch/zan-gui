@@ -16,12 +16,29 @@ public partial class Control {
     void RenderInside(App app, Rect area) { Control.RenderInside(this, app, area); }
     void RenderTree(App app) { Control.RenderTree(this, app); }
 
-    private static bool GroupFill(Control node, App app, StyleBox surface, int count) {
+    internal static bool HasExtraPaint(ControlExtra? ex) {
+        if (ex == null) { return false; }
+        UiEvent? p = ex.Paint;
+        return p != null && p.Count() > 0;
+    }
+    private static void RaiseExtraPaint(Control node) {
+        ControlExtra? ex = node.extra;
+        if (ex == null) { return; }
+        UiEvent? p = ex.Paint;
+        if (p != null && p.Count() > 0) { p.Raise(node); }
+    }
+    private static void ClearPaintedFlags(Control node) {
+        StyleBox? ps = node.paintedStyle;
+        if (ps != null) { ps.treeComposite = false; ps.layerTransformOwned = false; }
+    }
+    private static bool GroupFill(Control node, App app, StyleBox? surface, int count) {
+        ControlExtra? nex = node.extra;
+        UiEvent? np = nex != null ? nex.Paint : null;
         return count > 0 && surface != null && surface.radius > 0 && node.IsScrollContainer()
-            && (node.extra == null || node.extra.Paint == null || node.extra.Paint.Count() == 0)
+            && (np == null || np.Count() == 0)
             && surface.CanGroupFill(app.canvas, node.bw, node.bh) && node.CanGroupChildFill(app);
     }
-    private static bool PushChildClip(Control node, App app, bool scroll, StyleBox style, bool groupFill) {
+    private static bool PushChildClip(Control node, App app, bool scroll, StyleBox? style, bool groupFill) {
         int x = node.bx; int y = node.by; int w = node.bw; int h = node.bh;
         if (scroll) {
             Rect viewport = node.ScrollViewport();
@@ -31,31 +48,38 @@ public partial class Control {
             w = w - style.BorderLeftPx() - style.BorderRightPx();
             h = h - style.BorderTopPx() - style.BorderBottomPx();
         }
-        if (groupFill) { style.PaintContentFrame(app, app.canvas, node.bx, node.by, node.bw, node.bh); }
+        if (groupFill && style != null) { style.PaintContentFrame(app, app.canvas, node.bx, node.by, node.bw, node.bh); }
         // ScrollColumn 等控件会自动开启滚动，未声明 CSS overflow 时也应按视口内缘裁剪。
         bool rounded = style != null && (scroll || style.overflowCss == 1) && style.PushContentClip(app.canvas,
             node.bx, node.by, node.bw, node.bh, x, y, w, h);
         if (!rounded) { app.canvas.PushClip(x, y, w, h); }
         app.PushNativeClip(x, y, w, h);
-        if (groupFill) { style.PaintContentFill(app.canvas, x, y, w, h); }
+        if (groupFill && style != null) { style.PaintContentFill(app.canvas, x, y, w, h); }
         return rounded;
     }
 
-    private static bool StyleShifts(StyleBox s) {
+    internal static bool HasPendingExtraPaint(ControlExtra? ex) {
+        return ex != null && (Control.HasExtraPaint(ex)
+            || (ex.surfaceTransitionKey != 0 && ex.surfaceTransitionKey != ex.paintedSurfaceTransitionKey));
+    }
+    private static bool StyleShifts(StyleBox? s) {
         return s != null && (s.tx != 0 || s.ty != 0 || (s.scale > 0 && s.scale != 1000) || (s.rotate % 360) != 0);
     }
 
     // 高度变化还会移动后续兄弟和滚动条。只有固定大小且裁剪子树的容器能限制重绘范围。
-    private static Control LayoutViewport(Control host) {
-        Control viewport = null;
-        for (Control p = host.parent; p != null; p = p.parent) {
-            StyleBox s = p.computedStyle;
-            if (s == null || p.surfaceFrom != null || p.ChildControlsRenderedByOwner()
-                || StyleShifts(s) || StyleShifts(p.surfaceNormal) || StyleShifts(p.surfaceTarget)
+    private static Control? LayoutViewport(Control host) {
+        Control? viewport = null;
+        Control? p = host.parent;
+        while (p != null) {
+            Control cur = p;
+            p = cur.parent;
+            StyleBox? s = cur.computedStyle;
+            if (s == null || cur.surfaceFrom != null || cur.ChildControlsRenderedByOwner()
+                || StyleShifts(s) || StyleShifts(cur.surfaceNormal) || StyleShifts(cur.surfaceTarget)
                 || s.filterSpec != null || s.blur > 0) { return null; }
-            if (viewport != null || p.bw <= 0 || p.bh <= 0 || (s.overflow == 0 && !p.IsScrollContainer())) { continue; }
-            if ((s.width >= 0 || (p.prefSet && !p.fillW && p.prefW > 0))
-                && (s.height >= 0 || (p.prefSet && !p.fillH && p.prefH > 0))) { viewport = p; }
+            if (viewport != null || cur.bw <= 0 || cur.bh <= 0 || (s.overflow == 0 && !cur.IsScrollContainer())) { continue; }
+            if ((s.width >= 0 || (cur.prefSet && !cur.fillW && cur.prefW > 0))
+                && (s.height >= 0 || (cur.prefSet && !cur.fillH && cur.prefH > 0))) { viewport = cur; }
         }
         return viewport;
     }
@@ -64,7 +88,7 @@ public partial class Control {
         // 软件光栅只清除和上传视口。GPU 仍用整帧快速清屏，允许队满时替换旧帧。
         if (app.AllowsPartialDamage() && app.paintOffsetX == 0 && app.paintOffsetY == 0 && app.canvas != null
             && !app.Anim.animRectAll && !GuiRuntime.IsRenderThreadActive() && Canvas.Backend() == "cpu") {
-            Control view = LayoutViewport(host);
+            Control? view = LayoutViewport(host);
             if (view != null) {
                 // 测量可能发生在另一块脏区内，下一拍不能沿用本拍的裁剪。
                 app.Anim.RequestAt(app.DisplayFrameDueMs(), view.bx, view.by, view.bw, view.bh,
@@ -80,9 +104,7 @@ public partial class Control {
         if (host.app != app || host.Tip != "" || host.surfaceFrom != null || host.wiresOwnEvents
             || host is Zan.Gui.Core.NativeWindowHost
             || host.ChildControlsRenderedByOwner()
-            || (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
-                || (host.extra.surfaceTransitionKey != 0
-                    && host.extra.surfaceTransitionKey != host.extra.paintedSurfaceTransitionKey)))) { return false; }
+            || Control.HasPendingExtraPaint(host.extra)) { return false; }
         int pad = 0;
         if (!host.PaintWithinBounds()) {
             Widget.Label lbl = host as Widget.Label;
@@ -98,7 +120,7 @@ public partial class Control {
         if (app.Damage.FrameDamageIntersects(host.bx - pad, host.by - pad, host.bw + pad * 2, host.bh + pad * 2)) {
             return false;
         }
-        StyleBox style = host.computedStyle;
+        StyleBox? style = host.computedStyle;
         if (style == null) { return false; }
         bool styleOk = (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq)
             ? host.ComputedStyleCurrentPass(app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)
@@ -109,7 +131,7 @@ public partial class Control {
             || style.tx != 0 || style.ty != 0
             || (style.scale > 0 && style.scale != 1000) || (style.rotate % 360) != 0 || style.opacity < 1000
             || style.emboss != 0 || style.paintAnim != 0
-            || (style.motion != null && style.motion.animName != "")) { return false; }
+            || (style.motion != null && style.EnsureMotion().animName != "")) { return false; }
         return true;
     }
 
@@ -117,7 +139,7 @@ public partial class Control {
                                              int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (!host.Visible) { return true; }
         if (!Control.CanBoundsCullNode(host, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return false; }
-        StyleBox style = host.computedStyle;
+        StyleBox? style = host.computedStyle;
         List<Control> kids = host.RawChildNodes();
         if (kids.Count == 0 || host.IsScrollContainer() || (style != null && style.overflow != 0)
             || host.ChildrenWithinBounds()) { return true; }
@@ -152,24 +174,23 @@ public partial class Control {
         if (host is Zan.Gui.Core.NativeWindowHost) { return false; }
         if (host.Tip != null && host.Tip.Length > 0) { return false; }
         // A stable indicator keeps its key. Only a pending key change or an active blend needs paint.
-        if (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
-            || (host.extra.surfaceTransitionKey != 0
-                && host.extra.surfaceTransitionKey != host.extra.paintedSurfaceTransitionKey))) { return false; }
+        if (Control.HasPendingExtraPaint(host.extra)) { return false; }
         if (host.surfaceFrom != null || Control.StyleShifts(host.computedStyle)
             || Control.StyleShifts(host.surfaceNormal)
             || Control.StyleShifts(host.surfaceTarget)) { return false; }
         int padX = margin;
         int padY = margin;
-        if (host.surfaceNormal != null || host.surfaceTarget != null || (host.computedStyle != null
-            && (host.computedStyle.shadow != 0 || host.computedStyle.shadow2 != 0 || host.computedStyle.blur != 0 || host.computedStyle.emboss != 0
-                || host.computedStyle.filterSpec != null))) {
+        StyleBox? hcs = host.computedStyle;
+        if (host.surfaceNormal != null || host.surfaceTarget != null || (hcs != null
+            && (hcs.shadow != 0 || hcs.shadow2 != 0 || hcs.blur != 0 || hcs.emboss != 0
+                || hcs.filterSpec != null))) {
             padX = padX + host.ShadowDamagePadX(app);
             padY = padY + host.ShadowDamagePadY(app);
         }
         int w = host.bw > 0 ? host.bw : 0;
         int h = host.bh > 0 ? host.bh : 0;
         if (c.IsRectInClip(host.bx - padX, host.by - padY, w + padX * 2, h + padY * 2)) { return false; }
-        StyleBox cs = host.computedStyle;
+        StyleBox? cs = host.computedStyle;
         if (host.subtreeDescWithinBounds) { return true; }
         if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0)) { return true; }
         if (host.ChildrenWithinBounds()) { return true; }
@@ -191,7 +212,7 @@ public partial class Control {
         if (area == null || area.width <= 0 || area.height <= 0 || area.x <= -1000 || area.y <= -1000) { return; }
         host.MeasureTree(app, area.width);
         int escT = 0;
-        StyleBox sbR = host.computedStyle;
+        StyleBox? sbR = host.computedStyle;
         if (sbR != null && sbR.display == 3 && !host.FlowSepT()) {
             escT = host.FlowMarT(host);
             if (escT < 0) { escT = 0; }
@@ -205,10 +226,11 @@ public partial class Control {
         if (!app.ContinuePreparedFrame()) { return; }
         bool ownChainPass = Style.chainPassDepth == 0 || Style.chainApp != app;
         if (ownChainPass) { Style.BeginChainPass(app); }
-        Control prevCtx = app.styleCtx;
-        bool ancestorDisabled = host.parent != null && host.parent.IsDisabled();
+        Control? prevCtx = app.styleCtx;
+        Control? hpar = host.parent;
+        bool ancestorDisabled = hpar != null && hpar.IsDisabled();
         bool partialFrame = app.Damage != null && app.Damage.partialFrame;
-        Control frameRoot = app.rootControl;
+        Control? frameRoot = app.rootControl;
         int frameGen = app.inputRootGeneration;
         long frameSeq = app.window.EventSeq();
         int framePhase = app.inputPreparationTicket;
@@ -229,8 +251,8 @@ public partial class Control {
         }
     }
 
-    private static bool PaintNodeCurrent(Control node, App host, Control ownerParent, int revision, int structRev,
-                                         Control root, int generation, long sequence, int phase, int frame) {
+    private static bool PaintNodeCurrent(Control node, App host, Control? ownerParent, int revision, int structRev,
+                                         Control? root, int generation, long sequence, int phase, int frame) {
         if (host.preparationFrameAborted || !host.isRunning) { return false; }
         if (host.preparedHostFrameValid && !host.ContinuePreparedFrame()) { return false; }
         if (host.rootControl != root || host.inputRootGeneration != generation
@@ -244,13 +266,13 @@ public partial class Control {
     }
 
     private static void RenderTreeNode(Control node, App app, bool ancestorDisabled, bool partialFrame,
-                                       Control frameRoot, int frameGen, long frameEventSeq,
+                                       Control? frameRoot, int frameGen, long frameEventSeq,
                                        int framePhase, int frameNum, int frameStructRev,
                                        int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         if (app.preparationFrameAborted) { return; }
         if (app.preparedHostFrameValid && !app.ContinuePreparedFrame()) { return; }
         if (partialFrame && node.app == app && Control.SkipBoundedPaint(node, app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)) { return; }
-        Control prevCtx = app.styleCtx;
+        Control? prevCtx = app.styleCtx;
         app.styleCtx = node;
         if (node.app != app) { node.InheritApp(app); }
         bool styleOk = (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq)
@@ -261,7 +283,7 @@ public partial class Control {
         bool selfDisabled = ancestorDisabled || node.SelfDisabled();
         bool prevCompositing = node.treeCompositing;
         node.treeCompositing = true;
-        StyleBox surface = node.ResolvePaintedSurfaceKnown(app, selfDisabled);
+        StyleBox? surface = node.ResolvePaintedSurfaceKnown(app, selfDisabled);
         bool simpleNode = app.paintOffsetX == 0 && app.paintOffsetY == 0
             && app.canvas.opacityPm == 1000
             && (surface == null || (surface.tx == 0 && surface.ty == 0
@@ -286,32 +308,29 @@ public partial class Control {
         }
     }
 
-    private static void RenderTreeNodeSimple(Control node, App app, StyleBox surface, bool selfDisabled, bool partialFrame,
-                                             bool prevCompositing, Control prevCtx,
-                                             Control root, int generation, long sequence,
+    private static void RenderTreeNodeSimple(Control node, App app, StyleBox? surface, bool selfDisabled, bool partialFrame,
+                                             bool prevCompositing, Control? prevCtx,
+                                             Control? root, int generation, long sequence,
                                              int phase, int frame, int structRev,
                                              int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         List<Control> kids = node.RawChildNodes();
         int count = kids.Count;
-        StyleBox cs = node.computedStyle;
+        StyleBox? cs = node.computedStyle;
         bool scrollC = cs != null && (cs.overflowX != 0 || cs.overflowY != 0);
         if (count == 0 && !scrollC && (node.Tip == null || node.Tip.Length == 0)
-            && (node.extra == null || node.extra.Paint == null)) {
+            && !Control.HasExtraPaint(node.extra)) {
             if (!node.wiresOwnEvents && !node.styleSurfaceOwned && surface != null) {
                 surface.PaintFast(app, app.canvas, app.nativeLayers.Count > 0, node.bx, node.by, node.bw, node.bh);
             }
             node.OnPaint(app);
             if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
-            if (node.paintedStyle != null) {
-                node.paintedStyle.treeComposite = false;
-                node.paintedStyle.layerTransformOwned = false;
-            }
+            Control.ClearPaintedFlags(node);
             node.paintedStyle = null;
             node.treeCompositing = prevCompositing;
             app.styleCtx = prevCtx;
             return;
         }
-        Control ownerParent = node.parent;
+        Control? ownerParent = node.parent;
         int revision = node.LayoutRevision();
         bool skipSelf = partialFrame && Control.CanBoundsCull(node, app, false, passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
         bool groupFill = !skipSelf && Control.GroupFill(node, app, surface, count);
@@ -326,7 +345,7 @@ public partial class Control {
             }
             if (!Control.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) {
                 if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
-                if (node.paintedStyle != null) { node.paintedStyle.treeComposite = false; node.paintedStyle.layerTransformOwned = false; }
+                Control.ClearPaintedFlags(node);
                 node.paintedStyle = null;
                 node.treeCompositing = prevCompositing;
                 app.styleCtx = prevCtx;
@@ -341,11 +360,11 @@ public partial class Control {
                 Widget.Tooltip.RequestBox(app, node.bx, node.by, node.bw, node.bh, node.TipText(), place, app.Scale(260));
                 app.tooltipOwner = node;
             }
-            if (node.extra != null && node.extra.Paint != null && node.extra.Paint.Count() > 0) {
-                node.extra.Paint.Raise(node);
+            if (Control.HasExtraPaint(node.extra)) {
+                Control.RaiseExtraPaint(node);
                 if (!Control.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) {
                     if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
-                    if (node.paintedStyle != null) { node.paintedStyle.treeComposite = false; node.paintedStyle.layerTransformOwned = false; }
+                    Control.ClearPaintedFlags(node);
                     node.paintedStyle = null;
                     node.treeCompositing = prevCompositing;
                     app.styleCtx = prevCtx;
@@ -377,13 +396,13 @@ public partial class Control {
         }
         if (scrollC) { node.PaintScrollBars(app); }
         if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
-        if (node.paintedStyle != null) { node.paintedStyle.treeComposite = false; node.paintedStyle.layerTransformOwned = false; }
+        Control.ClearPaintedFlags(node);
         node.paintedStyle = null;
         node.treeCompositing = prevCompositing;
         app.styleCtx = prevCtx;
     }
 
-    private static bool StyleHasPadOrShift(StyleBox s) {
+    private static bool StyleHasPadOrShift(StyleBox? s) {
         return s != null && (s.tx != 0 || s.ty != 0 || (s.scale > 0 && s.scale != 1000)
             || (s.rotate % 360) != 0 || s.shadow != 0 || s.shadow2 != 0 || s.blur != 0
             || s.emboss != 0 || s.filterSpec != null);
@@ -393,7 +412,7 @@ public partial class Control {
         if (!host.visible) { return true; }
         if (host is Zan.Gui.Core.NativeWindowHost) { return false; }
         if (host.surfaceFrom != null || (host.Tip != null && host.Tip.Length > 0)) { return false; }
-        StyleBox cs = host.computedStyle;
+        StyleBox? cs = host.computedStyle;
         int descOver = 0;
         if (host.RawChildNodes().Count > 0
             && !(cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0))
@@ -401,9 +420,7 @@ public partial class Control {
             if (host.subtreeOverhangPx == (byte)255) { return false; }
             descOver = (int)host.subtreeOverhangPx;
         }
-        if (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
-            || (host.extra.surfaceTransitionKey != 0
-                && host.extra.surfaceTransitionKey != host.extra.paintedSurfaceTransitionKey))) { return false; }
+        if (Control.HasPendingExtraPaint(host.extra)) { return false; }
         if (Control.StyleHasPadOrShift(cs)
             || Control.StyleHasPadOrShift(host.surfaceNormal)
             || Control.StyleHasPadOrShift(host.surfaceTarget)) { return false; }
@@ -414,8 +431,8 @@ public partial class Control {
             || host.bx - effMargin >= clipX1 || host.by - effMargin >= clipY1;
     }
 
-    private static void RenderSimpleChildren(Control node, App app, int count, bool selfDisabled, bool partialFrame, Control ownerParent,
-                                             int revision, int structRev, Control root, int generation,
+    private static void RenderSimpleChildren(Control node, App app, int count, bool selfDisabled, bool partialFrame, Control? ownerParent,
+                                             int revision, int structRev, Control? root, int generation,
                                              long sequence, int phase, int frame,
                                              int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         List<Control> kids = node.RawChildNodes();
@@ -483,9 +500,9 @@ public partial class Control {
         }
     }
 
-    private static void RenderTreeInner(Control node, App app, StyleBox surface, bool selfDisabled,
+    private static void RenderTreeInner(Control node, App app, StyleBox? surface, bool selfDisabled,
                                         bool partialFrame,
-                                        Control frameRoot, int frameGen, long frameEventSeq,
+                                        Control? frameRoot, int frameGen, long frameEventSeq,
                                         int framePhase, int frameNum, int frameStructRev,
                                         int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
         List<Control> kids = node.RawChildNodes();
@@ -506,8 +523,9 @@ public partial class Control {
         bool hasTransform = localScale != 1000 || (localRotate % 360) != 0;
         bool hasBackdropBlur = surface != null && surface.blur > 0;
         bool wantGroupOpacity = localOpacity < 1000 && localOpacity > 0 && kids.Count > 0 && !hasBackdropBlur;
-        CanvasFilter layerFilter = surface != null && surface.filterSpec != null && !hasBackdropBlur
-            ? CssFilter.Resolve(surface.filterSpec, app) : null;
+        string? fsSpec = surface != null ? surface.filterSpec : null;
+        CanvasFilter? layerFilter = fsSpec != null && !hasBackdropBlur
+            ? CssFilter.Resolve(fsSpec, app) : null;
         bool pushedLayer = false;
         int layerPadX = 0;
         int layerPadY = 0;
@@ -541,10 +559,10 @@ public partial class Control {
         }
         try {
             if (effOpacity <= 0) { return; }
-            Control ownerParent = node.parent;
+            Control? ownerParent = node.parent;
             int revision = node.LayoutRevision();
             int structRev = frameStructRev;
-            Control root = frameRoot;
+            Control? root = frameRoot;
             int generation = frameGen;
             long sequence = frameEventSeq;
             int phase = framePhase;
@@ -570,14 +588,15 @@ public partial class Control {
                     Widget.Tooltip.RequestBox(app, origX, origY, node.bw, node.bh, node.TipText(), place, app.Scale(260));
                     app.tooltipOwner = node;
                 }
-                if (node.extra != null && node.extra.Paint != null && node.extra.Paint.Count() > 0) {
-                    node.extra.Paint.Raise(node);
+                if (Control.HasExtraPaint(node.extra)) {
+                    Control.RaiseExtraPaint(node);
                     if (!Control.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) { return; }
                 }
             }
             bool scrollC = node.IsScrollContainer();
             if (kids.Count > 0 && !node.ChildControlsRenderedByOwner()) {
-                bool clipKids = scrollC || node.computedStyle == null || node.computedStyle.overflow != 0;
+                StyleBox? ncs = node.computedStyle;
+                bool clipKids = scrollC || ncs == null || ncs.overflow != 0;
                 bool roundClip = false;
                 if (clipKids) {
                     roundClip = Control.PushChildClip(node, app, scrollC, surface != null ? surface : node.computedStyle, groupFill);
@@ -624,10 +643,7 @@ public partial class Control {
             if (scrollC) { node.PaintScrollBars(app); }
         } finally {
             if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
-            if (node.paintedStyle != null) {
-                node.paintedStyle.treeComposite = false;
-                node.paintedStyle.layerTransformOwned = false;
-            }
+            Control.ClearPaintedFlags(node);
             if (pushedLayer) { app.canvas.PopLayer(); }
             app.nativeLayerOriginX = prevNativeOriginX;
             app.nativeLayerOriginY = prevNativeOriginY;

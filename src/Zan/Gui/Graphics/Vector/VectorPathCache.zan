@@ -18,19 +18,19 @@ internal class VectorPathCacheEntry {
     internal long WidthBits;
     internal long MiterBits;
     internal long DashOffBits;
-    internal long[] DashBits;
+    internal long[]? DashBits = null;
     internal long MaBits;
     internal long MbBits;
     internal long McBits;
     internal long MdBits;
     internal long QFracX;
     internal long QFracY;
-    internal int[] Cmds;
-    internal long[] QRelPts;
-    internal CoverageMask Mask;
+    internal int[] Cmds = new int[0];
+    internal long[] QRelPts = new long[0];
+    internal CoverageMask? Mask = null;
     internal int ByteCost;
-    internal VectorPathCacheEntry HashNext;
-    internal weak LinkedListNode<VectorPathCacheEntry> LruNode;
+    internal VectorPathCacheEntry? HashNext = null;
+    internal weak LinkedListNode<VectorPathCacheEntry>? LruNode = null;
 }
 
 public static class VectorPathCache {
@@ -123,17 +123,17 @@ public static class VectorPathCache {
                     if (e != null) { e.LruNode = null; e.HashNext = null; }
                 }
             }
-            VectorPathCache.sBuckets = null;
-            VectorPathCache.sLru = null;
+            VectorPathCache.sBuckets = new Dictionary<long, VectorPathCacheEntry>();
+            VectorPathCache.sLru = new LinkedList<VectorPathCacheEntry>();
             VectorPathCache.sTotalBytes = 0L;
-            VectorPathCache.sRelPtsScratch = null;
-            VectorPathCache.sDashBitsScratch = null;
-            VectorPathCache.sCanonPath = null;
-            VectorPathCache.sCanonContours = null;
-            VectorPathCache.sCanonOutline = null;
-            VectorPathCache.sCanonDev = null;
-            VectorPathCache.sCanonStroker = null;
-            VectorPathCache.sEmptyMask = null;
+            VectorPathCache.sRelPtsScratch = new long[0];
+            VectorPathCache.sDashBitsScratch = new long[0];
+            VectorPathCache.sCanonPath = new Path2D();
+            VectorPathCache.sCanonContours = new VectorContours();
+            VectorPathCache.sCanonOutline = new VectorContours();
+            VectorPathCache.sCanonDev = new VectorContours();
+            VectorPathCache.sCanonStroker = new VectorStroker();
+            VectorPathCache.sEmptyMask = new CoverageMask(0, 0, 0, 0);
         }
     }
 
@@ -152,8 +152,8 @@ public static class VectorPathCache {
         Path2D path,
         bool isStroke,
         int fillRule,
-        StrokeStyle stroke,
-        Matrix2D transform,
+        StrokeStyle? stroke,
+        Matrix2D? transform,
         out double ma,
         out double mb,
         out double mc,
@@ -246,9 +246,9 @@ public static class VectorPathCache {
         h = VectorPathCache.MixHash(h, mdBits);
         h = VectorPathCache.MixHash(h, qFracX);
         h = VectorPathCache.MixHash(h, qFracY);
-        if (isStroke) {
-            if (stroke == null || !(stroke.Width > 0.0) || stroke.Width > 256.0) { return false; }
-            double[] dash = stroke.Dash;
+        if (isStroke && stroke != null) {
+                            if (stroke == null || !(stroke.Width > 0.0) || stroke.Width > 256.0) { return false; }
+            double[]? dash = stroke.Dash;
             if (dash != null && dash.Length > 0) {
                 if (dash.Length > 32) { return false; }
                 dashLen = dash.Length;
@@ -290,7 +290,7 @@ public static class VectorPathCache {
         int ptCount,
         bool isStroke,
         int fillRule,
-        StrokeStyle stroke,
+        StrokeStyle? stroke,
         int dashLen,
         long maBits,
         long mbBits,
@@ -303,16 +303,20 @@ public static class VectorPathCache {
         if (e.MaBits != maBits || e.MbBits != mbBits || e.McBits != mcBits || e.MdBits != mdBits) { return false; }
         int cmdCount = cmds.Count;
         if (e.Cmds.Length != cmdCount || e.QRelPts.Length != ptCount) { return false; }
-        if (isStroke) {
+        if (isStroke && stroke != null) {
+            if (stroke == null) { return false; }
             long wBits = VectorPathCache.CanonicalBits(stroke.Width);
             long mBits = VectorPathCache.CanonicalBits(stroke.MiterLimit);
             long dOffBits = dashLen > 0 ? VectorPathCache.CanonicalBits(stroke.DashOffset) : 0L;
-            int eDashLen = e.DashBits != null ? e.DashBits.Length : 0;
+            long[]? eDash = e.DashBits;
+            int eDashLen = eDash != null ? eDash.Length : 0;
             if (e.FillOrCap != stroke.Cap || e.Join != stroke.Join
                 || e.WidthBits != wBits || e.MiterBits != mBits || e.DashOffBits != dOffBits
                 || eDashLen != dashLen) { return false; }
-            for (int di = 0; di < dashLen; di = di + 1) {
-                if (e.DashBits[di] != VectorPathCache.sDashBitsScratch[di]) { return false; }
+            if (eDash != null) {
+                for (int di = 0; di < dashLen; di = di + 1) {
+                    if (eDash[di] != VectorPathCache.sDashBitsScratch[di]) { return false; }
+                }
             }
         } else {
             if (e.FillOrCap != fillRule) { return false; }
@@ -378,11 +382,12 @@ public static class VectorPathCache {
     }
 
     private static void UnlinkBucketLocked(VectorPathCacheEntry victim) {
-        VectorPathCacheEntry head = null;
+        VectorPathCacheEntry head;
         if (!VectorPathCache.sBuckets.TryGetValue(victim.Hash, out head) || head == null) { return; }
         if (head == victim) {
-            if (victim.HashNext != null) {
-                VectorPathCache.sBuckets[victim.Hash] = victim.HashNext;
+            VectorPathCacheEntry? next = victim.HashNext;
+            if (next != null) {
+                VectorPathCache.sBuckets[victim.Hash] = next;
             } else {
                 VectorPathCache.sBuckets.Remove(victim.Hash);
             }
@@ -390,15 +395,16 @@ public static class VectorPathCache {
             return;
         }
         VectorPathCacheEntry prev = head;
-        VectorPathCacheEntry cur = head.HashNext;
+        VectorPathCacheEntry? cur = head.HashNext;
         while (cur != null) {
-            if (cur == victim) {
-                prev.HashNext = cur.HashNext;
+            VectorPathCacheEntry c = cur;
+            if (c == victim) {
+                prev.HashNext = c.HashNext;
                 victim.HashNext = null;
                 return;
             }
-            prev = cur;
-            cur = cur.HashNext;
+            prev = c;
+            cur = c.HashNext;
         }
     }
 
@@ -416,12 +422,12 @@ public static class VectorPathCache {
         }
     }
 
-    private static CoverageMask AcquireOrBuildMask(
+    private static CoverageMask? AcquireOrBuildMask(
         Path2D path,
         bool isStroke,
         int fillRule,
-        StrokeStyle stroke,
-        Matrix2D transform,
+        StrokeStyle? stroke,
+        Matrix2D? transform,
         out int basePxX,
         out int basePxY
     ) {
@@ -446,17 +452,19 @@ public static class VectorPathCache {
             }
             List<int> cmds = path.Cmds;
             int ptCount = path.Pts.Count;
-            VectorPathCacheEntry head = null;
+            VectorPathCacheEntry head;
             if (VectorPathCache.sBuckets.TryGetValue(hash, out head) && head != null) {
-                VectorPathCacheEntry cur = head;
+                VectorPathCacheEntry? cur = head;
                 while (cur != null) {
-                    if (VectorPathCache.EntryMatchesLocked(cur, cmds, ptCount, isStroke, fillRule, stroke, dashLen,
+                    VectorPathCacheEntry c = cur;
+                    if (VectorPathCache.EntryMatchesLocked(c, cmds, ptCount, isStroke, fillRule, stroke, dashLen,
                             maBits, mbBits, mcBits, mdBits, qFracX, qFracY)) {
-                        VectorPathCache.sLru.MoveToLast(cur.LruNode);
+                        LinkedListNode<VectorPathCacheEntry>? node = c.LruNode;
+                        if (node != null) { VectorPathCache.sLru.MoveToLast(node); }
                         VectorPathCache.sHitCount = VectorPathCache.sHitCount + 1L;
-                        return cur.Mask;
+                        return c.Mask;
                     }
-                    cur = cur.HashNext;
+                    cur = c.HashNext;
                 }
             }
 
@@ -477,7 +485,7 @@ public static class VectorPathCache {
                 double maxScale = (ma == 1.0 && mb == 0.0 && mc == 0.0 && md == 1.0) ? 1.0 : canonM.MaxScale();
                 double tolUser = Path2D.FlattenTolerance / Math.Max(1.0e-9, maxScale);
                 canonPath.FlattenInto(VectorPathCache.sCanonContours, null, tolUser);
-                VectorPathCache.sCanonStroker.StrokeInto(VectorPathCache.sCanonContours, stroke, tolUser, VectorPathCache.sCanonOutline);
+                VectorPathCache.sCanonStroker.StrokeInto(VectorPathCache.sCanonContours, (StrokeStyle)stroke, tolUser, VectorPathCache.sCanonOutline);
                 VectorPathCache.sCanonOutline.TransformInto(canonM, VectorPathCache.sCanonDev);
                 dev = VectorPathCache.sCanonDev;
                 rasterFillRule = FillRule.NonZero;
@@ -491,14 +499,12 @@ public static class VectorPathCache {
             if (!VectorPathCache.ContourBoundsFit(dev, out bx0, out by0, out bx1, out by1)) {
                 return null;
             }
-            CoverageMask mask = null;
+            CoverageMask? mask0 = null;
             if (dev.Count > 0 && bx1 > bx0 && by1 > by0) {
-                mask = VectorRaster.RasterizeCached(dev, rasterFillRule, bx0, by0, bx1, by1);
+                mask0 = VectorRaster.RasterizeCached(dev, rasterFillRule, bx0, by0, bx1, by1);
             }
-            if (mask == null) {
-                if (VectorPathCache.sEmptyMask == null) { VectorPathCache.sEmptyMask = new CoverageMask(0, 0, 0, 0); }
-                mask = VectorPathCache.sEmptyMask;
-            }
+            if (VectorPathCache.sEmptyMask == null) { VectorPathCache.sEmptyMask = new CoverageMask(0, 0, 0, 0); }
+            CoverageMask mask = mask0 != null ? mask0 : VectorPathCache.sEmptyMask;
 
             int cmdCount = cmds.Count;
             int[] savedCmds = new int[cmdCount];
@@ -506,7 +512,7 @@ public static class VectorPathCache {
             long[] savedPts = new long[ptCount];
             long[] qPts = VectorPathCache.sRelPtsScratch;
             for (int pi = 0; pi < ptCount; pi = pi + 1) { savedPts[pi] = qPts[pi]; }
-            long[] savedDash = null;
+            long[]? savedDash = null;
             if (isStroke && dashLen > 0) {
                 savedDash = new long[dashLen];
                 for (int di = 0; di < dashLen; di = di + 1) { savedDash[di] = VectorPathCache.sDashBitsScratch[di]; }
@@ -518,11 +524,19 @@ public static class VectorPathCache {
             VectorPathCacheEntry entry = new VectorPathCacheEntry();
             entry.Hash = hash;
             entry.IsStroke = isStroke;
-            entry.FillOrCap = isStroke ? stroke.Cap : fillRule;
-            entry.Join = isStroke ? stroke.Join : 0;
-            entry.WidthBits = isStroke ? VectorPathCache.CanonicalBits(stroke.Width) : 0L;
-            entry.MiterBits = isStroke ? VectorPathCache.CanonicalBits(stroke.MiterLimit) : 0L;
-            entry.DashOffBits = (isStroke && dashLen > 0) ? VectorPathCache.CanonicalBits(stroke.DashOffset) : 0L;
+            if (isStroke && stroke != null) {
+                entry.FillOrCap = stroke.Cap;
+                entry.Join = stroke.Join;
+                entry.WidthBits = VectorPathCache.CanonicalBits(stroke.Width);
+                entry.MiterBits = VectorPathCache.CanonicalBits(stroke.MiterLimit);
+                entry.DashOffBits = dashLen > 0 ? VectorPathCache.CanonicalBits(stroke.DashOffset) : 0L;
+            } else {
+                entry.FillOrCap = fillRule;
+                entry.Join = 0;
+                entry.WidthBits = 0L;
+                entry.MiterBits = 0L;
+                entry.DashOffBits = 0L;
+            }
             entry.DashBits = savedDash;
             entry.MaBits = maBits;
             entry.MbBits = mbBits;
@@ -548,7 +562,7 @@ public static class VectorPathCache {
         Path2D path,
         Paint2D paint,
         int fillRule,
-        Matrix2D transform,
+        Matrix2D? transform,
         int opacityPm,
         int bx0,
         int by0,
@@ -558,10 +572,10 @@ public static class VectorPathCache {
         if (opacityPm <= 0 || bx1 <= bx0 || by1 <= by0) { return true; }
         int basePxX;
         int basePxY;
-        CoverageMask mask = VectorPathCache.AcquireOrBuildMask(path, false, fillRule, null, transform, out basePxX, out basePxY);
+        CoverageMask? mask = VectorPathCache.AcquireOrBuildMask(path, false, fillRule, null, transform, out basePxX, out basePxY);
         if (mask == null) { return false; }
         if (mask.W <= 0 || mask.H <= 0) { return true; }
-        Matrix2D inv = null;
+        Matrix2D? inv = null;
         if (!paint.SingleColor() && transform != null) {
             inv = transform.Invert();
             if (inv == null) { return true; }
@@ -576,7 +590,7 @@ public static class VectorPathCache {
         Path2D path,
         StrokeStyle style,
         Paint2D paint,
-        Matrix2D transform,
+        Matrix2D? transform,
         int opacityPm,
         int bx0,
         int by0,
@@ -586,10 +600,10 @@ public static class VectorPathCache {
         if (opacityPm <= 0 || bx1 <= bx0 || by1 <= by0) { return true; }
         int basePxX;
         int basePxY;
-        CoverageMask mask = VectorPathCache.AcquireOrBuildMask(path, true, FillRule.NonZero, style, transform, out basePxX, out basePxY);
+        CoverageMask? mask = VectorPathCache.AcquireOrBuildMask(path, true, FillRule.NonZero, style, transform, out basePxX, out basePxY);
         if (mask == null) { return false; }
         if (mask.W <= 0 || mask.H <= 0) { return true; }
-        Matrix2D inv = null;
+        Matrix2D? inv = null;
         if (!paint.SingleColor() && transform != null) {
             inv = transform.Invert();
             if (inv == null) { return true; }
