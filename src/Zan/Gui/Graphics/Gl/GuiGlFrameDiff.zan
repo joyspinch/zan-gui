@@ -188,8 +188,10 @@ internal class GuiGlFrameDiff {
         this.batchCount = 0;
     }
 
-    public void Abort(GuiGlContext ctx) {
+    public void Abort(GuiGlContext ctx, int reason = 0) {
         if (!this.recording) { return; }
+        GpuFrameDiffStats.Aborts = GpuFrameDiffStats.Aborts + 1L;
+        if (reason != 0) { GpuFrameDiffStats.LastAbortReason = reason; }
         GuiGlSurfaceTarget t = this.activeTarget;
         uint cc = this.clearColor;
         float r = this.clearR;
@@ -212,6 +214,44 @@ internal class GuiGlFrameDiff {
         this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
         this.quadCount = 0;
         this.batchCount = 0;
+    }
+
+    private static bool TryClearBatchLeadingRect(
+        IGpuDevice dev,
+        GuiGlSurfaceTarget t,
+        float[] qbuf,
+        int quadIdx,
+        int clipX0,
+        int clipY0,
+        int clipX1,
+        int clipY1
+    ) {
+        int o = quadIdx * FloatsPerQuad;
+        if (qbuf[o + 14] != (float)GuiGlBatcher.KindRect) { return false; }
+        if (qbuf[o + 12] > 0.0f || qbuf[o + 13] > 0.0f || qbuf[o + 17] >= -0.5f) { return false; }
+        if (qbuf[o + 21] < 0.9999f) { return false; }
+        float qx0 = qbuf[o + 0];
+        float qy0 = qbuf[o + 1];
+        float qx1 = qbuf[o + 2];
+        float qy1 = qbuf[o + 3];
+        if ((qx1 - qx0) * (qy1 - qy0) < 65536.0f) { return false; }
+        int ix0 = (int)qx0; int iy0 = (int)qy0; int ix1 = (int)qx1; int iy1 = (int)qy1;
+        if ((float)ix0 != qx0 || (float)iy0 != qy0 || (float)ix1 != qx1 || (float)iy1 != qy1) { return false; }
+        int clX0 = (int)qbuf[o + 30]; int clY0 = (int)qbuf[o + 31];
+        int clX1 = (int)qbuf[o + 32]; int clY1 = (int)qbuf[o + 33];
+        if (ix0 < clX0) { ix0 = clX0; }
+        if (iy0 < clY0) { iy0 = clY0; }
+        if (ix1 > clX1) { ix1 = clX1; }
+        if (iy1 > clY1) { iy1 = clY1; }
+        if (ix0 < clipX0) { ix0 = clipX0; }
+        if (iy0 < clipY0) { iy0 = clipY0; }
+        if (ix1 > clipX1) { ix1 = clipX1; }
+        if (iy1 > clipY1) { iy1 = clipY1; }
+        if (ix1 <= ix0 || iy1 <= iy0) { return true; }
+        int glY0 = t.Height - iy1;
+        int glY1 = t.Height - iy0;
+        dev.Clear(t.Fbo, true, ix0, glY0, ix1, glY1, qbuf[o + 18], qbuf[o + 19], qbuf[o + 20], 1.0f);
+        return true;
     }
 
     [AlwaysInline]
@@ -284,14 +324,22 @@ internal class GuiGlFrameDiff {
             int qCnt = this.bQuadCount[bi];
             if (qCnt <= 0) { continue; }
             int qStart = this.bQuadStart[bi];
+            int qOff = 0;
+            if (bi == 0 && !this.bLcd[bi]) {
+                while (qOff < qCnt && TryClearBatchLeadingRect(dev, t, this.quadBuf, qStart + qOff, 0, 0, t.Width, t.Height)) {
+                    qOff = qOff + 1;
+                }
+                if (qOff >= qCnt) { continue; }
+            }
             if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
             if (this.bTex[bi] != 0U) { dev.BindTexture(2, this.bTex[bi]); }
             dev.BindTexture(3, this.bAtlas1[bi]);
             dev.BindTexture(4, this.bAtlas4[bi]);
             dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
             dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
-            dev.DrawShapes(basePtr + (nint)((long)qStart * (long)FloatsPerQuad * 4L), qCnt, fw, fh, false);
+            dev.DrawShapes(basePtr + (nint)((long)(qStart + qOff) * (long)FloatsPerQuad * 4L), qCnt - qOff, fw, fh, false);
         }
+        t.NoteGpuWrite(0, 0, t.Width, t.Height);
         t.GpuDirtyAll = true;
         t.GpuAhead = true;
     }
@@ -344,13 +392,20 @@ internal class GuiGlFrameDiff {
                 kept = kept + 1;
             }
             if (kept <= 0) { continue; }
+            int rOff = 0;
+            if (bi == 0 && !this.bLcd[bi]) {
+                while (rOff < kept && TryClearBatchLeadingRect(dev, t, this.replayBuf, rOff, dx0, dy0, dx1, dy1)) {
+                    rOff = rOff + 1;
+                }
+                if (rOff >= kept) { continue; }
+            }
             if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
             if (this.bTex[bi] != 0U) { dev.BindTexture(2, this.bTex[bi]); }
             dev.BindTexture(3, this.bAtlas1[bi]);
             dev.BindTexture(4, this.bAtlas4[bi]);
             dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
             dev.SetBlend((this.bLcd[bi] && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
-            dev.DrawShapes(dstBase, kept, fw, fh, false);
+            dev.DrawShapes(dstBase + (nint)((long)rOff * (long)FloatsPerQuad * 4L), kept - rOff, fw, fh, false);
         }
 
         dev.SetDrawScissor(false, 0, 0, 0, 0);
@@ -484,12 +539,14 @@ internal class GuiGlFrameDiff {
 
         // 4. Dispatch zero-skip, partial scissored replay, or full replay
         if (!hadPrev) {
+            GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
             this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
             this.quadCount = 0;
             this.batchCount = 0;
             return 2;
         }
         if (dirtyTiles == 0) {
+            GpuFrameDiffStats.ZeroSkips = GpuFrameDiffStats.ZeroSkips + 1L;
             this.quadCount = 0;
             this.batchCount = 0;
             if (allowZeroSkip) { return 1; }
@@ -507,9 +564,14 @@ internal class GuiGlFrameDiff {
 
         long dirtyArea = (long)(dx1 - dx0) * (long)(dy1 - dy0);
         long fullArea = (long)w * (long)h;
+        int dPct = fullArea > 0L ? (int)(dirtyArea * 100L / fullArea) : 100;
+        GpuFrameDiffStats.DirtyPctSum = GpuFrameDiffStats.DirtyPctSum + dPct;
+        GpuFrameDiffStats.DirtySamples = GpuFrameDiffStats.DirtySamples + 1;
         if (dirtyArea * 4L >= fullArea * 3L) {
+            GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
             this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
         } else {
+            GpuFrameDiffStats.Partials = GpuFrameDiffStats.Partials + 1L;
             this.ReplayScissored(ctx.Device, t, r, g, b, a, opaque, bc, dx0, dy0, dx1, dy1);
         }
         this.quadCount = 0;
