@@ -43,7 +43,10 @@ internal class GuiGlFrameDiff {
     private uint[] bAtlas4;
     private ulong[] bEp1;
     private ulong[] bEp4;
+    private ulong[] bTileEp;
     private bool[] bLcd;
+    private bool[] bShaderOver;
+    private bool[] bSkipOverlap;
     private int batchCount;
 
     public GuiGlFrameDiff() {
@@ -61,7 +64,10 @@ internal class GuiGlFrameDiff {
         this.bAtlas4 = new uint[cap];
         this.bEp1 = new ulong[cap];
         this.bEp4 = new ulong[cap];
+        this.bTileEp = new ulong[cap];
         this.bLcd = new bool[cap];
+        this.bShaderOver = new bool[cap];
+        this.bSkipOverlap = new bool[cap];
     }
 
     private void EnsureBatchCapacity(int need) {
@@ -75,7 +81,10 @@ internal class GuiGlFrameDiff {
         uint[] na4 = new uint[cap];
         ulong[] ne1 = new ulong[cap];
         ulong[] ne4 = new ulong[cap];
+        ulong[] nte = new ulong[cap];
         bool[] nl = new bool[cap];
+        bool[] nso = new bool[cap];
+        bool[] nsk = new bool[cap];
         int n = this.batchCount;
         for (int i = 0; i < n; i = i + 1) {
             ns[i] = this.bQuadStart[i];
@@ -85,7 +94,10 @@ internal class GuiGlFrameDiff {
             na4[i] = this.bAtlas4[i];
             ne1[i] = this.bEp1[i];
             ne4[i] = this.bEp4[i];
+            nte[i] = this.bTileEp[i];
             nl[i] = this.bLcd[i];
+            nso[i] = this.bShaderOver[i];
+            nsk[i] = this.bSkipOverlap[i];
         }
         this.bQuadStart = ns;
         this.bQuadCount = nc;
@@ -94,7 +106,10 @@ internal class GuiGlFrameDiff {
         this.bAtlas4 = na4;
         this.bEp1 = ne1;
         this.bEp4 = ne4;
+        this.bTileEp = nte;
         this.bLcd = nl;
+        this.bShaderOver = nso;
+        this.bSkipOverlap = nsk;
     }
 
     private void EnsureQuadCapacity(int needQuads) {
@@ -149,7 +164,10 @@ internal class GuiGlFrameDiff {
         uint atlas4Tex,
         ulong ep1,
         ulong ep4,
-        bool lcd
+        ulong tileEp,
+        bool lcd,
+        bool shaderOver,
+        bool skipOverlap
     ) {
         if (!this.recording || t == null || t.SurfaceId != this.surfaceId ||
             t.Width != this.frameW || t.Height != this.frameH) { return false; }
@@ -173,7 +191,10 @@ internal class GuiGlFrameDiff {
         this.bAtlas4[bi] = atlas4Tex;
         this.bEp1[bi] = ep1;
         this.bEp4[bi] = ep4;
+        this.bTileEp[bi] = tileEp;
         this.bLcd[bi] = lcd;
+        this.bShaderOver[bi] = shaderOver;
+        this.bSkipOverlap[bi] = skipOverlap;
         this.batchCount = bi + 1;
         this.quadCount = this.quadCount + qCount;
         return true;
@@ -188,7 +209,7 @@ internal class GuiGlFrameDiff {
         this.batchCount = 0;
     }
 
-    public void Abort(GuiGlContext ctx, int reason = 0) {
+    public void Abort(GuiGlContext ctx, GuiGlBatcher batcher, int reason = 0) {
         if (!this.recording) { return; }
         GpuFrameDiffStats.Aborts = GpuFrameDiffStats.Aborts + 1L;
         if (reason != 0) { GpuFrameDiffStats.LastAbortReason = reason; }
@@ -211,7 +232,7 @@ internal class GuiGlFrameDiff {
             return;
         }
         t.TileDiffValid = false;
-        this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+        this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
         this.quadCount = 0;
         this.batchCount = 0;
     }
@@ -304,6 +325,7 @@ internal class GuiGlFrameDiff {
 
     private void ReplayFull(
         IGpuDevice dev,
+        GuiGlBatcher batcher,
         GuiGlSurfaceTarget t,
         uint cc,
         float r,
@@ -317,16 +339,35 @@ internal class GuiGlFrameDiff {
         dev.Clear(t.Fbo, false, 0, 0, 0, 0, r, g, b, a);
         t.NoteFullClear(cc, opaque);
         if (bc <= 0) { return; }
-        nint basePtr = (nint)this.quadBuf;
+        float[] qbuf = this.quadBuf;
+        nint basePtr = (nint)qbuf;
         float fw = (float)t.Width;
         float fh = (float)t.Height;
         for (int bi = 0; bi < bc; bi = bi + 1) {
             int qCnt = this.bQuadCount[bi];
             if (qCnt <= 0) { continue; }
             int qStart = this.bQuadStart[bi];
+            if (this.bShaderOver[bi] && batcher != null) {
+                float ox0 = fw; float oy0 = fh; float ox1 = 0.0f; float oy1 = 0.0f;
+                for (int i = 0; i < qCnt; i = i + 1) {
+                    int o = (qStart + i) * FloatsPerQuad;
+                    float qx0 = 0.0f; float qy0 = 0.0f; float qx1 = 0.0f; float qy1 = 0.0f;
+                    ComputeQuadBounds(qbuf, o, out qx0, out qy0, out qx1, out qy1);
+                    if (qx0 < ox0) { ox0 = qx0; }
+                    if (qy0 < oy0) { oy0 = qy0; }
+                    if (qx1 > ox1) { ox1 = qx1; }
+                    if (qy1 > oy1) { oy1 = qy1; }
+                }
+                batcher.DrawRecordedShaderOver(
+                    t, basePtr + (nint)((long)qStart * (long)FloatsPerQuad * 4L), qCnt,
+                    this.bTex[bi], this.bAtlas1[bi], this.bAtlas4[bi],
+                    this.bLcd[bi], this.bSkipOverlap[bi], ox0, oy0, ox1, oy1
+                );
+                continue;
+            }
             int qOff = 0;
             if (bi == 0 && !this.bLcd[bi]) {
-                while (qOff < qCnt && TryClearBatchLeadingRect(dev, t, this.quadBuf, qStart + qOff, 0, 0, t.Width, t.Height)) {
+                while (qOff < qCnt && TryClearBatchLeadingRect(dev, t, qbuf, qStart + qOff, 0, 0, t.Width, t.Height)) {
                     qOff = qOff + 1;
                 }
                 if (qOff >= qCnt) { continue; }
@@ -346,6 +387,7 @@ internal class GuiGlFrameDiff {
 
     private void ReplayScissored(
         IGpuDevice dev,
+        GuiGlBatcher batcher,
         GuiGlSurfaceTarget t,
         float r,
         float g,
@@ -379,6 +421,7 @@ internal class GuiGlFrameDiff {
             this.EnsureReplayCapacity(qCnt);
             nint dstBase = (nint)this.replayBuf;
             int kept = 0;
+            float ox0 = fdx1; float oy0 = fdy1; float ox1 = fdx0; float oy1 = fdy0;
             for (int i = 0; i < qCnt; i = i + 1) {
                 int o = (qStart + i) * FloatsPerQuad;
                 float qx0 = 0.0f; float qy0 = 0.0f; float qx1 = 0.0f; float qy1 = 0.0f;
@@ -389,9 +432,27 @@ internal class GuiGlFrameDiff {
                     srcBase + (nint)((long)o * 4L),
                     (nint)(FloatsPerQuad * 4)
                 );
+                if (this.bShaderOver[bi]) {
+                    float cx0 = qx0 > fdx0 ? qx0 : fdx0;
+                    float cy0 = qy0 > fdy0 ? qy0 : fdy0;
+                    float cx1 = qx1 < fdx1 ? qx1 : fdx1;
+                    float cy1 = qy1 < fdy1 ? qy1 : fdy1;
+                    if (cx0 < ox0) { ox0 = cx0; }
+                    if (cy0 < oy0) { oy0 = cy0; }
+                    if (cx1 > ox1) { ox1 = cx1; }
+                    if (cy1 > oy1) { oy1 = cy1; }
+                }
                 kept = kept + 1;
             }
             if (kept <= 0) { continue; }
+            if (this.bShaderOver[bi] && batcher != null) {
+                batcher.DrawRecordedShaderOver(
+                    t, dstBase, kept,
+                    this.bTex[bi], this.bAtlas1[bi], this.bAtlas4[bi],
+                    this.bLcd[bi], this.bSkipOverlap[bi], ox0, oy0, ox1, oy1
+                );
+                continue;
+            }
             int rOff = 0;
             if (bi == 0 && !this.bLcd[bi]) {
                 while (rOff < kept && TryClearBatchLeadingRect(dev, t, this.replayBuf, rOff, dx0, dy0, dx1, dy1)) {
@@ -418,7 +479,7 @@ internal class GuiGlFrameDiff {
     }
 
     // Returns: 0 = not recording for t, 1 = zero-change skip, 2 = replayed (partial or full).
-    public int CommitAndReplay(GuiGlContext ctx, GuiGlSurfaceTarget t, bool allowZeroSkip) {
+    public int CommitAndReplay(GuiGlContext ctx, GuiGlBatcher batcher, GuiGlSurfaceTarget t, bool allowZeroSkip) {
         if (!this.recording || t == null || t.SurfaceId != this.surfaceId) { return 0; }
         uint cc = this.clearColor;
         float r = this.clearR;
@@ -437,7 +498,7 @@ internal class GuiGlFrameDiff {
         if (w <= 0 || h <= 0 || w != this.frameW || h != this.frameH || ctx == null || !ctx.IsReady) {
             t.TileDiffValid = false;
             if (ctx != null && ctx.IsReady && t.Fbo != 0U) {
-                this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+                this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
             }
             this.quadCount = 0;
             this.batchCount = 0;
@@ -466,8 +527,10 @@ internal class GuiGlFrameDiff {
             bk = (bk ^ (ulong)this.bAtlas4[bi]) * FnvPrime;
             bk = (bk ^ this.bEp1[bi]) * FnvPrime;
             bk = (bk ^ this.bEp4[bi]) * FnvPrime;
+            bk = (bk ^ this.bTileEp[bi]) * FnvPrime;
             if (this.bLcd[bi]) { bk = (bk ^ 1UL) * FnvPrime; }
             if (t.PremultipliedAlpha) { bk = (bk ^ 2UL) * FnvPrime; }
+            if (this.bShaderOver[bi]) { bk = (bk ^ 4UL) * FnvPrime; }
 
             int qStart = this.bQuadStart[bi];
             for (int i = 0; i < qCnt; i = i + 1) {
@@ -540,7 +603,7 @@ internal class GuiGlFrameDiff {
         // 4. Dispatch zero-skip, partial scissored replay, or full replay
         if (!hadPrev) {
             GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
-            this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+            this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
             this.quadCount = 0;
             this.batchCount = 0;
             return 2;
@@ -569,10 +632,10 @@ internal class GuiGlFrameDiff {
         GpuFrameDiffStats.DirtySamples = GpuFrameDiffStats.DirtySamples + 1;
         if (dirtyArea * 4L >= fullArea * 3L) {
             GpuFrameDiffStats.Fulls = GpuFrameDiffStats.Fulls + 1L;
-            this.ReplayFull(ctx.Device, t, cc, r, g, b, a, opaque, bc);
+            this.ReplayFull(ctx.Device, batcher, t, cc, r, g, b, a, opaque, bc);
         } else {
             GpuFrameDiffStats.Partials = GpuFrameDiffStats.Partials + 1L;
-            this.ReplayScissored(ctx.Device, t, r, g, b, a, opaque, bc, dx0, dy0, dx1, dy1);
+            this.ReplayScissored(ctx.Device, batcher, t, r, g, b, a, opaque, bc, dx0, dy0, dx1, dy1);
         }
         this.quadCount = 0;
         this.batchCount = 0;

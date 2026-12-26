@@ -227,7 +227,7 @@ public class GuiGlBatcher : IDisposable {
 
     internal void FlushBeforeOverwrite(uint textureId) {
         if (textureId != 0U && this.FrameDiff != null && this.FrameDiff.IsRecording) {
-            this.FrameDiff.Abort(this.context, 13);
+            this.FrameDiff.Abort(this.context, this, 13);
         }
         if (textureId != 0U && textureId == this.boundTexture && this.samplesBitmap && this.floatCount > 0) { Flush(); }
     }
@@ -1781,20 +1781,26 @@ public class GuiGlBatcher : IDisposable {
         // 若自动瓦片帧差分正在录制当前目标：先尝试零分配录进帧命令缓冲，跳过即时 GPU 提交；
         // 遇到不支持的混合模式/外部特性时立即中止并回放已录批次，再无缝走原路径。
         if (this.FrameDiff != null && this.FrameDiff.IsRecordingFor(t.SurfaceId)) {
-            bool canRecord = this.mode == ModeBlend && !this.hasShaderOver &&
-                             this.boundTextureU == 0U && this.boundTextureV == 0U &&
-                             (!hadBmp || this.TileAtlas == null || this.boundTexture == 0U || this.boundTexture != this.TileAtlas.Texture);
-            if (canRecord && this.FrameDiff.TryRecordBatch(
-                    t, this.verts, quadCount, hadBmp ? this.boundTexture : 0U,
-                    this.context.Atlas1Texture, this.context.Atlas4Texture,
-                    this.context.Atlas1Epoch, this.context.Atlas4Epoch, lcd)) {
-                this.targetSurface.Painted = true;
-                this.floatCount = 0;
-                this.hasShaderOver = false;
-                this.pendAny = false;
-                return;
+            bool isTileAtlas = hadBmp && this.TileAtlas != null && this.boundTexture != 0U &&
+                               this.boundTexture == this.TileAtlas.Texture;
+            bool canRecord = this.mode == ModeBlend &&
+                             this.boundTextureU == 0U && this.boundTextureV == 0U;
+            if (canRecord) {
+                if (isTileAtlas) { this.TileAtlas.UploadDirty(this.context.Device); }
+                ulong tileEp = isTileAtlas ? this.TileAtlas.Epoch : 0UL;
+                if (this.FrameDiff.TryRecordBatch(
+                        t, this.verts, quadCount, hadBmp ? this.boundTexture : 0U,
+                        this.context.Atlas1Texture, this.context.Atlas4Texture,
+                        this.context.Atlas1Epoch, this.context.Atlas4Epoch,
+                        tileEp, lcd, this.hasShaderOver, this.skippedOverlapCheck)) {
+                    this.targetSurface.Painted = true;
+                    this.floatCount = 0;
+                    this.hasShaderOver = false;
+                    this.pendAny = false;
+                    return;
+                }
             }
-            this.FrameDiff.Abort(this.context, 1);
+            this.FrameDiff.Abort(this.context, this, 1);
         }
 
         // 大块不透明底色用设备清除，余下实例保持顺序和原批次。小图元不拆批。
@@ -1871,6 +1877,45 @@ public class GuiGlBatcher : IDisposable {
         dev.BindTarget(wantFbo, 0, 0, t.Width, t.Height);
         ApplyBlendState(dev, straightOver, lcd && !t.PremultipliedAlpha);
         dev.DrawShapes((nint)this.verts + (nint)(first * FloatsPerQuad * 4), quadCount, (float)t.Width, (float)t.Height, straightOver);
+        if (inPlace) { dev.BindTexture(1, 0U); }
+    }
+
+    internal void DrawRecordedShaderOver(
+        GuiGlSurfaceTarget t,
+        nint vertsPtr,
+        int quadCount,
+        uint boundTex,
+        uint atlas1,
+        uint atlas4,
+        bool lcd,
+        bool skippedOverlap,
+        float ox0,
+        float oy0,
+        float ox1,
+        float oy1
+    ) {
+        IGpuDevice dev = this.context.Device;
+        if (t.CovTex != 0U) { dev.BindTexture(0, t.CovTex); }
+        bool inPlace = !skippedOverlap && dev.BindDestination(t.ColorTex);
+        bool straightOver = inPlace;
+        if (!inPlace) {
+            this.overX0 = ox0;
+            this.overY0 = oy0;
+            this.overX1 = ox1;
+            this.overY1 = oy1;
+            straightOver = this.EnsureDestinationSnapshot(t);
+            if (straightOver) { dev.BindTexture(1, this.snapTex); }
+        }
+        if (boundTex != 0U) { dev.BindTexture(2, boundTex); }
+        dev.BindTexture(3, atlas1);
+        dev.BindTexture(4, atlas4);
+        dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
+        if (straightOver) {
+            dev.SetBlend(GpuBlend.Off);
+        } else {
+            dev.SetBlend((lcd && !t.PremultipliedAlpha) ? GpuBlend.Premul : GpuBlend.SrcAlpha);
+        }
+        dev.DrawShapes(vertsPtr, quadCount, (float)t.Width, (float)t.Height, straightOver);
         if (inPlace) { dev.BindTexture(1, 0U); }
     }
 
