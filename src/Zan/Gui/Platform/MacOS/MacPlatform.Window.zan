@@ -568,6 +568,52 @@ public partial class MacPlatform {
         }
     }
 
+    public bool StartFileDrag(nint hwnd, List<string> paths) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0 || paths == null || paths.Count == 0) { return false; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return false; }
+        nint curEv = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("currentEvent"));
+        if (curEv == (nint)0) { return false; }
+        nint pool = MacPlatform.AutoreleasePush();
+        try {
+            nint urlCls = MacPlatform.MacClass("NSURL");
+            nint itemCls = MacPlatform.MacClass("NSDraggingItem");
+            nint arrCls = MacPlatform.MacClass("NSMutableArray");
+            nint wsCls = MacPlatform.MacClass("NSWorkspace");
+            if (urlCls == (nint)0 || itemCls == (nint)0 || arrCls == (nint)0) { return false; }
+            nint ws = wsCls != (nint)0 ? MacPlatform.ObjcSend(wsCls, "sharedWorkspace") : (nint)0;
+            MacNsPoint locInWin = NativeMemory.InvokeWithCC<MacNsPoint>("c", MacPlatform.fnObjcMsgSend, curEv, MacPlatform.MacSel("locationInWindow"));
+            MacNsPoint loc = NativeMemory.InvokeWithCC<MacNsPoint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView, MacPlatform.MacSel("convertPoint:fromView:"), locInWin, (nint)0);
+            nint items = MacPlatform.ObjcSend(arrCls, "array");
+            if (items == (nint)0) { return false; }
+            int added = 0;
+            for (int i = 0; i < paths.Count; i = i + 1) {
+                string p = paths[i];
+                if (p == null || p.Length == 0) { continue; }
+                nint nsPath = MacPlatform.MacNsString(p);
+                if (nsPath == (nint)0) { continue; }
+                nint url = MacPlatform.ObjcSend1(urlCls, "fileURLWithPath:", nsPath);
+                if (url == (nint)0) { continue; }
+                nint allocItem = MacPlatform.ObjcSend(itemCls, "alloc");
+                nint item = MacPlatform.ObjcSend1(allocItem, "initWithPasteboardWriter:", url);
+                if (item == (nint)0) { continue; }
+                nint icon = ws != (nint)0 ? MacPlatform.ObjcSend1(ws, "iconForFile:", nsPath) : (nint)0;
+                double off = (double)added * 4.0;
+                NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, item, MacPlatform.MacSel("setDraggingFrame:contents:"),
+                    MacNsRect.Of(loc.X - 18.0 + off, loc.Y - 18.0 - off, 36.0, 36.0), icon);
+                MacPlatform.ObjcSend1(items, "addObject:", item);
+                MacPlatform.ObjcRelease(item);
+                added = added + 1;
+            }
+            if (added == 0) { return false; }
+            nint session = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView,
+                MacPlatform.MacSel("beginDraggingSessionWithItems:event:source:"), items, curEv, rec.ContentView);
+            return session != (nint)0;
+        } finally {
+            MacPlatform.AutoreleasePop(pool);
+        }
+    }
+
     public void SetPointerLock(nint hwnd, bool locked) {
         MacPlatform.pointerLockWin = locked ? hwnd : (nint)0;
         if (MacPlatform.fnCgAssociateMouseAndCursor != (nint)0) {

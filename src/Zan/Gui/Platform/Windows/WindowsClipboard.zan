@@ -1,5 +1,6 @@
 #if WINDOWS
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using Zan.Gui.Platform.Abstractions;
@@ -9,7 +10,9 @@ namespace Zan.Gui.Platform.Windows;
 
 internal class WindowsClipboard : INativeClipboardPlatform {
     private const uint CfUnicodeText = 13U;
+    private const uint CfHdrop = 15U;
     private const uint GmemMoveable = 0x0002U;
+    private const uint GmemZeroInit = 0x0040U;
     private const int OpenRetryCount = 12;
     private const int OpenRetryDelayMs = 5;
 
@@ -55,6 +58,9 @@ internal class WindowsClipboard : INativeClipboardPlatform {
 
     [DllImport("kernel32", EntryPoint = "Sleep")]
     private static extern void WinSleep(int ms);
+
+    [DllImport("shell32", EntryPoint = "DragQueryFileW")]
+    private static extern int WinDragQueryFileW(nint hdrop, int index, nint buf, int cch);
 
     private static uint RegisterFormat(string name) {
         nint wide = Wide.Of(name);
@@ -369,6 +375,104 @@ internal class WindowsClipboard : INativeClipboardPlatform {
         }
         if (okPng == (nint)0) {
             WindowsClipboard.WinGlobalFree(hPng);
+            return false;
+        }
+        return true;
+    }
+
+    public bool HasFiles() {
+        return WindowsClipboard.WinIsClipboardFormatAvailable(WindowsClipboard.CfHdrop) != 0;
+    }
+
+    public List<string> GetFiles() {
+        List<string> paths = new List<string>();
+        if (WindowsClipboard.WinIsClipboardFormatAvailable(WindowsClipboard.CfHdrop) == 0) { return paths; }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) { return paths; }
+        try {
+            nint hDrop = WindowsClipboard.WinGetClipboardData(WindowsClipboard.CfHdrop);
+            if (hDrop == (nint)0) { return paths; }
+            int n = WindowsClipboard.WinDragQueryFileW(hDrop, 0 - 1, (nint)0, 0);
+            for (int i = 0; i < n; i = i + 1) {
+                int need = WindowsClipboard.WinDragQueryFileW(hDrop, i, (nint)0, 0);
+                if (need <= 0) { continue; }
+                nint buf = NativeMemory.Alloc((need + 2) * 2);
+                if (buf == (nint)0) { continue; }
+                try {
+                    int len = WindowsClipboard.WinDragQueryFileW(hDrop, i, buf, need + 1);
+                    if (len > 0) {
+                        string p = Wide.Read(buf);
+                        if (p != null && p.Length > 0) { paths.Add(p); }
+                    }
+                } finally {
+                    NativeMemory.Free(buf);
+                }
+            }
+            return paths;
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+    }
+
+    internal static nint AllocHdropGlobal(List<string> paths) {
+        if (paths == null || paths.Count == 0) { return (nint)0; }
+        List<nint> wides = new List<nint>();
+        List<int> byteLens = new List<int>();
+        int payloadBytes = 2; // trailing extra UTF-16 NUL
+        for (int i = 0; i < paths.Count; i = i + 1) {
+            string p = paths[i];
+            if (p == null || p.Length == 0) { continue; }
+            string winPath = p.Replace("/", "\\");
+            nint w = Wide.Of(winPath);
+            if (w == (nint)0) { continue; }
+            int bLen = (Wide.Length(w) + 1) * 2;
+            wides.Add(w);
+            byteLens.Add(bLen);
+            payloadBytes = payloadBytes + bLen;
+        }
+        if (wides.Count == 0) { return (nint)0; }
+        int totalBytes = 20 + payloadBytes;
+        nint hGlobal = WindowsClipboard.WinGlobalAlloc(WindowsClipboard.GmemMoveable | WindowsClipboard.GmemZeroInit, (long)totalBytes);
+        bool adopted = false;
+        try {
+            if (hGlobal == (nint)0) { return (nint)0; }
+            nint dst = WindowsClipboard.WinGlobalLock(hGlobal);
+            if (dst == (nint)0) { return (nint)0; }
+            try {
+                // DROPFILES: pFiles = 20, fWide = 1
+                Marshal.WriteInt32(dst, 0, 20);
+                Marshal.WriteInt32(dst, 16, 1);
+                int off = 20;
+                for (int i = 0; i < wides.Count; i = i + 1) {
+                    NativeMemory.Copy(dst + (nint)off, wides[i], byteLens[i]);
+                    off = off + byteLens[i];
+                }
+            } finally {
+                WindowsClipboard.WinGlobalUnlock(hGlobal);
+            }
+            adopted = true;
+            return hGlobal;
+        } finally {
+            if (!adopted && hGlobal != (nint)0) { WindowsClipboard.WinGlobalFree(hGlobal); }
+            for (int i = 0; i < wides.Count; i = i + 1) { Wide.Free(wides[i]); }
+        }
+    }
+
+    public bool SetFiles(List<string> paths) {
+        nint hGlobal = WindowsClipboard.AllocHdropGlobal(paths);
+        if (hGlobal == (nint)0) { return false; }
+        if (!WindowsClipboard.OpenClipboardWithRetry((nint)0)) {
+            WindowsClipboard.WinGlobalFree(hGlobal);
+            return false;
+        }
+        nint ok = (nint)0;
+        try {
+            WindowsClipboard.WinEmptyClipboard();
+            ok = WindowsClipboard.WinSetClipboardData(WindowsClipboard.CfHdrop, hGlobal);
+        } finally {
+            WindowsClipboard.WinCloseClipboard();
+        }
+        if (ok == (nint)0) {
+            WindowsClipboard.WinGlobalFree(hGlobal);
             return false;
         }
         return true;
