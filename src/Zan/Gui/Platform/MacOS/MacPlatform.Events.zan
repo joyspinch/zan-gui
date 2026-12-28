@@ -180,6 +180,8 @@ public partial class MacPlatform {
             bool zoomed = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.NsWindow, selIsZoomed) & 255) != 0;
             if (rec.Visible && !vis) {
                 rec.Visible = false;
+                rec.FrameArmed = false;
+                rec.FrameReady = false;
                 rec.ProMotionHoldUntilMs = 0L;
                 MacPlatform.eventQueue.Add(new MacEventEntry(8, 0, 0, 0, 0, 0, 0, rec.NsWindow));
             } else if (!rec.Visible && vis) {
@@ -457,7 +459,8 @@ public partial class MacPlatform {
     private static bool AnyDisplayFrameReady() {
         if (MacPlatform.windows == null) { return false; }
         for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
-            if (MacPlatform.windows[i].FrameReady) { return true; }
+            MacWinRecord w = MacPlatform.windows[i];
+            if (w.Visible && w.FrameReady) { return true; }
         }
         return false;
     }
@@ -468,6 +471,11 @@ public partial class MacPlatform {
         MacPlatform.ClearCurrentEvent();
         if (MacPlatform.PopQueuedEvent()) { return 0; }
         if (!MacPlatform.EnsureInit()) { return 1; }
+        if (MacPlatform.AnyDisplayFrameReady()) {
+            MacPlatform.DrainCocoaEvents(0);
+            MacPlatform.PopQueuedEvent();
+            return 0;
+        }
         while (true) {
             MacPlatform.wakeHit = false;
             // 没有窗口时不做无限期等待（无窗口事件可等），退化为短超时轮询。
@@ -482,8 +490,12 @@ public partial class MacPlatform {
     public int WaitEventTimeout(int ms) {
         MacPlatform.ClearCurrentEvent();
         if (MacPlatform.PopQueuedEvent()) { return 0; }
-        // 已就绪但尚未 Take 的显示帧：不再等待（与 Win32 HasDisplayFrameReady 同契约）。
-        if (MacPlatform.AnyDisplayFrameReady()) { return 0; }
+        // 已就绪但尚未 Take 的显示帧：不阻塞等待，但先非阻塞排空一次 Cocoa 事件，避免饿死输入。
+        if (MacPlatform.AnyDisplayFrameReady()) {
+            MacPlatform.DrainCocoaEvents(0);
+            MacPlatform.PopQueuedEvent();
+            return 0;
+        }
         int waitMs = ms > 0 ? ms : 0;
         MacPlatform.wakeHit = false;
         MacPlatform.DrainCocoaEvents(waitMs);
