@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zan.Gui v2 编译期视图与多 CSS 降维器（零膨胀方案）：
+Zan.Gui 编译期视图与多 CSS 降维器（零膨胀方案）：
 - 用法: python3 tools/compile_views.py [views_dir] [out_dir] [namespace] [--css extra.css ...] [--no-entry]
 - 多 CSS 层叠加载：内置 Themes/theme.css -> 应用 theme.css -> 应用 *.css -> CLI --css -> HTML <link rel="stylesheet"> -> <style> -> 内联 style=""
 - 完整选择器（标签/.class/#id/复合/后代/直接子代/逗号并列/:hover/:active/:focus/:disabled）与 var(--token) 编译期求值
@@ -106,6 +106,7 @@ KIND_MAP = {
     ("carousel", ""): (73, "NodeKind.Carousel"),
     ("countdown", ""): (74, "NodeKind.Countdown"),
     ("number-animation", ""): (75, "NodeKind.NumberAnimation"),
+    ("wizard", ""): (79, "NodeKind.Wizard"),
     ("page-header", ""): (76, "NodeKind.PageHeader"),
     ("cascader", ""): (77, "NodeKind.Cascader"),
     ("rich-text", ""): (78, "NodeKind.RichText"),
@@ -122,7 +123,7 @@ VOID_TAGS = (
     "empty", "result", "descriptions", "progress-circle",
     "ribbon", "statusbar", "status-bar", "transfer", "upload", "timepicker", "time-picker", "calendar",
     "button-group", "buttongroup",
-    "float-button", "watermark", "input-otp", "carousel", "countdown", "number-animation", "page-header", "cascader", "rich-text",
+    "float-button", "watermark", "input-otp", "carousel", "countdown", "number-animation", "page-header", "cascader", "rich-text", "wizard",
 )
 
 

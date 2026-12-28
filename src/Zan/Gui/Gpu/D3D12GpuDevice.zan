@@ -185,6 +185,23 @@ public class D3D12GpuDevice : IGpuDevice {
         return fn != (nint)0 ? NativeMemory.InvokeWithCC<long>("c", fn, blob) : 0L;
     }
 
+    // MSVC x64 C++ COM 返回 struct (D3D12_CPU/GPU_DESCRIPTOR_HANDLE) 需传隐藏 sret 指针 (rdx)
+    private static nint GetCpuHeapStart(nint heap) {
+        nint fn = D3D12GpuDevice.VtableFn(heap, 9);
+        if (fn == (nint)0) { return (nint)0; }
+        ulong v = 0UL;
+        NativeMemory.InvokeVoid(fn, heap, ref v);
+        return (nint)(long)v;
+    }
+
+    private static long GetGpuHeapStart(nint heap) {
+        nint fn = D3D12GpuDevice.VtableFn(heap, 10);
+        if (fn == (nint)0) { return 0L; }
+        ulong v = 0UL;
+        NativeMemory.InvokeVoid(fn, heap, ref v);
+        return (long)v;
+    }
+
     private static void WriteGuid(nint buf, int d1, int d2, int d3, int b0, int b1, int b2, int b3, int b4, int b5, int b6, int b7) {
         Marshal.WriteInt32(buf, 0, d1);
         Marshal.WriteInt16(buf, 4, (short)d2);
@@ -355,10 +372,9 @@ public class D3D12GpuDevice : IGpuDevice {
                 Marshal.WriteInt32(srvDesc, 4, 4);      // D3D12_SRV_DIMENSION_TEXTURE2D
                 Marshal.WriteInt32(srvDesc, 8, 0x1688); // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
                 Marshal.WriteInt32(srvDesc, 16, 1);     // Texture2D.MipLevels = 1
-                nint fnHeapStart = D3D12GpuDevice.VtableFn(this.srvHeap, 9);
                 nint fnCreateSrv = D3D12GpuDevice.VtableFn(this.d3dDevice, 18);
-                if (fnHeapStart != (nint)0 && fnCreateSrv != (nint)0) {
-                    nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.srvHeap);
+                if (fnCreateSrv != (nint)0) {
+                    nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(this.srvHeap);
                     NativeMemory.InvokeWithCC<int>("c", fnCreateSrv, this.d3dDevice, this.atlasTex, srvDesc, cpuStart);
                 }
             }
@@ -400,14 +416,15 @@ public class D3D12GpuDevice : IGpuDevice {
             Marshal.WriteInt32(param, 56, 5); // D3D12_SHADER_VISIBILITY_PIXEL
 
             NativeMemory.Fill(smp, 0, 56);
-            Marshal.WriteInt32(smp, 0, 0x15); // D3D12_FILTER_MIN_MAG_MIP_LINEAR
-            Marshal.WriteInt32(smp, 4, 3);    // AddressU CLAMP
-            Marshal.WriteInt32(smp, 8, 3);    // AddressV CLAMP
-            Marshal.WriteInt32(smp, 12, 3);   // AddressW CLAMP
-            Marshal.WriteInt32(smp, 24, 1);   // MaxAnisotropy
-            Marshal.WriteInt32(smp, 28, 1);   // ComparisonFunc NEVER
-            Marshal.WriteInt32(smp, 48, 0);   // ShaderRegister s0
-            Marshal.WriteInt32(smp, 52, 5);   // SHADER_VISIBILITY_PIXEL
+            Marshal.WriteInt32(smp, 0, 0x15);       // D3D12_FILTER_MIN_MAG_MIP_LINEAR
+            Marshal.WriteInt32(smp, 4, 3);          // AddressU CLAMP
+            Marshal.WriteInt32(smp, 8, 3);          // AddressV CLAMP
+            Marshal.WriteInt32(smp, 12, 3);         // AddressW CLAMP
+            Marshal.WriteInt32(smp, 20, 1);         // MaxAnisotropy
+            Marshal.WriteInt32(smp, 24, 1);         // ComparisonFunc NEVER
+            Marshal.WriteInt32(smp, 36, 0x7F7FFFFF);// MaxLOD = FLT_MAX
+            Marshal.WriteInt32(smp, 40, 0);         // ShaderRegister s0
+            Marshal.WriteInt32(smp, 48, 5);         // SHADER_VISIBILITY_PIXEL
 
             NativeMemory.Fill(rsDesc, 0, 40);
             Marshal.WriteInt32(rsDesc, 0, 2);
@@ -440,9 +457,9 @@ public class D3D12GpuDevice : IGpuDevice {
         if (errBlob != (nint)0) { NativeMemory.Free(errBlob); }
 
         if (this.rootSig == (nint)0 || this.vsBlob == (nint)0 || this.psBlob == (nint)0) { return; }
-        nint psoDesc = NativeMemory.Alloc(640);
+        nint psoDesc = NativeMemory.Alloc(656);
         if (psoDesc != (nint)0) {
-            NativeMemory.Fill(psoDesc, 0, 640);
+            NativeMemory.Fill(psoDesc, 0, 656);
             Marshal.WriteIntPtr(psoDesc, 0, this.rootSig);
             Marshal.WriteIntPtr(psoDesc, 8, D3D12GpuDevice.BlobPtr(this.vsBlob));
             Marshal.WriteInt64(psoDesc, 16, D3D12GpuDevice.BlobSize(this.vsBlob));
@@ -457,13 +474,13 @@ public class D3D12GpuDevice : IGpuDevice {
             Marshal.WriteInt32(psoDesc, 156, 1);  // BlendOpAlpha = ADD
             Marshal.WriteByte(psoDesc, 164, (byte)0x0F);
             Marshal.WriteInt32(psoDesc, 448, unchecked((int)0xFFFFFFFF));
-            Marshal.WriteInt32(psoDesc, 452, 3);
-            Marshal.WriteInt32(psoDesc, 456, 1);
-            Marshal.WriteInt32(psoDesc, 476, 1);
-            Marshal.WriteInt32(psoDesc, 568, 3);
-            Marshal.WriteInt32(psoDesc, 572, 1);
-            Marshal.WriteInt32(psoDesc, 576, 87);
-            Marshal.WriteInt32(psoDesc, 612, 1);
+            Marshal.WriteInt32(psoDesc, 452, 3);  // FillMode = SOLID
+            Marshal.WriteInt32(psoDesc, 456, 1);  // CullMode = NONE
+            Marshal.WriteInt32(psoDesc, 476, 1);  // DepthClipEnable = TRUE
+            Marshal.WriteInt32(psoDesc, 572, 3);  // PrimitiveTopologyType = TRIANGLE
+            Marshal.WriteInt32(psoDesc, 576, 1);  // NumRenderTargets = 1
+            Marshal.WriteInt32(psoDesc, 580, 87); // RTVFormats[0] = BGRA8_UNORM
+            Marshal.WriteInt32(psoDesc, 616, 1);  // SampleDesc.Count = 1
 
             D3D12GpuDevice.WriteGuid(iid, 0x765A30F3, 0xF624, 0x4C6F, 0xA8, 0x28, 0xAC, 0xE9, 0x48, 0x62, 0x24, 0x45);
             Marshal.WriteIntPtr(outPtr, 0, (nint)0);
@@ -563,9 +580,8 @@ public class D3D12GpuDevice : IGpuDevice {
         D3D12GpuDevice.WriteGuid(iid, 0x696442BE, 0xA72E, 0x4059, 0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD);
         nint fnGetBuf = D3D12GpuDevice.VtableFn(this.swapChain, 9);
         nint fnRtv = D3D12GpuDevice.VtableFn(this.d3dDevice, 20);
-        nint fnHeapStart = D3D12GpuDevice.VtableFn(this.rtvHeap, 9);
-        if (fnGetBuf == (nint)0 || fnRtv == (nint)0 || fnHeapStart == (nint)0) { return; }
-        nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.rtvHeap);
+        if (fnGetBuf == (nint)0 || fnRtv == (nint)0) { return; }
+        nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(this.rtvHeap);
         Marshal.WriteIntPtr(outSc, 0, (nint)0);
         if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, this.swapChain, 0, iid, outSc) == 0) {
             this.backBuf0 = Marshal.ReadIntPtr(outSc, 0);
@@ -668,7 +684,7 @@ public class D3D12GpuDevice : IGpuDevice {
     public void SubmitBatch(List<GpuQuad> quads, int widthPx, int heightPx) {
         int count = quads != null ? quads.Count : 0;
         this.LastQuadCount = count;
-        if (count <= 0) { return; }
+        if (count <= 0 || widthPx <= 0 || heightPx <= 0) { return; }
         int needBytes = count * 64;
         if (this.stagingBuf == (nint)0 || this.stagingBytes < needBytes) {
             if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); }
@@ -762,7 +778,7 @@ public class D3D12GpuDevice : IGpuDevice {
                     Marshal.WriteInt32(bar, 24, 4);
                     if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
 
-                    nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.rtvHeap);
+                    nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(this.rtvHeap);
                     Marshal.WriteIntPtr(rtHandle, 0, (nint)((long)cpuStart + (long)(this.curBackIdx * this.rtvDescSize)));
                     if (fnSetRt != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetRt, this.cmdList, 1, rtHandle, 0, (nint)0); }
 
@@ -780,9 +796,8 @@ public class D3D12GpuDevice : IGpuDevice {
                     if (this.srvHeap != (nint)0 && fnSetHeaps != (nint)0 && fnSetTable != (nint)0) {
                         Marshal.WriteIntPtr(listArr, 0, this.srvHeap);
                         NativeMemory.InvokeWithCC<int>("c", fnSetHeaps, this.cmdList, 1, listArr);
-                        nint fnGpuStart = D3D12GpuDevice.VtableFn(this.srvHeap, 10);
-                        if (fnGpuStart != (nint)0) {
-                            long gpuStart = NativeMemory.InvokeWithCC<long>("c", fnGpuStart, this.srvHeap);
+                        long gpuStart = D3D12GpuDevice.GetGpuHeapStart(this.srvHeap);
+                        if (gpuStart != 0L) {
                             NativeMemory.InvokeWithCC<int>("c", fnSetTable, this.cmdList, 1, gpuStart);
                         }
                     }

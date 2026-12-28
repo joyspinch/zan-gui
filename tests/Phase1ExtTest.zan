@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui;
+using Zan.Gui.Components;
 using Zan.Gui.Core;
 using Zan.Gui.Gpu;
 using Zan.Gui.Native;
+using Zan.Gui.Overlay;
 using Zan.Gui.Render;
 
 namespace Zan.Gui.Tests;
@@ -180,11 +182,112 @@ public static class Phase1ExtTest {
 
         w.ReleaseTree();
 
-        if (!imeCaretTracked || !gpuVectorOk || !cwOk || !embOk) {
+        // 4. P0-3 V1 Component Parity: Countdown, NumberAnimation, Wizard, 4-side Drawer, Layer Maximize + Content Hosting
+        Window pw = new Window();
+        pw.Width = 640;
+        pw.Height = 480;
+        pw.CustomTitleBar = false;
+        Node pRoot = new Node(NodeKind.Column);
+
+        // 4a. Countdown: auto-tick, D/HH:mm:ss/S formatting, OnFinish once, RestartCountdown
+        int cdFinishCount = 0;
+        Node cd = new Node(NodeKind.Countdown);
+        cd.StartCountdown(2500, "mm:ss.S");
+        cd.OnFinish = () => { cdFinishCount = cdFinishCount + 1; };
+        pRoot.Add(cd);
+
+        // 4b. NumberAnimation: cubic ease-out, precision/prefix/suffix, OnFinish once
+        int naFinishCount = 0;
+        Node na = new Node(NodeKind.NumberAnimation);
+        na.Prefix = "¥";
+        na.Suffix = " 元";
+        na.StartNumberAnimation(0, 12500, 500, 2);
+        na.OnFinish = () => { naFinishCount = naFinishCount + 1; };
+        pRoot.Add(na);
+
+        // 4c. Wizard: multi-step panels, OnBeforeStep guard, WizardNext/Prev, OnFinish, StepPanels preserved
+        int wizFinishCount = 0;
+        bool allowStep1 = false;
+        Node wiz = new Node(NodeKind.Wizard);
+        Node step0 = new Node(NodeKind.Text); step0.Text = "步骤一内容";
+        Node step1 = new Node(NodeKind.Text); step1.Text = "步骤二内容";
+        Node step2 = new Node(NodeKind.Text); step2.Text = "步骤三内容";
+        wiz.AddWizardStep("基础信息", step0);
+        wiz.AddWizardStep("配置参数", step1);
+        wiz.AddWizardStep("完成确认", step2);
+        wiz.OnBeforeStep = (int cur) => { return cur != 0 || allowStep1; };
+        wiz.OnFinish = () => { wizFinishCount = wizFinishCount + 1; };
+        pRoot.Add(wiz);
+
+        // 4d. 4-direction Drawer node
+        Node drTop = new Node(NodeKind.Drawer);
+        drTop.Expanded = true;
+        drTop.Variant = "top";
+        drTop.Value = 180;
+        drTop.Text = "顶部抽屉";
+        pRoot.Add(drTop);
+
+        pw.RootNode = pRoot;
+        CompositeExpander.ExpandTree(pRoot);
+        bool cdFmtOk = CompositeExpander.FormatCountdown("D天 HH:mm:ss.S", 90061500) == "1天 01:01:01.5";
+        bool naFmtOk = CompositeExpander.FormatNumberDisplay(12500, 2, "¥", " 元") == "¥125.00 元";
+
+        // Tick Countdown & NumberAnimation
+        pw.TickTimerNodes(pRoot, 250);
+        bool naMidOk = na.Value > 0 && na.Value < 12500 && naFinishCount == 0;
+        pw.TickTimerNodes(pRoot, 300);
+        bool naDoneOk = na.Value == 12500 && !na.Active && naFinishCount == 1;
+        pw.TickTimerNodes(pRoot, 2000);
+        bool cdDoneOk = cd.RemainingMs == 0 && !cd.Active && cdFinishCount == 1;
+        pw.TickTimerNodes(pRoot, 500);
+        bool finishOnceOk = cdFinishCount == 1 && naFinishCount == 1;
+        cd.RestartCountdown();
+        bool cdRestartOk = cd.Active && cd.RemainingMs == 2500;
+
+        // Wizard navigation + OnBeforeStep blocking + re-expansion preserving StepPanels
+        bool wizBlockOk = !wiz.WizardNext() && wiz.SelectedIndex == 0;
+        allowStep1 = true;
+        bool wizNextOk = wiz.WizardNext() && wiz.SelectedIndex == 1;
+        CompositeExpander.ExpandTree(pRoot);
+        bool wizPanelsOk = wiz.StepPanels.Count == 3 && wiz.WizardNext() && wiz.SelectedIndex == 2;
+        bool wizPrevOk = wiz.WizardPrev() && wiz.SelectedIndex == 1;
+
+        // 4e. Layer Window maximize/restore + custom Node content hosting & 4-side Layer.Drawer
+        Node hostContent = new Node(NodeKind.Text);
+        hostContent.Text = "托管内容";
+        int winLayerId = Layer.Window(pw, "测试浮窗", hostContent, 360, 220);
+        Layer.Maximize(pw, winLayerId);
+        bool layerMaxOk = pw.ActiveLayers.Count == 1 && pw.ActiveLayers[0].Maximized && pw.ActiveLayers[0].Content != null;
+        Layer.Restore(pw, winLayerId);
+        bool layerRestOk = !pw.ActiveLayers[0].Maximized;
+        Node drawerContent = new Node(NodeKind.Text);
+        drawerContent.Text = "底部抽屉托管";
+        int drLayerId = Layer.Drawer(pw, "底部面板", drawerContent, "bottom", 200);
+        bool layerDrawerOk = drLayerId > 0 && pw.ActiveLayers.Count == 2 && pw.ActiveLayers[1].Side == "bottom" && pw.ActiveLayers[1].Height == 200;
+
+        pRoot.Layout(0, 0, 640, 480, 100);
+        FramePacket pPkt = FramePacket.Build(pRoot, 640, 480, 100, pw.Theme, 0, 0);
+        bool p03FrameOk = pPkt.Cmds.Count > 10 && drTop.H == 180;
+        pw.ReleaseTree();
+
+        bool p03Ok = cdFmtOk && naFmtOk && naMidOk && naDoneOk && cdDoneOk && finishOnceOk
+            && cdRestartOk && wizBlockOk && wizNextOk && wizPanelsOk && wizPrevOk
+            && layerMaxOk && layerRestOk && layerDrawerOk && p03FrameOk;
+
+        if (!imeCaretTracked || !gpuVectorOk || !cwOk || !embOk || !p03Ok) {
             Console.WriteLine("FAIL: Phase1ExtTest ime=" + imeCaretTracked.ToString()
                 + ", gpuVec=" + gpuVectorOk.ToString()
                 + ", cw=" + cwOk.ToString()
-                + ", emb=" + embOk.ToString());
+                + ", emb=" + embOk.ToString()
+                + ", p03=" + p03Ok.ToString()
+                + " [cdFmt=" + cdFmtOk.ToString() + ",naFmt=" + naFmtOk.ToString()
+                + ",naMid=" + naMidOk.ToString() + ",naDone=" + naDoneOk.ToString()
+                + ",cdDone=" + cdDoneOk.ToString() + ",fin1=" + finishOnceOk.ToString()
+                + ",cdRst=" + cdRestartOk.ToString() + ",wBlk=" + wizBlockOk.ToString()
+                + ",wNxt=" + wizNextOk.ToString() + ",wPan=" + wizPanelsOk.ToString()
+                + ",wPrv=" + wizPrevOk.ToString() + ",lMax=" + layerMaxOk.ToString()
+                + ",lRst=" + layerRestOk.ToString() + ",lDrw=" + layerDrawerOk.ToString()
+                + ",frm=" + p03FrameOk.ToString() + "]");
             return false;
         }
         return true;

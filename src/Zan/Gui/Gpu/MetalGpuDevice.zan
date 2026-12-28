@@ -22,6 +22,7 @@ public class MetalGpuDevice : IGpuDevice {
     private int quadBufferBytes;
     private nint viewportBuffer;
     private nint atlasTexture;
+    private nint regionScratch;
     private int uploadedAtlasVer = -1;
     private Dictionary<nint, nint> windowLayers = new Dictionary<nint, nint>();
     private nint activeLayer;
@@ -291,14 +292,16 @@ public class MetalGpuDevice : IGpuDevice {
         if (layerCls == (nint)0) { return; }
         nint layer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, layerCls, this.Sel("layer"));
         if (layer == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, layer, this.Sel("retain"));
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDevice:"), this.mtlDevice);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setPixelFormat:"), 80L);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setFramebufferOnly:"), 1);
         if (widthPx > 0 && heightPx > 0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDrawableSize:"), (double)widthPx, (double)heightPx);
         }
-        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 1);
+        // Layer-hosting NSView: setLayer 必须在 setWantsLayer:YES 之前调用
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setLayer:"), layer);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 1);
         this.windowLayers[hwnd] = layer;
         this.activeLayer = layer;
     }
@@ -347,11 +350,22 @@ public class MetalGpuDevice : IGpuDevice {
                 }
             }
             if (this.atlasTexture != (nint)0) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture,
-                    this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
-                    0L, 0L, 0L, (long)GpuTextureAtlas.AtlasSize, (long)GpuTextureAtlas.AtlasSize, 1L,
-                    0L, px, (long)atlas.StrideBytes());
-                this.uploadedAtlasVer = atlas.Version;
+                if (this.regionScratch == (nint)0) {
+                    this.regionScratch = NativeMemory.Alloc(48);
+                }
+                if (this.regionScratch != (nint)0) {
+                    // AAPCS64 (Apple Silicon): 48 字节 MTLRegion (>16B 非 HFA) 必须按指针传递
+                    Marshal.WriteInt64(this.regionScratch, 0, 0L);
+                    Marshal.WriteInt64(this.regionScratch, 8, 0L);
+                    Marshal.WriteInt64(this.regionScratch, 16, 0L);
+                    Marshal.WriteInt64(this.regionScratch, 24, (long)GpuTextureAtlas.AtlasSize);
+                    Marshal.WriteInt64(this.regionScratch, 32, (long)GpuTextureAtlas.AtlasSize);
+                    Marshal.WriteInt64(this.regionScratch, 40, 1L);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture,
+                        this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                        this.regionScratch, 0L, px, (long)atlas.StrideBytes());
+                    this.uploadedAtlasVer = atlas.Version;
+                }
             }
         } finally {
             if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
@@ -364,7 +378,7 @@ public class MetalGpuDevice : IGpuDevice {
         long t0 = Stopwatch.GetMilliseconds();
         int count = quads != null ? quads.Count : 0;
         this.LastQuadCount = count;
-        if (!this.IsHardwareReady() || count <= 0) { return; }
+        if (!this.IsHardwareReady() || count <= 0 || widthPx <= 0 || heightPx <= 0) { return; }
         int needBytes = count * 64;
         if (needBytes < 4096) { needBytes = 4096; }
         nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
@@ -464,6 +478,9 @@ public class MetalGpuDevice : IGpuDevice {
     public void Dispose() {
         if (this.fnSelReg != (nint)0 && this.fnMsgSend != (nint)0) {
             nint sel = this.Sel("release");
+            foreach (nint layer in this.windowLayers.Values) {
+                if (layer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, sel); }
+            }
             if (this.pipelineState != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.pipelineState, sel); this.pipelineState = (nint)0; }
             if (this.fnFrag != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.fnFrag, sel); this.fnFrag = (nint)0; }
             if (this.fnVert != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.fnVert, sel); this.fnVert = (nint)0; }
@@ -473,6 +490,10 @@ public class MetalGpuDevice : IGpuDevice {
             if (this.quadBuffer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffer, sel); this.quadBuffer = (nint)0; this.quadBufferBytes = 0; }
             if (this.cmdQueue != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.cmdQueue, sel); this.cmdQueue = (nint)0; }
             if (this.mtlDevice != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.mtlDevice, sel); this.mtlDevice = (nint)0; }
+        }
+        if (this.regionScratch != (nint)0) {
+            NativeMemory.Free(this.regionScratch);
+            this.regionScratch = (nint)0;
         }
         this.windowLayers.Clear();
         this.activeLayer = (nint)0;

@@ -310,11 +310,17 @@ public partial class Window {
             dn.OnSubmit = null;
             dn.OnSelect = null;
             dn.OnReorder = null;
+            dn.OnFinish = null;
+            dn.OnBeforeStep = null;
             dn.Widget = null;
             dn.Embed = null;
             dn.Image = null;
         }
         this.DynamicSlots.Clear();
+        Node? rn = this.RootNode;
+        if (rn != null) { CompositeExpander.DetachSubtree(rn); }
+        Node? tbn = this.TitleBarNode;
+        if (tbn != null) { CompositeExpander.DetachSubtree(tbn); }
         this.TitleBarNode = null;
         this.RootNode = null;
     }
@@ -340,12 +346,21 @@ public partial class Window {
             CompositeExpander.ExpandTree(tb);
             this.RegisterDynamicSlots(tb);
         }
-        bool anyTick = false;
-        for (int ti = 0; ti < this.Slots.Length; ti = ti + 1) {
-            Node? tn = this.Slots[ti];
-            if (tn != null && tn.Kind == NodeKind.Custom) {
-                CustomWidget? tcw = tn.Widget;
-                if (tcw != null && tcw.WantsTick) { anyTick = true; break; }
+        for (int li = 0; li < this.ActiveLayers.Count; li = li + 1) {
+            Node? lc = this.ActiveLayers[li].Content;
+            if (lc != null) {
+                CompositeExpander.ExpandTree(lc);
+                this.RegisterDynamicSlots(lc);
+            }
+        }
+        bool anyTick = Window.HasActiveTimerNode(root);
+        if (!anyTick) {
+            for (int ti = 0; ti < this.Slots.Length; ti = ti + 1) {
+                Node? tn = this.Slots[ti];
+                if (tn != null && tn.Kind == NodeKind.Custom) {
+                    CustomWidget? tcw = tn.Widget;
+                    if (tcw != null && tcw.WantsTick) { anyTick = true; break; }
+                }
             }
         }
         if (!anyTick) {
@@ -376,9 +391,71 @@ public partial class Window {
         WindowRuntime.PublishFrame(this.WindowId, pkt);
     }
 
+    private static bool HasActiveTimerNode(Node n) {
+        if ((n.Kind == NodeKind.Countdown || n.Kind == NodeKind.NumberAnimation) && n.Active && !n.AnimFinished) {
+            return true;
+        }
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            if (Window.HasActiveTimerNode(n.Children[i])) { return true; }
+        }
+        return false;
+    }
+
+    internal bool TickTimerNodes(Node n, int deltaMs) {
+        bool dirty = false;
+        if (n.Kind == NodeKind.Countdown && n.Active && !n.AnimFinished) {
+            int nextRem = n.RemainingMs - deltaMs;
+            if (nextRem < 0) { nextRem = 0; }
+            if (nextRem != n.RemainingMs) {
+                n.RemainingMs = nextRem;
+                n.Value = (nextRem + 999) / 1000;
+                dirty = true;
+            }
+            if (n.RemainingMs == 0) {
+                n.AnimFinished = true;
+                n.Active = false;
+                dirty = true;
+                Action? onFin = n.OnFinish;
+                if (onFin != null) {
+                    try { onFin(); }
+                    catch (Exception ex) { this.OnError(ex); }
+                }
+            }
+        } else if (n.Kind == NodeKind.NumberAnimation && n.Active && !n.AnimFinished) {
+            int dur = n.DurationMs > 0 ? n.DurationMs : 1;
+            n.AnimElapsedMs = n.AnimElapsedMs + deltaMs;
+            if (n.AnimElapsedMs >= dur) { n.AnimElapsedMs = dur; }
+            double p = (double)n.AnimElapsedMs / (double)dur;
+            double inv = 1.0 - p;
+            double ease = 1.0 - inv * inv * inv;
+            int nextVal = n.FromValue + (int)((double)(n.ToValue - n.FromValue) * ease + (n.ToValue >= n.FromValue ? 0.5 : -0.5));
+            if (n.AnimElapsedMs >= dur) { nextVal = n.ToValue; }
+            if (nextVal != n.Value) {
+                n.Value = nextVal;
+                dirty = true;
+            }
+            if (n.AnimElapsedMs >= dur) {
+                n.AnimFinished = true;
+                n.Active = false;
+                dirty = true;
+                Action? onFin = n.OnFinish;
+                if (onFin != null) {
+                    try { onFin(); }
+                    catch (Exception ex) { this.OnError(ex); }
+                }
+            }
+        }
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            if (this.TickTimerNodes(n.Children[i], deltaMs)) { dirty = true; }
+        }
+        return dirty;
+    }
+
     internal void TickCustomWidgets(long nowMs, int deltaMs) {
         if (this.Closed || !this.HasTickingWidgets) { return; }
         bool dirty = false;
+        Node? root = this.RootNode;
+        if (root != null && this.TickTimerNodes(root, deltaMs)) { dirty = true; }
         for (int i = 0; i < this.Slots.Length; i = i + 1) {
             Node? n = this.Slots[i];
             if (n != null && n.Kind == NodeKind.Custom) {
