@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Demo;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+// 跨皮肤 × 跨状态 × 多 DPI 视觉回归矩阵：
+// 覆盖 9 套内置 CSS 皮肤 + 1 套运行时动态 CSS 皮肤（共 10 套），
+// 验证代表性组件在 Idle / Hover / Active / Focus / Disabled 及 100% / 150% DPI 下的
+// 像素确定性、非空白渲染、跨皮肤唯一指纹与状态差分。
+internal static class VisualRegressionMatrixTest {
+    private static long HashSurface(Surface surf, int w, int h, int bgColor, out int nonBgPixels) {
+        Span<int> buf = new Span<int>(surf.PixelsPtr(), w * h);
+        long hash = unchecked((long)0xCBF29CE484222325UL);
+        int changed = 0;
+        int total = w * h;
+        for (int i = 0; i < total; i = i + 1) {
+            int px = buf[i];
+            if (px != bgColor) { changed = changed + 1; }
+            hash = hash ^ (long)(px & 0xFFFF);
+            hash = unchecked(hash * 0x100000001B3L);
+            hash = hash ^ (long)((px >> 16) & 0xFFFF);
+            hash = unchecked(hash * 0x100000001B3L);
+        }
+        nonBgPixels = changed;
+        return hash;
+    }
+
+    private static Node BuildMatrixScene() {
+        Node root = new Node(NodeKind.Column);
+
+        Node r1 = new Node(NodeKind.Row);
+        Node b1 = new Node(NodeKind.PrimaryButton); b1.SlotId = 10; b1.Text = "确认提交"; r1.Add(b1);
+        Node b2 = new Node(NodeKind.Button); b2.SlotId = 11; b2.Text = "取消"; r1.Add(b2);
+        Node b3 = new Node(NodeKind.Button); b3.SlotId = 12; b3.Text = "禁用"; b3.Disabled = true; r1.Add(b3);
+        Node bd = new Node(NodeKind.Badge); bd.Text = "PRO"; bd.Variant = "primary"; r1.Add(bd);
+        Node tg = new Node(NodeKind.Tag); tg.Text = "稳定版"; tg.Variant = "success"; r1.Add(tg);
+        root.Add(r1);
+
+        Node r2 = new Node(NodeKind.Row);
+        Node inp = new Node(NodeKind.Input); inp.SlotId = 20; inp.Text = "Zan.Gui 视觉矩阵"; r2.Add(inp);
+        Node chk = new Node(NodeKind.Checkbox); chk.SlotId = 21; chk.Text = "启用硬件加速"; chk.Checked = true; r2.Add(chk);
+        Node sw = new Node(NodeKind.Switch); sw.SlotId = 22; sw.Text = "自动保存"; sw.Checked = true; r2.Add(sw);
+        root.Add(r2);
+
+        Node r3 = new Node(NodeKind.Row);
+        Node sl = new Node(NodeKind.Slider); sl.SlotId = 30; sl.Value = 65; sl.MinValue = 0; sl.MaxValue = 100; r3.Add(sl);
+        Node pr = new Node(NodeKind.Progress); pr.SlotId = 31; pr.Value = 72; pr.MaxValue = 100; r3.Add(pr);
+        Node pc = new Node(NodeKind.ProgressCircle); pc.SlotId = 32; pc.Value = 80; r3.Add(pc);
+        root.Add(r3);
+
+        Node r4 = new Node(NodeKind.Row);
+        Node tabs = new Node(NodeKind.Tabs); tabs.SlotId = 40;
+        tabs.Items.Add("概览"); tabs.Items.Add("数据"); tabs.Items.Add("设置");
+        tabs.SelectedIndex = 1;
+        r4.Add(tabs);
+        Node seg = new Node(NodeKind.Segmented); seg.SlotId = 41;
+        seg.Items.Add("日"); seg.Items.Add("周"); seg.Items.Add("月");
+        seg.SelectedIndex = 0;
+        r4.Add(seg);
+        root.Add(r4);
+
+        Node r5 = new Node(NodeKind.Row);
+        Node cd = new Node(NodeKind.Countdown); cd.SlotId = 50; cd.Text = "倒计时"; cd.Value = 90; r5.Add(cd);
+        Node na = new Node(NodeKind.NumberAnimation); na.SlotId = 51; na.Text = "营收"; na.Value = 12800; na.ToValue = 12800; r5.Add(na);
+        Node wiz = new Node(NodeKind.Wizard); wiz.SlotId = 52;
+        wiz.Items.Add("步骤一"); wiz.Items.Add("步骤二"); wiz.Items.Add("完成");
+        wiz.SelectedIndex = 1;
+        r5.Add(wiz);
+        root.Add(r5);
+
+        Node al = new Node(NodeKind.Alert); al.Text = "所有组件已完成跨皮肤与多状态回归检查"; al.Variant = "info";
+        root.Add(al);
+
+        return root;
+    }
+
+    private static long RenderScene(Surface surf, CpuRenderBackend backend, AnimEngine anim, Node scene, Theme theme, int w, int h, int scalePct, int hoverSlot, int pressSlot, int focusSlot, long tick) {
+        scene.Layout(8, 8, w - 16, h - 16, scalePct);
+        FramePacket pkt = FramePacket.Build(scene, w, h, scalePct, theme, focusSlot);
+        anim.Clear();
+        anim.BeginFrame();
+        surf.Clear(theme.Bg);
+        FrameReplayer.Replay(backend, (nint)1, pkt, anim, hoverSlot, -1, pressSlot, -1, 40, 20, tick, false);
+        anim.BeginFrame();
+        surf.Clear(theme.Bg);
+        FrameReplayer.Replay(backend, (nint)1, pkt, anim, hoverSlot, -1, pressSlot, -1, 40, 20, tick + 400L, false);
+        int nonBg = 0;
+        return HashSurface(surf, w, h, theme.Bg, out nonBg);
+    }
+
+    private static bool VerifyInteractiveStates(Surface surf, CpuRenderBackend backend, AnimEngine anim, Theme theme, string skinKey) {
+        int w = 240;
+        int h = 64;
+
+        // 1. PrimaryButton: Idle vs Hover vs Pressed vs Disabled
+        Node btn = new Node(NodeKind.PrimaryButton);
+        btn.SlotId = 101;
+        btn.Text = "测试按钮";
+        long hIdle = RenderScene(surf, backend, anim, btn, theme, w, h, 100, -1, -1, -1, 0L);
+        long hHover = RenderScene(surf, backend, anim, btn, theme, w, h, 100, 101, -1, -1, 500L);
+        long hPress = RenderScene(surf, backend, anim, btn, theme, w, h, 100, 101, 101, -1, 1000L);
+        btn.Disabled = true;
+        long hDis = RenderScene(surf, backend, anim, btn, theme, w, h, 100, -1, -1, -1, 1500L);
+        if (hIdle == hHover || hHover == hPress || hIdle == hDis) {
+            Console.WriteLine("FAIL visual matrix button states: " + skinKey);
+            return false;
+        }
+
+        // 2. Input: Idle vs Focused
+        Node inp = new Node(NodeKind.Input);
+        inp.SlotId = 102;
+        inp.Text = "hello";
+        long iIdle = RenderScene(surf, backend, anim, inp, theme, w, h, 100, -1, -1, -1, 2000L);
+        long iFocus = RenderScene(surf, backend, anim, inp, theme, w, h, 100, -1, -1, 102, 2500L);
+        if (iIdle == iFocus) {
+            Console.WriteLine("FAIL visual matrix input focus: " + skinKey);
+            return false;
+        }
+
+        // 3. Switch: Off vs On
+        Node sw = new Node(NodeKind.Switch);
+        sw.SlotId = 103;
+        sw.Text = "开关";
+        sw.Checked = false;
+        long sOff = RenderScene(surf, backend, anim, sw, theme, w, h, 100, -1, -1, -1, 3000L);
+        sw.Checked = true;
+        long sOn = RenderScene(surf, backend, anim, sw, theme, w, h, 100, -1, -1, -1, 3500L);
+        if (sOff == sOn) {
+            Console.WriteLine("FAIL visual matrix switch toggle: " + skinKey);
+            return false;
+        }
+
+        // 4. Slider: 20 vs 80
+        Node sl = new Node(NodeKind.Slider);
+        sl.SlotId = 104;
+        sl.MinValue = 0;
+        sl.MaxValue = 100;
+        sl.Value = 20;
+        long slLow = RenderScene(surf, backend, anim, sl, theme, w, h, 100, -1, -1, -1, 4000L);
+        sl.Value = 80;
+        long slHigh = RenderScene(surf, backend, anim, sl, theme, w, h, 100, -1, -1, -1, 4500L);
+        if (slLow == slHigh) {
+            Console.WriteLine("FAIL visual matrix slider diff: " + skinKey);
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static bool Run(MainWindow win) {
+        string[] builtinKeys = win.GetCssThemeKeys();
+        List<string> allKeys = new List<string>();
+        List<Theme> allThemes = new List<Theme>();
+        for (int i = 0; i < builtinKeys.Length; i = i + 1) {
+            Theme? t = win.ResolveThemeForKeyDirect(builtinKeys[i]);
+            if (t == null) {
+                Console.WriteLine("FAIL visual matrix missing theme: " + builtinKeys[i]);
+                return false;
+            }
+            allKeys.Add(builtinKeys[i]);
+            allThemes.Add(t);
+        }
+
+        // 追加 1 套运行时动态加载 CSS 皮肤纳入视觉回归矩阵
+        string runtimeCss = "[data-theme=\"matrix-amber\"] { --name: \"矩阵琥珀\"; --bg: #14110B; --surface: #1F1910; --card: #282014; --text: #FDF3E3; --accent: #F59E0B; --accent-hover: #FBBF24; --accent-active: #D97706; --border: #4A3921; --btn-bg: #2E2416; --btn-hover: #3B2E1C; --btn-active: #4A3922; --switch-bg: #3D301E; --switch-hover: #4F3E26; }";
+        Theme parsed = RuntimeThemeLoader.ParseCss(runtimeCss);
+        if (parsed.Accent == 0) {
+            Console.WriteLine("FAIL visual matrix runtime css parse");
+            return false;
+        }
+        allKeys.Add("matrix-amber");
+        allThemes.Add(parsed);
+
+        int w = 480;
+        int h = 320;
+        Surface surf = new Surface(w, h);
+        CpuRenderBackend backend = new CpuRenderBackend(surf);
+        Surface smallSurf = new Surface(240, 64);
+        CpuRenderBackend smallBackend = new CpuRenderBackend(smallSurf);
+        AnimEngine anim = new AnimEngine();
+        Node scene = BuildMatrixScene();
+
+        List<long> seenHashes = new List<long>();
+        bool ok = true;
+
+        for (int i = 0; i < allThemes.Count; i = i + 1) {
+            Theme th = allThemes[i];
+            string key = allKeys[i];
+
+            // 100% DPI 渲染 + 确定性复检
+            scene.Layout(8, 8, w - 16, h - 16, 100);
+            FramePacket pkt100 = FramePacket.Build(scene, w, h, 100, th, -1);
+            if (pkt100.Cmds.Count < 25) {
+                Console.WriteLine("FAIL visual matrix too few cmds: " + key);
+                ok = false;
+                break;
+            }
+            anim.Clear();
+            anim.BeginFrame();
+            surf.Clear(th.Bg);
+            FrameReplayer.Replay(backend, (nint)1, pkt100, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+            int nonBg1 = 0;
+            long hash1 = HashSurface(surf, w, h, th.Bg, out nonBg1);
+
+            anim.Clear();
+            anim.BeginFrame();
+            surf.Clear(th.Bg);
+            FrameReplayer.Replay(backend, (nint)1, pkt100, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+            int nonBg2 = 0;
+            long hash2 = HashSurface(surf, w, h, th.Bg, out nonBg2);
+
+            if (nonBg1 < 5000 || hash1 != hash2 || nonBg1 != nonBg2) {
+                Console.WriteLine("FAIL visual matrix determinism/coverage: " + key + " nonBg=" + nonBg1.ToString());
+                ok = false;
+                break;
+            }
+
+            // 跨皮肤指纹唯一性校验（10 套皮肤渲染输出互不碰撞）
+            for (int j = 0; j < seenHashes.Count; j = j + 1) {
+                if (seenHashes[j] == hash1) {
+                    Console.WriteLine("FAIL visual matrix hash collision: " + key + " == " + allKeys[j]);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { break; }
+            seenHashes.Add(hash1);
+
+            // 150% DPI 渲染必须与 100% DPI 产生差异且有效绘制
+            scene.Layout(8, 8, w - 16, h - 16, 150);
+            FramePacket pkt150 = FramePacket.Build(scene, w, h, 150, th, -1);
+            anim.Clear();
+            anim.BeginFrame();
+            surf.Clear(th.Bg);
+            FrameReplayer.Replay(backend, (nint)1, pkt150, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+            int nonBg150 = 0;
+            long hash150 = HashSurface(surf, w, h, th.Bg, out nonBg150);
+            if (nonBg150 < 5000 || hash150 == hash1) {
+                Console.WriteLine("FAIL visual matrix 150% DPI: " + key);
+                ok = false;
+                break;
+            }
+
+            // 交互状态矩阵（Idle / Hover / Active / Focus / Disabled / Toggle / Slider）
+            if (!VerifyInteractiveStates(smallSurf, smallBackend, anim, th, key)) {
+                ok = false;
+                break;
+            }
+        }
+
+        anim.Clear();
+        smallSurf.Dispose();
+        surf.Dispose();
+        return ok;
+    }
+}

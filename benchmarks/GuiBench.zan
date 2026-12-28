@@ -1,0 +1,174 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Gpu;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Bench;
+
+// Zan.Gui 同条件可复现性能基准测试套件（-O2 发布级优化下运行）
+public static class GuiBench {
+    private static Node BuildDashboardTree(int cardCount) {
+        Node root = new Node(NodeKind.Column);
+        int slot = 1;
+        for (int c = 0; c < cardCount; c = c + 1) {
+            Node card = new Node(NodeKind.Card);
+            card.Text = "模块 #" + c.ToString();
+            Node row = new Node(NodeKind.Row);
+            Node btn = new Node(NodeKind.PrimaryButton); btn.SlotId = slot; slot = slot + 1; btn.Text = "执行"; row.Add(btn);
+            Node inp = new Node(NodeKind.Input); inp.SlotId = slot; slot = slot + 1; inp.Text = "item-" + c.ToString(); row.Add(inp);
+            Node sw = new Node(NodeKind.Switch); sw.SlotId = slot; slot = slot + 1; sw.Checked = (c % 2 == 0); row.Add(sw);
+            Node pr = new Node(NodeKind.Progress); pr.SlotId = slot; slot = slot + 1; pr.Value = (c * 13) % 100; pr.MaxValue = 100; row.Add(pr);
+            Node bd = new Node(NodeKind.Badge); bd.Text = "OK"; bd.Variant = "success"; row.Add(bd);
+            card.Add(row);
+            root.Add(card);
+        }
+        return root;
+    }
+
+    private static int CountNodes(Node n) {
+        int total = 1;
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            total = total + CountNodes(n.Children[i]);
+        }
+        return total;
+    }
+
+    private static string FmtUs(long elapsedMs, int iters) {
+        if (iters <= 0) { return "0.0"; }
+        long us10 = (elapsedMs * 10000L) / (long)iters;
+        return (us10 / 10L).ToString() + "." + (us10 % 10L).ToString();
+    }
+
+    private static string FmtMs(long elapsedMs, int iters) {
+        if (iters <= 0) { return "0.00"; }
+        long ms100 = (elapsedMs * 100L) / (long)iters;
+        long frac = ms100 % 100L;
+        string fracStr = frac < 10L ? ("0" + frac.ToString()) : frac.ToString();
+        return (ms100 / 100L).ToString() + "." + fracStr;
+    }
+
+    public static int Main() {
+        IconCatalog.RegisterAll();
+        Theme theme = new Theme();
+
+        // 1. 500+ 节点仪表盘树布局吞吐
+        Node tree500 = BuildDashboardTree(72); // 1 + 72 * 7 = 505 节点
+        int nodeCount = CountNodes(tree500);
+        int layoutIters = 1000;
+        long t0 = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < layoutIters; i = i + 1) {
+            LayoutEngine.Layout(tree500, 0, 0, 1280, 720, 100);
+        }
+        long layoutMs = Stopwatch.GetMilliseconds() - t0;
+        if (layoutMs < 1L) { layoutMs = 1L; }
+
+        // 2. 500+ 节点 FramePacket 构建吞吐
+        int pktIters = 1000;
+        int lastCmdCount = 0;
+        long t1 = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < pktIters; i = i + 1) {
+            FramePacket pkt = FramePacket.Build(tree500, 1280, 720, 100, theme, -1);
+            lastCmdCount = pkt.Cmds.Count;
+        }
+        long pktMs = Stopwatch.GetMilliseconds() - t1;
+        if (pktMs < 1L) { pktMs = 1L; }
+
+        // 3. 10,000 行虚拟列表高速滚动 (+45 行/帧, 1280x720 CPU 全链路)
+        Node vlist = new Node(NodeKind.List);
+        vlist.SlotId = 1;
+        for (int i = 0; i < 10000; i = i + 1) {
+            vlist.Items.Add("订单记录 #" + i.ToString() + " · 状态: 已完成 · 金额: 128.50");
+        }
+        vlist.Layout(0, 0, 1280, 720, 100);
+        Surface surf1280 = new Surface(1280, 720);
+        CpuRenderBackend cpuBackend = new CpuRenderBackend(surf1280);
+        AnimEngine anim = new AnimEngine();
+        int scrollFrames = 300;
+        long t2 = Stopwatch.GetMilliseconds();
+        for (int f = 0; f < scrollFrames; f = f + 1) {
+            vlist.ScrollY = ((f * 45) % 9500) * 32;
+            FramePacket pkt = FramePacket.Build(vlist, 1280, 720, 100, theme, -1);
+            anim.BeginFrame();
+            surf1280.Clear(theme.Bg);
+            FrameReplayer.Replay(cpuBackend, (nint)1, pkt, anim, -1, -1, -1, -1, 0, 0, (long)f * 16L, false);
+        }
+        long scrollMs = Stopwatch.GetMilliseconds() - t2;
+        if (scrollMs < 1L) { scrollMs = 1L; }
+        long scrollFps = (long)scrollFrames * 1000L / scrollMs;
+
+        // 4. 1280x720 复杂多组件场景 CPU 光栅化
+        Node scene120 = BuildDashboardTree(18); // ~127 节点
+        LayoutEngine.Layout(scene120, 0, 0, 1280, 720, 100);
+        FramePacket scenePkt = FramePacket.Build(scene120, 1280, 720, 100, theme, -1);
+        int cpuFrames = 200;
+        long t3 = Stopwatch.GetMilliseconds();
+        for (int f = 0; f < cpuFrames; f = f + 1) {
+            anim.BeginFrame();
+            surf1280.Clear(theme.Bg);
+            FrameReplayer.Replay(cpuBackend, (nint)1, scenePkt, anim, -1, -1, -1, -1, 0, 0, (long)f * 16L, false);
+        }
+        long cpuMs = Stopwatch.GetMilliseconds() - t3;
+        if (cpuMs < 1L) { cpuMs = 1L; }
+        long cpuFps = (long)cpuFrames * 1000L / cpuMs;
+
+        // 5. GPU Quad 零分配合批吞吐（500+ 节点场景）
+        FramePacket pkt500 = FramePacket.Build(tree500, 1280, 720, 100, theme, -1);
+        MetalGpuDevice metalDev = new MetalGpuDevice();
+        GpuRenderBackend gpuBackend = new GpuRenderBackend(metalDev);
+        int gpuIters = 1000;
+        int quadCount = 0;
+        long t4 = Stopwatch.GetMilliseconds();
+        for (int f = 0; f < gpuIters; f = f + 1) {
+            anim.BeginFrame();
+            FrameReplayer.Replay(gpuBackend, (nint)1, pkt500, anim, -1, -1, -1, -1, 0, 0, (long)f * 16L, true);
+            quadCount = gpuBackend.Batch.Quads.Count;
+        }
+        long gpuMs = Stopwatch.GetMilliseconds() - t4;
+        if (gpuMs < 1L) { gpuMs = 1L; }
+        gpuBackend.Dispose();
+        metalDev.Dispose();
+
+        // 6. 运行时动态 CSS 皮肤解析吞吐
+        string sampleCss = ":root { --radius: 10px; --font-size: 14px; --anim-fast: 110ms; }\n"
+            + "[data-theme=\"bench-theme\"] {\n"
+            + "  --name: \"基准测试皮肤\";\n"
+            + "  --bg: #0F172A; --surface: #1E293B; --card: #334155;\n"
+            + "  --text: #F8FAFC; --muted: #94A3B8;\n"
+            + "  --accent: #38BDF8; --accent-hover: #7DD3FC; --accent-active: #0284C7;\n"
+            + "  --border: #475569; --btn-bg: #1E293B; --btn-hover: #334155; --btn-active: #475569;\n"
+            + "  --card-material: glass; --field-material: glass; --interactive-feedback: liquid;\n"
+            + "  --anim-btn: var(--anim-fast) ease-out; --backdrop-filter: blur(18px);\n"
+            + "  --box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);\n"
+            + "}\n";
+        int cssIters = 1000;
+        int parsedThemes = 0;
+        long t5 = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < cssIters; i = i + 1) {
+            Theme parsed = RuntimeThemeLoader.ParseCss(sampleCss);
+            if (parsed.Accent != 0) { parsedThemes = 1; }
+        }
+        long cssMs = Stopwatch.GetMilliseconds() - t5;
+        if (cssMs < 1L) { cssMs = 1L; }
+
+        anim.Clear();
+        surf1280.Dispose();
+
+        Console.WriteLine("=== Zan.Gui Benchmark Summary ===");
+        Console.WriteLine("1. Layout (" + nodeCount.ToString() + " nodes x " + layoutIters.ToString() + "): "
+            + layoutMs.ToString() + " ms total, " + FmtUs(layoutMs, layoutIters) + " us/frame");
+        Console.WriteLine("2. FramePacket.Build (" + nodeCount.ToString() + " nodes, " + lastCmdCount.ToString() + " cmds x " + pktIters.ToString() + "): "
+            + pktMs.ToString() + " ms total, " + FmtUs(pktMs, pktIters) + " us/frame");
+        Console.WriteLine("3. VirtualList 10K scroll (1280x720, +45 rows/f x " + scrollFrames.ToString() + "): "
+            + scrollMs.ToString() + " ms total, " + FmtMs(scrollMs, scrollFrames) + " ms/frame (" + scrollFps.ToString() + " FPS)");
+        Console.WriteLine("4. CPU Raster 1280x720 (" + scenePkt.Cmds.Count.ToString() + " cmds x " + cpuFrames.ToString() + "): "
+            + cpuMs.ToString() + " ms total, " + FmtMs(cpuMs, cpuFrames) + " ms/frame (" + cpuFps.ToString() + " FPS)");
+        Console.WriteLine("5. GPU Quad Batch (" + quadCount.ToString() + " quads x " + gpuIters.ToString() + "): "
+            + gpuMs.ToString() + " ms total, " + FmtUs(gpuMs, gpuIters) + " us/frame");
+        Console.WriteLine("6. Runtime CSS Theme Parse (" + parsedThemes.ToString() + " theme x " + cssIters.ToString() + "): "
+            + cssMs.ToString() + " ms total, " + FmtUs(cssMs, cssIters) + " us/parse");
+        return 0;
+    }
+}

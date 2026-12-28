@@ -1,0 +1,168 @@
+# Zan.Gui 组件与开发参考手册
+
+`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **79 个 `NodeKind` 全自绘组件**、**1,000+ 矢量 SVG 图标**、**9 套内置主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
+
+---
+
+## 一、全部组件目录（79 个 `NodeKind`）
+
+### 1. 布局与容器（12）
+| `NodeKind` | 说明 |
+|---|---|
+| `Column` | 纵向弹性布局容器（支持溢出自动滚动条） |
+| `Row` | 横向弹性布局容器（支持 `justify-content` / `align-items`） |
+| `Card` | 卡片容器（支持玻璃/玄漆/釉面等皮肤材质与左侧色条） |
+| `InputBox` | 复合输入容器（支持前后缀图标与清除按钮） |
+| `Scroll` | 独立滚动容器（垂直/水平滚轮与滚动条） |
+| `Split` | 可拖拽分栏容器（支持 `SplitRatio` 实时拖动与键盘调节） |
+| `Modal` | 模态对话框容器（配合 `Layer` 管理遮罩与焦点） |
+| `Spacer` | 弹性空白占位 |
+| `Wrap` | 自动换行流式容器 |
+| `Grid` | 网格布局容器 |
+| `Drawer` | 四方向抽屉（左/右/上/下，支持自定义尺寸与内容托管） |
+| `Collapse` | 折叠面板（支持键盘展开/收起） |
+
+### 2. 文本、媒体与状态（15）
+| `NodeKind` | 说明 |
+|---|---|
+| `Heading` | 标题文本 |
+| `Text` | 正文文本 |
+| `Muted` | 次要说明文本 |
+| `Pulse` | 状态脉冲指示灯 |
+| `Progress` | 线性进度条 |
+| `Badge` | 徽章标签（支持 `primary`/`success`/`warning`/`danger` 变体） |
+| `Divider` | 分割线 |
+| `Alert` | 信息/成功/警告/错误横幅提示 |
+| `Toast` | 轻量悬浮提示条 |
+| `Avatar` | 头像组件 |
+| `Image` | 位图/图像展示组件 |
+| `Tag` | 可配色标签 |
+| `Spinner` | 加载旋转指示器 |
+| `Skeleton` | 骨架屏占位 |
+| `Stat` | 指标统计卡片 |
+
+### 3. 表单与交互（12）
+| `NodeKind` | 说明 |
+|---|---|
+| `Button` | 标准按钮（支持 `primary`/`success`/`warning`/`danger`/`ghost`/`outline`、图标、加载态） |
+| `PrimaryButton` | 主操作按钮 |
+| `Input` | 单行文本输入框（选区、双击选词、三击全选、剪贴板、撤销/重做、IME 预编辑） |
+| `Checkbox` | 复选框（支持 `Space` 切换） |
+| `Switch` | 开关（带平滑滑块补间动画与按压反馈） |
+| `Textarea` | 多行文本输入框（上下行光标导航、多步撤销/重做） |
+| `Password` | 密码输入框（掩码显示） |
+| `Slider` | 滑块（支持鼠标拖拽与 `Left`/`Right`/`Home`/`End` 键盘步进） |
+| `Select` | 下拉选择器（支持 `filterable`/`clearable` 与上下键选择） |
+| `RadioGroup` | 单选按钮组（支持方向键切换） |
+| `Stepper` | 数值步进器（支持 `Up`/`Down` 增减） |
+| `Rating` | 星级评分（支持左右键调节） |
+
+### 4. 导航与数据展示（9）
+| `NodeKind` | 说明 |
+|---|---|
+| `List` | O(1) 虚拟滚动列表（支持 10,000+ 行、多选、拖拽重排、`PageUp`/`PageDown` 翻页） |
+| `Tabs` | 选项卡（支持方向键切换与组件级切换曲线） |
+| `Table` | 数据表格（列排序、列宽拖拽、水平滚动、表头交互） |
+| `Tree` | 树形控件（节点展开/折叠、方向键层级导航） |
+| `MenuBar` | 顶部菜单栏 |
+| `Breadcrumb` | 面包屑导航 |
+| `Pagination` | 分页器（支持页码跳转与左右翻页） |
+| `Steps` | 步骤条 |
+| `Timeline` | 时间轴 |
+
+### 5. 扩展与桌面进阶组件（21）
+| `NodeKind` | 说明 |
+|---|---|
+| `Custom` | 自定义自绘组件（继承 `CustomWidget`，支持 `OnPaint`/`OnClick`/`OnTick`） |
+| `NativeView` | 原生子视图嵌入宿主（如 WebView / 视频渲染面） |
+| `Icon` | 矢量 SVG 图标（内置 1,000+ 图标，构建期自动按需裁剪） |
+| `ContextMenu` | 右键上下文菜单 |
+| `Segmented` | 分段控制器 |
+| `CheckboxGroup` | 复选框组 |
+| `ColorPicker` | 颜色选择器 |
+| `DatePicker` | 日期选择器 |
+| `Empty` | 空状态占位 |
+| `Result` | 结果页反馈 |
+| `Descriptions` | 描述列表 |
+| `Link` | 超链接 |
+| `Popover` | 气泡弹层 |
+| `ProgressCircle` | 环形进度条 |
+| `Ribbon` | Office 风格多标签功能区 |
+| `StatusBar` | 底部状态栏 |
+| `Transfer` | 穿梭框 |
+| `Upload` | 文件上传区域（配合拖放与原生文件对话框） |
+| `TimePicker` | 时间选择器 |
+| `Calendar` | 月历视图 |
+| `ButtonGroup` | 按钮组 |
+
+### 6. 高级业务与状态组件（10）
+| `NodeKind` | 说明 |
+|---|---|
+| `FloatButton` | 悬浮操作按钮 |
+| `Watermark` | 平铺水印层 |
+| `InputOtp` | 验证码分段输入框 |
+| `Carousel` | 轮播图 |
+| `Countdown` | 自动倒计时（启动/暂停/重启、自定义格式化与完成回调） |
+| `NumberAnimation` | 数值滚动动画（起止值、时长、缓动、精度与完成回调） |
+| `PageHeader` | 页头（返回按钮、标题与副标题） |
+| `Cascader` | 级联选择器 |
+| `RichText` | 富文本展示 |
+| `Wizard` | 多步骤向导（步骤内容托管、上一步/下一步/完成事件） |
+
+---
+
+## 二、数据绑定（实例字段 + 嵌套模型路径）
+
+1. **声明式模板绑定**：在 HTML 中使用 `bind="FieldName"` 与 `@click="OnSave"` 直接绑定 `Window` 子类的实例字段与方法。
+2. **类型化 `Bindable<T>` 与 `ModelBinder`**：支持深层嵌套路径（如 `user.profile.name`）、双向同步、路径变更订阅及类型安全读写，适用于表单状态与复杂领域模型同步。
+
+---
+
+## 三、皮肤、材质与动态 CSS 主题体系
+
+- **9 套内置皮肤**：`obsidian`（黑曜石）、`porcelain`（素瓷）、`yueteng`（青瓷釉）、`songyan`（松烟墨）、`zhusha`（朱砂）、`qijin`（栖金玻璃）等，统一定义在 `theme.css`。
+- **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
+- **运行时动态加载第三方 CSS 皮肤**：
+  ```zan
+  // 从 CSS 字符串或磁盘文件热加载第三方主题
+  string key = win.LoadThemeCss(cssText);
+  win.SetTheme(key);
+
+  string fileKey = win.LoadThemeCssFile("/path/to/custom-theme.css");
+  win.SetTheme(fileKey);
+  ```
+  支持注释、`:root` 全局变量、多 `[data-theme="..."]` 区块、`var(--x)` 展开、`#RGB/#RRGGBB/#RRGGBBAA`、`rgb()/rgba()`、`linear-gradient()`、`box-shadow` 与 `backdrop-filter`。
+
+---
+
+## 四、底层原生能力与架构约束
+
+- **高刷自适应调度（`Native/DisplayMetrics.zan`）**：自动探测当前显示器刷新率（macOS `NSScreen.maximumFramesPerSecond` / Windows `EnumDisplaySettingsW` / Linux XRandR，支持 `ZAN_GUI_REFRESH_HZ` 覆盖，默认兜底 60Hz），动态计算帧间隔驱动 `WindowRuntime`。
+- **三端输入法闭环**：macOS 原生 `NSTextInputClient`、Windows `ImmSetCompositionWindow` / `ImmSetCandidateWindow`（`Native/Win/ImeBridge.zan`）、Linux XIM/XIC `Xutf8LookupString`（`Native/Linux/XimBridge.zan`）。
+- **Vulkan 自适应呈现（`Gpu/VulkanPresentMode.zan`）**：自动探测表面支持的呈现模式，按 `MAILBOX > FIFO_RELAXED > FIFO` 择优。
+- **键盘导航与无障碍**：全组件支持 `Tab`/`Shift+Tab`/方向键/`Home`/`End`/`PageUp`/`PageDown`/`Space`/`Enter`，并提供 `Window.BuildAccessibilityTree()` 与 `AccessibilityNodeAt(x, y)`。
+
+---
+
+## 五、质量验证与实测性能基线
+
+### 自动化回归
+```bash
+bash build.sh
+```
+包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、全组件无头回归、皮肤交互测试与 **10 套皮肤（9 内置 + 1 运行时 CSS）× 多状态 × 多 DPI 视觉回归矩阵**（`tests/VisualRegressionMatrixTest.zan`）。
+
+### 性能基准（`-O2`）
+```bash
+bash benchmarks/run_bench.sh
+```
+Apple Silicon 本机实测基线（`Zan.Gui` `-O2`）：
+
+| 基准项 | 规模 | 实测耗时 | 吞吐 / 帧率 |
+|---|---|---:|---:|
+| 仪表盘布局计算 (`LayoutEngine.Layout`) | 505 节点 × 1,000 次 | 693.0 μs/frame | ~1,443 frames/s |
+| 不可变帧包构建 (`FramePacket.Build`) | 505 节点 / 283 Cmds × 1,000 次 | 118.0 μs/frame | ~8,474 frames/s |
+| 10,000 行虚拟列表高速滚动（CPU 全链路） | 1280×720, +45 行/帧 × 300 帧 | 2.04 ms/frame | **488 FPS** |
+| 复杂多组件场景 CPU 光栅化 | 1280×720, 283 Cmds × 200 帧 | 1.95 ms/frame | **512 FPS** |
+| GPU Quad 零分配合批 | 250 Quads × 1,000 帧 | 11.0 μs/frame | ~90,909 frames/s |
+| 运行时动态 CSS 皮肤解析 (`RuntimeThemeLoader`) | 单套完整主题 × 1,000 次 | 15.0 μs/parse | ~66,666 parses/s |
