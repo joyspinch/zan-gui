@@ -1,0 +1,153 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+// 端到端无头行为验证：Dropdown、MenuBar 下拉与多级 Submenu、富 ContextMenu 与 FormValidator 声明式校验。
+public static class MenuAndFormTest {
+    public static bool Run() {
+        Window w = new Window();
+        w.Show = false;
+        Node root = new Node(NodeKind.Column);
+
+        // 1. Dropdown + 图标/快捷键/分割线/禁用态/二级 Submenu
+        Node dd = new Node(NodeKind.Dropdown);
+        dd.Text = "导出";
+        dd.Icon = "download";
+        int ddAction = -1;
+        bool pdfClicked = false;
+        bool disabledClicked = false;
+        List<MenuItem> sub = new List<MenuItem>();
+        sub.Add(MenuItem.Item("导出为 PDF", "file", "Cmd+P", () => { pdfClicked = true; }, false, 101));
+        sub.Add(MenuItem.Item("导出为 PNG", "image", "", null, false, 102));
+        dd.AddMenuItem(MenuItem.Item("保存", "save", "Cmd+S", null, false, 10));
+        dd.AddMenuItem(MenuItem.Separator());
+        dd.AddMenuItem(MenuItem.Submenu("更多格式", sub, "folder"));
+        dd.AddMenuItem(MenuItem.Item("受限操作", "", "", () => { disabledClicked = true; }, true, 99));
+        dd.OnSelect = (int id) => { ddAction = id; };
+        root.Add(dd);
+
+        // 2. MenuBar 顶栏展开下拉与二级子菜单
+        Node mb = new Node(NodeKind.MenuBar);
+        int mbAction = -1;
+        bool mbSubFired = false;
+        List<MenuItem> recentSub = new List<MenuItem>();
+        recentSub.Add(MenuItem.Item("demo.zan", "file", "", () => { mbSubFired = true; }, false, 301));
+        MenuItem fileMenu = new MenuItem("文件");
+        fileMenu.AddChild(MenuItem.Item("新建", "plus", "Cmd+N", null, false, 201));
+        fileMenu.AddChild(MenuItem.Separator());
+        fileMenu.AddChild(MenuItem.Submenu("最近打开", recentSub, "clock"));
+        MenuItem editMenu = new MenuItem("编辑");
+        editMenu.AddChild(MenuItem.Item("撤销", "undo", "Cmd+Z", null, false, 202));
+        mb.AddMenuItem(fileMenu);
+        mb.AddMenuItem(editMenu);
+        mb.OnSelect = (int id) => { mbAction = id; };
+        root.Add(mb);
+
+        // 3. ContextMenu 简写解析验证
+        Node cm = new Node(NodeKind.ContextMenu);
+        cm.Visible = true;
+        cm.PopupX = 120;
+        cm.PopupY = 120;
+        cm.Items.Add("icon:save|保存|Ctrl+S");
+        cm.Items.Add("---");
+        cm.Items.Add("✓自动保存");
+        cm.Items.Add("!只读项");
+        List<MenuItem> parsed = MenuItem.ResolveItems(cm);
+        if (parsed.Count != 4 || parsed[0].Icon != "save" || parsed[0].Label != "保存" || parsed[0].Shortcut != "Ctrl+S"
+            || !parsed[1].Divider || !parsed[2].Checked || parsed[2].Label != "自动保存" || !parsed[3].Disabled) {
+            Console.WriteLine("FAIL: MenuItem.ParseShorthand mismatch");
+            return false;
+        }
+        root.Add(cm);
+
+        // 4. FormValidator 声明式表单校验与行内错误渲染
+        Node userInp = new Node(NodeKind.Input);
+        Node emailInp = new Node(NodeKind.Input);
+        Node ageInp = new Node(NodeKind.Input);
+        root.Add(userInp);
+        root.Add(emailInp);
+        root.Add(ageInp);
+
+        w.SetRoot(root);
+        w.SyncAndPublish();
+        int baseH = userInp.MeasureHeight(300, 100);
+
+        // 验证 Dropdown 点击展开 -> 打开 Submenu -> 点击子项触发回调并收起
+        w.HandleClickSlot(dd.SlotId);
+        if (!dd.Expanded) { Console.WriteLine("FAIL: Dropdown did not expand"); return false; }
+        FramePacket pktOpen = FramePacket.Build(root, 960, 640, 100, w.Theme, -1, 0);
+        if (pktOpen.Cmds.Count < 4) { Console.WriteLine("FAIL: Dropdown overlay not emitted"); return false; }
+        // 点击禁用项不应触发回调
+        w.HandleSelectList(dd.SlotId, 3);
+        if (disabledClicked || !dd.Expanded) { Console.WriteLine("FAIL: Disabled dropdown item should be ignored"); return false; }
+        // 点击带子菜单的第 2 项展开 Submenu
+        w.HandleSelectList(dd.SlotId, 2);
+        if (!dd.Expanded || dd.OpenSubmenuIndex != 2) { Console.WriteLine("FAIL: Dropdown submenu did not open"); return false; }
+        FramePacket pktSub = FramePacket.Build(root, 960, 640, 100, w.Theme, -1, 0);
+        if (pktSub.Cmds.Count <= pktOpen.Cmds.Count) { Console.WriteLine("FAIL: Submenu overlay not emitted"); return false; }
+        // 点击二级子菜单第 0 项 ("导出为 PDF")
+        w.HandleSelectList(dd.SlotId, MenuWidget.SubmenuIndexBase + 0);
+        if (!pdfClicked || ddAction != 101 || dd.Expanded || dd.OpenSubmenuIndex != -1) {
+            Console.WriteLine("FAIL: Dropdown submenu click mismatch");
+            return false;
+        }
+
+        // 验证 MenuBar 顶栏点击展开 -> 二级子菜单 -> 点击子项触发回调并收起
+        w.HandleSelectList(mb.SlotId, MenuWidget.MenuBarHeaderBase + 0);
+        if (!mb.Expanded || mb.SelectedIndex != 0) { Console.WriteLine("FAIL: MenuBar dropdown did not open"); return false; }
+        w.HandleSelectList(mb.SlotId, 2);
+        if (mb.OpenSubmenuIndex != 2) { Console.WriteLine("FAIL: MenuBar submenu did not open"); return false; }
+        w.HandleSelectList(mb.SlotId, MenuWidget.SubmenuIndexBase + 0);
+        if (!mbSubFired || mbAction != 301 || mb.Expanded) {
+            Console.WriteLine("FAIL: MenuBar submenu action mismatch");
+            return false;
+        }
+
+        // 验证 FormValidator 规则链
+        FormValidator fv = new FormValidator(w);
+        fv.AddRule("user", userInp, FormRule.Required("用户名必填"))
+          .AddRule("user", userInp, FormRule.MinLength(3, "至少 3 个字符"))
+          .AddRule("email", emailInp, FormRule.Required())
+          .AddRule("email", emailInp, FormRule.Email())
+          .AddRule("age", ageInp, FormRule.Range(18, 120, "年龄需在 18-120 之间"));
+
+        userInp.Text = "ab";
+        emailInp.Text = "bad-email";
+        ageInp.Text = "12";
+        bool okFail = fv.ValidateAll();
+        if (okFail || userInp.ErrorText != "至少 3 个字符" || emailInp.ErrorText == "" || ageInp.ErrorText != "年龄需在 18-120 之间") {
+            Console.WriteLine("FAIL: FormValidator expected failures not reported");
+            return false;
+        }
+        int errH = userInp.MeasureHeight(300, 100);
+        if (errH <= baseH) {
+            Console.WriteLine("FAIL: Input height did not expand for inline ErrorText");
+            return false;
+        }
+        FramePacket pktErr = FramePacket.Build(root, 960, 640, 100, w.Theme, -1, 0);
+        if (pktErr.Cmds.Count < 4) { Console.WriteLine("FAIL: Error frame packet invalid"); return false; }
+
+        userInp.Text = "alice";
+        emailInp.Text = "alice@zan.dev";
+        ageInp.Text = "28";
+        bool okPass = fv.ValidateAll();
+        if (!okPass || fv.HasErrors() || userInp.ErrorText != "" || emailInp.ErrorText != "" || ageInp.ErrorText != "") {
+            Console.WriteLine("FAIL: FormValidator expected pass failed");
+            return false;
+        }
+
+        // 清理闭包引用确保 0 ARC 泄漏
+        fv.Dispose();
+        dd.OnSelect = null;
+        dd.ClearMenuItems();
+        mb.OnSelect = null;
+        mb.ClearMenuItems();
+        w.ReleaseTree();
+        Console.WriteLine("PASS: MenuAndFormTest (Dropdown+MenuBar+Submenu+ContextMenu+FormValidator=OK)");
+        return true;
+    }
+}

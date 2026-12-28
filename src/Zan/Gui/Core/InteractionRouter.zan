@@ -87,7 +87,7 @@ internal static class InteractionRouter {
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        bool isPopup = node.Kind == NodeKind.Select || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover;
+        bool isPopup = node.Kind == NodeKind.Select || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover || node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.MenuBar;
         if (isPopup || node.Kind == NodeKind.Collapse || node.Kind == NodeKind.Ribbon) {
             node.Expanded = !node.Expanded;
             if (isPopup) {
@@ -96,8 +96,9 @@ internal static class InteractionRouter {
                     if (node.Kind == NodeKind.Select && node.Filterable) {
                         w.FocusedSlot = slotId;
                     }
-                } else if (node.Kind == NodeKind.Select) {
-                    node.FilterText = "";
+                } else {
+                    if (node.Kind == NodeKind.Select) { node.FilterText = ""; }
+                    node.OpenSubmenuIndex = -1;
                 }
             }
             if (node.Kind == NodeKind.Collapse) {
@@ -112,6 +113,7 @@ internal static class InteractionRouter {
         }
         if (node.Kind == NodeKind.Modal || node.Kind == NodeKind.Drawer || node.Kind == NodeKind.ContextMenu) {
             node.Visible = false;
+            node.OpenSubmenuIndex = -1;
             Action<bool>? onToggle = node.OnToggle;
             if (onToggle != null) {
                 try { onToggle(false); }
@@ -272,16 +274,18 @@ internal static class InteractionRouter {
         for (int i = 0; i < w.Slots.Length; i = i + 1) {
             if (i == exceptSlot) { continue; }
             Node? n = w.Slots[i];
-            if (n != null && n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover)) {
+            if (n != null && n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover || n.Kind == NodeKind.Dropdown || n.Kind == NodeKind.MenuBar)) {
                 n.Expanded = false;
+                n.OpenSubmenuIndex = -1;
                 if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
             }
         }
         for (int i = 0; i < w.DynamicSlots.Count; i = i + 1) {
             Node n = w.DynamicSlots[i];
             if (n.SlotId == exceptSlot) { continue; }
-            if (n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover)) {
+            if (n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover || n.Kind == NodeKind.Dropdown || n.Kind == NodeKind.MenuBar)) {
                 n.Expanded = false;
+                n.OpenSubmenuIndex = -1;
                 if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
             }
         }
@@ -461,6 +465,87 @@ internal static class InteractionRouter {
             Action<int>? onSelT = node.OnSelect;
             if (onSelT != null) {
                 try { onSelT(mins); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.MenuBar || node.Kind == NodeKind.ContextMenu) {
+            if (node.Kind == NodeKind.MenuBar && itemIdx >= MenuWidget.MenuBarHeaderBase) {
+                int hdr = itemIdx - MenuWidget.MenuBarHeaderBase;
+                int hdrCount = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
+                if (hdr < 0 || hdr >= hdrCount) { return; }
+                bool hasDrop = node.MenuItems.Count > 0 && node.MenuItems[hdr].Children.Count > 0;
+                if (hasDrop) {
+                    if (node.Expanded && node.SelectedIndex == hdr) {
+                        node.Expanded = false;
+                        node.OpenSubmenuIndex = -1;
+                    } else {
+                        InteractionRouter.CollapseAllSelects(w, slotId);
+                        node.SelectedIndex = hdr;
+                        node.Expanded = true;
+                        node.OpenSubmenuIndex = -1;
+                    }
+                    if (!w.Closed) { w.SyncAndPublish(); }
+                    return;
+                }
+                node.SelectedIndex = hdr;
+                node.Expanded = false;
+                node.OpenSubmenuIndex = -1;
+                if (node.MenuItems.Count > 0) {
+                    Action? hdrClick = node.MenuItems[hdr].OnClick;
+                    if (hdrClick != null) {
+                        try { hdrClick(); }
+                        catch (Exception ex) { w.NotifyError(ex); }
+                    }
+                }
+                Action<int>? onSelHdr = node.OnSelect;
+                if (onSelHdr != null) {
+                    try { onSelHdr(hdr); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            List<MenuItem> activeList = node.Kind == NodeKind.MenuBar
+                ? (node.SelectedIndex >= 0 && node.SelectedIndex < node.MenuItems.Count ? node.MenuItems[node.SelectedIndex].Children : new List<MenuItem>())
+                : MenuItem.ResolveItems(node);
+            MenuItem? picked = null;
+            int actionId = itemIdx;
+            if (itemIdx >= MenuWidget.SubmenuIndexBase && itemIdx < MenuWidget.MenuBarHeaderBase) {
+                int subIdx = itemIdx - MenuWidget.SubmenuIndexBase;
+                if (node.OpenSubmenuIndex >= 0 && node.OpenSubmenuIndex < activeList.Count) {
+                    List<MenuItem> subList = activeList[node.OpenSubmenuIndex].Children;
+                    if (subIdx >= 0 && subIdx < subList.Count) {
+                        MenuItem subItem = subList[subIdx];
+                        picked = subItem;
+                        actionId = subItem.ActionId >= 0 ? subItem.ActionId : itemIdx;
+                    }
+                }
+            } else if (itemIdx >= 0 && itemIdx < activeList.Count) {
+                MenuItem cand = activeList[itemIdx];
+                if (cand.Divider || cand.Disabled) { return; }
+                if (cand.Children.Count > 0) {
+                    node.OpenSubmenuIndex = node.OpenSubmenuIndex == itemIdx ? -1 : itemIdx;
+                    if (!w.Closed) { w.SyncAndPublish(); }
+                    return;
+                }
+                picked = cand;
+                actionId = cand.ActionId >= 0 ? cand.ActionId : itemIdx;
+            }
+            if (picked == null || picked.Divider || picked.Disabled) { return; }
+            if (node.Kind == NodeKind.ContextMenu) { node.Visible = false; }
+            else { node.Expanded = false; }
+            node.OpenSubmenuIndex = -1;
+            if (node.Kind == NodeKind.Dropdown) { node.SelectedIndex = actionId; }
+            Action? itemCb = picked.OnClick;
+            if (itemCb != null) {
+                try { itemCb(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelMenu = node.OnSelect;
+            if (onSelMenu != null) {
+                try { onSelMenu(actionId); }
                 catch (Exception ex) { w.NotifyError(ex); }
             }
             if (!w.Closed) { w.SyncAndPublish(); }

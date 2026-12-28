@@ -107,6 +107,7 @@ KIND_MAP = {
     ("countdown", ""): (74, "NodeKind.Countdown"),
     ("number-animation", ""): (75, "NodeKind.NumberAnimation"),
     ("wizard", ""): (79, "NodeKind.Wizard"),
+    ("dropdown", ""): (80, "NodeKind.Dropdown"),
     ("page-header", ""): (76, "NodeKind.PageHeader"),
     ("cascader", ""): (77, "NodeKind.Cascader"),
     ("rich-text", ""): (78, "NodeKind.RichText"),
