@@ -1,0 +1,77 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Render;
+
+// 轻量化动态氛围背景渲染器（零每帧堆分配，CPU / GPU 双后端通用）：
+// 依据 CSS 令牌驱动渐变底板、缓慢呼吸漂移的三色柔光光斑（Bokeh）与轻盈萤火/金箔浮尘微粒（零大光柱）。
+// CPU 后端自动按 66ms 时间桶合帧缓存，60fps 交互期间直接 memcpy 复用底板，大幅降低全平台 CPU 占用。
+public static class BackdropPainter {
+    public static bool IsAnimated(Theme th) {
+        return th.BokehA != 0 || th.BokehB != 0 || th.BokehC != 0;
+    }
+
+    public static void RenderTo(IRenderBackend backend, int w, int h, Theme th, long tickMs, bool animated) {
+        bool isAnim = animated && BackdropPainter.IsAnimated(th);
+        Surface? cpuSurf = null;
+        long bucket = tickMs / 66L;
+        long sig = ((long)th.Bg << 32) ^ ((long)th.BgEnd << 16) ^ (long)th.BokehA ^ ((long)th.BokehB << 8) ^ ((long)th.BokehC << 24);
+        if (backend is CpuRenderBackend) {
+            CpuRenderBackend cpu = (CpuRenderBackend)backend;
+            Surface surf = cpu.TargetSurface();
+            cpuSurf = surf;
+            if (isAnim && surf.TryBlitAnimBackdrop(bucket, sig)) {
+                return;
+            }
+            surf.BlitCachedBackdrop(th.Bg, th.BgEnd);
+        } else if (th.BgEnd != 0 && th.BgEnd != th.Bg) {
+            backend.FillLinearGradient(0, 0, w, h, 0, th.Bg, th.BgEnd, false);
+        } else {
+            backend.Clear(th.Bg);
+        }
+        if (!isAnim) { return; }
+
+        double tSec = (double)((bucket * 66L) % 120000L) / 1000.0;
+        int minDim = w < h ? w : h;
+
+        if (th.BokehA != 0) {
+            int rA = minDim * 42 / 100;
+            int cxA = w * 20 / 100 + (int)(Math.Sin(tSec * 0.28) * (double)w * 0.06);
+            int cyA = h * 24 / 100 + (int)(Math.Cos(tSec * 0.24) * (double)h * 0.06);
+            backend.DrawRadialOrb(cxA, cyA, rA, th.BokehA, 38);
+        }
+        if (th.BokehB != 0) {
+            int rB = minDim * 38 / 100;
+            int cxB = w * 80 / 100 + (int)(Math.Cos(tSec * 0.26 + 1.2) * (double)w * 0.06);
+            int cyB = h * 34 / 100 + (int)(Math.Sin(tSec * 0.22 + 0.7) * (double)h * 0.07);
+            backend.DrawRadialOrb(cxB, cyB, rB, th.BokehB, 32);
+        }
+        if (th.BokehC != 0) {
+            int rC = minDim * 34 / 100;
+            int cxC = w * 50 / 100 + (int)(Math.Sin(tSec * 0.22 + 2.4) * (double)w * 0.08);
+            int cyC = h * 80 / 100 + (int)(Math.Cos(tSec * 0.20 + 1.8) * (double)h * 0.06);
+            backend.DrawRadialOrb(cxC, cyC, rC, th.BokehC, 26);
+        }
+
+        int pColA = th.BokehA != 0 ? th.BokehA : th.Accent;
+        int pColB = th.BokehC != 0 ? th.BokehC : th.AccentEnd;
+        for (int i = 0; i < 8; i = i + 1) {
+            double seed = (double)(i * 73 + 19);
+            double xFrac = ((double)((i * 37 + 11) % 94) + 3.0) / 100.0;
+            double speed = 0.008 + (double)(i % 4) * 0.003;
+            double yFrac = 1.0 - ((tSec * speed + (double)(i * 19 % 100) / 100.0) % 1.0);
+            int px = (int)(xFrac * (double)w + Math.Sin(tSec * 0.6 + seed) * 10.0);
+            int py = (int)(yFrac * (double)h);
+            double twinkle = 0.45 + 0.55 * Math.Sin(tSec * 1.4 + seed * 0.7);
+            int alpha = (int)(twinkle * 52.0);
+            int pr = (i % 3 == 0) ? 3 : 2;
+            int col = (i % 2 == 0) ? pColA : pColB;
+            backend.DrawRadialOrb(px, py, pr * 2, col, alpha / 2);
+            backend.FillCircle(px, py, pr / 2 + 1, (alpha << 24) | (col & 0x00FFFFFF));
+        }
+
+        if (cpuSurf != null) {
+            cpuSurf.SaveAnimBackdrop(bucket, sig);
+        }
+    }
+}

@@ -1,0 +1,123 @@
+using System;
+using Zan.Gui.Core;
+
+namespace Zan.Gui.Overlay;
+
+// 统一 Layer 弹层生命周期管理器（从 Window.zan 剥离的独立职责模块）：
+// 负责弹层入队、超时清理、按 ID/类型/全部关闭、置顶排序与拖拽偏移更新。
+internal static class LayerManager {
+    public static void Add(Window win, LayerEntry entry) {
+        if (win.Closed || entry == null) { return; }
+        if (entry.AutoCloseMs > 0) {
+            entry.ExpireAtMs = Stopwatch.GetMilliseconds() + (long)entry.AutoCloseMs;
+        }
+        win.ActiveLayers.Add(entry);
+        if (entry.Kind == LayerKind.Prompt) {
+            win.FocusedSlot = Layer.SlotBase + entry.Id * 4 + 3;
+        }
+        win.SyncAndPublish();
+    }
+
+    public static void PruneExpired(Window win, long nowMs) {
+        if (win.Closed || win.ActiveLayers.Count == 0) { return; }
+        bool removed = false;
+        for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
+            LayerEntry e = win.ActiveLayers[i];
+            if (e.ExpireAtMs > 0 && nowMs >= e.ExpireAtMs) {
+                if (win.FocusedSlot == Layer.SlotBase + e.Id * 4 + 3) { win.FocusedSlot = -1; }
+                LayerManager.ClearCallbacks(e);
+                win.ActiveLayers.RemoveAt(i);
+                removed = true;
+            }
+        }
+        if (removed) { win.SyncAndPublish(); }
+    }
+
+    public static void CloseById(Window win, int id) {
+        if (win.Closed) { return; }
+        for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
+            LayerEntry e = win.ActiveLayers[i];
+            if (e.Id == id) {
+                if (win.FocusedSlot == Layer.SlotBase + e.Id * 4 + 3) { win.FocusedSlot = -1; }
+                LayerManager.ClearCallbacks(e);
+                win.ActiveLayers.RemoveAt(i);
+                win.SyncAndPublish();
+                return;
+            }
+        }
+    }
+
+    public static void CloseTop(Window win) {
+        if (win.Closed || win.ActiveLayers.Count == 0) { return; }
+        LayerEntry top = win.ActiveLayers[win.ActiveLayers.Count - 1];
+        LayerManager.CloseById(win, top.Id);
+    }
+
+    public static void CloseAll(Window win) {
+        if (win.Closed || win.ActiveLayers.Count == 0) { return; }
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            LayerManager.ClearCallbacks(win.ActiveLayers[i]);
+        }
+        win.ActiveLayers.Clear();
+        if (win.FocusedSlot >= Layer.SlotBase) { win.FocusedSlot = -1; }
+        win.SyncAndPublish();
+    }
+
+    public static void CloseByKind(Window win, LayerKind kind) {
+        if (win.Closed || win.ActiveLayers.Count == 0) { return; }
+        bool removed = false;
+        for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
+            LayerEntry e = win.ActiveLayers[i];
+            if (e.Kind == kind) {
+                LayerManager.ClearCallbacks(e);
+                win.ActiveLayers.RemoveAt(i);
+                removed = true;
+            }
+        }
+        if (removed) { win.SyncAndPublish(); }
+    }
+
+    public static LayerEntry? FindById(Window win, int id) {
+        for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
+            if (win.ActiveLayers[i].Id == id) { return win.ActiveLayers[i]; }
+        }
+        return null;
+    }
+
+    public static void Raise(Window win, int layerId) {
+        if (win.Closed || win.ActiveLayers.Count <= 1) { return; }
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            if (win.ActiveLayers[i].Id == layerId) {
+                if (i + 1 == win.ActiveLayers.Count) { return; }
+                LayerEntry e = win.ActiveLayers[i];
+                win.ActiveLayers.RemoveAt(i);
+                win.ActiveLayers.Add(e);
+                win.SyncAndPublish();
+                return;
+            }
+        }
+    }
+
+    public static void Drag(Window win, int layerId, int dx, int dy) {
+        if (win.Closed || (dx == 0 && dy == 0)) { return; }
+        LayerEntry? le = LayerManager.FindById(win, layerId);
+        if (le == null || !le.Draggable) { return; }
+        le.OffsetX = le.OffsetX + dx;
+        le.OffsetY = le.OffsetY + dy;
+        win.SyncAndPublish();
+    }
+
+    public static void ReleaseAll(Window win) {
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            LayerManager.ClearCallbacks(win.ActiveLayers[i]);
+        }
+        win.ActiveLayers.Clear();
+    }
+
+    private static void ClearCallbacks(LayerEntry e) {
+        e.OnYes = null;
+        e.OnCancel = null;
+        e.OnSubmit = null;
+        e.OnSelect = null;
+    }
+}

@@ -1,0 +1,392 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Core;
+
+// 节点树流式/弹性/网格/分栏排版引擎（从 Node 剥离，单一职责）。
+internal static class LayoutEngine {
+    public static void Layout(Node node, int x, int y, int w, int h, int scale) {
+        node.LayoutInX = x;
+        node.LayoutInY = y;
+        node.LayoutInW = w;
+        node.LayoutInH = h;
+        NodeStyle? st = node.Style;
+        if (st != null) {
+            if (st.Hidden) {
+                node.X = x; node.Y = y; node.W = 0; node.H = 0; node.ContentHeightPx = 0;
+                return;
+            }
+            if (st.MarginLeft != 0 || st.MarginRight != 0 || st.MarginTop != 0 || st.MarginBottom != 0) {
+                int ml = st.MarginLeft * scale / 100;
+                int mr = st.MarginRight * scale / 100;
+                int mt = st.MarginTop * scale / 100;
+                int mb = st.MarginBottom * scale / 100;
+                x = x + ml;
+                y = y + mt;
+                w = w - ml - mr;
+                h = h - mt - mb;
+                if (w < 0) { w = 0; }
+                if (h < 0) { h = 0; }
+            }
+            if (st.WidthPct > 0 && st.WidthPct <= 100) {
+                w = w * st.WidthPct / 100;
+            }
+            if (st.HeightPct > 0 && st.HeightPct <= 100) {
+                h = h * st.HeightPct / 100;
+            }
+            if (st.PosMode == 1) {
+                x = x + st.PosLeft * scale / 100;
+                y = y + st.PosTop * scale / 100;
+            }
+            if (st.OffsetX != 0 || st.OffsetY != 0) {
+                x = x + st.OffsetX * scale / 100;
+                y = y + st.OffsetY * scale / 100;
+            }
+        }
+        node.X = x;
+        node.Y = y;
+        node.W = w;
+        node.H = h;
+        node.ContentHeightPx = h;
+        NodeKind ek = node.EffectiveKind();
+        if (ek == NodeKind.List || ek == NodeKind.Table || ek == NodeKind.Tree || ek == NodeKind.Timeline) {
+            NodeMeasure.ClampScroll(node, scale);
+            return;
+        }
+        if (node.Children.Count == 0) { return; }
+
+        int padPx = node.Padding * scale / 100;
+        if (ek == NodeKind.InputBox && node.Padding == 0) {
+            padPx = 5 * scale / 100;
+        } else if ((ek == NodeKind.Modal || ek == NodeKind.Drawer) && node.Padding == 0) {
+            padPx = 18 * scale / 100;
+        }
+        int padT = (st != null && st.PadTop >= 0) ? (st.PadTop * scale / 100) : padPx;
+        int padR = (st != null && st.PadRight >= 0) ? (st.PadRight * scale / 100) : padPx;
+        int padB = (st != null && st.PadBottom >= 0) ? (st.PadBottom * scale / 100) : padPx;
+        int padL = (st != null && st.PadLeft >= 0) ? (st.PadLeft * scale / 100) : padPx;
+        int gapPx = node.Gap * scale / 100;
+        int innerX = x + padL;
+        int innerY = y + padT;
+        int innerW = w - padL - padR;
+        int innerH = h - padT - padB;
+        if (innerW < 0) { innerW = 0; }
+        if (innerH < 0) { innerH = 0; }
+
+        // 流式换行布局（Wrap）：自动按宽度折行；内容超出高度时自动启用滚动条！
+        if (node.Kind == NodeKind.Wrap) {
+            int totalH = NodeMeasure.MeasureWrapHeight(node, w, scale);
+            node.ContentHeightPx = totalH;
+            NodeMeasure.ClampScroll(node, scale);
+            int sbReserve = totalH > h ? (10 * scale / 100) : 0;
+            int wrapW = innerW - sbReserve;
+            if (wrapW < 20) { wrapW = innerW; }
+            int curX = innerX;
+            int curY = innerY - node.ScrollY;
+            int rowH = 0;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node c = node.Children[i];
+                int cw = c.MeasureWidth(scale);
+                if (cw > wrapW) { cw = wrapW; }
+                int ch = c.MeasureHeight(cw, scale);
+                if (curX > innerX && (curX - innerX) + cw > wrapW) {
+                    curX = innerX;
+                    curY = curY + rowH + gapPx;
+                    rowH = 0;
+                }
+                c.Layout(curX, curY, cw, ch, scale);
+                curX = curX + cw + gapPx;
+                if (ch > rowH) { rowH = ch; }
+            }
+            return;
+        }
+
+        // 网格布局（Grid）：按 cols 列均分自动换行；内容超出高度时自动启用滚动条！
+        if (ek == NodeKind.Grid) {
+            int cols = NodeMeasure.ParseGridCols(node);
+            int totalH = NodeMeasure.MeasureGridHeight(node, w, scale);
+            node.ContentHeightPx = totalH;
+            NodeMeasure.ClampScroll(node, scale);
+            int sbReserve = totalH > h ? (10 * scale / 100) : 0;
+            int gridW = innerW - sbReserve;
+            int cellW = cols > 0 ? (gridW - gapPx * (cols - 1)) / cols : gridW;
+            if (cellW < 10) { cellW = 10; }
+            int curY = innerY - node.ScrollY;
+            int rowCount = (node.Children.Count + cols - 1) / cols;
+            for (int r = 0; r < rowCount; r = r + 1) {
+                int maxRowH = 0;
+                for (int c = 0; c < cols; c = c + 1) {
+                    int idx = r * cols + c;
+                    if (idx >= node.Children.Count) { break; }
+                    int ch = node.Children[idx].MeasureHeight(cellW, scale);
+                    if (ch > maxRowH) { maxRowH = ch; }
+                }
+                for (int c = 0; c < cols; c = c + 1) {
+                    int idx = r * cols + c;
+                    if (idx >= node.Children.Count) { break; }
+                    int cx = innerX + c * (cellW + gapPx);
+                    int cw = (c + 1 == cols) ? ((innerX + gridW) - cx) : cellW;
+                    node.Children[idx].Layout(cx, curY, cw, maxRowH, scale);
+                }
+                curY = curY + maxRowH + gapPx;
+            }
+            return;
+        }
+
+        // 折叠面板（Collapse）：默认 12px 内边距避免子控件贴边
+        if (node.Kind == NodeKind.Collapse) {
+            if (!node.Expanded) { return; }
+            int hdrH = 34 * scale / 100;
+            int cPad = node.Padding > 0 ? padPx : (12 * scale / 100);
+            int cInnerX = x + cPad;
+            int cInnerW = w - cPad * 2;
+            if (cInnerW < 10) { cInnerW = 10; }
+            int curY = y + hdrH + cPad;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node child = node.Children[i];
+                int ch = child.MeasureHeight(cInnerW, scale);
+                child.Layout(cInnerX, curY, cInnerW, ch, scale);
+                curY = curY + ch + gapPx;
+            }
+            return;
+        }
+
+        // 侧边抽屉（Drawer，右侧滑出，内容超长自动滚轮）
+        if (node.Kind == NodeKind.Drawer) {
+            int dw = w * 42 / 100;
+            int minDW = 300 * scale / 100;
+            if (dw < minDW && w > minDW) { dw = minDW; }
+            if (dw > w - 40 * scale / 100) { dw = w - 40 * scale / 100; }
+            node.X = x + w - dw;
+            node.Y = y;
+            node.W = dw;
+            node.H = h;
+            int hdrH = 36 * scale / 100;
+            int cW = dw - padPx * 2;
+            int childrenH = 0;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                childrenH = childrenH + node.Children[i].MeasureHeight(cW, scale);
+                if (i + 1 < node.Children.Count) { childrenH = childrenH + gapPx; }
+            }
+            int clipOffset = padPx / 2 + hdrH + 4;
+            int scrollContentH = (padPx + hdrH - clipOffset) + childrenH + padPx;
+            node.ContentHeightPx = scrollContentH;
+            NodeMeasure.ClampScroll(node, scale);
+            int curY = y + padPx + hdrH - node.ScrollY;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node child = node.Children[i];
+                int ch = child.MeasureHeight(cW, scale);
+                child.Layout(node.X + padPx, curY, cW, ch, scale);
+                curY = curY + ch + gapPx;
+            }
+            return;
+        }
+
+        if (node.Kind == NodeKind.Scroll) {
+            int totalH = NodeMeasure.MeasureChildrenHeight(node, w, scale);
+            node.ContentHeightPx = totalH;
+            NodeMeasure.ClampScroll(node, scale);
+            int sbReserve = totalH > h ? (10 * scale / 100) : 0;
+            int childW = innerW - sbReserve;
+            if (childW < 20) { childW = innerW; }
+            int curY = innerY - node.ScrollY;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node child = node.Children[i];
+                int ch = child.MeasureHeight(childW, scale);
+                child.Layout(innerX, curY, childW, ch, scale);
+                curY = curY + ch + gapPx;
+            }
+            return;
+        }
+
+        if (node.Kind == NodeKind.Modal) {
+            int dialogW = w * 68 / 100;
+            int minDW = 340 * scale / 100;
+            if (dialogW < minDW && w > minDW) { dialogW = minDW; }
+            if (dialogW > w - 40 * scale / 100) { dialogW = w - 40 * scale / 100; }
+            int dialogH = NodeMeasure.MeasureChildrenHeight(node, dialogW, scale) + 34 * scale / 100;
+            if (dialogH > h - 60 * scale / 100) { dialogH = h - 60 * scale / 100; }
+            int dx = x + (w - dialogW) / 2;
+            int dy = y + (h - dialogH) / 2;
+            node.X = dx;
+            node.Y = dy;
+            node.W = dialogW;
+            node.H = dialogH;
+            int curY = dy + padPx + 28 * scale / 100;
+            int cW = dialogW - padPx * 2;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node child = node.Children[i];
+                int ch = child.MeasureHeight(cW, scale);
+                child.Layout(dx + padPx, curY, cW, ch, scale);
+                curY = curY + ch + gapPx;
+            }
+            return;
+        }
+
+        // 可拖拽双栏分割（Split）：优先按 SplitRatio（15..85）分配左右宽度
+        if (node.Kind == NodeKind.Split && node.Children.Count == 2) {
+            int ratio = node.SplitRatio;
+            if (ratio < 15) { ratio = 15; }
+            if (ratio > 85) { ratio = 85; }
+            int availSplit = innerW - gapPx;
+            if (availSplit < 20) { availSplit = 20; }
+            NodeStyle? left = node.Children[0].Style;
+            NodeStyle? right = node.Children[1].Style;
+            int minLeft = left != null ? left.MinWidthPx * scale / 100 : 0;
+            int minRight = right != null ? right.MinWidthPx * scale / 100 : 0;
+            // 两栏的最小宽度无法同时满足时，改为上下排列，各自保留滚动区域。
+            if (minLeft + minRight > availSplit) {
+                int topH = innerH > gapPx ? (innerH - gapPx) / 2 : 0;
+                node.Children[0].Layout(innerX, innerY, innerW, topH, scale);
+                node.Children[1].Layout(innerX, innerY + topH + gapPx, innerW, topH, scale);
+                return;
+            }
+            int leftW = availSplit * ratio / 100;
+            if (leftW < minLeft) { leftW = minLeft; }
+            if (leftW > availSplit - minRight) { leftW = availSplit - minRight; }
+            int rightW = availSplit - leftW;
+            node.Children[0].Layout(innerX, innerY, leftW, innerH, scale);
+            node.Children[1].Layout(innerX + leftW + gapPx, innerY, rightW, innerH, scale);
+            return;
+        }
+
+        bool horizontal = ek == NodeKind.Row || ek == NodeKind.Split || ek == NodeKind.InputBox
+            || ek == NodeKind.Button || ek == NodeKind.PrimaryButton || ek == NodeKind.Badge || ek == NodeKind.Tag;
+        if (st != null && st.FlexDirection == 1) { horizontal = true; }
+        else if (st != null && st.FlexDirection == 2) { horizontal = false; }
+
+        int justify = st != null ? st.JustifyContent : 0;
+        int align = st != null ? st.AlignItems : 0;
+
+        if (horizontal) {
+            int flowN = 0;
+            int totalFlex = 0;
+            int fixedSum = 0;
+            int lastFlexIdx = -1;
+            int lastFlowIdx = -1;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node c = node.Children[i];
+                if (LayoutAlign.IsAbsolute(c)) { continue; }
+                flowN = flowN + 1;
+                lastFlowIdx = i;
+                if (c.Flex > 0) {
+                    totalFlex = totalFlex + c.Flex;
+                    lastFlexIdx = i;
+                } else {
+                    fixedSum = fixedSum + c.MeasureWidth(scale);
+                }
+            }
+            int totalGap = flowN > 1 ? gapPx * (flowN - 1) : 0;
+            int availW = innerW - totalGap;
+            if (availW < 0) { availW = 0; }
+
+            bool centerVert = node.Kind == NodeKind.Row || node.Kind == NodeKind.InputBox;
+            if (totalFlex > 0 || justify != 0) {
+                int flexAvail = availW - fixedSum;
+                if (flexAvail < 0) { flexAvail = 0; }
+                int flexUsed = 0;
+                int curX = innerX;
+                for (int i = 0; i < node.Children.Count; i = i + 1) {
+                    Node child = node.Children[i];
+                    if (LayoutAlign.IsAbsolute(child)) { continue; }
+                    int cw;
+                    if (child.Flex > 0 && totalFlex > 0) {
+                        cw = (i == lastFlexIdx) ? (flexAvail - flexUsed) : (flexAvail * child.Flex / totalFlex);
+                        flexUsed = flexUsed + cw;
+                    } else {
+                        cw = child.MeasureWidth(scale);
+                        if (fixedSum > availW) { cw = cw * availW / fixedSum; }
+                    }
+                    int ch = innerH;
+                    int cy = innerY;
+                    if (centerVert && child.Kind != NodeKind.Column && child.Kind != NodeKind.Card && child.Kind != NodeKind.Scroll
+                        && child.Kind != NodeKind.List && child.Kind != NodeKind.Table && child.Kind != NodeKind.Tree
+                        && child.Kind != NodeKind.Timeline && child.Kind != NodeKind.Image && child.Kind != NodeKind.Custom && child.Kind != NodeKind.NativeView) {
+                        int prefH = child.MeasureHeight(cw, scale);
+                        if (prefH > 0 && prefH < innerH) {
+                            ch = prefH;
+                            cy = innerY + (innerH - ch) / 2;
+                        }
+                    }
+                    child.Layout(curX, cy, cw, ch, scale);
+                    curX = curX + cw + gapPx;
+                }
+            } else if (flowN > 0) {
+                int curX = innerX;
+                for (int i = 0; i < node.Children.Count; i = i + 1) {
+                    Node child = node.Children[i];
+                    if (LayoutAlign.IsAbsolute(child)) { continue; }
+                    int cw = (i == lastFlowIdx) ? ((innerX + innerW) - curX) : (availW / flowN);
+                    int ch = innerH;
+                    int cy = innerY;
+                    if (centerVert && child.Kind != NodeKind.Column && child.Kind != NodeKind.Card && child.Kind != NodeKind.Scroll
+                        && child.Kind != NodeKind.List && child.Kind != NodeKind.Table && child.Kind != NodeKind.Tree
+                        && child.Kind != NodeKind.Timeline && child.Kind != NodeKind.Image && child.Kind != NodeKind.Custom && child.Kind != NodeKind.NativeView) {
+                        int prefH = child.MeasureHeight(cw, scale);
+                        if (prefH > 0 && prefH < innerH) {
+                            ch = prefH;
+                            cy = innerY + (innerH - ch) / 2;
+                        }
+                    }
+                    child.Layout(curX, cy, cw, ch, scale);
+                    curX = curX + cw + gapPx;
+                }
+            }
+            LayoutAlign.ApplyRowAlign(node, innerX, innerY, innerW, innerH, gapPx, justify, align, scale);
+            LayoutAlign.LayoutAbsoluteChildren(node, x, y, w, h, scale);
+            return;
+        }
+
+        // 纵向流布局（Column / Card）：计算自然总高，若超出容器高度则自动激活滚动条，绝不截断子组件！
+        int flowCount = 0;
+        int fixedH = 0;
+        int totalFlexV = 0;
+        int minFlexTotal = 0;
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            Node child = node.Children[i];
+            if (LayoutAlign.IsAbsolute(child)) { continue; }
+            if (child.Kind == NodeKind.Modal || child.Kind == NodeKind.Toast || child.Kind == NodeKind.Drawer || child.Kind == NodeKind.ContextMenu || child.Kind == NodeKind.FloatButton || child.Kind == NodeKind.Watermark) { continue; }
+            flowCount = flowCount + 1;
+            if (child.Flex > 0) {
+                totalFlexV = totalFlexV + child.Flex;
+                minFlexTotal = minFlexTotal + 80 * scale / 100;
+            } else {
+                fixedH = fixedH + child.MeasureHeight(innerW, scale);
+            }
+        }
+        int totalGapV = flowCount > 1 ? gapPx * (flowCount - 1) : 0;
+        int neededH = padT + padB + fixedH + minFlexTotal + totalGapV;
+        bool overflow = neededH > h;
+        node.ContentHeightPx = overflow ? neededH : h;
+        NodeMeasure.ClampScroll(node, scale);
+
+        int sbPad = overflow ? (10 * scale / 100) : 0;
+        int colW = innerW - sbPad;
+        if (colW < 20) { colW = innerW; }
+        int flexAvailV = innerH - fixedH - totalGapV;
+        if (flexAvailV < minFlexTotal) { flexAvailV = minFlexTotal; }
+
+        int curYV = innerY - (overflow ? node.ScrollY : 0);
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            Node child = node.Children[i];
+            if (LayoutAlign.IsAbsolute(child)) { continue; }
+            if (child.Kind == NodeKind.Modal || child.Kind == NodeKind.Toast || child.Kind == NodeKind.Drawer || child.Kind == NodeKind.ContextMenu || child.Kind == NodeKind.FloatButton || child.Kind == NodeKind.Watermark) {
+                child.Layout(x, y, w, h, scale);
+                continue;
+            }
+            int ch = child.Flex > 0
+                ? (totalFlexV > 0 ? (flexAvailV * child.Flex / totalFlexV) : (80 * scale / 100))
+                : child.MeasureHeight(colW, scale);
+            int cw = colW;
+            if (align != 0) {
+                int mw = child.MeasureWidth(scale);
+                if (mw > 0 && mw < colW) { cw = mw; }
+            }
+            child.Layout(innerX, curYV, cw, ch, scale);
+            curYV = curYV + ch + gapPx;
+        }
+        LayoutAlign.ApplyColumnAlign(node, innerX, innerY, colW, innerH, gapPx, justify, align);
+        LayoutAlign.LayoutAbsoluteChildren(node, x, y, w, h, scale);
+    }
+}

@@ -1,0 +1,276 @@
+using System;
+
+namespace Zan.Gui.Native;
+
+// 背景毛玻璃模糊（无除法位移+定点数倒数乘法+亚像素圆角抗锯齿）与抗锯齿矢量线段光栅化。
+public static class SurfaceBlurAndLines {
+    public static void BlurRoundRect(Surface s, int x, int y, int w, int h, int radius, int blurPx) {
+        if (s.pixels == (nint)0 || w <= 8 || h <= 8 || blurPx <= 1) { return; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        int rw = x1 - x0;
+        int rh = y1 - y0;
+        if (rw <= 4 || rh <= 4) { return; }
+
+        int shift = blurPx >= 12 ? 2 : 1;
+        int step = 1 << shift;
+        int sw = (rw + step - 1) >> shift;
+        int sh = (rh + step - 1) >> shift;
+        if (sw < 2) { sw = 2; }
+        if (sh < 2) { sh = 2; }
+        int need = sw * sh;
+        int[]? bs = s.blurSrc;
+        int[]? bt = s.blurTmp;
+        int[] src;
+        int[] tmp;
+        if (bs != null && bt != null && bs.Length >= need && bt.Length >= need) {
+            src = bs;
+            tmp = bt;
+        } else {
+            src = new int[need];
+            tmp = new int[need];
+            s.blurSrc = src;
+            s.blurTmp = tmp;
+        }
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int sy = 0; sy < sh; sy = sy + 1) {
+            int py = y0 + (sy << shift);
+            if (py >= y1) { py = y1 - 1; }
+            int rowOff = py * s.width;
+            int sOff = sy * sw;
+            for (int sx = 0; sx < sw; sx = sx + 1) {
+                int px = x0 + (sx << shift);
+                if (px >= x1) { px = x1 - 1; }
+                src[sOff + sx] = buf[rowOff + px];
+            }
+        }
+
+        int rad = blurPx / (step == 4 ? 5 : 3);
+        if (rad < 2) { rad = 2; }
+        if (rad > 10) { rad = 10; }
+        int win = rad * 2 + 1;
+        int invWin = 65536 / win;
+
+        for (int sy = 0; sy < sh; sy = sy + 1) {
+            int sOff = sy * sw;
+            int sr = 0; int sg = 0; int sb = 0;
+            for (int k = -rad; k <= rad; k = k + 1) {
+                int ix = k < 0 ? 0 : (k >= sw ? sw - 1 : k);
+                int p = src[sOff + ix];
+                sr = sr + ((p >> 16) & 255);
+                sg = sg + ((p >> 8) & 255);
+                sb = sb + (p & 255);
+            }
+            for (int sx = 0; sx < sw; sx = sx + 1) {
+                tmp[sOff + sx] = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
+                int remX = sx - rad;
+                if (remX < 0) { remX = 0; }
+                int addX = sx + rad + 1;
+                if (addX >= sw) { addX = sw - 1; }
+                int pr = src[sOff + remX];
+                int pa = src[sOff + addX];
+                sr = sr + ((pa >> 16) & 255) - ((pr >> 16) & 255);
+                sg = sg + ((pa >> 8) & 255) - ((pr >> 8) & 255);
+                sb = sb + (pa & 255) - (pr & 255);
+            }
+        }
+
+        for (int sx = 0; sx < sw; sx = sx + 1) {
+            int sr = 0; int sg = 0; int sb = 0;
+            for (int k = -rad; k <= rad; k = k + 1) {
+                int iy = k < 0 ? 0 : (k >= sh ? sh - 1 : k);
+                int p = tmp[iy * sw + sx];
+                sr = sr + ((p >> 16) & 255);
+                sg = sg + ((p >> 8) & 255);
+                sb = sb + (p & 255);
+            }
+            for (int sy = 0; sy < sh; sy = sy + 1) {
+                src[sy * sw + sx] = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
+                int remY = sy - rad;
+                if (remY < 0) { remY = 0; }
+                int addY = sy + rad + 1;
+                if (addY >= sh) { addY = sh - 1; }
+                int pr = tmp[remY * sw + sx];
+                int pa = tmp[addY * sw + sx];
+                sr = sr + ((pa >> 16) & 255) - ((pr >> 16) & 255);
+                sg = sg + ((pa >> 8) & 255) - ((pr >> 8) & 255);
+                sb = sb + (pa & 255) - (pr & 255);
+            }
+        }
+
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        double fr = (double)r;
+        double cxL = (double)x + fr;
+        double cxR = (double)(x + w) - fr;
+        double cyT = (double)y + fr;
+        double cyB = (double)(y + h) - fr;
+        int topCornerEnd = y + r;
+        int botCornerStart = y + h - r;
+        int maxSx = sw - 1;
+        int maxSy = sh - 1;
+        int maskShift = step - 1;
+        int fracScale = 256 >> shift;
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            int dyRel = py - y0;
+            int sy0 = dyRel >> shift;
+            if (sy0 > maxSy) { sy0 = maxSy; }
+            int sy1 = sy0 < maxSy ? (sy0 + 1) : maxSy;
+            int wy = (dyRel & maskShift) * fracScale;
+            int iwy = 256 - wy;
+            int sRow0 = sy0 * sw;
+            int sRow1 = sy1 * sw;
+            bool straightRow = r == 0 || (py >= topCornerEnd && py < botCornerStart);
+            double fy = (double)py + 0.5;
+            double dy = fy < cyT ? (cyT - fy) : (fy > cyB ? (fy - cyB) : 0.0);
+            double dy2 = dy * dy;
+            for (int px = x0; px < x1; px = px + 1) {
+                int dxRel = px - x0;
+                int sx0 = dxRel >> shift;
+                if (sx0 > maxSx) { sx0 = maxSx; }
+                int sx1 = sx0 < maxSx ? (sx0 + 1) : maxSx;
+                int wx = (dxRel & maskShift) * fracScale;
+                int iwx = 256 - wx;
+                int p00 = src[sRow0 + sx0];
+                int p10 = src[sRow0 + sx1];
+                int p01 = src[sRow1 + sx0];
+                int p11 = src[sRow1 + sx1];
+                int r0 = (((p00 >> 16) & 255) * iwx + ((p10 >> 16) & 255) * wx) >> 8;
+                int g0 = (((p00 >> 8) & 255) * iwx + ((p10 >> 8) & 255) * wx) >> 8;
+                int b0 = ((p00 & 255) * iwx + (p10 & 255) * wx) >> 8;
+                int r1 = (((p01 >> 16) & 255) * iwx + ((p11 >> 16) & 255) * wx) >> 8;
+                int g1 = (((p01 >> 8) & 255) * iwx + ((p11 >> 8) & 255) * wx) >> 8;
+                int b1 = ((p01 & 255) * iwx + (p11 & 255) * wx) >> 8;
+                int cr = (r0 * iwy + r1 * wy) >> 8;
+                int cg = (g0 * iwy + g1 * wy) >> 8;
+                int cb = (b0 * iwy + b1 * wy) >> 8;
+                int bCol = unchecked((int)0xFF000000U) | (cr << 16) | (cg << 8) | cb;
+                if (straightRow) {
+                    buf[rowOff + px] = bCol;
+                    continue;
+                }
+                double fx = (double)px + 0.5;
+                double dx = fx < cxL ? (cxL - fx) : (fx > cxR ? (fx - cxR) : 0.0);
+                if (dx == 0.0) {
+                    buf[rowOff + px] = bCol;
+                } else {
+                    double dist = Math.Sqrt(dx * dx + dy2);
+                    double cov = fr + 0.5 - dist;
+                    if (cov >= 1.0) {
+                        buf[rowOff + px] = bCol;
+                    } else if (cov > 0.0) {
+                        int a = (int)(cov * 255.0 + 0.5);
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], bCol, a); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 亚像素浮点 SDF 线段写入单通道覆盖率掩码（max 合并，彻底消除曲线/圆弧分段接点处的 Alpha 叠加发黑与毛刺）
+    public static void RasterizeLineToMask(byte[] mask, int mw, int mh, double x0, double y0, double x1, double y1, double thickness) {
+        double halfTh = (thickness > 0.5 ? thickness : 0.5) * 0.5;
+        int pad = (int)Math.Ceiling(halfTh) + 2;
+        double minX = x0 < x1 ? x0 : x1;
+        double minY = y0 < y1 ? y0 : y1;
+        double maxX = x0 > x1 ? x0 : x1;
+        double maxY = y0 > y1 ? y0 : y1;
+        int bx0 = (int)Math.Floor(minX) - pad;
+        int by0 = (int)Math.Floor(minY) - pad;
+        int bx1 = (int)Math.Ceiling(maxX) + pad + 1;
+        int by1 = (int)Math.Ceiling(maxY) + pad + 1;
+        if (bx0 < 0) { bx0 = 0; }
+        if (by0 < 0) { by0 = 0; }
+        if (bx1 > mw) { bx1 = mw; }
+        if (by1 > mh) { by1 = mh; }
+        if (bx0 >= bx1 || by0 >= by1) { return; }
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double len2 = dx * dx + dy * dy;
+        for (int py = by0; py < by1; py = py + 1) {
+            int rowOff = py * mw;
+            double fy = (double)py + 0.5;
+            for (int px = bx0; px < bx1; px = px + 1) {
+                double fx = (double)px + 0.5;
+                double dist = 0.0;
+                if (len2 < 0.0001) {
+                    double ex = fx - x0;
+                    double ey = fy - y0;
+                    dist = Math.Sqrt(ex * ex + ey * ey);
+                } else {
+                    double t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
+                    if (t < 0.0) { t = 0.0; }
+                    if (t > 1.0) { t = 1.0; }
+                    double ex = fx - (x0 + t * dx);
+                    double ey = fy - (y0 + t * dy);
+                    dist = Math.Sqrt(ex * ex + ey * ey);
+                }
+                double cov = halfTh + 0.5 - dist;
+                if (cov > 0.0) {
+                    int c = cov >= 1.0 ? 255 : (int)(cov * 255.0 + 0.5);
+                    int idx = rowOff + px;
+                    if (c > (int)mask[idx]) { mask[idx] = (byte)c; }
+                }
+            }
+        }
+    }
+
+    public static void DrawLineF(Surface s, double x0, double y0, double x1, double y1, double thickness, int argb) {
+        if (s.pixels == (nint)0) { return; }
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0) { return; }
+        double halfTh = (thickness > 0.5 ? thickness : 0.5) * 0.5;
+        int pad = (int)Math.Ceiling(halfTh) + 2;
+        double minX = x0 < x1 ? x0 : x1;
+        double minY = y0 < y1 ? y0 : y1;
+        double maxX = x0 > x1 ? x0 : x1;
+        double maxY = y0 > y1 ? y0 : y1;
+        int bx0 = (int)Math.Floor(minX) - pad;
+        int by0 = (int)Math.Floor(minY) - pad;
+        int bx1 = (int)Math.Ceiling(maxX) + pad + 1;
+        int by1 = (int)Math.Ceiling(maxY) + pad + 1;
+        if (bx0 < s.clipX0) { bx0 = s.clipX0; }
+        if (by0 < s.clipY0) { by0 = s.clipY0; }
+        if (bx1 > s.clipX1) { bx1 = s.clipX1; }
+        if (by1 > s.clipY1) { by1 = s.clipY1; }
+        if (bx0 >= bx1 || by0 >= by1) { return; }
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double len2 = dx * dx + dy * dy;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = by0; py < by1; py = py + 1) {
+            int rowOff = py * s.width;
+            double fy = (double)py + 0.5;
+            for (int px = bx0; px < bx1; px = px + 1) {
+                double fx = (double)px + 0.5;
+                double dist = 0.0;
+                if (len2 < 0.0001) {
+                    double ex = fx - x0;
+                    double ey = fy - y0;
+                    dist = Math.Sqrt(ex * ex + ey * ey);
+                } else {
+                    double t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
+                    if (t < 0.0) { t = 0.0; }
+                    if (t > 1.0) { t = 1.0; }
+                    double ex = fx - (x0 + t * dx);
+                    double ey = fy - (y0 + t * dy);
+                    dist = Math.Sqrt(ex * ex + ey * ey);
+                }
+                double cov = halfTh + 0.5 - dist;
+                if (cov > 0.0) {
+                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
+                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                }
+            }
+        }
+    }
+
+    // SDF 抗锯齿圆帽线段（像素中心精确对齐，用于矢量图标、图表连线与自定义路径）。
+    public static void DrawLine(Surface s, int x0, int y0, int x1, int y1, int thickness, int argb) {
+        SurfaceBlurAndLines.DrawLineF(s, (double)x0 + 0.5, (double)y0 + 0.5, (double)x1 + 0.5, (double)y1 + 0.5, (double)(thickness > 1 ? thickness : 1), argb);
+    }
+}

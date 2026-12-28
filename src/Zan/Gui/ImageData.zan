@@ -1,0 +1,236 @@
+using System;
+using System.IO;
+using Zan.Gui.Native;
+
+namespace Zan.Gui;
+
+// 纯内存 ARGB32 图像数据，供 <image bind="..." /> 跨渲染/逻辑双线程安全传递。
+// 支持从磁盘加载 BMP/PNG/JPEG（macOS ImageIO / Windows GDI+ / 纯 Zan 无依赖 BMP 解码）。
+public class ImageData {
+    public int Width;
+    public int Height;
+    public int[] Pixels;
+
+    public ImageData(int width, int height, int[] pixels) {
+        this.Width = width > 0 ? width : 1;
+        this.Height = height > 0 ? height : 1;
+        this.Pixels = pixels;
+    }
+
+    public static ImageData CreateGradient(int w, int h, int colorA, int colorB) {
+        int cw = w > 0 ? w : 64;
+        int ch = h > 0 ? h : 64;
+        int[] px = new int[cw * ch];
+        int ar = (colorA >> 16) & 255;
+        int ag = (colorA >> 8) & 255;
+        int ab = colorA & 255;
+        int br = (colorB >> 16) & 255;
+        int bg = (colorB >> 8) & 255;
+        int bb = colorB & 255;
+        for (int y = 0; y < ch; y = y + 1) {
+            for (int x = 0; x < cw; x = x + 1) {
+                int t = (x + y) * 255 / (cw + ch);
+                int r = ar + (br - ar) * t / 255;
+                int g = ag + (bg - ag) * t / 255;
+                int b = ab + (bb - ab) * t / 255;
+                px[y * cw + x] = unchecked((int)0xFF000000U) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return new ImageData(cw, ch, px);
+    }
+
+    public static ImageData? FromFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) { return null; }
+        byte[] data = File.ReadAllBytes(path);
+        if (data.Length < 8) { return null; }
+        // 1. 纯 Zan 无依赖 24/32-bit BMP 解码（全平台通用）
+        if (data.Length >= 54 && data[0] == (byte)'B' && data[1] == (byte)'M') {
+            ImageData? bmp = ImageData.DecodeBmp(data);
+            if (bmp != null) { return bmp; }
+        }
+        // 2. macOS ImageIO（原生解码 PNG/JPEG/WebP/GIF/TIFF）
+        if (PlatformHost.IsMacOS()) {
+            ImageData? macImg = ImageData.LoadViaMacImageIo(data);
+            if (macImg != null) { return macImg; }
+        }
+        // 3. Windows GDI+（非 Windows 平台 Load("gdiplus.dll") 返回 0，自动跳过）
+        ImageData? winImg = ImageData.LoadViaWinGdiPlus(path);
+        if (winImg != null) { return winImg; }
+        return null;
+    }
+
+    private static int ReadLE32(byte[] d, int o) {
+        return ((int)d[o] & 0xFF) | (((int)d[o + 1] & 0xFF) << 8) | (((int)d[o + 2] & 0xFF) << 16) | (((int)d[o + 3] & 0xFF) << 24);
+    }
+
+    private static int ReadLE16(byte[] d, int o) {
+        return ((int)d[o] & 0xFF) | (((int)d[o + 1] & 0xFF) << 8);
+    }
+
+    private static ImageData? DecodeBmp(byte[] data) {
+        int pixelOffset = ImageData.ReadLE32(data, 10);
+        int w = ImageData.ReadLE32(data, 18);
+        int rawH = ImageData.ReadLE32(data, 22);
+        int bpp = ImageData.ReadLE16(data, 28);
+        int comp = ImageData.ReadLE32(data, 30);
+        bool topDown = rawH < 0;
+        int h = topDown ? -rawH : rawH;
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) { return null; }
+        int rowStride = ((w * bpp + 31) / 32) * 4;
+        if (pixelOffset < 0 || pixelOffset + rowStride * h > data.Length) { return null; }
+        int[] px = new int[w * h];
+        for (int y = 0; y < h; y = y + 1) {
+            int srcY = topDown ? y : (h - 1 - y);
+            int srcRow = pixelOffset + srcY * rowStride;
+            int dstRow = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                int so = srcRow + x * (bpp / 8);
+                int b = (int)data[so] & 0xFF;
+                int g = (int)data[so + 1] & 0xFF;
+                int r = (int)data[so + 2] & 0xFF;
+                int a = bpp == 32 ? ((int)data[so + 3] & 0xFF) : 255;
+                px[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return new ImageData(w, h, px);
+    }
+
+    private static ImageData? LoadViaMacImageIo(byte[] data) {
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint iio = Interop.Load("/System/Library/Frameworks/ImageIO.framework/ImageIO");
+        if (cf == (nint)0 || cg == (nint)0 || iio == (nint)0) { return null; }
+        nint fnCfData = Interop.Symbol(cf, "CFDataCreate");
+        nint fnCfRel = Interop.Symbol(cf, "CFRelease");
+        nint fnSrcCreate = Interop.Symbol(iio, "CGImageSourceCreateWithData");
+        nint fnSrcImg = Interop.Symbol(iio, "CGImageSourceCreateImageAtIndex");
+        nint fnImgW = Interop.Symbol(cg, "CGImageGetWidth");
+        nint fnImgH = Interop.Symbol(cg, "CGImageGetHeight");
+        nint fnImgRel = Interop.Symbol(cg, "CGImageRelease");
+        nint fnCsRgb = Interop.Symbol(cg, "CGColorSpaceCreateDeviceRGB");
+        nint fnCsRel = Interop.Symbol(cg, "CGColorSpaceRelease");
+        nint fnCtxCreate = Interop.Symbol(cg, "CGBitmapContextCreate");
+        nint fnCtxDraw = Interop.Symbol(cg, "CGContextDrawImage");
+        nint fnCtxRel = Interop.Symbol(cg, "CGContextRelease");
+        if (fnCfData == (nint)0 || fnSrcCreate == (nint)0 || fnSrcImg == (nint)0 || fnCtxCreate == (nint)0 || fnCtxDraw == (nint)0) { return null; }
+
+        nint rawBuf = NativeMemory.Alloc(data.Length);
+        if (rawBuf == (nint)0) { return null; }
+        try {
+            Span<byte> rawSpan = new Span<byte>(rawBuf, data.Length);
+            for (int i = 0; i < data.Length; i = i + 1) { rawSpan[i] = data[i]; }
+            nint cfData = NativeMemory.InvokeWithCC<nint>("c", fnCfData, (nint)0, rawBuf, (long)data.Length);
+            if (cfData == (nint)0) { return null; }
+            nint src = NativeMemory.InvokeWithCC<nint>("c", fnSrcCreate, cfData, (nint)0);
+            if (fnCfRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCfRel, cfData); }
+            if (src == (nint)0) { return null; }
+            nint cgImg = NativeMemory.InvokeWithCC<nint>("c", fnSrcImg, src, 0L, (nint)0);
+            if (fnCfRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCfRel, src); }
+            if (cgImg == (nint)0) { return null; }
+            int w = (int)NativeMemory.InvokeWithCC<long>("c", fnImgW, cgImg);
+            int h = (int)NativeMemory.InvokeWithCC<long>("c", fnImgH, cgImg);
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+                if (fnImgRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnImgRel, cgImg); }
+                return null;
+            }
+            nint pxBuf = NativeMemory.Alloc(w * h * 4);
+            nint cs = NativeMemory.InvokeWithCC<nint>("c", fnCsRgb);
+            ImageData? result = null;
+            if (pxBuf != (nint)0 && cs != (nint)0) {
+                NativeMemory.Fill(pxBuf, 0, w * h * 4);
+                // kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst = 0x2002 (BGRA32)
+                nint ctx = NativeMemory.InvokeWithCC<nint>("c", fnCtxCreate, pxBuf, (long)w, (long)h, 8L, (long)(w * 4), cs, 0x2002U);
+                if (ctx != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", fnCtxDraw, ctx, 0.0, 0.0, (double)w, (double)h, cgImg);
+                    if (fnCtxRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCtxRel, ctx); }
+                    int[] arr = new int[w * h];
+                    Span<int> srcPx = new Span<int>(pxBuf, w * h);
+                    for (int i = 0; i < w * h; i = i + 1) { arr[i] = srcPx[i]; }
+                    result = new ImageData(w, h, arr);
+                }
+            }
+            if (cs != (nint)0 && fnCsRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCsRel, cs); }
+            if (pxBuf != (nint)0) { NativeMemory.Free(pxBuf); }
+            if (fnImgRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnImgRel, cgImg); }
+            return result;
+        } finally {
+            NativeMemory.Free(rawBuf);
+        }
+    }
+
+    private static ImageData? LoadViaWinGdiPlus(string path) {
+        nint gdi = Interop.Load("gdiplus.dll");
+        if (gdi == (nint)0) { return null; }
+        nint fnStart = Interop.Symbol(gdi, "GdiplusStartup");
+        nint fnShut = Interop.Symbol(gdi, "GdiplusShutdown");
+        nint fnLoad = Interop.Symbol(gdi, "GdipCreateBitmapFromFile");
+        nint fnW = Interop.Symbol(gdi, "GdipGetImageWidth");
+        nint fnH = Interop.Symbol(gdi, "GdipGetImageHeight");
+        nint fnLock = Interop.Symbol(gdi, "GdipBitmapLockBits");
+        nint fnUnlock = Interop.Symbol(gdi, "GdipBitmapUnlockBits");
+        nint fnDisp = Interop.Symbol(gdi, "GdipDisposeImage");
+        if (fnStart == (nint)0 || fnLoad == (nint)0 || fnLock == (nint)0 || fnUnlock == (nint)0) { return null; }
+
+        nint tokenBox = NativeMemory.Alloc(8);
+        nint startIn = NativeMemory.Alloc(24);
+        nint bmpBox = NativeMemory.Alloc(8);
+        nint wBox = NativeMemory.Alloc(4);
+        nint hBox = NativeMemory.Alloc(4);
+        nint rect = NativeMemory.Alloc(16);
+        nint bdata = NativeMemory.Alloc(40);
+        int wpLen;
+        nint wPath = Zan.Gui.Native.Win.TextRasterizer.Utf8ToUtf16(path, out wpLen);
+        ImageData? result = null;
+        try {
+            if (tokenBox != (nint)0 && startIn != (nint)0 && bmpBox != (nint)0 && wBox != (nint)0 && hBox != (nint)0 && rect != (nint)0 && bdata != (nint)0 && wPath != (nint)0) {
+                NativeMemory.Fill(startIn, 0, 24);
+                Marshal.WriteInt32(startIn, 0, 1);
+                Marshal.WriteIntPtr(tokenBox, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnStart, tokenBox, startIn, (nint)0) == 0) {
+                    nint token = Marshal.ReadIntPtr(tokenBox, 0);
+                    Marshal.WriteIntPtr(bmpBox, 0, (nint)0);
+                    if (NativeMemory.InvokeWithCC<int>("c", fnLoad, wPath, bmpBox) == 0) {
+                        nint bmp = Marshal.ReadIntPtr(bmpBox, 0);
+                        if (bmp != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", fnW, bmp, wBox);
+                            NativeMemory.InvokeWithCC<int>("c", fnH, bmp, hBox);
+                            int w = Marshal.ReadInt32(wBox, 0);
+                            int h = Marshal.ReadInt32(hBox, 0);
+                            if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                                Marshal.WriteInt32(rect, 0, 0); Marshal.WriteInt32(rect, 4, 0);
+                                Marshal.WriteInt32(rect, 8, w); Marshal.WriteInt32(rect, 12, h);
+                                NativeMemory.Fill(bdata, 0, 40);
+                                // ImageLockModeRead = 1, PixelFormat32bppARGB = 0x26200A
+                                if (NativeMemory.InvokeWithCC<int>("c", fnLock, bmp, rect, 1, 0x26200A, bdata) == 0) {
+                                    int stride = Marshal.ReadInt32(bdata, 8);
+                                    nint scan0 = Marshal.ReadIntPtr(bdata, 16);
+                                    if (scan0 != (nint)0) {
+                                        int[] arr = new int[w * h];
+                                        for (int y = 0; y < h; y = y + 1) {
+                                            Span<int> row = new Span<int>(scan0 + (nint)(y * stride), w);
+                                            for (int x = 0; x < w; x = x + 1) { arr[y * w + x] = row[x]; }
+                                        }
+                                        result = new ImageData(w, h, arr);
+                                    }
+                                    NativeMemory.InvokeWithCC<int>("c", fnUnlock, bmp, bdata);
+                                }
+                            }
+                            if (fnDisp != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDisp, bmp); }
+                        }
+                    }
+                    if (fnShut != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnShut, token); }
+                }
+            }
+        } finally {
+            if (tokenBox != (nint)0) { NativeMemory.Free(tokenBox); }
+            if (startIn != (nint)0) { NativeMemory.Free(startIn); }
+            if (bmpBox != (nint)0) { NativeMemory.Free(bmpBox); }
+            if (wBox != (nint)0) { NativeMemory.Free(wBox); }
+            if (hBox != (nint)0) { NativeMemory.Free(hBox); }
+            if (rect != (nint)0) { NativeMemory.Free(rect); }
+            if (bdata != (nint)0) { NativeMemory.Free(bdata); }
+            if (wPath != (nint)0) { NativeMemory.Free(wPath); }
+        }
+        return result;
+    }
+}

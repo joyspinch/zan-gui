@@ -1,0 +1,865 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Linux;
+
+// Linux POSIX / X11 完整桌面系统外壳实现（零 #if）：
+// - 单实例 flock 互斥锁
+// - 系统托盘（运行时 dlopen libayatana-appindicator3 / libappindicator3 + GTK3 菜单）
+// - 系统通知（libnotify.so.4 优先，notify-send 兜底）
+// - 全局快捷键（X11 XGrabKey / XUngrabKey + WindowHost.DrainEvents 分发）
+// - 窗口图标（_NET_WM_ICON）、闪烁（_NET_WM_STATE_DEMANDS_ATTENTION）、置顶（_NET_WM_STATE_ABOVE）、
+//   无边框/透明/工具窗（_MOTIF_WM_HINTS / _NET_WM_WINDOW_OPACITY / _NET_WM_WINDOW_TYPE_UTILITY）、
+//   最小最大尺寸（WM_NORMAL_HINTS）、最大化状态、位置尺寸与多屏查询
+// - 文件夹/多文件对话框（zenity / kdialog）、CUPS 打印（lp）、跨进程富剪贴板（xclip/wl-copy）、
+//   系统深浅色检测（gsettings / GTK_THEME）、OpenUrl（xdg-open）、开机自启（~/.config/autostart/*.desktop）
+public class ShellHost : IShellHost {
+    private bool ready;
+    private nint fnOpen;
+    private nint fnFlock;
+    private nint fnClose;
+    private nint fnPopen;
+    private nint fnFgets;
+    private nint fnPclose;
+    private nint fnSystem;
+
+    private nint fnXGrabKey;
+    private nint fnXUngrabKey;
+    private nint fnXKeysymToKeycode;
+    private nint fnXMoveWindow;
+    private nint fnXResizeWindow;
+    private nint fnXDisplayWidth;
+    private nint fnXDisplayHeight;
+    private nint fnXSendEvent;
+    private nint fnXFlush;
+    private nint fnXGetWindowAttributes;
+    private nint fnXTranslateCoordinates;
+    private nint fnXChangeProperty;
+    private nint fnXGetWindowProperty;
+    private nint fnXFree;
+
+    private nint fnNotifyInit;
+    private nint fnNotifyNew;
+    private nint fnNotifyShow;
+    private bool notifyInited;
+
+    // AppIndicator + GTK3 托盘动态加载
+    private nint fnGtkInitCheck;
+    private nint fnGtkMenuNew;
+    private nint fnGtkMenuItemNew;
+    private nint fnGtkSepItemNew;
+    private nint fnGtkMenuShellAppend;
+    private nint fnGtkWidgetShowAll;
+    private nint fnAppIndNew;
+    private nint fnAppIndSetStatus;
+    private nint fnAppIndSetMenu;
+    private nint fnAppIndSetTitle;
+    private nint fnAppIndSetIcon;
+    private bool gtkInited;
+
+    private int lockFd = -1;
+    private byte[]? memImg;
+    private int memImgW;
+    private int memImgH;
+    private string[] memFiles = new string[0];
+
+    private List<int> trayIds = new List<int>();
+    private List<nint> trayInds = new List<nint>();
+
+    private static List<int> hkIds = new List<int>();
+    private static List<nint> hkHwnds = new List<nint>();
+    private static List<int> hkKeys = new List<int>();
+    private static List<int> hkMods = new List<int>();
+    private static List<int> hkKeycodes = new List<int>();
+    private static List<NativeEvent> pendingEvents = new List<NativeEvent>();
+    private static bool lastDarkKnown;
+    private static bool lastDarkMode;
+    private static long lastThemePollMs;
+
+    internal static void DrainPendingEvents(List<NativeEvent> dst) {
+        if (ShellHost.pendingEvents.Count > 0) {
+            for (int i = 0; i < ShellHost.pendingEvents.Count; i = i + 1) {
+                dst.Add(ShellHost.pendingEvents[i]);
+            }
+            ShellHost.pendingEvents.Clear();
+        }
+        long nowMs = Stopwatch.GetMilliseconds();
+        if (!ShellHost.lastDarkKnown || nowMs - ShellHost.lastThemePollMs >= 2000) {
+            ShellHost.lastThemePollMs = nowMs;
+            bool curDark = ShellHost.DetectDarkModeFast();
+            if (ShellHost.lastDarkKnown && curDark != ShellHost.lastDarkMode) {
+                WindowHost? wh = WindowHost.activeInstance;
+                nint hwnd = wh != null ? wh.PrimaryWin() : (nint)0;
+                dst.Add(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, curDark ? 1 : 0, 0, hwnd));
+            }
+            ShellHost.lastDarkMode = curDark;
+            ShellHost.lastDarkKnown = true;
+        }
+    }
+
+    internal static int TryMatchGlobalHotkey(int mappedKey, int mods, out nint ownerHwnd) {
+        ownerHwnd = (nint)0;
+        for (int i = 0; i < ShellHost.hkIds.Count; i = i + 1) {
+            if (ShellHost.hkKeys[i] == mappedKey && ShellHost.hkMods[i] == mods) {
+                ownerHwnd = ShellHost.hkHwnds[i];
+                return ShellHost.hkIds[i];
+            }
+        }
+        return -1;
+    }
+
+    private void EnsureInit() {
+        if (this.ready) { return; }
+        this.ready = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc != (nint)0) {
+            this.fnOpen = Interop.Symbol(libc, "open");
+            this.fnFlock = Interop.Symbol(libc, "flock");
+            this.fnClose = Interop.Symbol(libc, "close");
+            this.fnPopen = Interop.Symbol(libc, "popen");
+            this.fnFgets = Interop.Symbol(libc, "fgets");
+            this.fnPclose = Interop.Symbol(libc, "pclose");
+            this.fnSystem = Interop.Symbol(libc, "system");
+        }
+        nint x11 = Interop.Load("libX11.so.6");
+        if (x11 != (nint)0) {
+            this.fnXGrabKey = Interop.Symbol(x11, "XGrabKey");
+            this.fnXUngrabKey = Interop.Symbol(x11, "XUngrabKey");
+            this.fnXKeysymToKeycode = Interop.Symbol(x11, "XKeysymToKeycode");
+            this.fnXMoveWindow = Interop.Symbol(x11, "XMoveWindow");
+            this.fnXResizeWindow = Interop.Symbol(x11, "XResizeWindow");
+            this.fnXDisplayWidth = Interop.Symbol(x11, "XDisplayWidth");
+            this.fnXDisplayHeight = Interop.Symbol(x11, "XDisplayHeight");
+            this.fnXSendEvent = Interop.Symbol(x11, "XSendEvent");
+            this.fnXFlush = Interop.Symbol(x11, "XFlush");
+            this.fnXGetWindowAttributes = Interop.Symbol(x11, "XGetWindowAttributes");
+            this.fnXTranslateCoordinates = Interop.Symbol(x11, "XTranslateCoordinates");
+            this.fnXChangeProperty = Interop.Symbol(x11, "XChangeProperty");
+            this.fnXGetWindowProperty = Interop.Symbol(x11, "XGetWindowProperty");
+            this.fnXFree = Interop.Symbol(x11, "XFree");
+        }
+        nint notify = Interop.Load("libnotify.so.4");
+        if (notify != (nint)0) {
+            this.fnNotifyInit = Interop.Symbol(notify, "notify_init");
+            this.fnNotifyNew = Interop.Symbol(notify, "notify_notification_new");
+            this.fnNotifyShow = Interop.Symbol(notify, "notify_notification_show");
+        }
+        nint gtk = Interop.Load("libgtk-3.so.0");
+        if (gtk != (nint)0) {
+            this.fnGtkInitCheck = Interop.Symbol(gtk, "gtk_init_check");
+            this.fnGtkMenuNew = Interop.Symbol(gtk, "gtk_menu_new");
+            this.fnGtkMenuItemNew = Interop.Symbol(gtk, "gtk_menu_item_new_with_label");
+            this.fnGtkSepItemNew = Interop.Symbol(gtk, "gtk_separator_menu_item_new");
+            this.fnGtkMenuShellAppend = Interop.Symbol(gtk, "gtk_menu_shell_append");
+            this.fnGtkWidgetShowAll = Interop.Symbol(gtk, "gtk_widget_show_all");
+        }
+        nint ind = Interop.Load("libayatana-appindicator3.so.1");
+        if (ind == (nint)0) { ind = Interop.Load("libappindicator3.so.1"); }
+        if (ind != (nint)0) {
+            this.fnAppIndNew = Interop.Symbol(ind, "app_indicator_new");
+            this.fnAppIndSetStatus = Interop.Symbol(ind, "app_indicator_set_status");
+            this.fnAppIndSetMenu = Interop.Symbol(ind, "app_indicator_set_menu");
+            this.fnAppIndSetTitle = Interop.Symbol(ind, "app_indicator_set_title");
+            this.fnAppIndSetIcon = Interop.Symbol(ind, "app_indicator_set_icon");
+        }
+    }
+
+    private static string SanitizeArg(string s) {
+        if (s == null || s == "") { return ""; }
+        return s.Replace("'", "").Replace("\"", "").Replace("`", "").Replace("$", "");
+    }
+
+    private string RunShellOutput(string cmd) {
+        if (this.fnPopen == (nint)0 || this.fnFgets == (nint)0 || this.fnPclose == (nint)0) { return ""; }
+        nint pCmd = Marshal.StringToHGlobalUtf8(cmd);
+        nint pMode = Marshal.StringToHGlobalUtf8("r");
+        nint buf = NativeMemory.Alloc(4096);
+        string acc = "";
+        try {
+            if (pCmd != (nint)0 && pMode != (nint)0 && buf != (nint)0) {
+                nint fp = NativeMemory.InvokeWithCC<nint>("c", this.fnPopen, pCmd, pMode);
+                if (fp != (nint)0) {
+                    while (NativeMemory.InvokeWithCC<nint>("c", this.fnFgets, buf, 4095, fp) != (nint)0) {
+                        string? chunk = Marshal.PtrToStringUtf8(buf);
+                        if (chunk != null) { acc = acc + chunk; }
+                    }
+                    NativeMemory.InvokeWithCC<int>("c", this.fnPclose, fp);
+                }
+            }
+        } finally {
+            if (pCmd != (nint)0) { Marshal.FreeHGlobal(pCmd); }
+            if (pMode != (nint)0) { Marshal.FreeHGlobal(pMode); }
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+        return acc.Trim();
+    }
+
+    private bool RunShellCmd(string cmd) {
+        if (this.fnSystem == (nint)0 || cmd == null || cmd == "") { return false; }
+        nint pCmd = Marshal.StringToHGlobalUtf8(cmd);
+        if (pCmd == (nint)0) { return false; }
+        try { return NativeMemory.InvokeWithCC<int>("c", this.fnSystem, pCmd) == 0; }
+        finally { Marshal.FreeHGlobal(pCmd); }
+    }
+
+    private int FindTrayIdx(int id) {
+        for (int i = 0; i < this.trayIds.Count; i = i + 1) {
+            if (this.trayIds[i] == id) { return i; }
+        }
+        return -1;
+    }
+
+    public bool CreateTray(int id, nint ownerHwnd, string tooltip, byte[]? rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        nint handle = (nint)0;
+        if (this.fnAppIndNew != (nint)0) {
+            if (!this.gtkInited && this.fnGtkInitCheck != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnGtkInitCheck, (nint)0, (nint)0);
+                this.gtkInited = true;
+            }
+            nint pId = Marshal.StringToHGlobalUtf8("zan-gui-tray-" + id.ToString());
+            nint pIcon = Marshal.StringToHGlobalUtf8("applications-system");
+            try {
+                handle = NativeMemory.InvokeWithCC<nint>("c", this.fnAppIndNew, pId, pIcon, 0);
+                if (handle != (nint)0) {
+                    if (this.fnAppIndSetStatus != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetStatus, handle, 1); }
+                    if (this.fnAppIndSetTitle != (nint)0 && tooltip != null && tooltip != "") {
+                        nint pTip = Marshal.StringToHGlobalUtf8(tooltip);
+                        if (pTip != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetTitle, handle, pTip);
+                            Marshal.FreeHGlobal(pTip);
+                        }
+                    }
+                }
+            } finally {
+                if (pId != (nint)0) { Marshal.FreeHGlobal(pId); }
+                if (pIcon != (nint)0) { Marshal.FreeHGlobal(pIcon); }
+            }
+        }
+        int idx = this.FindTrayIdx(id);
+        if (idx >= 0) { this.trayInds[idx] = handle; }
+        else { this.trayIds.Add(id); this.trayInds.Add(handle); }
+        return true;
+    }
+
+    public void UpdateTrayTooltip(int id, string tooltip) {
+        this.EnsureInit();
+        int idx = this.FindTrayIdx(id);
+        if (idx < 0 || this.trayInds[idx] == (nint)0 || this.fnAppIndSetTitle == (nint)0) { return; }
+        nint pTip = Marshal.StringToHGlobalUtf8(tooltip != null ? tooltip : "");
+        if (pTip != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetTitle, this.trayInds[idx], pTip);
+            Marshal.FreeHGlobal(pTip);
+        }
+    }
+
+    public void UpdateTrayIcon(int id, byte[] rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        int idx = this.FindTrayIdx(id);
+        if (idx < 0 || this.trayInds[idx] == (nint)0 || this.fnAppIndSetIcon == (nint)0 || rgba == null || iconW <= 0 || iconH <= 0) { return; }
+        string bmpPath = "/tmp/zan_tray_" + id.ToString() + ".ppm";
+        if (ShellHost.WritePpmFile(bmpPath, rgba, iconW, iconH)) {
+            nint pIcon = Marshal.StringToHGlobalUtf8(bmpPath);
+            if (pIcon != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetIcon, this.trayInds[idx], pIcon);
+                Marshal.FreeHGlobal(pIcon);
+            }
+        }
+    }
+
+    public void SetTrayMenu(int id, string[] items) {
+        this.EnsureInit();
+        int idx = this.FindTrayIdx(id);
+        if (idx < 0 || this.trayInds[idx] == (nint)0 || this.fnGtkMenuNew == (nint)0 || this.fnAppIndSetMenu == (nint)0 || items == null) { return; }
+        nint menu = NativeMemory.InvokeWithCC<nint>("c", this.fnGtkMenuNew);
+        if (menu == (nint)0) { return; }
+        for (int i = 0; i < items.Length; i = i + 1) {
+            string label = items[i];
+            nint mi = (nint)0;
+            if ((label == "-" || label == "---") && this.fnGtkSepItemNew != (nint)0) {
+                mi = NativeMemory.InvokeWithCC<nint>("c", this.fnGtkSepItemNew);
+            } else if (this.fnGtkMenuItemNew != (nint)0) {
+                nint pLbl = Marshal.StringToHGlobalUtf8(label);
+                if (pLbl != (nint)0) {
+                    mi = NativeMemory.InvokeWithCC<nint>("c", this.fnGtkMenuItemNew, pLbl);
+                    Marshal.FreeHGlobal(pLbl);
+                }
+            }
+            if (mi != (nint)0 && this.fnGtkMenuShellAppend != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnGtkMenuShellAppend, menu, mi);
+            }
+        }
+        if (this.fnGtkWidgetShowAll != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGtkWidgetShowAll, menu); }
+        NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetMenu, this.trayInds[idx], menu);
+    }
+
+    public void RemoveTray(int id) {
+        this.EnsureInit();
+        int idx = this.FindTrayIdx(id);
+        if (idx < 0) { return; }
+        if (this.trayInds[idx] != (nint)0 && this.fnAppIndSetStatus != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnAppIndSetStatus, this.trayInds[idx], 0); // APP_INDICATOR_STATUS_PASSIVE
+        }
+        this.trayIds.RemoveAt(idx);
+        this.trayInds.RemoveAt(idx);
+    }
+
+    public void ShowNotification(nint ownerHwnd, string title, string body) {
+        this.EnsureInit();
+        string t = title != null ? title : "";
+        string b = body != null ? body : "";
+        if (this.fnNotifyInit != (nint)0 && this.fnNotifyNew != (nint)0 && this.fnNotifyShow != (nint)0) {
+            if (!this.notifyInited) {
+                nint appName = Marshal.StringToHGlobalUtf8("Zan.Gui");
+                if (appName != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnNotifyInit, appName);
+                    Marshal.FreeHGlobal(appName);
+                }
+                this.notifyInited = true;
+            }
+            nint pT = Marshal.StringToHGlobalUtf8(t);
+            nint pB = Marshal.StringToHGlobalUtf8(b);
+            try {
+                nint notif = NativeMemory.InvokeWithCC<nint>("c", this.fnNotifyNew, pT, pB, (nint)0);
+                if (notif != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnNotifyShow, notif, (nint)0);
+                    return;
+                }
+            } finally {
+                if (pT != (nint)0) { Marshal.FreeHGlobal(pT); }
+                if (pB != (nint)0) { Marshal.FreeHGlobal(pB); }
+            }
+        }
+        this.RunShellCmd("notify-send '" + ShellHost.SanitizeArg(t) + "' '" + ShellHost.SanitizeArg(b) + "' >/dev/null 2>&1 &");
+    }
+
+    public bool TryAcquireSingleInstance(string appId, string existingWindowTitle) {
+        this.EnsureInit();
+        if (this.fnOpen == (nint)0 || this.fnFlock == (nint)0) { return true; }
+        string path = "/tmp/zan_gui_" + (appId != null && appId != "" ? appId : "default") + ".lock";
+        nint p = Marshal.StringToHGlobalUtf8(path);
+        try {
+            int fd = NativeMemory.InvokeWithCC<int>("c", this.fnOpen, p, 0x42, 0x180);
+            if (fd < 0) { return true; }
+            int rc = NativeMemory.InvokeWithCC<int>("c", this.fnFlock, fd, 6);
+            if (rc != 0) {
+                if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
+                return false;
+            }
+            this.lockFd = fd;
+            return true;
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    public void ReleaseSingleInstance() {
+        if (this.lockFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.lockFd);
+            this.lockFd = -1;
+        }
+    }
+
+    public void SetWindowIcon(nint hwnd, byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || rgba == null || w <= 0 || h <= 0 || rgba.Length < w * h * 4 || this.fnXChangeProperty == (nint)0) { return; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return; }
+        long atomIcon = wh.InternAtom("_NET_WM_ICON");
+        if (atomIcon == 0L) { return; }
+        int count = 2 + w * h;
+        nint buf = NativeMemory.Alloc(count * 8);
+        if (buf == (nint)0) { return; }
+        try {
+            Marshal.WriteInt64(buf, 0, (long)w);
+            Marshal.WriteInt64(buf, 8, (long)h);
+            for (int i = 0; i < w * h; i = i + 1) {
+                int o = i * 4;
+                long r = (long)((int)rgba[o] & 0xFF);
+                long g = (long)((int)rgba[o + 1] & 0xFF);
+                long b = (long)((int)rgba[o + 2] & 0xFF);
+                long a = (long)((int)rgba[o + 3] & 0xFF);
+                long argb = (a << 24) | (r << 16) | (g << 8) | b;
+                Marshal.WriteInt64(buf, (2 + i) * 8, argb);
+            }
+            // XA_CARDINAL = 6, format = 32, PropModeReplace = 0
+            NativeMemory.InvokeWithCC<int>("c", this.fnXChangeProperty, dpy, hwnd, atomIcon, 6L, 32, 0, buf, count);
+            if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+
+    private void SendNetWmState(nint hwnd, long action, long atom1, long atom2) {
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXSendEvent == (nint)0) { return; }
+        nint dpy = wh.Display();
+        nint root = wh.RootWin();
+        long atomState = wh.InternAtom("_NET_WM_STATE");
+        if (dpy == (nint)0 || root == (nint)0 || atomState == 0L || atom1 == 0L) { return; }
+        nint msg = NativeMemory.Alloc(192);
+        if (msg == (nint)0) { return; }
+        try {
+            NativeMemory.Fill(msg, 0, 192);
+            Marshal.WriteInt32(msg, 0, 33);
+            Marshal.WriteIntPtr(msg, 32, hwnd);
+            Marshal.WriteInt64(msg, 40, atomState);
+            Marshal.WriteInt32(msg, 48, 32);
+            Marshal.WriteInt64(msg, 56, action);
+            Marshal.WriteInt64(msg, 64, atom1);
+            Marshal.WriteInt64(msg, 72, atom2);
+            Marshal.WriteInt64(msg, 80, 1L);
+            NativeMemory.InvokeWithCC<int>("c", this.fnXSendEvent, dpy, root, 0, 0x180000L, msg);
+            if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+        } finally {
+            NativeMemory.Free(msg);
+        }
+    }
+
+    public void FlashWindow(nint hwnd, bool urgent) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null) { return; }
+        long atomDemands = wh.InternAtom("_NET_WM_STATE_DEMANDS_ATTENTION");
+        this.SendNetWmState(hwnd, urgent ? 1L : 2L, atomDemands, 0L);
+    }
+
+    public void SetTaskbarProgress(nint hwnd, int state, int value, int max) { }
+    public void SetBadgeCount(nint hwnd, int count) { }
+
+    public void SetAlwaysOnTop(nint hwnd, bool top) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null) { return; }
+        long atomAbove = wh.InternAtom("_NET_WM_STATE_ABOVE");
+        this.SendNetWmState(hwnd, top ? 1L : 0L, atomAbove, 0L);
+    }
+
+    public void SetWindowStyle(nint hwnd, bool frameless, bool transparent, bool toolWindow, bool resizable) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXChangeProperty == (nint)0) { return; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return; }
+        long atomMotif = wh.InternAtom("_MOTIF_WM_HINTS");
+        if (atomMotif != 0L) {
+            nint hints = NativeMemory.Alloc(40);
+            if (hints != (nint)0) {
+                NativeMemory.Fill(hints, 0, 40);
+                Marshal.WriteInt64(hints, 0, 2L); // MWM_HINTS_DECORATIONS
+                Marshal.WriteInt64(hints, 16, frameless ? 0L : 1L);
+                NativeMemory.InvokeWithCC<int>("c", this.fnXChangeProperty, dpy, hwnd, atomMotif, atomMotif, 32, 0, hints, 5);
+                NativeMemory.Free(hints);
+            }
+        }
+        if (toolWindow) {
+            long atomWinType = wh.InternAtom("_NET_WM_WINDOW_TYPE");
+            long atomUtil = wh.InternAtom("_NET_WM_WINDOW_TYPE_UTILITY");
+            if (atomWinType != 0L && atomUtil != 0L) {
+                nint ab = NativeMemory.Alloc(8);
+                if (ab != (nint)0) {
+                    Marshal.WriteInt64(ab, 0, atomUtil);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnXChangeProperty, dpy, hwnd, atomWinType, 4L, 32, 0, ab, 1);
+                    NativeMemory.Free(ab);
+                }
+            }
+        }
+        if (transparent) {
+            long atomOpac = wh.InternAtom("_NET_WM_WINDOW_OPACITY");
+            if (atomOpac != 0L) {
+                nint op = NativeMemory.Alloc(8);
+                if (op != (nint)0) {
+                    Marshal.WriteInt64(op, 0, 0xF2000000L);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnXChangeProperty, dpy, hwnd, atomOpac, 6L, 32, 0, op, 1);
+                    NativeMemory.Free(op);
+                }
+            }
+        }
+        if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+    }
+
+    public void SetWindowMinMax(nint hwnd, int minW, int minH, int maxW, int maxH) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXChangeProperty == (nint)0) { return; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return; }
+        // WM_NORMAL_HINTS (atom 40), WM_SIZE_HINTS (atom 41), 18 x 32-bit fields (passed as 18 longs on 64-bit Xlib)
+        nint sh = NativeMemory.Alloc(18 * 8);
+        if (sh == (nint)0) { return; }
+        try {
+            NativeMemory.Fill(sh, 0, 18 * 8);
+            long flags = 0L;
+            if (minW > 0 && minH > 0) {
+                flags = flags | 16L; // PMinSize
+                Marshal.WriteInt64(sh, 5 * 8, (long)minW);
+                Marshal.WriteInt64(sh, 6 * 8, (long)minH);
+            }
+            if (maxW > 0 && maxH > 0) {
+                flags = flags | 32L; // PMaxSize
+                Marshal.WriteInt64(sh, 7 * 8, (long)maxW);
+                Marshal.WriteInt64(sh, 8 * 8, (long)maxH);
+            }
+            Marshal.WriteInt64(sh, 0, flags);
+            NativeMemory.InvokeWithCC<int>("c", this.fnXChangeProperty, dpy, hwnd, 40L, 41L, 32, 0, sh, 18);
+            if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+        } finally {
+            NativeMemory.Free(sh);
+        }
+    }
+
+    public void SetWindowPosition(nint hwnd, int x, int y) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXMoveWindow == (nint)0) { return; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnXMoveWindow, dpy, hwnd, x, y);
+        if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+    }
+
+    public void SetWindowSize(nint hwnd, int w, int h) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || w <= 0 || h <= 0 || this.fnXResizeWindow == (nint)0) { return; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnXResizeWindow, dpy, hwnd, (uint)w, (uint)h);
+        if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, dpy); }
+    }
+
+    public bool GetWindowBounds(nint hwnd, out int x, out int y, out int w, out int h) {
+        this.EnsureInit();
+        x = 0; y = 0; w = 800; h = 600;
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXGetWindowAttributes == (nint)0) { return false; }
+        nint dpy = wh.Display();
+        if (dpy == (nint)0) { return false; }
+        nint attrs = NativeMemory.Alloc(144);
+        if (attrs == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(attrs, 0, 144);
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnXGetWindowAttributes, dpy, hwnd, attrs) == 0) { return false; }
+            x = Marshal.ReadInt32(attrs, 0);
+            y = Marshal.ReadInt32(attrs, 4);
+            w = Marshal.ReadInt32(attrs, 8);
+            h = Marshal.ReadInt32(attrs, 12);
+            if (this.fnXTranslateCoordinates != (nint)0 && wh.RootWin() != (nint)0) {
+                nint outBuf = NativeMemory.Alloc(24);
+                if (outBuf != (nint)0) {
+                    NativeMemory.Fill(outBuf, 0, 24);
+                    if (NativeMemory.InvokeWithCC<int>("c", this.fnXTranslateCoordinates, dpy, hwnd, wh.RootWin(), 0, 0, outBuf, (nint)((long)outBuf + 4L), (nint)((long)outBuf + 8L)) != 0) {
+                        x = Marshal.ReadInt32(outBuf, 0);
+                        y = Marshal.ReadInt32(outBuf, 4);
+                    }
+                    NativeMemory.Free(outBuf);
+                }
+            }
+            return true;
+        } finally {
+            NativeMemory.Free(attrs);
+        }
+    }
+
+    public bool IsWindowMaximized(nint hwnd) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null || hwnd == (nint)0 || this.fnXGetWindowProperty == (nint)0) { return false; }
+        nint dpy = wh.Display();
+        long atomState = wh.InternAtom("_NET_WM_STATE");
+        long atomMaxV = wh.InternAtom("_NET_WM_STATE_MAXIMIZED_VERT");
+        if (dpy == (nint)0 || atomState == 0L || atomMaxV == 0L) { return false; }
+        nint actualType = NativeMemory.Alloc(8);
+        nint actualFmt = NativeMemory.Alloc(4);
+        nint nitems = NativeMemory.Alloc(8);
+        nint bytesAfter = NativeMemory.Alloc(8);
+        nint propOut = NativeMemory.Alloc(8);
+        bool maxed = false;
+        try {
+            if (actualType != (nint)0 && actualFmt != (nint)0 && nitems != (nint)0 && bytesAfter != (nint)0 && propOut != (nint)0) {
+                Marshal.WriteIntPtr(propOut, 0, (nint)0);
+                int st = NativeMemory.InvokeWithCC<int>("c", this.fnXGetWindowProperty,
+                    dpy, hwnd, atomState, 0L, 64L, 0, 4L, actualType, actualFmt, nitems, bytesAfter, propOut);
+                nint data = Marshal.ReadIntPtr(propOut, 0);
+                long cnt = Marshal.ReadInt64(nitems, 0);
+                if (st == 0 && data != (nint)0) {
+                    for (long i = 0L; i < cnt; i = i + 1L) {
+                        if (Marshal.ReadInt64(data, (int)(i * 8L)) == atomMaxV) { maxed = true; break; }
+                    }
+                    if (this.fnXFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFree, data); }
+                }
+            }
+        } finally {
+            if (actualType != (nint)0) { NativeMemory.Free(actualType); }
+            if (actualFmt != (nint)0) { NativeMemory.Free(actualFmt); }
+            if (nitems != (nint)0) { NativeMemory.Free(nitems); }
+            if (bytesAfter != (nint)0) { NativeMemory.Free(bytesAfter); }
+            if (propOut != (nint)0) { NativeMemory.Free(propOut); }
+        }
+        return maxed;
+    }
+
+    public void SetWindowMaximized(nint hwnd, bool maximized) {
+        this.EnsureInit();
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh == null) { return; }
+        long maxV = wh.InternAtom("_NET_WM_STATE_MAXIMIZED_VERT");
+        long maxH = wh.InternAtom("_NET_WM_STATE_MAXIMIZED_HORZ");
+        this.SendNetWmState(hwnd, maximized ? 1L : 0L, maxV, maxH);
+    }
+
+    public List<ScreenInfo> GetScreens() {
+        this.EnsureInit();
+        List<ScreenInfo> list = new List<ScreenInfo>();
+        ScreenInfo s = new ScreenInfo();
+        int sw = 1920; int sh = 1080; int sc = 100;
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh != null && wh.Display() != (nint)0 && this.fnXDisplayWidth != (nint)0 && this.fnXDisplayHeight != (nint)0) {
+            int dw = NativeMemory.InvokeWithCC<int>("c", this.fnXDisplayWidth, wh.Display(), wh.DefaultScreen());
+            int dh = NativeMemory.InvokeWithCC<int>("c", this.fnXDisplayHeight, wh.Display(), wh.DefaultScreen());
+            if (dw > 0 && dh > 0) { sw = dw; sh = dh; }
+            sc = wh.ScaleOf((nint)0);
+        }
+        s.Width = sw; s.Height = sh; s.WorkWidth = sw; s.WorkHeight = sh - 40; s.Scale = sc; s.Primary = true;
+        list.Add(s);
+        return list;
+    }
+
+    private static long KeyCodeToXKeysym(int keyCode) {
+        if (keyCode >= 65 && keyCode <= 90) { return (long)(keyCode + 32); }
+        if (keyCode >= 48 && keyCode <= 57) { return (long)keyCode; }
+        if (keyCode == NativeEvent.KeyEnter) { return 0xFF0DL; }
+        if (keyCode == NativeEvent.KeyEsc) { return 0xFF1BL; }
+        if (keyCode == NativeEvent.KeySpace) { return 0x0020L; }
+        return (long)keyCode;
+    }
+
+    private static uint ModifiersToXMask(int modifiers) {
+        uint mask = 0U;
+        if ((modifiers & NativeEvent.ModCmdCtrl) != 0) { mask = mask | 4U; }
+        if ((modifiers & NativeEvent.ModShift) != 0) { mask = mask | 1U; }
+        if ((modifiers & NativeEvent.ModAlt) != 0) { mask = mask | 8U; }
+        return mask;
+    }
+
+    public bool RegisterGlobalHotkey(nint hwnd, int id, int keyCode, int modifiers) {
+        this.EnsureInit();
+        this.UnregisterGlobalHotkey(hwnd, id);
+        int keycode = 0;
+        WindowHost? wh = WindowHost.activeInstance;
+        if (wh != null && wh.Display() != (nint)0 && wh.RootWin() != (nint)0 && this.fnXKeysymToKeycode != (nint)0 && this.fnXGrabKey != (nint)0) {
+            long ks = ShellHost.KeyCodeToXKeysym(keyCode);
+            keycode = NativeMemory.InvokeWithCC<int>("c", this.fnXKeysymToKeycode, wh.Display(), ks);
+            if (keycode > 0) {
+                uint mask = ShellHost.ModifiersToXMask(modifiers);
+                NativeMemory.InvokeWithCC<int>("c", this.fnXGrabKey, wh.Display(), keycode, mask, wh.RootWin(), 1, 1, 1);
+                NativeMemory.InvokeWithCC<int>("c", this.fnXGrabKey, wh.Display(), keycode, mask | 2U, wh.RootWin(), 1, 1, 1);
+                NativeMemory.InvokeWithCC<int>("c", this.fnXGrabKey, wh.Display(), keycode, mask | 16U, wh.RootWin(), 1, 1, 1);
+                if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, wh.Display()); }
+            }
+        }
+        ShellHost.hkIds.Add(id);
+        ShellHost.hkHwnds.Add(hwnd);
+        ShellHost.hkKeys.Add(keyCode);
+        ShellHost.hkMods.Add(modifiers);
+        ShellHost.hkKeycodes.Add(keycode);
+        return true;
+    }
+
+    public void UnregisterGlobalHotkey(nint hwnd, int id) {
+        this.EnsureInit();
+        for (int i = 0; i < ShellHost.hkIds.Count; i = i + 1) {
+            if (ShellHost.hkIds[i] == id) {
+                int kc = ShellHost.hkKeycodes[i];
+                uint mask = ShellHost.ModifiersToXMask(ShellHost.hkMods[i]);
+                WindowHost? wh = WindowHost.activeInstance;
+                if (wh != null && wh.Display() != (nint)0 && wh.RootWin() != (nint)0 && kc > 0 && this.fnXUngrabKey != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnXUngrabKey, wh.Display(), kc, mask, wh.RootWin());
+                    NativeMemory.InvokeWithCC<int>("c", this.fnXUngrabKey, wh.Display(), kc, mask | 2U, wh.RootWin());
+                    NativeMemory.InvokeWithCC<int>("c", this.fnXUngrabKey, wh.Display(), kc, mask | 16U, wh.RootWin());
+                    if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, wh.Display()); }
+                }
+                ShellHost.hkIds.RemoveAt(i);
+                ShellHost.hkHwnds.RemoveAt(i);
+                ShellHost.hkKeys.RemoveAt(i);
+                ShellHost.hkMods.RemoveAt(i);
+                ShellHost.hkKeycodes.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    public string OpenFolderDialog(string title) {
+        this.EnsureInit();
+        string t = ShellHost.SanitizeArg(title != null && title != "" ? title : "Select Folder");
+        string res = this.RunShellOutput("zenity --file-selection --directory --title='" + t + "' 2>/dev/null");
+        if (res == "") { res = this.RunShellOutput("kdialog --getexistingdirectory . --title '" + t + "' 2>/dev/null"); }
+        return res;
+    }
+
+    public string[] OpenFilesDialog(string title, string filter) {
+        this.EnsureInit();
+        string t = ShellHost.SanitizeArg(title != null && title != "" ? title : "Select Files");
+        string filterArg = "";
+        if (filter != null && filter != "") {
+            filterArg = " --file-filter='" + ShellHost.SanitizeArg(filter) + "'";
+        }
+        string raw = this.RunShellOutput("zenity --file-selection --multiple --separator='\n' --title='" + t + "'" + filterArg + " 2>/dev/null");
+        if (raw == "") {
+            raw = this.RunShellOutput("kdialog --getopenfilename . --multiple --separate-output --title '" + t + "' 2>/dev/null");
+        }
+        if (raw == "") { return new string[0]; }
+        List<string> lines = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= raw.Length; i = i + 1) {
+            if (i == raw.Length || raw[i] == '\n') {
+                string item = raw.Substring(start, i - start).Trim();
+                if (item != "") { lines.Add(item); }
+                start = i + 1;
+            }
+        }
+        string[] arr = new string[lines.Count];
+        for (int i = 0; i < lines.Count; i = i + 1) { arr[i] = lines[i]; }
+        return arr;
+    }
+
+    private static bool WritePpmFile(string path, byte[] rgba, int w, int h) {
+        if (rgba == null || w <= 0 || h <= 0 || rgba.Length < w * h * 4) { return false; }
+        try {
+            string hdr = "P6\n" + w.ToString() + " " + h.ToString() + "\n255\n";
+            int hdrLen = hdr.Length;
+            byte[] outBytes = new byte[hdrLen + w * h * 3];
+            for (int i = 0; i < hdrLen; i = i + 1) { outBytes[i] = (byte)hdr[i]; }
+            for (int i = 0; i < w * h; i = i + 1) {
+                outBytes[hdrLen + i * 3] = rgba[i * 4];
+                outBytes[hdrLen + i * 3 + 1] = rgba[i * 4 + 1];
+                outBytes[hdrLen + i * 3 + 2] = rgba[i * 4 + 2];
+            }
+            File.WriteAllBytes(path, outBytes);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public byte[]? GetClipboardImage(out int w, out int h) {
+        w = this.memImgW; h = this.memImgH;
+        return this.memImg;
+    }
+
+    public void SetClipboardImage(byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        this.memImg = rgba; this.memImgW = w; this.memImgH = h;
+        string tmp = "/tmp/zan_clip_img.ppm";
+        if (ShellHost.WritePpmFile(tmp, rgba, w, h)) {
+            this.RunShellCmd("(command -v wl-copy >/dev/null 2>&1 && wl-copy -t image/x-portable-pixmap < '" + tmp + "') || (command -v xclip >/dev/null 2>&1 && xclip -selection clipboard -t image/x-portable-pixmap -i '" + tmp + "') >/dev/null 2>&1 &");
+        }
+    }
+
+    public string[] GetClipboardFiles() {
+        this.EnsureInit();
+        string raw = this.RunShellOutput("(wl-paste -t text/uri-list 2>/dev/null || xclip -selection clipboard -t text/uri-list -o 2>/dev/null)");
+        if (raw != "") {
+            List<string> files = new List<string>();
+            int start = 0;
+            for (int i = 0; i <= raw.Length; i = i + 1) {
+                if (i == raw.Length || raw[i] == '\n') {
+                    string line = raw.Substring(start, i - start).Trim();
+                    if (line.StartsWith("file://")) { files.Add(line.Substring(7)); }
+                    start = i + 1;
+                }
+            }
+            if (files.Count > 0) {
+                string[] arr = new string[files.Count];
+                for (int i = 0; i < files.Count; i = i + 1) { arr[i] = files[i]; }
+                this.memFiles = arr;
+            }
+        }
+        return this.memFiles;
+    }
+
+    public void SetClipboardFiles(string[] paths) {
+        this.EnsureInit();
+        this.memFiles = paths != null ? paths : new string[0];
+        if (this.memFiles.Length == 0) { return; }
+        string uris = "";
+        for (int i = 0; i < this.memFiles.Length; i = i + 1) {
+            uris = uris + "file://" + ShellHost.SanitizeArg(this.memFiles[i]) + "\n";
+        }
+        try {
+            string tmp = "/tmp/zan_clip_files.txt";
+            File.WriteAllText(tmp, uris);
+            this.RunShellCmd("(command -v wl-copy >/dev/null 2>&1 && wl-copy -t text/uri-list < '" + tmp + "') || (command -v xclip >/dev/null 2>&1 && xclip -selection clipboard -t text/uri-list -i '" + tmp + "') >/dev/null 2>&1 &");
+        } catch (Exception) { }
+    }
+
+    public bool PrintSurface(nint hwnd, Surface surface, string jobName) {
+        this.EnsureInit();
+        if (surface == null) { return false; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint px = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || px == (nint)0) { return false; }
+        byte[] rgba = new byte[sw * sh * 4];
+        Span<int> src = new Span<int>(px, sw * sh);
+        for (int i = 0; i < sw * sh; i = i + 1) {
+            int argb = src[i];
+            rgba[i * 4] = (byte)((argb >> 16) & 0xFF);
+            rgba[i * 4 + 1] = (byte)((argb >> 8) & 0xFF);
+            rgba[i * 4 + 2] = (byte)(argb & 0xFF);
+            rgba[i * 4 + 3] = (byte)((argb >> 24) & 0xFF);
+        }
+        string tmp = "/tmp/zan_print_job.ppm";
+        if (!ShellHost.WritePpmFile(tmp, rgba, sw, sh)) { return false; }
+        string job = ShellHost.SanitizeArg(jobName != null && jobName != "" ? jobName : "Zan Document");
+        return this.RunShellCmd("lp -t '" + job + "' '" + tmp + "' >/dev/null 2>&1");
+    }
+
+    private static bool DetectDarkModeFast() {
+        string gtk = Environment.GetEnvironmentVariable("GTK_THEME");
+        if (gtk != null && gtk != "") {
+            return gtk.ToLower().Contains("dark");
+        }
+        return true;
+    }
+
+    public bool IsSystemDarkMode() {
+        this.EnsureInit();
+        string cs = this.RunShellOutput("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null");
+        if (cs != "") {
+            return cs.ToLower().Contains("dark");
+        }
+        return ShellHost.DetectDarkModeFast();
+    }
+
+    public bool OpenUrl(string url) {
+        this.EnsureInit();
+        if (url == null || url == "") { return false; }
+        return this.RunShellCmd("xdg-open '" + ShellHost.SanitizeArg(url) + "' >/dev/null 2>&1 &");
+    }
+
+    public bool SetAutoStart(string appName, string execPath, bool enabled) {
+        if (appName == null || appName == "") { return false; }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home == "") { return false; }
+        string dir = home + "/.config/autostart";
+        string path = dir + "/" + appName + ".desktop";
+        try {
+            if (enabled) {
+                if (execPath == null || execPath == "") { return false; }
+                if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+                string desktop = "[Desktop Entry]\nType=Application\nName=" + appName + "\nExec=" + execPath + "\nX-GNOME-Autostart-enabled=true\n";
+                File.WriteAllText(path, desktop);
+                return true;
+            } else {
+                if (File.Exists(path)) { File.Delete(path); }
+                return true;
+            }
+        } catch (Exception) {
+            return false;
+        }
+    }
+}

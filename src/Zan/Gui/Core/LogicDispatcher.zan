@@ -1,0 +1,305 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Core;
+
+// 逻辑线程消息泵与窗口事件分发器（从 WindowRuntime 剥离）。
+internal static class LogicDispatcher {
+    public static void RunLoop() {
+        long lastExpireCheckMs = 0;
+        long lastTickMs = 0;
+        int idleSpins = 0;
+        while (WindowRuntime.running) {
+            long nowMs = Stopwatch.GetMilliseconds();
+            if (nowMs - lastExpireCheckMs >= 100) {
+                lastExpireCheckMs = nowMs;
+                foreach (Window w in WindowRuntime.logicWindows.Values) {
+                    w.PruneExpiredLayers(nowMs);
+                }
+            }
+            if (nowMs - lastTickMs >= 16) {
+                int deltaMs = lastTickMs > 0 ? (int)(nowMs - lastTickMs) : 16;
+                lastTickMs = nowMs;
+                foreach (Window w in WindowRuntime.logicWindows.Values) {
+                    w.TickCustomWidgets(nowMs, deltaMs);
+                }
+            }
+            List<LogicMsg>? batch = null;
+            lock (WindowRuntime.logicLock) {
+                if (WindowRuntime.logicQueue.Count > 0) {
+                    batch = WindowRuntime.logicQueue;
+                    WindowRuntime.logicQueue = new List<LogicMsg>();
+                }
+            }
+            if (batch == null) {
+                // 自适应低延迟休眠：刚处理完交互的前 200ms 保持 1ms 响应，静止后回退 4ms 零占用
+                idleSpins = idleSpins + 1;
+                Thread.Sleep(idleSpins < 150 ? 1 : 4);
+                continue;
+            }
+            idleSpins = 0;
+            for (int i = 0; i < batch.Count; i = i + 1) {
+                LogicMsg m = batch[i];
+                // 合并同批次连续滚轮/缩放/拖拽/滚动条拖动事件，避免重复重排与重绘
+                if (m.Kind == 10) {
+                    int totalDelta = m.B;
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 10 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                        i = i + 1;
+                        totalDelta = totalDelta + batch[i].B;
+                    }
+                    m.B = totalDelta;
+                } else if (m.Kind == 3 || m.Kind == 11 || m.Kind == 35) {
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == m.Kind && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
+                        i = i + 1;
+                        m = batch[i];
+                    }
+                } else if (m.Kind == 28) {
+                    int totalDx = m.B;
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 28 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                        i = i + 1;
+                        totalDx = totalDx + batch[i].B;
+                    }
+                    m.B = totalDx;
+                } else if ((m.Kind == 22 || m.Kind == 29) && m.C == 0) {
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == m.Kind && batch[i + 1].C == 0 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                        i = i + 1;
+                        m = batch[i];
+                    }
+                } else if (m.Kind == 31) {
+                    int totalColDx = m.C;
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 31 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].B == m.B) {
+                        i = i + 1;
+                        totalColDx = totalColDx + batch[i].C;
+                    }
+                    m.C = totalColDx;
+                } else if (m.Kind == 33) {
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 33 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                        i = i + 1;
+                        m = batch[i];
+                    }
+                } else if (m.Kind == 15) {
+                    int sumDx = m.B;
+                    int sumDy = m.C;
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 15 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                        i = i + 1;
+                        sumDx = sumDx + batch[i].B;
+                        sumDy = sumDy + batch[i].C;
+                    }
+                    m.B = sumDx;
+                    m.C = sumDy;
+                }
+                if (m.Kind == 1) {
+                    Window? mw = m.Win;
+                    if (mw != null) {
+                        WindowRuntime.logicWindows[m.WindowId] = mw;
+                        mw.MountOnLogicThread();
+                    }
+                } else if (m.Kind == 2) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleClickSlot(m.A);
+                    }
+                } else if (m.Kind == 3) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleResize(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 4) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleClosedOnLogic();
+                        WindowRuntime.logicWindows.Remove(m.WindowId);
+                    }
+                } else if (m.Kind == 5) {
+                    Action? cb = m.Callback;
+                    if (cb != null) { cb(); }
+                } else if (m.Kind == 6) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleFocusSlot(m.A);
+                    }
+                } else if (m.Kind == 7) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleKeyDown(m.A, m.B);
+                    }
+                } else if (m.Kind == 8) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleTextInput(m.Text);
+                    }
+                } else if (m.Kind == 9) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleSelectList(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 10) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleScrollList(m.A, m.B);
+                    }
+                } else if (m.Kind == 11) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCustomClick(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 12) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleStepDelta(m.A, m.B);
+                    }
+                } else if (m.Kind == 13) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleRightClick(m.A, m.B);
+                    }
+                } else if (m.Kind == 14) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleInputClick(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 15) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleLayerDrag(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 16) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleLayerRaise(m.A);
+                    }
+                } else if (m.Kind == 17) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleClearSlot(m.A);
+                    }
+                } else if (m.Kind == 18) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandlePopupNav(m.A, m.B);
+                    }
+                } else if (m.Kind == 19) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleImePreedit(m.Text);
+                    }
+                } else if (m.Kind == 20) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleFileDrop(m.Text);
+                    }
+                } else if (m.Kind == 21) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleTableSort(m.A, m.B);
+                    }
+                } else if (m.Kind == 22) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleScrollbarDrag(m.A, m.B, m.C != 0);
+                    }
+                } else if (m.Kind == 23) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCloseRequest();
+                    }
+                } else if (m.Kind == 24) {
+                    TrayIcon? tray = TrayIcon.FindById(m.A);
+                    if (tray != null) {
+                        if (m.B == 2) {
+                            Action? dc = tray.OnDoubleClick;
+                            if (dc != null) { dc(); }
+                        } else {
+                            Action? oc = tray.OnClick;
+                            if (oc != null) { oc(); }
+                        }
+                    }
+                } else if (m.Kind == 25) {
+                    TrayIcon? tray = TrayIcon.FindById(m.A);
+                    if (tray != null) {
+                        Action<int>? mc = tray.OnMenuClick;
+                        if (mc != null) { mc(m.B); }
+                    }
+                } else if (m.Kind == 26) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleGlobalHotkey(m.A);
+                    }
+                } else if (m.Kind == 27) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleSystemThemeChanged(m.A != 0);
+                    }
+                } else if (m.Kind == 28) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleHScroll(m.A, m.B);
+                    }
+                } else if (m.Kind == 29) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleHScrollbarDrag(m.A, m.B, m.C != 0);
+                    }
+                } else if (m.Kind == 30) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleListDragReorder(m.A, m.B, m.C, m.Text == "drop");
+                    }
+                } else if (m.Kind == 31) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleTableColResize(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 32) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleInputMultiClick(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 33) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleInputDrag(m.A, m.B, m.C);
+                    }
+                } else if (m.Kind == 34) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCustomMouseDown(m.A, m.B, m.C, m.Text == "right" ? 1 : 0, m.D);
+                    }
+                } else if (m.Kind == 35) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCustomMouseMove(m.A, m.B, m.C, m.Text == "drag", m.D);
+                    }
+                } else if (m.Kind == 36) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCustomMouseUp(m.A, m.B, m.C, 0, m.D, m.Text == "click");
+                    }
+                } else if (m.Kind == 37) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        w.HandleCustomDoubleClick(m.A, m.B, m.C, m.D);
+                    }
+                } else if (m.Kind == 38) {
+                    Window w;
+                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
+                        bool isH = m.Text.StartsWith("h:");
+                        int mods = 0;
+                        if (m.Text.Length > 2) {
+                            int.TryParse(m.Text.Substring(2), out mods);
+                        }
+                        w.HandleCustomWheel(m.A, m.B, m.C, isH ? m.D : 0, isH ? 0 : m.D, mods);
+                    }
+                }
+            }
+        }
+        foreach (Window w in WindowRuntime.logicWindows.Values) {
+            w.HandleClosedOnLogic();
+        }
+        WindowRuntime.logicWindows.Clear();
+        WindowRuntime.logicDone = true;
+    }
+
+}

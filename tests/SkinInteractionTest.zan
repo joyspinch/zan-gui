@@ -1,0 +1,279 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Demo;
+using Zan.Gui.Native;
+using Zan.Gui.Overlay;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+// 可控时钟驱动真实 CPU 回放，避免依赖鼠标速度及渲染线程的调度。
+internal static class SkinInteractionTest {
+    private static int Pixel(RenderWindowSlot slot, FramePacket pkt, long tick, int hover, int press) {
+        slot.Anim.BeginFrame();
+        slot.Surface.Clear(pkt.Theme.Bg);
+        FrameReplayer.Replay(slot.CpuBackend, slot.Hwnd, pkt, slot.Anim, hover, -1, press, -1, 50, 20, tick, false);
+        Span<int> buf = new Span<int>(slot.Surface.PixelsPtr(), pkt.WidthPx * pkt.HeightPx);
+        return buf[20 * pkt.WidthPx + 50];
+    }
+
+    private static int Settled(RenderWindowSlot slot, FramePacket pkt, long tick, int hover, int press) {
+        Pixel(slot, pkt, tick, hover, press);
+        return Pixel(slot, pkt, tick + 400L, hover, press);
+    }
+
+    private static bool Button(RenderWindowSlot slot, Theme theme, string variant) {
+        Node node = new Node(NodeKind.Button);
+        node.SlotId = 1;
+        node.Variant = variant;
+        node.Layout(2, 2, 96, 36, 100);
+        FramePacket pkt = FramePacket.Build(node, 100, 40, 100, theme, -1);
+        slot.Anim.Clear();
+        int idle = Settled(slot, pkt, 0L, -1, -1);
+        int over = Settled(slot, pkt, 500L, 1, -1);
+        int down = Settled(slot, pkt, 1000L, 1, 1);
+        int outside = Settled(slot, pkt, 1500L, -1, 1);
+        int back = Settled(slot, pkt, 2000L, 1, 1);
+        int released = Settled(slot, pkt, 2500L, 1, -1);
+        int left = Settled(slot, pkt, 3000L, -1, -1);
+        return idle != over && idle != down && over != down && outside == idle
+            && back == down && released == over && left == idle;
+    }
+
+    // 跳过最外侧描边，检查内缘的明暗反转，同时保证按钮中心仍是 CSS 指定色。
+    private static bool Glaze(RenderWindowSlot slot, Theme theme) {
+        Node node = new Node(NodeKind.Button);
+        node.SlotId = 1;
+        node.Layout(2, 2, 96, 36, 100);
+        FramePacket pkt = FramePacket.Build(node, 100, 40, 100, theme, -1);
+        int[]? colors = pkt.Theme.PreviewColors;
+        if (colors == null || colors.Length != 6 || colors[0] != theme.AccentText || colors[5] != theme.Text) { return false; }
+        slot.Anim.Clear();
+        Span<int> buf = new Span<int>(slot.Surface.PixelsPtr(), 4000);
+        for (int i = 0; i < 4; i = i + 1) {
+            bool down = i == 2;
+            int center = Settled(slot, pkt, (long)i * 500L, i == 0 ? -1 : 1, down ? 1 : -1);
+            if (center != (down ? theme.BtnActive : (i == 0 ? theme.BtnBg : theme.BtnHover))) { return false; }
+            int topGreen = (buf[4 * 100 + 50] >> 8) & 255;
+            int bottomGreen = (buf[35 * 100 + 50] >> 8) & 255;
+            if (down ? topGreen >= bottomGreen : topGreen <= bottomGreen) { return false; }
+        }
+        return true;
+    }
+
+    // 不清空补间通道，让上一套皮肤的按下色与下一套的首帧连续接受检验。
+    private static bool SwitchTrack(RenderWindowSlot slot, Theme theme) {
+        Node node = new Node(NodeKind.Switch);
+        node.SlotId = 3;
+        node.Layout(8, 6, 88, 28, 100);
+        for (int i = 0; i < 2; i = i + 1) {
+            node.Checked = i == 1;
+            FramePacket pkt = FramePacket.Build(node, 100, 40, 100, theme, -1);
+            long tick = (long)i * 1000L;
+            Pixel(slot, pkt, tick, 3, -1);
+            Span<int> buf = new Span<int>(slot.Surface.PixelsPtr(), 4000);
+            // 轨道中点不受换肤前一帧滑块左右端位置影响。
+            int sample = 20 * 100 + 28;
+            if (i == 0 && buf[sample] != theme.SwitchHover) { return false; }
+            Pixel(slot, pkt, tick + 400L, 3, -1);
+            if (buf[sample] != (node.Checked ? theme.AccentHover : theme.SwitchHover)) { return false; }
+            Settled(slot, pkt, tick + 500L, 3, 3);
+            if (buf[sample] != theme.AccentActive) { return false; }
+            for (int y = 0; y < 40; y = y + 1) {
+                for (int x = 0; x < 100; x = x + 1) {
+                    if (x >= 8 && x < 48 && y >= 9 && y < 31) { continue; }
+                    if (buf[y * 100 + x] != theme.Bg) { return false; }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool Panel(RenderWindowSlot slot, Theme theme, int slide) {
+        slot.Anim.Clear();
+        FramePacket closed = new FramePacket(100, 40, 100, theme);
+        FramePacket open = new FramePacket(100, 40, 100, theme);
+        PaintContext ctx = new PaintContext(open.Cmds);
+        int index = ctx.BeginPanel(2, slide, slide == 0 ? theme.PanelOffset : 0, true);
+        ctx.FillRect(0, 0, 100, 40, theme.OverlayBackdrop);
+        ctx.FillRect(0, 0, 100, 40, theme.Accent);
+        ctx.EndPanel(index);
+        if (Pixel(slot, open, 0L, -1, -1) != theme.Bg || !slot.Anim.BlocksPointer(50, 20)) { return false; }
+        long half = (long)(theme.PanelEnterMs / 2);
+        Pixel(slot, open, half, -1, -1);
+        PanelMotion? panel = slot.Anim.FindPanel(2);
+        if (panel == null || panel.Progress <= 0.0 || panel.Progress >= 1.0) { return false; }
+        int offset = panel.Offset(100);
+        Pixel(slot, closed, half, -1, -1);
+        if (!panel.Closing || panel.Offset(100) != offset) { return false; }
+        Pixel(slot, closed, half + 20L, -1, -1);
+        int reverse = panel.Offset(100);
+        Pixel(slot, open, half + 20L, -1, -1);
+        if (panel.Closing || panel.Offset(100) != reverse || slot.Anim.Panels.Count != 1) { return false; }
+        if (Pixel(slot, open, 500L, -1, -1) != theme.Accent || slot.Anim.BlocksPointer(50, 20)) { return false; }
+        if (Pixel(slot, closed, 600L, -1, -1) != theme.Accent || !slot.Anim.BlocksPointer(50, 20)) { return false; }
+        if (Pixel(slot, closed, 900L, -1, -1) != theme.Bg || slot.Anim.Panels.Count != 0) { return false; }
+        open.Theme.PanelEnterMs = 0;
+        closed.Theme.PanelExitMs = 0;
+        return Pixel(slot, open, 1000L, -1, -1) == theme.Accent
+            && Pixel(slot, closed, 1001L, -1, -1) == theme.Bg && !slot.Anim.BlocksPointer(50, 20);
+    }
+
+    private static bool CloseButton(RenderWindowSlot slot, Theme theme) {
+        slot.Anim.Clear();
+        FramePacket pkt = new FramePacket(100, 40, 100, theme);
+        TitleBar.EmitCloseButton(new PaintContext(pkt.Cmds), pkt, 37, 7, 26, 100);
+        int id = Window.SysSlotClose;
+        Span<int> buf = new Span<int>(slot.Surface.PixelsPtr(), 4000);
+        for (int i = 0; i < 5; i = i + 1) {
+            bool over = i > 0 && i < 4;
+            int glyph = Settled(slot, pkt, (long)i * 500L, over ? id : -1, i == 2 ? id : -1);
+            int bg = buf[20 * 100 + 41];
+            if (bg != (over ? (i == 2 ? theme.DangerActive : theme.Danger) : theme.Bg)) { return false; }
+            if (glyph != (over ? theme.DangerText : theme.Text)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool Otp(Theme theme, int s, int count, int width) {
+        Node node = new Node(NodeKind.InputOtp);
+        node.SlotId = 4;
+        node.MaxValue = count;
+        node.Text = "202613";
+        node.Layout(5, 5, width, 42 * s / 100, s);
+        FramePacket pkt = FramePacket.Build(node, width + 10, node.H + 10, s, theme, 4);
+        int right = 0;
+        int boxes = 0;
+        int focus = 0;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd c = pkt.Cmds[i];
+            if (c.Kind == DrawCmdKind.FillRoundRect) {
+                if (c.X < right || c.W <= 0) { return false; }
+                right = c.X + c.W;
+                boxes = boxes + 1;
+            } else if (c.Kind == DrawCmdKind.BorderRoundRect) {
+                if (c.X < node.X || c.X + c.W > right || c.Y < node.Y || c.H > node.H) { return false; }
+                if (c.Color == theme.Accent) { focus = focus + 1; }
+            }
+        }
+        HitRegion hit;
+        return boxes == count && focus == 1 && right <= node.X + width && right <= node.X + node.MeasureWidth(s)
+            && pkt.HitTest(right - 1, 8, out hit) && !pkt.HitTest(right, 8, out hit);
+    }
+
+    private static bool Calendar(Theme theme, int s) {
+        Node cal = new Node(NodeKind.Calendar);
+        cal.SlotId = 5;
+        cal.Value = 20260831; // 周六开始，31 日在第六行。
+        cal.Layout(0, 0, 300 * s / 100, 208 * s / 100, s);
+        FramePacket pkt = FramePacket.Build(cal, cal.W, cal.H, s, theme, -1);
+        int days = 0;
+        int arrows = 0;
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind == HitKind.ListItem) {
+                if (hit.ItemIndex == 1 && hit.X < cal.W * 4 / 5) { return false; }
+                if (hit.Y + hit.H > cal.H) { return false; }
+                days = days + 1;
+            }
+            if (hit.Kind == HitKind.PopupNavPrev || hit.Kind == HitKind.PopupNavNext) {
+                int item = HitRegion.FeedbackIndex(hit.Kind, hit.ItemIndex);
+                for (int j = 0; j < pkt.Cmds.Count; j = j + 1) {
+                    DrawCmd c = pkt.Cmds[j];
+                    if (c.Hoverable && c.ItemIndex == item && c.X == hit.X && c.Y == hit.Y) { arrows = arrows + 1; }
+                }
+            }
+        }
+        return days == 31 && arrows == 2;
+    }
+
+    private static bool Drawer(MainWindow win, int count, int s) {
+        FramePacket pkt = new FramePacket(1000, 720, s, win.Theme);
+        pkt.TopInsetPx = win.Theme.TitleBarH * s / 100;
+        List<LayerEntry> entries = new List<LayerEntry>();
+        LayerEntry drawer = new LayerEntry();
+        drawer.Id = 1;
+        drawer.Kind = LayerKind.SkinDrawer;
+        entries.Add(drawer);
+        Layer.EmitAll(win, entries, new PaintContext(pkt.Cmds), pkt.Hits, pkt, pkt.Theme, s, -1);
+        int cards = 0;
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind != HitKind.SelectOption) { continue; }
+            if (hit.ItemIndex != cards || hit.X < 0 || hit.X + hit.W > pkt.WidthPx
+                || hit.Y < pkt.TopInsetPx || hit.Y + hit.H > pkt.HeightPx) { return false; }
+            cards = cards + 1;
+        }
+        return cards == count;
+    }
+
+    internal static bool Run(MainWindow win) {
+        RenderWindowSlot slot = new RenderWindowSlot(1, win, (nint)1, 100, 40, true);
+        string[] keys = win.GetCssThemeKeys();
+        string[] variants = new string[] { "", "primary", "success", "warning", "danger", "ghost", "outline" };
+        bool ok = keys.Length >= 2 && keys[0] == "obsidian" && keys[1] == "porcelain";
+        string[] names = win.GetCssThemeNames();
+        if (names.Length != keys.Length) { ok = false; }
+        string[] legacy = new string[] { "jilan", "xingwu", "slate" };
+        for (int i = 0; i < legacy.Length; i = i + 1) {
+            Theme? old = win.ResolveThemeForKeyDirect(legacy[i]);
+            if (old == null || win.ResolveThemeForKeyDirect(old.Name) == null) { ok = false; }
+            for (int k = 0; k < keys.Length; k = k + 1) {
+                if (keys[k] == legacy[i]) { ok = false; }
+            }
+        }
+        Theme? celadon = win.ResolveThemeForKeyDirect("yueteng");
+        if (celadon == null || !Glaze(slot, celadon)) {
+            Console.WriteLine("FAIL celadon glaze or preview");
+            ok = false;
+        }
+        int[] scales = new int[] { 100, 125, 150, 200 };
+        for (int i = 0; i < scales.Length; i = i + 1) {
+            if (!Drawer(win, keys.Length, scales[i])) {
+                Console.WriteLine("FAIL skin drawer " + scales[i].ToString());
+                ok = false;
+            }
+        }
+        slot.Anim.Clear();
+        for (int k = 0; k < keys.Length + legacy.Length; k = k + 1) {
+            string key = k < keys.Length ? keys[k] : legacy[k - keys.Length];
+            Theme? skin = win.ResolveThemeForKeyDirect(key);
+            if (skin == null || !SwitchTrack(slot, skin)) {
+                Console.WriteLine("FAIL switch " + key);
+                ok = false;
+            }
+        }
+        for (int k = 0; k < keys.Length + legacy.Length; k = k + 1) {
+            string key = k < keys.Length ? keys[k] : legacy[k - keys.Length];
+            Theme? th = win.ResolveThemeForKeyDirect(key);
+            if (th == null) { ok = false; continue; }
+            if (!CloseButton(slot, th)) {
+                Console.WriteLine("FAIL close " + key);
+                ok = false;
+            }
+            for (int i = 0; i < scales.Length; i = i + 1) {
+                int s = scales[i];
+                if (!Otp(th, s, 2, 300 * s / 100) || !Otp(th, s, 6, 388 * s / 100)
+                    || !Otp(th, s, 8, 155 * s / 100) || !Calendar(th, s)) {
+                    Console.WriteLine("FAIL OTP or calendar " + key + " " + s.ToString());
+                    ok = false;
+                }
+            }
+            for (int v = 0; v < variants.Length; v = v + 1) {
+                if (!Button(slot, th, variants[v])) {
+                    Console.WriteLine("FAIL button " + key + " " + variants[v]);
+                    ok = false;
+                }
+            }
+            if (!Panel(slot, th, 0) || !Panel(slot, th, 100)) {
+                Console.WriteLine("FAIL panel " + key);
+                ok = false;
+            }
+        }
+        slot.Anim.Clear();
+        slot.Surface.Dispose();
+        return ok;
+    }
+}

@@ -1,0 +1,610 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Core;
+using Zan.Gui.Gpu;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+
+namespace Zan.Gui;
+
+// 渲染线程与逻辑线程物理隔离引擎（100% 平台无关，零 #if）：
+//   - 渲染线程（OS 主线程）：只管原生事件泵、窗口/嵌入子窗口生命周期、60fps 动画与 2D DrawCmd 回放，永远 0 业务代码、不认识具体组件。
+//   - 逻辑线程（独立 Actor）：独占 Window 实例与节点树，跑回调与布局/绘制编译，产出不可变 FramePacket 交给渲染线程。
+public static class WindowRuntime {
+    internal static object logicLock = new object();
+    internal static List<LogicMsg> logicQueue = new List<LogicMsg>();
+
+    internal static object renderLock = new object();
+    internal static List<RenderCmd> renderCmds = new List<RenderCmd>();
+    internal static Dictionary<int, FramePacket> pendingFrames = new Dictionary<int, FramePacket>();
+
+    internal static List<RenderWindowSlot> renderSlots = new List<RenderWindowSlot>();
+    internal static Dictionary<int, Window> logicWindows = new Dictionary<int, Window>();
+    internal static int nextWinId = 1;
+    internal static bool running;
+    internal static bool logicDone;
+    internal static IRenderBackend? customBackend;
+    internal static GpuRenderBackend? ownedGpuBackend;
+    internal static IGpuDevice? ownedGpuDevice;
+    internal static Window? rootWindow;
+
+    // 注入自定义渲染后端（例如 Metal / D3D12 / Vulkan GPU 后端或 3D 游戏引擎 HUD 渲染器）；
+    // 传 null 则自动回退到内置零依赖高性能 CpuRenderBackend。
+    public static void UseBackend(IRenderBackend? backend) {
+        WindowRuntime.customBackend = backend;
+    }
+
+    // 自动探测当前平台硬件 GPU（Apple Metal -> Windows D3D12 -> Linux/Android/OHOS Vulkan）并启用 GPU 渲染管线；
+    // 无可用硬件 GPU 时安全保持零依赖 CpuRenderBackend，返回是否成功启用硬件 GPU。
+    public static bool EnableAutoGpu() {
+        IGpuDevice? dev = GpuFactory.TryCreateHardwareDevice();
+        if (dev == null) { return false; }
+        GpuRenderBackend backend = new GpuRenderBackend(dev);
+        WindowRuntime.ownedGpuDevice = dev;
+        WindowRuntime.ownedGpuBackend = backend;
+        WindowRuntime.customBackend = backend;
+        return true;
+    }
+
+    public static void Run(Window root) {
+        if (root == null) { return; }
+        if (!PlatformHost.Init()) {
+            Console.WriteLine("Failed to initialize platform window host.");
+            return;
+        }
+        WindowRuntime.rootWindow = root;
+        WindowRuntime.running = true;
+        WindowRuntime.logicDone = false;
+
+        int rootId = WindowRuntime.AllocWindowId();
+        root.WindowId = rootId;
+        nint hwnd = PlatformHost.CreateWindow(root.Title, root.Width, root.Height, root.Show, 0, 0);
+        root.NativeHwnd = hwnd;
+        NativeChildHost.ApplyInitialWindowProps(hwnd, root);
+        int wPx = PlatformHost.ClientWidthPx(hwnd);
+        int hPx = PlatformHost.ClientHeightPx(hwnd);
+        int scale = PlatformHost.ScaleOf(hwnd);
+        root.ClientWidthPx = wPx;
+        root.ClientHeightPx = hPx;
+        root.Scale = scale;
+        WindowRuntime.renderSlots.Add(new RenderWindowSlot(rootId, root, hwnd, wPx, hPx, true));
+
+        Thread.Start(() => { LogicDispatcher.RunLoop(); });
+
+        LogicMsg mount = new LogicMsg();
+        mount.Kind = 1;
+        mount.WindowId = rootId;
+        mount.Win = root;
+        WindowRuntime.EnqueueLogic(mount);
+
+        PlatformHost.OnModalTick = () => {
+            WindowRuntime.ApplyPendingFrames();
+            WindowRuntime.RenderAllWindows();
+        };
+        PlatformHost.OnLiveResize = (nint rh, int rw, int rhh) => {
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindResize, rw, rhh, rh));
+            WindowRuntime.ApplyPendingFrames();
+            WindowRuntime.RenderAllWindows();
+        };
+        // 四级动态帧率：0 = 静止休眠(0% CPU), 1 = 仅光标闪烁(2fps/500ms), 2 = 氛围背景慢频(20fps/50ms), 3 = 交互动效满帧(60fps/16ms)
+        int animLevel = 3;
+        long lastRenderMs = 0;
+        while (WindowRuntime.running && WindowRuntime.renderSlots.Count > 0) {
+            NativeChildHost.ProcessRenderCommands();
+            WindowRuntime.ApplyPendingFrames();
+            bool preDirty = WindowRuntime.HasDirtyWindow();
+            long nowLoop = Stopwatch.GetMilliseconds();
+            int waitMs = 0;
+            if (preDirty) {
+                if (lastRenderMs > 0) {
+                    long elapsed = nowLoop - lastRenderMs;
+                    if (elapsed < 8L) { waitMs = (int)(8L - elapsed); }
+                }
+            } else {
+                int targetInterval = animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+                if (animLevel > 0 && lastRenderMs > 0) {
+                    long elapsed = nowLoop - lastRenderMs;
+                    waitMs = elapsed < (long)targetInterval ? (targetInterval - (int)elapsed) : 0;
+                } else {
+                    waitMs = targetInterval;
+                }
+            }
+            List<NativeEvent> evs = PlatformHost.DrainEvents(waitMs);
+            for (int i = 0; i < evs.Count; i = i + 1) {
+                NativeEventRouter.HandleNativeEvent(evs[i]);
+            }
+            WindowRuntime.ApplyPendingFrames();
+            long nowRender = Stopwatch.GetMilliseconds();
+            bool hasDirty = WindowRuntime.HasDirtyWindow();
+            long minStep = hasDirty ? 8L : (animLevel == 3 ? 14L : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
+            if (hasDirty || animLevel > 0) {
+                if (lastRenderMs > 0 && (nowRender - lastRenderMs) < minStep) {
+                    continue;
+                }
+                lastRenderMs = nowRender;
+                animLevel = WindowRuntime.RenderAllWindows();
+            }
+        }
+
+        PlatformHost.OnModalTick = null;
+        PlatformHost.OnLiveResize = null;
+        WindowRuntime.running = false;
+        int waitMs = 0;
+        while (!WindowRuntime.logicDone && waitMs < 500) {
+            Thread.Sleep(5);
+            waitMs = waitMs + 5;
+        }
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            RenderWindowSlot s = WindowRuntime.renderSlots[i];
+            NativeChildHost.DetachAllNativeChildren(s);
+            s.Anim.Clear();
+            s.Surface.Dispose();
+        }
+        WindowRuntime.renderSlots.Clear();
+        WindowRuntime.rootWindow = null;
+        GpuRenderBackend? ownedGb = WindowRuntime.ownedGpuBackend;
+        if (ownedGb != null) {
+            if (WindowRuntime.customBackend == ownedGb) { WindowRuntime.customBackend = null; }
+            ownedGb.Dispose();
+            WindowRuntime.ownedGpuBackend = null;
+        }
+        IGpuDevice? ownedDev = WindowRuntime.ownedGpuDevice;
+        if (ownedDev != null) {
+            ownedDev.Dispose();
+            WindowRuntime.ownedGpuDevice = null;
+        }
+        TextMaskCache.Clear();
+        VectorPath.ClearCache();
+        lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Clear();
+            WindowRuntime.pendingFrames.Clear();
+        }
+        TrayIcon.ReleaseAll();
+        PlatformHost.ReleaseSingleInstance();
+        PlatformHost.Shutdown();
+    }
+
+    internal static int AllocWindowId() {
+        int id = WindowRuntime.nextWinId;
+        WindowRuntime.nextWinId = WindowRuntime.nextWinId + 1;
+        return id;
+    }
+
+    internal static void EnqueueLogic(LogicMsg msg) {
+        lock (WindowRuntime.logicLock) {
+            WindowRuntime.logicQueue.Add(msg);
+        }
+    }
+
+    internal static void PostLogic(int winId, Action cb) {
+        LogicMsg m = new LogicMsg();
+        m.Kind = 5;
+        m.WindowId = winId;
+        m.Callback = cb;
+        WindowRuntime.EnqueueLogic(m);
+    }
+
+    internal static void PostWindowAction(int winId, Action cb) {
+        WindowRuntime.PostLogic(winId, () => {
+            Window w;
+            if (WindowRuntime.logicWindows.TryGetValue(winId, out w) && !w.Closed) {
+                try { cb(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+                if (!w.Closed) { w.SyncAndPublish(); }
+            }
+        });
+    }
+
+    internal static void PostWindowError(int winId, Exception ex) {
+        WindowRuntime.PostLogic(winId, () => {
+            Window w;
+            if (WindowRuntime.logicWindows.TryGetValue(winId, out w) && !w.Closed) {
+                w.NotifyError(ex);
+            }
+        });
+    }
+
+    internal static void PublishFrame(int winId, FramePacket pkt) {
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.pendingFrames[winId] = pkt;
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static Theme? ResolveRootCssTheme(string name) {
+        Window? rw = WindowRuntime.rootWindow;
+        return rw != null ? rw.ResolveThemeForKeyDirect(name) : null;
+    }
+
+    internal static string[] GetRootCssThemeKeys() {
+        Window? rw = WindowRuntime.rootWindow;
+        return rw != null ? rw.GetCssThemeKeys() : new string[0];
+    }
+
+    internal static string[] GetRootCssThemeNames() {
+        Window? rw = WindowRuntime.rootWindow;
+        return rw != null ? rw.GetCssThemeNames() : new string[0];
+    }
+
+    internal static void BroadcastTheme(int senderWinId, Theme theme, string activeKey) {
+        if (theme == null) { return; }
+        foreach (Window w in WindowRuntime.logicWindows.Values) {
+            if (w.WindowId != senderWinId && !w.Closed) {
+                w.Theme = theme.Clone();
+                w.ActiveThemeKey = activeKey;
+                w.SyncAndPublish();
+            }
+        }
+    }
+
+    internal static void BroadcastAnimatedBackdrop(int senderWinId, bool enabled) {
+        foreach (Window w in WindowRuntime.logicWindows.Values) {
+            if (w.WindowId != senderWinId && !w.Closed) {
+                w.AnimatedBackdrop = enabled;
+                w.SyncAndPublish();
+            }
+        }
+    }
+
+    internal static void OpenChild(Window owner, Window child) {
+        child.ShowSystemTitleBarPills = false;
+        child.Theme = owner.Theme.Clone();
+        child.ActiveThemeKey = owner.ActiveThemeKey;
+        child.AnimatedBackdrop = owner.AnimatedBackdrop;
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 1;
+        cmd.WindowId = owner.WindowId;
+        cmd.Win = child;
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static void RequestClose(int winId) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 2;
+        cmd.WindowId = winId;
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static void SetWindowVisible(int winId, bool visible) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 3;
+        cmd.WindowId = winId;
+        cmd.Flag = visible;
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static void RequestMinimize(int winId) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 6;
+        cmd.WindowId = winId;
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static void RequestToggleMaximize(int winId) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 7;
+        cmd.WindowId = winId;
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    internal static string RunOpenFileDialog(string title, string filter) {
+        if (!WindowRuntime.running) { return PlatformHost.OpenFileDialog(title, filter); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 4;
+        cmd.Title = title != null ? title : "";
+        cmd.Arg = filter != null ? filter : "";
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+        while (WindowRuntime.running) {
+            bool done;
+            lock (WindowRuntime.renderLock) { done = cmd.Done; }
+            if (done) { break; }
+            Thread.Sleep(5);
+        }
+        string res;
+        lock (WindowRuntime.renderLock) { res = cmd.Result; }
+        return res;
+    }
+
+    internal static string RunSaveFileDialog(string title, string defaultName) {
+        if (!WindowRuntime.running) { return PlatformHost.SaveFileDialog(title, defaultName); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 5;
+        cmd.Title = title != null ? title : "";
+        cmd.Arg = defaultName != null ? defaultName : "";
+        return WindowRuntime.RunSyncStringCmd(cmd);
+    }
+
+    internal static void PostRenderCmd(RenderCmd cmd) {
+        lock (WindowRuntime.renderLock) {
+            WindowRuntime.renderCmds.Add(cmd);
+        }
+        PlatformHost.Wake();
+    }
+
+    private static string RunSyncStringCmd(RenderCmd cmd) {
+        WindowRuntime.PostRenderCmd(cmd);
+        while (WindowRuntime.running) {
+            bool done;
+            lock (WindowRuntime.renderLock) { done = cmd.Done; }
+            if (done) { break; }
+            Thread.Sleep(5);
+        }
+        string res;
+        lock (WindowRuntime.renderLock) { res = cmd.Result; }
+        return res;
+    }
+
+    private static bool RunSyncBoolCmd(RenderCmd cmd) {
+        WindowRuntime.PostRenderCmd(cmd);
+        while (WindowRuntime.running) {
+            bool done;
+            lock (WindowRuntime.renderLock) { done = cmd.Done; }
+            if (done) { break; }
+            Thread.Sleep(5);
+        }
+        bool res;
+        lock (WindowRuntime.renderLock) { res = cmd.ResultBool; }
+        return res;
+    }
+
+    internal static void RequestTrayCreate(int id, int ownerWinId, string tooltip, byte[]? rgba, int w, int h, string[] menuItems) {
+        if (!WindowRuntime.running) {
+            PlatformHost.CreateTray(id, (nint)0, tooltip, rgba, w, h);
+            if (menuItems.Length > 0) { PlatformHost.SetTrayMenu(id, menuItems); }
+            return;
+        }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 8; cmd.WindowId = ownerWinId; cmd.IntA = id; cmd.Title = tooltip; cmd.Bytes = rgba; cmd.IntB = w; cmd.IntC = h; cmd.StrArr = menuItems;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestTrayTooltip(int id, string tooltip) {
+        if (!WindowRuntime.running) { PlatformHost.UpdateTrayTooltip(id, tooltip); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 9; cmd.IntA = id; cmd.Title = tooltip;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestTrayIcon(int id, byte[] rgba, int w, int h) {
+        if (!WindowRuntime.running) { PlatformHost.UpdateTrayIcon(id, rgba, w, h); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 10; cmd.IntA = id; cmd.Bytes = rgba; cmd.IntB = w; cmd.IntC = h;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestTrayMenu(int id, string[] items) {
+        if (!WindowRuntime.running) { PlatformHost.SetTrayMenu(id, items); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 11; cmd.IntA = id; cmd.StrArr = items;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestTrayRemove(int id) {
+        if (!WindowRuntime.running) { PlatformHost.RemoveTray(id); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 12; cmd.IntA = id;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestNotification(int winId, string title, string body) {
+        if (!WindowRuntime.running) { PlatformHost.ShowNotification((nint)0, title, body); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 13; cmd.WindowId = winId; cmd.Title = title != null ? title : ""; cmd.Arg = body != null ? body : "";
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowIcon(int winId, byte[] rgba, int w, int h) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 14; cmd.WindowId = winId; cmd.Bytes = rgba; cmd.IntA = w; cmd.IntB = h;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestFlash(int winId, bool urgent) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 15; cmd.WindowId = winId; cmd.Flag = urgent;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestTaskbarProgress(int winId, int state, int value, int max) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 16; cmd.WindowId = winId; cmd.IntA = state; cmd.IntB = value; cmd.IntC = max;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestBadgeCount(int winId, int count) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 17; cmd.WindowId = winId; cmd.IntA = count;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestAlwaysOnTop(int winId, bool top) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 18; cmd.WindowId = winId; cmd.Flag = top;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowStyle(int winId, bool frameless, bool transparent, bool toolWindow, bool resizable) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 19; cmd.WindowId = winId; cmd.Flag = frameless; cmd.Flag2 = transparent; cmd.Flag3 = toolWindow; cmd.Flag4 = resizable;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowMinMax(int winId, int minW, int minH, int maxW, int maxH) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 20; cmd.WindowId = winId; cmd.IntA = minW; cmd.IntB = minH; cmd.IntC = maxW; cmd.IntD = maxH;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowPosition(int winId, int x, int y) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 21; cmd.WindowId = winId; cmd.IntA = x; cmd.IntB = y;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowSize(int winId, int w, int h) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 22; cmd.WindowId = winId; cmd.IntA = w; cmd.IntB = h;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static void RequestWindowMaximized(int winId, bool maximized) {
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 23; cmd.WindowId = winId; cmd.Flag = maximized;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static bool RunRegisterGlobalHotkey(int winId, int id, int keyCode, int modifiers) {
+        if (!WindowRuntime.running) { return PlatformHost.RegisterGlobalHotkey((nint)0, id, keyCode, modifiers); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 24; cmd.WindowId = winId; cmd.IntA = id; cmd.IntB = keyCode; cmd.IntC = modifiers;
+        return WindowRuntime.RunSyncBoolCmd(cmd);
+    }
+
+    internal static void RequestUnregisterGlobalHotkey(int winId, int id) {
+        if (!WindowRuntime.running) { PlatformHost.UnregisterGlobalHotkey((nint)0, id); return; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 25; cmd.WindowId = winId; cmd.IntA = id;
+        WindowRuntime.PostRenderCmd(cmd);
+    }
+
+    internal static string RunOpenFolderDialog(string title) {
+        if (!WindowRuntime.running) { return PlatformHost.OpenFolderDialog(title); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 26; cmd.Title = title != null ? title : "";
+        return WindowRuntime.RunSyncStringCmd(cmd);
+    }
+
+    internal static string[] RunOpenFilesDialog(string title, string filter) {
+        if (!WindowRuntime.running) { return PlatformHost.OpenFilesDialog(title, filter); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 27; cmd.Title = title != null ? title : ""; cmd.Arg = filter != null ? filter : "";
+        WindowRuntime.PostRenderCmd(cmd);
+        while (WindowRuntime.running) {
+            bool done;
+            lock (WindowRuntime.renderLock) { done = cmd.Done; }
+            if (done) { break; }
+            Thread.Sleep(5);
+        }
+        string[]? arr;
+        lock (WindowRuntime.renderLock) { arr = cmd.ResultArr; }
+        return arr != null ? arr : new string[0];
+    }
+
+    internal static bool RunPrintSurface(int winId, string jobName) {
+        if (!WindowRuntime.running) { return false; }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 28; cmd.WindowId = winId; cmd.Title = jobName != null ? jobName : "Zan Document";
+        return WindowRuntime.RunSyncBoolCmd(cmd);
+    }
+
+
+    internal static void ApplyPendingFrames() {
+        lock (WindowRuntime.renderLock) {
+            for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+                RenderWindowSlot slot = WindowRuntime.renderSlots[i];
+                FramePacket pkt;
+                if (WindowRuntime.pendingFrames.TryGetValue(slot.WindowId, out pkt)) {
+                    slot.LatestFrame = pkt;
+                    slot.Dirty = true;
+                    WindowRuntime.pendingFrames.Remove(slot.WindowId);
+                }
+            }
+        }
+    }
+
+    // 永恒定型的 2D 图元回放 + 渲染线程原生补间引擎（静止自动 0% CPU 休眠，动效自动 60fps 满帧）。
+    // 支持默认零依赖 CpuRenderBackend 与任意外部注入的 GPU / 游戏 HUD IRenderBackend。
+    internal static bool HasDirtyWindow() {
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            if (WindowRuntime.renderSlots[i].Dirty) { return true; }
+        }
+        return false;
+    }
+
+    internal static int RenderAllWindows() {
+        long tickMs = Stopwatch.GetMilliseconds();
+        int level = 0;
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            RenderWindowSlot slot = WindowRuntime.renderSlots[i];
+            FramePacket? pkt = slot.LatestFrame;
+            if (pkt == null) { continue; }
+            int contLevel = FrameReplayer.ContinuousAnimLevel(pkt);
+            if (!slot.Dirty && !slot.Anim.ActiveThisFrame && contLevel == 0) { continue; }
+            slot.Dirty = false;
+            slot.Anim.BeginFrame();
+            if (contLevel > level) { level = contLevel; }
+
+            IRenderBackend? ext = WindowRuntime.customBackend;
+            IRenderBackend backend = ext != null ? ext : slot.CpuBackend;
+            bool isCpu = ext == null;
+            bool useDirty = false;
+            int dx0 = 0; int dy0 = 0; int dx1 = pkt.WidthPx; int dy1 = pkt.HeightPx;
+            bool skipDraw = false;
+            if (isCpu) {
+                int mode = DirtyRegion.Compute(slot, pkt, tickMs, out dx0, out dy0, out dx1, out dy1);
+                if (mode == 0) {
+                    skipDraw = true;
+                } else if (mode == 1) {
+                    useDirty = true;
+                    slot.Surface.SetDirtyRect(dx0, dy0, dx1, dy1);
+                } else {
+                    slot.Surface.ClearDirtyRect();
+                }
+            }
+            if (!skipDraw) {
+                FrameReplayer.ReplayDirty(
+                    backend,
+                    slot.Hwnd,
+                    pkt,
+                    slot.Anim,
+                    slot.HoverSlot,
+                    slot.HoverItem,
+                    slot.PressSlot,
+                    slot.PressItem,
+                    slot.LastMouseX,
+                    slot.LastMouseY,
+                    tickMs,
+                    true,
+                    useDirty,
+                    dx0,
+                    dy0,
+                    dx1,
+                    dy1
+                );
+            }
+            if (isCpu) {
+                slot.Surface.ClearDirtyRect();
+                slot.PrevFrame = pkt;
+                slot.PrevHoverSlot = slot.HoverSlot;
+                slot.PrevHoverItem = slot.HoverItem;
+                slot.PrevPressSlot = slot.PressSlot;
+                slot.PrevPressItem = slot.PressItem;
+                slot.PrevBackdropBucket = tickMs / 66L;
+                slot.PrevAnimActive = slot.Anim.ActiveThisFrame;
+            }
+            if (slot.Anim.ActiveThisFrame) { level = 3; }
+            NativeChildHost.SyncNativeChildren(slot, pkt.NativeChildren);
+        }
+        return level;
+    }
+}

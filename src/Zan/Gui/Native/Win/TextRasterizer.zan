@@ -1,0 +1,286 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Win;
+
+// Windows GDI (CreateFontW + GetTextExtentPoint32W + CreateDIBSection + ExtTextOutW) 原生文字光栅化器（零 #if）。
+// 完整 UTF-8 <-> UTF-16LE 编解码（支持 CJK 与代理对），并接入 TextMaskCache 避免重复创建 DIB。
+public static class TextRasterizer {
+    private static bool ready;
+    private static bool initDone;
+    private static nint memDc;
+    private static nint fnCreateCompatibleDC;
+    private static nint fnCreateFontW;
+    private static nint fnSelectObject;
+    private static nint fnDeleteObject;
+    private static nint fnGetTextExtentPoint32W;
+    private static nint fnCreateDIBSection;
+    private static nint fnSetBkColor;
+    private static nint fnSetTextColor;
+    private static nint fnSetBkMode;
+    private static nint fnExtTextOutW;
+    private static nint fnGdiFlush;
+    private static nint bmiBuf;
+    private static nint sizeBuf;
+    private static nint bitsOut;
+    private static Dictionary<int, nint> fontCache = new Dictionary<int, nint>();
+
+    private static bool EnsureGdi() {
+        if (TextRasterizer.initDone) { return TextRasterizer.ready; }
+        TextRasterizer.initDone = true;
+        nint gdi = Interop.Load("gdi32.dll");
+        if (gdi == (nint)0) { return false; }
+        TextRasterizer.fnCreateCompatibleDC = Interop.Symbol(gdi, "CreateCompatibleDC");
+        TextRasterizer.fnCreateFontW = Interop.Symbol(gdi, "CreateFontW");
+        TextRasterizer.fnSelectObject = Interop.Symbol(gdi, "SelectObject");
+        TextRasterizer.fnDeleteObject = Interop.Symbol(gdi, "DeleteObject");
+        TextRasterizer.fnGetTextExtentPoint32W = Interop.Symbol(gdi, "GetTextExtentPoint32W");
+        TextRasterizer.fnCreateDIBSection = Interop.Symbol(gdi, "CreateDIBSection");
+        TextRasterizer.fnSetBkColor = Interop.Symbol(gdi, "SetBkColor");
+        TextRasterizer.fnSetTextColor = Interop.Symbol(gdi, "SetTextColor");
+        TextRasterizer.fnSetBkMode = Interop.Symbol(gdi, "SetBkMode");
+        TextRasterizer.fnExtTextOutW = Interop.Symbol(gdi, "ExtTextOutW");
+        TextRasterizer.fnGdiFlush = Interop.Symbol(gdi, "GdiFlush");
+        if (TextRasterizer.fnCreateCompatibleDC == (nint)0 || TextRasterizer.fnCreateFontW == (nint)0 || TextRasterizer.fnExtTextOutW == (nint)0) {
+            return false;
+        }
+        TextRasterizer.memDc = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCreateCompatibleDC, (nint)0);
+        TextRasterizer.bmiBuf = NativeMemory.Alloc(44);
+        TextRasterizer.sizeBuf = NativeMemory.Alloc(8);
+        TextRasterizer.bitsOut = NativeMemory.Alloc(8);
+        TextRasterizer.ready = TextRasterizer.memDc != (nint)0 && TextRasterizer.bmiBuf != (nint)0;
+        return TextRasterizer.ready;
+    }
+
+    // 纯 Zan 零依赖 UTF-8 -> UTF-16LE 解码（Zan string 按 UTF-8 字节存储）
+    internal static nint Utf8ToUtf16(string s, out int utf16Len) {
+        utf16Len = 0;
+        string text = s != null ? s : "";
+        int n = text.Length;
+        nint p = NativeMemory.Alloc((n + 2) * 2);
+        if (p == (nint)0) { return p; }
+        int i = 0;
+        int w = 0;
+        while (i < n) {
+            int b0 = (int)text[i] & 0xFF;
+            if (b0 < 0x80) {
+                Marshal.WriteInt16(p, w * 2, (short)b0);
+                w = w + 1;
+                i = i + 1;
+            } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+                int b1 = (int)text[i + 1] & 0x3F;
+                int cp = ((b0 & 0x1F) << 6) | b1;
+                Marshal.WriteInt16(p, w * 2, (short)cp);
+                w = w + 1;
+                i = i + 2;
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+                int b1 = (int)text[i + 1] & 0x3F;
+                int b2 = (int)text[i + 2] & 0x3F;
+                int cp = ((b0 & 0x0F) << 12) | (b1 << 6) | b2;
+                Marshal.WriteInt16(p, w * 2, (short)cp);
+                w = w + 1;
+                i = i + 3;
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+                int b1 = (int)text[i + 1] & 0x3F;
+                int b2 = (int)text[i + 2] & 0x3F;
+                int b3 = (int)text[i + 3] & 0x3F;
+                int cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3;
+                if (cp >= 0x10000) {
+                    int u = cp - 0x10000;
+                    Marshal.WriteInt16(p, w * 2, (short)(0xD800 + (u >> 10)));
+                    Marshal.WriteInt16(p, (w + 1) * 2, (short)(0xDC00 + (u & 0x3FF)));
+                    w = w + 2;
+                } else {
+                    Marshal.WriteInt16(p, w * 2, (short)cp);
+                    w = w + 1;
+                }
+                i = i + 4;
+            } else {
+                Marshal.WriteInt16(p, w * 2, (short)0xFFFD);
+                w = w + 1;
+                i = i + 1;
+            }
+        }
+        Marshal.WriteInt16(p, w * 2, (short)0);
+        utf16Len = w;
+        return p;
+    }
+
+    // 纯 Zan 零依赖 UTF-16LE -> UTF-8 编码（用于剪贴板、文件框、拖入路径、中文 IME）
+    internal static string Utf16ToUtf8(nint ptr, int maxChars) {
+        if (ptr == (nint)0 || maxChars <= 0) { return ""; }
+        nint outBuf = NativeMemory.Alloc(maxChars * 4 + 4);
+        if (outBuf == (nint)0) { return ""; }
+        try {
+            int o = 0;
+            int i = 0;
+            while (i < maxChars) {
+                int c = (int)Marshal.ReadInt16(ptr, i * 2) & 0xFFFF;
+                if (c == 0) { break; }
+                int cp = c;
+                if (c >= 0xD800 && c <= 0xDBFF && i + 1 < maxChars) {
+                    int c2 = (int)Marshal.ReadInt16(ptr, (i + 1) * 2) & 0xFFFF;
+                    if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                        cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+                        i = i + 1;
+                    }
+                }
+                if (cp < 0x80) {
+                    Marshal.WriteByte(outBuf, o, (byte)cp);
+                    o = o + 1;
+                } else if (cp < 0x800) {
+                    Marshal.WriteByte(outBuf, o, (byte)(0xC0 | (cp >> 6)));
+                    Marshal.WriteByte(outBuf, o + 1, (byte)(0x80 | (cp & 0x3F)));
+                    o = o + 2;
+                } else if (cp < 0x10000) {
+                    Marshal.WriteByte(outBuf, o, (byte)(0xE0 | (cp >> 12)));
+                    Marshal.WriteByte(outBuf, o + 1, (byte)(0x80 | ((cp >> 6) & 0x3F)));
+                    Marshal.WriteByte(outBuf, o + 2, (byte)(0x80 | (cp & 0x3F)));
+                    o = o + 3;
+                } else {
+                    Marshal.WriteByte(outBuf, o, (byte)(0xF0 | (cp >> 18)));
+                    Marshal.WriteByte(outBuf, o + 1, (byte)(0x80 | ((cp >> 12) & 0x3F)));
+                    Marshal.WriteByte(outBuf, o + 2, (byte)(0x80 | ((cp >> 6) & 0x3F)));
+                    Marshal.WriteByte(outBuf, o + 3, (byte)(0x80 | (cp & 0x3F)));
+                    o = o + 4;
+                }
+                i = i + 1;
+            }
+            Marshal.WriteByte(outBuf, o, (byte)0);
+            string? res = Marshal.PtrToStringUtf8(outBuf);
+            return res != null ? res : "";
+        } finally {
+            NativeMemory.Free(outBuf);
+        }
+    }
+
+    private static nint GetFont(int pixelSize, bool bold) {
+        int key = bold ? (0 - pixelSize) : pixelSize;
+        nint cached = (nint)0;
+        if (TextRasterizer.fontCache.TryGetValue(key, out cached) && cached != (nint)0) { return cached; }
+        int faceLen;
+        nint face = TextRasterizer.Utf8ToUtf16("Microsoft YaHei UI", out faceLen);
+        nint hFont = (nint)0;
+        try {
+            // CLEARTYPE_NATURAL_QUALITY = 6：启用 Windows 亚像素级平滑抗锯齿，消除中英文小字号锯齿与毛刺
+            hFont = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCreateFontW,
+                -pixelSize, 0, 0, 0, bold ? 700 : 400, 0, 0, 0, 1, 0, 0, 6, 0, face);
+        } finally {
+            if (face != (nint)0) { NativeMemory.Free(face); }
+        }
+        if (hFont != (nint)0) { TextRasterizer.fontCache[key] = hFont; }
+        return hFont;
+    }
+
+    private static object gdiLock = new object();
+
+    public static int MeasureWidth(string text, int fontSize, bool bold) {
+        if (text == null || text == "" || fontSize <= 0) { return 0; }
+        TextMaskEntry? hit = TextMaskCache.TryGet(text, fontSize, bold);
+        if (hit != null) { return hit.Width > 4 ? hit.Width - 4 : hit.Width; }
+        lock (TextRasterizer.gdiLock) {
+            if (!TextRasterizer.EnsureGdi() || TextRasterizer.fnGetTextExtentPoint32W == (nint)0) {
+                return text.Length * fontSize * 55 / 100;
+            }
+            nint font = TextRasterizer.GetFont(fontSize, bold);
+            if (font == (nint)0) { return text.Length * fontSize * 55 / 100; }
+            nint oldFont = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, font);
+            int wLen;
+            nint utf16 = TextRasterizer.Utf8ToUtf16(text, out wLen);
+            int width = wLen * fontSize * 60 / 100;
+            try {
+                if (utf16 != (nint)0 && wLen > 0 && NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnGetTextExtentPoint32W,
+                        TextRasterizer.memDc, utf16, wLen, TextRasterizer.sizeBuf) != 0) {
+                    width = Marshal.ReadInt32(TextRasterizer.sizeBuf, 0);
+                }
+            } finally {
+                if (utf16 != (nint)0) { NativeMemory.Free(utf16); }
+                NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, oldFont);
+            }
+            return width;
+        }
+    }
+
+    public static void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        if (text == null || text == "" || fontSize <= 0) { return; }
+        TextMaskEntry? cached = TextMaskCache.TryGet(text, fontSize, bold);
+        if (cached != null) {
+            surface.BlitAlphaMask(x, y, maxW, maxH, cached.Width, cached.Height, cached.Mask, argb, centered);
+            return;
+        }
+        int mw = 0;
+        int mh = 0;
+        byte[]? mask = null;
+        bool hasInk = false;
+        lock (TextRasterizer.gdiLock) {
+            if (!TextRasterizer.EnsureGdi() || TextRasterizer.fnCreateDIBSection == (nint)0) { return; }
+            nint font = TextRasterizer.GetFont(fontSize, bold);
+            if (font == (nint)0) { return; }
+
+            nint oldFont = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, font);
+            int wLen;
+            nint utf16 = TextRasterizer.Utf8ToUtf16(text, out wLen);
+            nint hBmp = (nint)0;
+            nint oldBmp = (nint)0;
+            try {
+                if (utf16 == (nint)0 || wLen <= 0) { return; }
+                int tw = wLen * fontSize * 60 / 100;
+                int th = fontSize + 4;
+                if (TextRasterizer.fnGetTextExtentPoint32W != (nint)0 &&
+                    NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnGetTextExtentPoint32W,
+                        TextRasterizer.memDc, utf16, wLen, TextRasterizer.sizeBuf) != 0) {
+                    tw = Marshal.ReadInt32(TextRasterizer.sizeBuf, 0);
+                    th = Marshal.ReadInt32(TextRasterizer.sizeBuf, 4);
+                }
+                mw = tw + 4;
+                mh = th + 4;
+                if (mw <= 0 || mh <= 0 || mw > 4096 || mh > 512) { return; }
+
+                NativeMemory.Fill(TextRasterizer.bmiBuf, 0, 44);
+                Marshal.WriteInt32(TextRasterizer.bmiBuf, 0, 40);
+                Marshal.WriteInt32(TextRasterizer.bmiBuf, 4, mw);
+                Marshal.WriteInt32(TextRasterizer.bmiBuf, 8, -mh);
+                Marshal.WriteInt16(TextRasterizer.bmiBuf, 12, (short)1);
+                Marshal.WriteInt16(TextRasterizer.bmiBuf, 14, (short)32);
+                Marshal.WriteIntPtr(TextRasterizer.bitsOut, 0, (nint)0);
+
+                hBmp = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCreateDIBSection,
+                    TextRasterizer.memDc, TextRasterizer.bmiBuf, 0, TextRasterizer.bitsOut, (nint)0, 0);
+                nint bits = Marshal.ReadIntPtr(TextRasterizer.bitsOut, 0);
+                if (hBmp == (nint)0 || bits == (nint)0) { return; }
+
+                oldBmp = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, hBmp);
+                NativeMemory.Fill(bits, 0, mw * mh * 4);
+                if (TextRasterizer.fnSetBkMode != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnSetBkMode, TextRasterizer.memDc, 1); }
+                if (TextRasterizer.fnSetBkColor != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnSetBkColor, TextRasterizer.memDc, 0); }
+                if (TextRasterizer.fnSetTextColor != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnSetTextColor, TextRasterizer.memDc, 0x00FFFFFF); }
+                NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnExtTextOutW,
+                    TextRasterizer.memDc, 2, 2, 0, (nint)0, utf16, wLen, (nint)0);
+                if (TextRasterizer.fnGdiFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnGdiFlush); }
+
+                byte[] arr = new byte[mw * mh];
+                Span<int> src = new Span<int>(bits, mw * mh);
+                for (int k = 0; k < mw * mh; k = k + 1) {
+                    int px = src[k];
+                    int r = (px >> 16) & 255;
+                    int g = (px >> 8) & 255;
+                    int b = px & 255;
+                    int cov = (r * 77 + g * 150 + b * 29) >> 8;
+                    arr[k] = (byte)cov;
+                    if (cov > 0) { hasInk = true; }
+                }
+                mask = arr;
+            } finally {
+                if (oldBmp != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, oldBmp); }
+                if (hBmp != (nint)0 && TextRasterizer.fnDeleteObject != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnDeleteObject, hBmp); }
+                NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnSelectObject, TextRasterizer.memDc, oldFont);
+                if (utf16 != (nint)0) { NativeMemory.Free(utf16); }
+            }
+        }
+        if (mask != null) {
+            if (hasInk) { TextMaskCache.Put(text, fontSize, bold, mw, mh, mask); }
+            surface.BlitAlphaMask(x, y, maxW, maxH, mw, mh, mask, argb, centered);
+        }
+    }
+}

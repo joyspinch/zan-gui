@@ -1,0 +1,120 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui;
+
+// 跨平台系统托盘图标与原生右键菜单句柄（Windows Shell_NotifyIconW / macOS NSStatusItem / Linux StatusNotifier）。
+public class TrayIcon {
+    private static int nextId = 1;
+    private static List<TrayIcon> activeTrays = new List<TrayIcon>();
+
+    internal int Id;
+    internal int OwnerWindowId;
+    internal nint OwnerHwnd;
+    public string Tooltip = "Zan App";
+    public bool Visible;
+    public List<string> MenuItems = new List<string>();
+    public Action? OnClick;
+    public Action? OnDoubleClick;
+    public Action<int>? OnMenuClick;
+
+    public TrayIcon(string tooltip = "Zan App") {
+        this.Id = TrayIcon.nextId;
+        TrayIcon.nextId = TrayIcon.nextId + 1;
+        this.Tooltip = tooltip != null ? tooltip : "";
+    }
+
+    public bool Show(Window owner, byte[]? iconRgba = null, int iconW = 0, int iconH = 0) {
+        if (owner == null || owner.Closed) { return false; }
+        this.OwnerWindowId = owner.WindowId;
+        this.OwnerHwnd = owner.NativeHwnd;
+        bool exists = false;
+        for (int i = 0; i < TrayIcon.activeTrays.Count; i = i + 1) {
+            if (TrayIcon.activeTrays[i].Id == this.Id) { exists = true; break; }
+        }
+        if (!exists) { TrayIcon.activeTrays.Add(this); }
+        string[] menuArr = this.SnapshotMenu();
+        WindowRuntime.RequestTrayCreate(this.Id, owner.WindowId, this.Tooltip, iconRgba, iconW, iconH, menuArr);
+        this.Visible = true;
+        return true;
+    }
+
+    public void Hide() {
+        if (!this.Visible) { return; }
+        this.Visible = false;
+        WindowRuntime.RequestTrayRemove(this.Id);
+    }
+
+    public void SetTooltip(string tooltip) {
+        this.Tooltip = tooltip != null ? tooltip : "";
+        if (this.Visible) {
+            WindowRuntime.RequestTrayTooltip(this.Id, this.Tooltip);
+        }
+    }
+
+    public void SetIcon(byte[] rgba, int w, int h) {
+        if (rgba == null || w <= 0 || h <= 0) { return; }
+        if (this.Visible) {
+            WindowRuntime.RequestTrayIcon(this.Id, rgba, w, h);
+        }
+    }
+
+    public void SetMenu(string[] items) {
+        this.MenuItems.Clear();
+        if (items != null) {
+            for (int i = 0; i < items.Length; i = i + 1) {
+                this.MenuItems.Add(items[i]);
+            }
+        }
+        if (this.Visible) {
+            WindowRuntime.RequestTrayMenu(this.Id, this.SnapshotMenu());
+        }
+    }
+
+    public void ShowNotification(string title, string body) {
+        WindowRuntime.RequestNotification(this.OwnerWindowId, title, body);
+    }
+
+    public void Dispose() {
+        this.Hide();
+        this.OnClick = null;
+        this.OnDoubleClick = null;
+        this.OnMenuClick = null;
+        for (int i = TrayIcon.activeTrays.Count - 1; i >= 0; i = i - 1) {
+            if (TrayIcon.activeTrays[i].Id == this.Id) {
+                TrayIcon.activeTrays.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    private string[] SnapshotMenu() {
+        string[] arr = new string[this.MenuItems.Count];
+        for (int i = 0; i < this.MenuItems.Count; i = i + 1) {
+            arr[i] = this.MenuItems[i];
+        }
+        return arr;
+    }
+
+    internal static TrayIcon? FindById(int id) {
+        for (int i = 0; i < TrayIcon.activeTrays.Count; i = i + 1) {
+            if (TrayIcon.activeTrays[i].Id == id) { return TrayIcon.activeTrays[i]; }
+        }
+        return null;
+    }
+
+    internal static void ReleaseAll() {
+        for (int i = TrayIcon.activeTrays.Count - 1; i >= 0; i = i - 1) {
+            TrayIcon t = TrayIcon.activeTrays[i];
+            if (t.Visible) {
+                PlatformHost.RemoveTray(t.Id);
+                t.Visible = false;
+            }
+            t.OnClick = null;
+            t.OnDoubleClick = null;
+            t.OnMenuClick = null;
+        }
+        TrayIcon.activeTrays.Clear();
+    }
+}

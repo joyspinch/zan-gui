@@ -1,0 +1,242 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Widgets;
+
+// 公共面板材质、卡片表面与滚动条绘制原语。
+internal static class PanelSurface {
+    internal static void EmitCssPanel(PaintContext ctx, int x, int y, int w, int h, int rad, Theme th, int s, int extraShadow, NodeStyle? st) {
+        int r = (st != null && st.Radius >= 0) ? (st.Radius * s / 100) : rad;
+        int op = st != null ? st.Opacity : 255;
+        int shBlur = (st != null && st.ShadowBlur > 0) ? (st.ShadowBlur * s / 100) : ((th.ShadowBlur + extraShadow) * s / 100);
+        int shOffY = (st != null && st.ShadowOffsetY != 0) ? (st.ShadowOffsetY * s / 100) : (th.ShadowOffsetY * s / 100);
+        int shCol = (st != null && st.ShadowColor != 0) ? st.ShadowColor : th.ShadowColor;
+        if (shBlur > 0 && shCol != 0) {
+            ctx.DropShadow(x, y, w, h, r, shBlur, shOffY, NodeStyle.ApplyOpacity(shCol, op));
+        }
+        int bdBlur = (st != null && st.BackdropBlur >= 0) ? st.BackdropBlur : th.BackdropBlur;
+        if (bdBlur > 0) {
+            ctx.BackdropBlur(x, y, w, h, r, bdBlur * s / 100);
+        }
+        int bgA = (st != null && st.Bg != 0) ? st.Bg : th.Surface;
+        int bgB = (st != null && st.BgEnd != 0) ? st.BgEnd : ((st != null && st.Bg != 0) ? 0 : th.SurfaceEnd);
+        bgA = NodeStyle.ApplyOpacity(bgA, op);
+        bgB = NodeStyle.ApplyOpacity(bgB, op);
+        if (bgB != 0 && bgB != bgA) {
+            bool horiz = st != null ? st.BgHorizontal : th.SurfaceHorizontal;
+            ctx.LinearGradient(x, y, w, h, r, bgA, bgB, horiz);
+        } else {
+            ctx.FillRoundRect(x, y, w, h, r, bgA);
+        }
+        if (th.SpotlightColor != 0 && th.SpotlightRadius > 0) {
+            ctx.Spotlight(x, y, w, h, r, th.SpotlightColor, th.SpotlightRadius * s / 100);
+        }
+        if ((th.GlazeLight != 0 || th.GlazeShade != 0) && (st == null || st.Bg == 0)) {
+            ctx.Glaze(x, y, w, h, r, NodeStyle.ApplyOpacity(th.GlazeLight, op), NodeStyle.ApplyOpacity(th.GlazeShade, op));
+        } else if (th.SpecularRim != 0) {
+            int rimW = w - r * 2;
+            if (rimW > 4) {
+                int rimH = s / 100;
+                if (rimH < 1) { rimH = 1; }
+                ctx.FillRect(x + r, y + 1, rimW, rimH, th.SpecularRim);
+            }
+        }
+        if (st != null && st.FlowBorderA != 0 && st.FlowBorderB != 0) {
+            ctx.FlowBorder(x, y, w, h, r, st.FlowBorderA, st.FlowBorderB);
+        } else {
+            int bw = (st != null && st.BorderWidth >= 0) ? st.BorderWidth : 1;
+            if (bw > 0) {
+                int bCol = NodeStyle.ApplyOpacity((st != null && st.BorderColor != 0) ? st.BorderColor : th.SurfaceBorder, op);
+                ctx.BorderRoundRect(x, y, w, h, r, bCol);
+                if (bw >= 2 && w > 4 && h > 4) {
+                    int r2 = r > 1 ? (r - 1) : 0;
+                    ctx.BorderRoundRect(x + 1, y + 1, w - 2, h - 2, r2, bCol);
+                }
+            }
+        }
+        int leftBarCol = (st != null && st.BorderLeftColor != 0) ? st.BorderLeftColor : th.CardAccentLeft;
+        if (leftBarCol != 0) {
+            int bwPx = (st != null && st.BorderLeftWidth > 0) ? (st.BorderLeftWidth * s / 100) : (2 * s / 100);
+            if (bwPx < 2) { bwPx = 2; }
+            int inset = r > 4 ? r / 2 : 2;
+            if (h > inset * 2 + 4) {
+                ctx.FillRoundRect(x + 1, y + inset, bwPx, h - inset * 2, bwPx / 2, NodeStyle.ApplyOpacity(leftBarCol, op));
+            }
+        }
+        if (st != null && st.BorderRightColor != 0) {
+            int rw = s / 100 > 1 ? s / 100 : 1;
+            int inset = r > 4 ? r / 2 : 2;
+            if (h > inset * 2 + 4) {
+                ctx.FillRect(x + w - rw, y + inset, rw, h - inset * 2, NodeStyle.ApplyOpacity(st.BorderRightColor, op));
+            }
+        }
+        if (st != null && st.BorderTopColor != 0 && w > r * 2) {
+            ctx.FillRect(x + r, y, w - r * 2, s / 100 > 1 ? s / 100 : 1, NodeStyle.ApplyOpacity(st.BorderTopColor, op));
+        }
+        if (st != null && st.BorderBottomColor != 0 && w > r * 2) {
+            int bh = s / 100 > 1 ? s / 100 : 1;
+            ctx.FillRect(x + r, y + h - bh, w - r * 2, bh, NodeStyle.ApplyOpacity(st.BorderBottomColor, op));
+        }
+    }
+
+    internal static void EmitScrollbar(PaintContext ctx, List<HitRegion> hits, Node node, int rightX, int topY, int viewH, int contentH, int scrollY, Theme th, int s) {
+        if (contentH <= viewH || viewH <= 16) {
+            node.ScrollTrackH = 0;
+            node.ScrollThumbH = 0;
+            node.ScrollMaxY = 0;
+            return;
+        }
+        int barW = 6 * s / 100;
+        if (barW < 5) { barW = 5; }
+        int pad = 3 * s / 100;
+        int trackX = rightX - barW - pad;
+        int trackY = topY + pad;
+        int trackH = viewH - pad * 2;
+        if (trackH <= 16) {
+            node.ScrollTrackH = 0;
+            node.ScrollThumbH = 0;
+            node.ScrollMaxY = 0;
+            return;
+        }
+        int trackCol = (0x38 << 24) | (th.Muted & 0x00FFFFFF);
+        ctx.FillRoundRect(trackX, trackY, barW, trackH, barW / 2, trackCol);
+        int thumbH = (int)((long)trackH * (long)viewH / (long)contentH);
+        int minThumb = 24 * s / 100;
+        if (thumbH < minThumb) { thumbH = minThumb; }
+        if (thumbH > trackH) { thumbH = trackH; }
+        int maxScroll = contentH - viewH;
+        int thumbY = trackY + (maxScroll > 0 ? (int)((long)(trackH - thumbH) * (long)scrollY / (long)maxScroll) : 0);
+        int thumbCol = (0x9E << 24) | (th.Muted & 0x00FFFFFF);
+        int thumbHover = (0xD8 << 24) | (th.Accent & 0x00FFFFFF);
+        int thumbActive = (0xFF << 24) | (th.Accent & 0x00FFFFFF);
+        node.ScrollTrackY = trackY;
+        node.ScrollTrackH = trackH;
+        node.ScrollThumbY = thumbY;
+        node.ScrollThumbH = thumbH;
+        node.ScrollMaxY = maxScroll;
+        if (node.SlotId >= 0) {
+            ctx.FillInteractiveRoundRect(trackX, thumbY, barW, thumbH, barW / 2, thumbCol, thumbHover, thumbActive, 80, node.SlotId, -2);
+            int hitW = 14 * s / 100;
+            if (hitW < barW + pad * 2) { hitW = barW + pad * 2; }
+            FramePacket.AddHitTo(hits, HitKind.ScrollbarTrack, rightX - hitW, trackY, hitW, trackH, node.SlotId, -2, node.Disabled);
+        } else {
+            ctx.FillRoundRect(trackX, thumbY, barW, thumbH, barW / 2, thumbCol);
+        }
+    }
+
+    internal static void EmitHScrollbar(PaintContext ctx, List<HitRegion> hits, Node node, int leftX, int bottomY, int viewW, int contentW, int scrollX, Theme th, int s) {
+        if (contentW <= viewW || viewW <= 16) {
+            node.ScrollTrackW = 0;
+            node.ScrollThumbW = 0;
+            node.ScrollMaxX = 0;
+            if (node.ScrollX != 0) { node.ScrollX = 0; }
+            return;
+        }
+        int barH = 6 * s / 100;
+        if (barH < 5) { barH = 5; }
+        int pad = 3 * s / 100;
+        int trackX = leftX + pad;
+        int trackY = bottomY - barH - pad;
+        int trackW = viewW - pad * 2;
+        if (node.ScrollTrackH > 0) { trackW = trackW - barH - pad * 2; }
+        if (trackW <= 16) {
+            node.ScrollTrackW = 0;
+            node.ScrollThumbW = 0;
+            node.ScrollMaxX = 0;
+            return;
+        }
+        int trackCol = (0x38 << 24) | (th.Muted & 0x00FFFFFF);
+        ctx.FillRoundRect(trackX, trackY, trackW, barH, barH / 2, trackCol);
+        int thumbW = (int)((long)trackW * (long)viewW / (long)contentW);
+        int minThumb = 24 * s / 100;
+        if (thumbW < minThumb) { thumbW = minThumb; }
+        if (thumbW > trackW) { thumbW = trackW; }
+        int maxScroll = contentW - viewW;
+        if (scrollX < 0) { scrollX = 0; }
+        if (scrollX > maxScroll) { scrollX = maxScroll; }
+        int thumbX = trackX + (maxScroll > 0 ? (int)((long)(trackW - thumbW) * (long)scrollX / (long)maxScroll) : 0);
+        int thumbCol = (0x9E << 24) | (th.Muted & 0x00FFFFFF);
+        int thumbHover = (0xD8 << 24) | (th.Accent & 0x00FFFFFF);
+        int thumbActive = (0xFF << 24) | (th.Accent & 0x00FFFFFF);
+        node.ScrollTrackX = trackX;
+        node.ScrollTrackW = trackW;
+        node.ScrollThumbX = thumbX;
+        node.ScrollThumbW = thumbW;
+        node.ScrollMaxX = maxScroll;
+        if (node.SlotId >= 0) {
+            ctx.FillInteractiveRoundRect(thumbX, trackY, thumbW, barH, barH / 2, thumbCol, thumbHover, thumbActive, 80, node.SlotId, -3);
+            int hitH = 14 * s / 100;
+            if (hitH < barH + pad * 2) { hitH = barH + pad * 2; }
+            FramePacket.AddHitTo(hits, HitKind.HScrollbarTrack, trackX, bottomY - hitH, trackW, hitH, node.SlotId, -3, node.Disabled);
+        } else {
+            ctx.FillRoundRect(thumbX, trackY, thumbW, barH, barH / 2, thumbCol);
+        }
+    }
+
+    internal static void EmitScrollableChildren(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int focusedSlot,
+        int clipTopY
+    ) {
+        int clipH = node.Y + node.H - clipTopY - 2;
+        if (clipH < 4) { clipH = 4; }
+        if (node.SlotId >= 0) {
+            FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, clipTopY, node.W, clipH, node.SlotId, -1, false);
+        }
+        int hitStart = hits.Count;
+        int clipBotY = clipTopY + clipH;
+        ctx.SetClip(node.X + 2, clipTopY, node.W - 4, clipH);
+        int maxChildRight = node.X;
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            Node child = node.Children[i];
+            int cr = child.X + child.W;
+            if (cr > maxChildRight) { maxChildRight = cr; }
+            // 视口剔除：完全位于滚动可视区外的子节点跳过光栅化，避免离屏 SVG/阴影空耗 CPU；
+            // 同时收集其中的 NativeView 以同步隐藏/卸载原生嵌入子窗口。
+            if (child.H > 0 && (child.Y + child.H <= clipTopY || child.Y >= clipBotY)) {
+                PanelSurface.CollectOffscreenNativeViews(child, pkt);
+                continue;
+            }
+            WidgetPainter.EmitNode(child, ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+        }
+        node.ContentWidthPx = maxChildRight - node.X;
+        FramePacket.ClipHitsRange(hits, hitStart, node.X + 2, clipTopY, node.W - 4, clipH);
+        PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipTopY, clipH, node.ContentHeightPx, node.ScrollY, th, s);
+        PanelSurface.EmitHScrollbar(ctx, hits, node, node.X, clipTopY + clipH, node.W, node.ContentWidthPx, node.ScrollX, th, s);
+        ctx.ResetClip();
+    }
+
+    internal static void CollectOffscreenNativeViews(Node node, FramePacket pkt) {
+        if (node.Kind == NodeKind.NativeView) {
+            NativeEmbed? emb = node.Embed;
+            if (emb != null && emb.Handle != (nint)0) {
+                NativeChildRect nr = new NativeChildRect();
+                nr.Handle = emb.Handle;
+                nr.X = node.X;
+                nr.Y = node.Y;
+                nr.W = node.W;
+                nr.H = node.H;
+                nr.Visible = false;
+                pkt.NativeChildren.Add(nr);
+            }
+            return;
+        }
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            PanelSurface.CollectOffscreenNativeViews(node.Children[i], pkt);
+        }
+    }
+
+    public static void EmitCardSurface(Node node, PaintContext ctx, List<HitRegion> hits, Theme th, int s, int rad) {
+        PanelSurface.EmitCssPanel(ctx, node.X, node.Y, node.W, node.H, rad, th, s, 0, node.Style);
+    }
+
+}

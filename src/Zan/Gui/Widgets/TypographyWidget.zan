@@ -1,0 +1,211 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Widgets;
+
+// 排版、图标与标签原子组件（Heading / Text / Muted / Icon / Badge / Tag / Link / Divider）。
+internal static class TypographyWidget {
+    internal static int VariantColor(string variant, Theme th) {
+        if (variant == "success") { return th.Success; }
+        if (variant == "warning") { return th.Warning; }
+        if (variant == "danger" || variant == "error") { return th.Danger; }
+        return th.Accent;
+    }
+
+    // 浅底标签和链接使用同色系对比更强的一档，底色、描边保留原色。
+    internal static int VariantInk(string variant, Theme th) {
+        int ink = th.AccentHover;
+        if (variant == "success") { ink = th.SuccessHover; }
+        else if (variant == "warning") { ink = th.WarningHover; }
+        else if (variant == "danger" || variant == "error") { ink = th.DangerHover; }
+        return ink != 0 ? ink : TypographyWidget.VariantColor(variant, th);
+    }
+
+    internal static void EmitTextDecoration(PaintContext ctx, int tx, int y, int w, int h, int tw, int fg, int deco, bool center, int s) {
+        int lineW = tw < w ? tw : w;
+        if (lineW <= 4) { return; }
+        int lx = center ? (tx + (w - lineW) / 2) : tx;
+        int ly = deco == 2 ? (y + h / 2) : (y + h - 3 * s / 100);
+        int lh = s / 100 > 1 ? s / 100 : 1;
+        ctx.FillRect(lx, ly, lineW, lh, NodeStyle.ApplyOpacity(fg, 190));
+    }
+
+    internal static string Ellipsize(string text, int maxW, int fs, bool bold) {
+        if (text == "" || maxW <= 0) { return text; }
+        if (PlatformHost.MeasureTextWidth(text, fs, bold) <= maxW) { return text; }
+        int dotsW = PlatformHost.MeasureTextWidth("...", fs, bold);
+        int target = maxW - dotsW;
+        if (target <= 0) { return "..."; }
+        int len = text.Length;
+        while (len > 0) {
+            string sub = text.Substring(0, len);
+            if (PlatformHost.MeasureTextWidth(sub, fs, bold) <= target) { return sub + "..."; }
+            len = len - 1;
+        }
+        return "...";
+    }
+
+    public static bool TryEmit(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int rad,
+        int focusedSlot
+    ) {
+        NodeStyle? st = node.Style;
+        int op = st != null ? st.Opacity : 255;
+        if (node.Kind == NodeKind.Heading) {
+            int fg = NodeStyle.ApplyOpacity((st != null && st.Color != 0) ? st.Color : th.Text, op);
+            int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : (20 * s / 100);
+            bool b = (st != null && st.Bold >= 0) ? (st.Bold > 0) : true;
+            bool center = st != null && st.TextAlign == 1;
+            string disp = (st != null && st.TextOverflowEllipsis) ? TypographyWidget.Ellipsize(node.Text, node.W, fs, b) : node.Text;
+            if (node.W < fs || (st != null && st.TextOverflowEllipsis && node.W < fs * 2)) { return true; }
+            int tx = node.X;
+            int tw = PlatformHost.MeasureTextWidth(disp, fs, b);
+            if (st != null && st.TextAlign == 2 && tw < node.W) { tx = node.X + node.W - tw; }
+            ctx.DrawText(tx, node.Y, node.X + node.W - tx, node.H, disp, fg, fs, b, center);
+            if (st != null && st.TextDecoration != 0) {
+                TypographyWidget.EmitTextDecoration(ctx, tx, node.Y, node.W, node.H, tw, fg, st.TextDecoration, center, s);
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.Text || node.Kind == NodeKind.Muted) {
+            bool isMuted = node.Kind == NodeKind.Muted;
+            int fg = NodeStyle.ApplyOpacity((st != null && st.Color != 0) ? st.Color : (isMuted ? th.Muted : th.Text), op);
+            int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : ((isMuted ? 13 : 14) * s / 100);
+            bool b = (st != null && st.Bold >= 0) ? (st.Bold > 0) : false;
+            bool center = st != null && st.TextAlign == 1;
+            bool noWrap = st != null && (st.NoWrap || st.TextOverflowEllipsis);
+            if (noWrap) {
+                string disp = (st != null && st.TextOverflowEllipsis) ? TypographyWidget.Ellipsize(node.Text, node.W, fs, b) : node.Text;
+                int tw = PlatformHost.MeasureTextWidth(disp, fs, b);
+                int tx = node.X;
+                if (st != null && st.TextAlign == 2 && tw < node.W) { tx = node.X + node.W - tw; }
+                ctx.DrawText(tx, node.Y, node.X + node.W - tx, node.H, disp, fg, fs, b, center);
+                if (st != null && st.TextDecoration != 0) {
+                    TypographyWidget.EmitTextDecoration(ctx, tx, node.Y, node.W, node.H, tw, fg, st.TextDecoration, center, s);
+                }
+                return true;
+            }
+            List<string> lines = TextLayout.WrapLines(node.Text, node.W, fs, b);
+            if (lines.Count <= 1) {
+                int tw = PlatformHost.MeasureTextWidth(node.Text, fs, b);
+                int tx = node.X;
+                if (st != null && st.TextAlign == 2 && tw < node.W) { tx = node.X + node.W - tw; }
+                ctx.DrawText(tx, node.Y, node.X + node.W - tx, node.H, node.Text, fg, fs, b, center);
+                if (st != null && st.TextDecoration != 0) {
+                    TypographyWidget.EmitTextDecoration(ctx, tx, node.Y, node.W, node.H, tw, fg, st.TextDecoration, center, s);
+                }
+            } else {
+                int lineH = (st != null && st.LineHeight > 0) ? (st.LineHeight * s / 100) : ((isMuted ? 19 : 21) * s / 100);
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    int ly = node.Y + i * lineH;
+                    if (ly + lineH > node.Y + node.H + lineH / 2) { break; }
+                    ctx.DrawText(node.X, ly, node.W, lineH, lines[i], fg, fs, b, center);
+                }
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.Icon) {
+            int fg = NodeStyle.ApplyOpacity((st != null && st.Color != 0) ? st.Color : th.Accent, op);
+            int sz = node.W < node.H ? node.W : node.H;
+            int ix = node.X + (node.W - sz) / 2;
+            int iy = node.Y + (node.H - sz) / 2;
+            bool filled = node.Text == "star";
+            ctx.DrawPath(ix, iy, sz, sz, node.Text, fg, filled, 2 * s / 100);
+            return true;
+        }
+        if (node.Kind == NodeKind.Badge) {
+            int bg = (st != null && st.Bg != 0) ? st.Bg : (node.Variant != "" ? NodeStyle.ApplyOpacity(TypographyWidget.VariantColor(node.Variant, th), 32) : th.BadgeBg);
+            int fg = (st != null && st.Color != 0) ? st.Color : (node.Variant != "" ? TypographyWidget.VariantInk(node.Variant, th) : th.BadgeText);
+            int r = (st != null && st.Radius >= 0) ? (st.Radius * s / 100) : (node.H / 2);
+            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(bg, op));
+            if (st != null && st.BorderColor != 0) {
+                ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(st.BorderColor, op));
+            }
+            if (node.Children.Count == 0) {
+                int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : (12 * s / 100);
+                ctx.DrawText(node.X, node.Y, node.W, node.H, node.Text, NodeStyle.ApplyOpacity(fg, op), fs, true, true);
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.Tag) {
+            bool hasVar = node.Variant != "";
+            int tint = TypographyWidget.VariantColor(node.Variant, th);
+            int vc = (st != null && st.Color != 0) ? st.Color : (hasVar ? TypographyWidget.VariantInk(node.Variant, th) : th.Text);
+            int bg = (st != null && st.Bg != 0) ? st.Bg : (hasVar ? NodeStyle.ApplyOpacity(tint, 20) : th.BtnBg);
+            int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : (hasVar ? NodeStyle.ApplyOpacity(tint, 32) : th.BtnHover);
+            int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : (hasVar ? NodeStyle.ApplyOpacity(tint, 40) : th.RowSelected);
+            int border = (st != null && st.BorderColor != 0) ? st.BorderColor : (hasVar ? NodeStyle.ApplyOpacity(tint, 115) : th.SurfaceBorder);
+            int r = (st != null && st.Radius >= 0) ? (st.Radius * s / 100) : (node.H / 2);
+            if (!node.Disabled && node.SlotId >= 0) {
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(bg, op), NodeStyle.ApplyOpacity(hoverBg, op), NodeStyle.ApplyOpacity(activeBg, op), th.TransitionMs, node.SlotId, -1);
+                FramePacket.AddHitTo(hits, HitKind.Click, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+            } else {
+                ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(bg, op));
+            }
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(border, op));
+            if (node.Children.Count == 0) {
+                int lx = node.X + 8 * s / 100;
+                int rx = node.X + node.W - 8 * s / 100;
+                if (node.Icon != "") {
+                    int icoSz = 11 * s / 100;
+                    ctx.DrawPath(lx, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.Icon, vc, node.Icon == "star", 1 * s / 100);
+                    lx = lx + icoSz + 4 * s / 100;
+                }
+                if (node.Closable && rx - lx >= 14 * s / 100) {
+                    int clSz = 10 * s / 100;
+                    int clX = rx - clSz;
+                    if (node.SlotId >= 0 && !node.Disabled) {
+                        int size = 16 * s / 100;
+                        ctx.FillInteractiveRoundRect(clX + (clSz - size) / 2, node.Y + (node.H - size) / 2, size, size, size / 2,
+                            0, th.RowHover, th.RowSelected, th.TransitionMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.ClearBtn, -1));
+                    }
+                    ctx.DrawPath(clX, node.Y + (node.H - clSz) / 2, clSz, clSz, "close", vc, false, 1 * s / 100);
+                    if (node.SlotId >= 0 && !node.Disabled) {
+                        FramePacket.AddHitTo(hits, HitKind.ClearBtn, clX - 4 * s / 100, node.Y, clSz + 10 * s / 100, node.H, node.SlotId, -1, false);
+                    }
+                    rx = clX - 4 * s / 100;
+                }
+                ctx.DrawText(lx, node.Y, rx - lx > 4 ? (rx - lx) : 4, node.H, node.Text, vc, 12 * s / 100, hasVar, !node.Closable && node.Icon == "");
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.Link) {
+            int fg = node.Disabled ? th.Muted : TypographyWidget.VariantInk(node.Variant, th);
+            if (!node.Disabled && node.SlotId >= 0) {
+                int tint = TypographyWidget.VariantColor(node.Variant, th);
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, 4 * s / 100, 0, NodeStyle.ApplyOpacity(tint, 22), NodeStyle.ApplyOpacity(tint, 40), th.TransitionMs, node.SlotId, -1);
+                FramePacket.AddHitTo(hits, HitKind.Click, node.X, node.Y, node.W, node.H, node.SlotId, -1, false);
+            }
+            int tx = node.X + 4 * s / 100;
+            if (node.Icon != "") {
+                int icoSz = 12 * s / 100;
+                ctx.DrawPath(tx, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.Icon, fg, false, 1 * s / 100);
+                tx = tx + icoSz + 4 * s / 100;
+            }
+            int tw = PlatformHost.MeasureTextWidth(node.Text, 13 * s / 100, false);
+            ctx.DrawText(tx, node.Y, node.X + node.W - tx, node.H, node.Text, fg, 13 * s / 100, false, false);
+            int ulY = node.Y + node.H - 3 * s / 100;
+            int ulW = tw < (node.X + node.W - tx) ? tw : (node.X + node.W - tx);
+            if (ulW > 4) { ctx.FillRect(tx, ulY, ulW, 1, NodeStyle.ApplyOpacity(fg, 160)); }
+            return true;
+        }
+        if (node.Kind == NodeKind.Divider) {
+            int ly = node.Y + node.H / 2;
+            int lh = s / 100;
+            if (lh < 1) { lh = 1; }
+            ctx.FillRect(node.X, ly, node.W, lh, th.SurfaceBorder);
+            return true;
+        }
+        return false;
+    }
+}

@@ -1,0 +1,199 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Android;
+
+// Android NDK (ANativeWindow + ALooper) 原生窗口与嵌入 Surface 同步宿主（目录内零 #if）。
+public class WindowHost : IWindowHost {
+    private bool ready;
+    private nint fnWindowWidth;
+    private nint fnWindowHeight;
+    private nint fnSetBuffersGeometry;
+    private nint fnWindowLock;
+    private nint fnWindowUnlockAndPost;
+    private nint fnLooperForThread;
+    private nint fnLooperWake;
+    private nint activeWindow;
+    private nint looper;
+    private nint lockBuf;
+    private int widthPx = 1080;
+    private int heightPx = 2340;
+    private int scale = 300;
+    private object qLock = new object();
+    private List<NativeEvent> queued = new List<NativeEvent>();
+    private List<NativeEvent> drained = new List<NativeEvent>();
+    public Action<nint, int, int, int, int, bool>? OnSyncChildView;
+    public Action<nint>? OnDetachChildView;
+
+    public bool Init() {
+        if (this.ready) { return true; }
+        this.ready = true;
+        nint lib = Interop.Load("libandroid.so");
+        if (lib != (nint)0) {
+            this.fnWindowWidth = Interop.Symbol(lib, "ANativeWindow_getWidth");
+            this.fnWindowHeight = Interop.Symbol(lib, "ANativeWindow_getHeight");
+            this.fnSetBuffersGeometry = Interop.Symbol(lib, "ANativeWindow_setBuffersGeometry");
+            this.fnWindowLock = Interop.Symbol(lib, "ANativeWindow_lock");
+            this.fnWindowUnlockAndPost = Interop.Symbol(lib, "ANativeWindow_unlockAndPost");
+            this.fnLooperForThread = Interop.Symbol(lib, "ALooper_forThread");
+            this.fnLooperWake = Interop.Symbol(lib, "ALooper_wake");
+            if (this.fnLooperForThread != (nint)0) {
+                this.looper = NativeMemory.InvokeWithCC<nint>("c", this.fnLooperForThread);
+            }
+        }
+        this.lockBuf = NativeMemory.Alloc(64);
+        return true;
+    }
+
+    public void Shutdown() {
+        if (this.lockBuf != (nint)0) { NativeMemory.Free(this.lockBuf); this.lockBuf = (nint)0; }
+        this.activeWindow = (nint)0;
+    }
+
+    public void AttachHostWindow(nint nativeWindow, int densityScale) {
+        this.activeWindow = nativeWindow;
+        if (densityScale >= 100) { this.scale = densityScale; }
+        if (nativeWindow != (nint)0 && this.fnWindowWidth != (nint)0 && this.fnWindowHeight != (nint)0) {
+            int w = NativeMemory.InvokeWithCC<int>("c", this.fnWindowWidth, nativeWindow);
+            int h = NativeMemory.InvokeWithCC<int>("c", this.fnWindowHeight, nativeWindow);
+            if (w > 0 && h > 0) {
+                this.widthPx = w;
+                this.heightPx = h;
+                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, w, h, nativeWindow));
+            }
+        }
+    }
+
+    public void PushEvent(NativeEvent ev) {
+        lock (this.qLock) { this.queued.Add(ev); }
+        this.Wake();
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        this.Init();
+        return this.activeWindow != (nint)0 ? this.activeWindow : (nint)1;
+    }
+
+    public void ShowWindow(nint hwnd) { }
+    public void HideWindow(nint hwnd) { }
+    public void CloseWindow(nint hwnd) { }
+    public int ClientWidthPx(nint hwnd) { return this.widthPx; }
+    public int ClientHeightPx(nint hwnd) { return this.heightPx; }
+    public int ScaleOf(nint hwnd) { return this.scale; }
+
+    public void Present(nint hwnd, Surface surface) {
+        nint anw = this.activeWindow;
+        if (anw == (nint)0 || surface == null || this.lockBuf == (nint)0 || this.fnWindowLock == (nint)0 || this.fnWindowUnlockAndPost == (nint)0) {
+            return;
+        }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint src = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || src == (nint)0) { return; }
+        if (this.fnSetBuffersGeometry != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnSetBuffersGeometry, anw, sw, sh, 1);
+        }
+        NativeMemory.Fill(this.lockBuf, 0, 64);
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnWindowLock, anw, this.lockBuf, (nint)0) != 0) { return; }
+        int bw = Marshal.ReadInt32(this.lockBuf, 0);
+        int bh = Marshal.ReadInt32(this.lockBuf, 4);
+        int stride = Marshal.ReadInt32(this.lockBuf, 8);
+        nint dst = Marshal.ReadIntPtr(this.lockBuf, 16);
+        if (dst != (nint)0 && stride >= sw) {
+            int cw = sw < bw ? sw : bw;
+            int ch = sh < bh ? sh : bh;
+            for (int y = 0; y < ch; y = y + 1) {
+                NativeMemory.Copy(dst + (nint)(y * stride * 4), src + (nint)(y * sw * 4), cw * 4);
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", this.fnWindowUnlockAndPost, anw);
+    }
+
+    public void Wake() {
+        if (this.looper != (nint)0 && this.fnLooperWake != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnLooperWake, this.looper);
+        }
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.drained.Clear();
+        lock (this.qLock) {
+            for (int i = 0; i < this.queued.Count; i = i + 1) { this.drained.Add(this.queued[i]); }
+            this.queued.Clear();
+        }
+        if (this.drained.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+        return this.drained;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return TextRasterizer.MeasureWidth(text, fontSize, bold);
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        TextRasterizer.DrawText(surface, x, y, maxW, maxH, text, argb, fontSize, bold, centered);
+    }
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
+        Action<nint, int, int, int, int, bool>? cb = this.OnSyncChildView;
+        if (cb != null && childHandle != (nint)0) { cb(childHandle, xPx, yPx, wPx, hPx, visible); }
+    }
+
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) {
+        Action<nint>? cb = this.OnDetachChildView;
+        if (cb != null && childHandle != (nint)0) { cb(childHandle); }
+    }
+
+    public static WindowHost? Current;
+    public int KeyboardInsetPx;
+    public Func<string>? OnGetClipboard;
+    public Action<string>? OnSetClipboard;
+    public Func<string, string, string>? OnOpenFileDialog;
+    public Func<string, string, string>? OnSaveFileDialog;
+    public Action<bool>? OnShowSoftKeyboard;
+
+    public void SetKeyboardInset(int insetPx) {
+        this.KeyboardInsetPx = insetPx > 0 ? insetPx : 0;
+    }
+
+    public void ShowSoftKeyboard(bool show) {
+        Action<bool>? cb = this.OnShowSoftKeyboard;
+        if (cb != null) { cb(show); }
+    }
+
+    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindDown, xPx, yPx, this.activeWindow)); }
+    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindMove, xPx, yPx, this.activeWindow)); }
+    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindUp, xPx, yPx, this.activeWindow)); }
+    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.activeWindow)); }
+    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.activeWindow)); }
+    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.activeWindow)); }
+
+    private string clipBuf = "";
+    public string GetClipboardText() {
+        Func<string>? cb = this.OnGetClipboard;
+        if (cb != null) {
+            string s = cb();
+            this.clipBuf = s != null ? s : "";
+        }
+        return this.clipBuf;
+    }
+    public void SetClipboardText(string text) {
+        string val = text != null ? text : "";
+        this.clipBuf = val;
+        Action<string>? cb = this.OnSetClipboard;
+        if (cb != null) { cb(val); }
+    }
+    public string OpenFileDialog(string title, string filter) {
+        Func<string, string, string>? cb = this.OnOpenFileDialog;
+        return cb != null ? cb(title, filter) : "";
+    }
+    public string SaveFileDialog(string title, string defaultName) {
+        Func<string, string, string>? cb = this.OnSaveFileDialog;
+        return cb != null ? cb(title, defaultName) : "";
+    }
+    public void SetCursor(int cursorKind) { }
+    public void MinimizeWindow(nint hwnd) { }
+    public void ToggleMaximizeWindow(nint hwnd) { }
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) { }
+}

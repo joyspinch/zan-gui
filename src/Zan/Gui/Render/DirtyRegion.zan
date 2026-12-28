@@ -1,0 +1,229 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Render;
+
+// 帧间脏矩形计算器（零堆分配）：通过前后帧 DrawCmd 前缀/后缀差分 + 悬停/按压/动效/Tooltip 追踪，
+// 将局部交互重绘与 Windows BitBlt 裁剪到实际变化包围盒，大幅降低多组件 CPU 占用。
+internal static class DirtyRegion {
+    public static bool CmdEquals(DrawCmd a, DrawCmd b) {
+        return a.Kind == b.Kind
+            && a.X == b.X && a.Y == b.Y && a.W == b.W && a.H == b.H
+            && a.Radius == b.Radius && a.Color == b.Color
+            && a.HoverColor == b.HoverColor && a.ActiveColor == b.ActiveColor
+            && a.FontSize == b.FontSize && a.SlotId == b.SlotId && a.ItemIndex == b.ItemIndex
+            && a.AnimProp == b.AnimProp && a.AnimDurationMs == b.AnimDurationMs
+            && a.Bold == b.Bold && a.Centered == b.Centered
+            && a.Hoverable == b.Hoverable && a.InteractiveRim == b.InteractiveRim && a.Spring == b.Spring
+            && a.Text == b.Text && a.Image == b.Image;
+    }
+
+    public static bool CmdBounds(DrawCmd cmd, int s, out int x0, out int y0, out int x1, out int y1) {
+        DrawCmdKind k = cmd.Kind;
+        if (k == DrawCmdKind.SetClip || k == DrawCmdKind.ResetClip || k == DrawCmdKind.Panel) {
+            x0 = 0; y0 = 0; x1 = 0; y1 = 0;
+            return false;
+        }
+        if (k == DrawCmdKind.DropShadow) {
+            int blur = cmd.FontSize > 0 ? cmd.FontSize : 0;
+            int offY = cmd.ItemIndex;
+            x0 = cmd.X - blur - 2;
+            y0 = cmd.Y - blur - 2 + (offY < 0 ? offY : 0);
+            x1 = cmd.X + cmd.W + blur + 2;
+            y1 = cmd.Y + cmd.H + blur + 2 + (offY > 0 ? offY : 0);
+            return true;
+        }
+        if (k == DrawCmdKind.FillCircle) {
+            int r = cmd.Radius + 2;
+            x0 = cmd.X - r; y0 = cmd.Y - r; x1 = cmd.X + r; y1 = cmd.Y + r;
+            return true;
+        }
+        if (k == DrawCmdKind.Spinner) {
+            int r = cmd.Radius + cmd.FontSize + 3;
+            x0 = cmd.X - r; y0 = cmd.Y - r; x1 = cmd.X + r; y1 = cmd.Y + r;
+            return true;
+        }
+        if (k == DrawCmdKind.DrawLine) {
+            int t = cmd.Radius + 2;
+            x0 = (cmd.X < cmd.W ? cmd.X : cmd.W) - t;
+            y0 = (cmd.Y < cmd.H ? cmd.Y : cmd.H) - t;
+            x1 = (cmd.X > cmd.W ? cmd.X : cmd.W) + t;
+            y1 = (cmd.Y > cmd.H ? cmd.Y : cmd.H) + t;
+            return true;
+        }
+        if (k == DrawCmdKind.PulseDot) {
+            int pad = 24 * s / 100;
+            x0 = cmd.X - 4; y0 = cmd.Y - 4; x1 = cmd.X + pad; y1 = cmd.Y + cmd.H + 4;
+            return true;
+        }
+        if (k == DrawCmdKind.DrawPath) {
+            int pad = cmd.FontSize + 3;
+            x0 = cmd.X - pad; y0 = cmd.Y - pad; x1 = cmd.X + cmd.W + pad; y1 = cmd.Y + cmd.H + pad;
+            return true;
+        }
+        x0 = cmd.X - 2;
+        y0 = cmd.Y - 2;
+        x1 = cmd.X + cmd.W + 2;
+        y1 = cmd.Y + cmd.H + 2;
+        return true;
+    }
+
+    private static void Union(ref bool has, ref int ux0, ref int uy0, ref int ux1, ref int uy1, int x0, int y0, int x1, int y1) {
+        if (x1 <= x0 || y1 <= y0) { return; }
+        if (!has) {
+            has = true;
+            ux0 = x0; uy0 = y0; ux1 = x1; uy1 = y1;
+            return;
+        }
+        if (x0 < ux0) { ux0 = x0; }
+        if (y0 < uy0) { uy0 = y0; }
+        if (x1 > ux1) { ux1 = x1; }
+        if (y1 > uy1) { uy1 = y1; }
+    }
+
+    // 返回值：0 = 画面无变化可跳过重绘，1 = 局部脏矩形有效，2 = 需要整帧重绘。
+    public static int Compute(
+        RenderWindowSlot slot,
+        FramePacket pkt,
+        long tickMs,
+        out int dx0,
+        out int dy0,
+        out int dx1,
+        out int dy1
+    ) {
+        dx0 = 0; dy0 = 0; dx1 = pkt.WidthPx; dy1 = pkt.HeightPx;
+        FramePacket? prev = slot.PrevFrame;
+        if (prev == null) { return 2; }
+        if (pkt.WidthPx != prev.WidthPx || pkt.HeightPx != prev.HeightPx || pkt.Scale != prev.Scale) { return 2; }
+        if (pkt.Theme.Bg != prev.Theme.Bg || pkt.Theme.BgEnd != prev.Theme.BgEnd
+            || pkt.Theme.Surface != prev.Theme.Surface || pkt.Theme.Accent != prev.Theme.Accent
+            || pkt.Theme.Name != prev.Theme.Name) { return 2; }
+        if (pkt.AnimatedBackdrop != prev.AnimatedBackdrop) { return 2; }
+        long bucket = tickMs / 66L;
+        if (pkt.AnimatedBackdrop && BackdropPainter.IsAnimated(pkt.Theme) && bucket != slot.PrevBackdropBucket) {
+            return 2;
+        }
+        if (slot.Anim.HasAnimatingPanelsOrRipples()) { return 2; }
+
+        int s = pkt.Scale > 0 ? pkt.Scale : 200;
+        bool has = false;
+        int ux0 = 0; int uy0 = 0; int ux1 = 0; int uy1 = 0;
+
+        // 1. 前缀 + 后缀指令差分：精确定位变更组件，跳过前后未变动指令
+        if (prev != pkt) {
+            List<DrawCmd> a = prev.Cmds;
+            List<DrawCmd> b = pkt.Cmds;
+            int minN = a.Count < b.Count ? a.Count : b.Count;
+            int pre = 0;
+            while (pre < minN && DirtyRegion.CmdEquals(a[pre], b[pre])) { pre = pre + 1; }
+            int suf = 0;
+            while (suf < (minN - pre) && DirtyRegion.CmdEquals(a[a.Count - 1 - suf], b[b.Count - 1 - suf])) { suf = suf + 1; }
+            int aEnd = a.Count - suf;
+            int bEnd = b.Count - suf;
+            for (int i = pre; i < aEnd; i = i + 1) {
+                int bx0; int by0; int bx1; int by1;
+                if (DirtyRegion.CmdBounds(a[i], s, out bx0, out by0, out bx1, out by1)) {
+                    DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1, bx0, by0, bx1, by1);
+                }
+            }
+            for (int i = pre; i < bEnd; i = i + 1) {
+                int bx0; int by0; int bx1; int by1;
+                if (DirtyRegion.CmdBounds(b[i], s, out bx0, out by0, out bx1, out by1)) {
+                    DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1, bx0, by0, bx1, by1);
+                }
+            }
+        }
+
+        // 2. 悬停/按压/连续动效/位移动效槽位并入脏区；存在 Spotlight 或 FlowBorder 时走整帧
+        bool hoverChanged = slot.HoverSlot != slot.PrevHoverSlot || slot.HoverItem != slot.PrevHoverItem;
+        bool pressChanged = slot.PressSlot != slot.PrevPressSlot || slot.PressItem != slot.PrevPressItem;
+        bool checkInteractive = hoverChanged || pressChanged || slot.PrevAnimActive;
+        List<DrawCmd> cur = pkt.Cmds;
+        for (int i = 0; i < cur.Count; i = i + 1) {
+            DrawCmd cmd = cur[i];
+            DrawCmdKind k = cmd.Kind;
+            if (k == DrawCmdKind.Spotlight || k == DrawCmdKind.FlowBorder) { return 2; }
+            bool mark = false;
+            if (k == DrawCmdKind.Caret || k == DrawCmdKind.PulseDot || k == DrawCmdKind.Spinner) {
+                mark = true;
+            } else if (checkInteractive && cmd.SlotId >= 0) {
+                if (cmd.Hoverable) {
+                    if (slot.PrevAnimActive
+                        || cmd.SlotId == slot.HoverSlot || cmd.SlotId == slot.PrevHoverSlot
+                        || cmd.SlotId == slot.PressSlot || cmd.SlotId == slot.PrevPressSlot) {
+                        mark = true;
+                    }
+                } else if (cmd.AnimProp > 0 && slot.PrevAnimActive) {
+                    mark = true;
+                }
+            }
+            if (mark) {
+                int bx0; int by0; int bx1; int by1;
+                if (DirtyRegion.CmdBounds(cmd, s, out bx0, out by0, out bx1, out by1)) {
+                    DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1, bx0, by0, bx1, by1);
+                }
+            }
+        }
+
+        // 3. Tooltip 出现/移动/消失并入脏区
+        bool curHasTip = false;
+        int tipX0 = 0; int tipY0 = 0; int tipX1 = 0; int tipY1 = 0;
+        if ((slot.LastMouseX > 0 || slot.LastMouseY > 0) && !slot.Anim.BlocksPointer(slot.LastMouseX, slot.LastMouseY)) {
+            string tip = pkt.HitTooltip(slot.LastMouseX, slot.LastMouseY);
+            if (tip != "") {
+                int fontSize = 12 * s / 100;
+                int tw = PlatformHost.MeasureTextWidth(tip, fontSize, false);
+                int padX = 10 * s / 100;
+                int bw = tw + padX * 2;
+                int bh = 28 * s / 100;
+                int bx = slot.LastMouseX + 12 * s / 100;
+                int by = slot.LastMouseY - bh - 8 * s / 100;
+                if (bx + bw > pkt.WidthPx - 6) { bx = pkt.WidthPx - bw - 6; }
+                if (bx < 6) { bx = 6; }
+                if (by < 6) { by = slot.LastMouseY + 18 * s / 100; }
+                int sh = 12 * s / 100;
+                curHasTip = true;
+                tipX0 = bx - sh; tipY0 = by - sh; tipX1 = bx + bw + sh; tipY1 = by + bh + sh + 4 * s / 100;
+            }
+        }
+        if (curHasTip != slot.PrevHadTooltip
+            || (curHasTip && (tipX0 != slot.PrevTipX0 || tipY0 != slot.PrevTipY0 || tipX1 != slot.PrevTipX1 || tipY1 != slot.PrevTipY1))) {
+            if (slot.PrevHadTooltip) {
+                DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1, slot.PrevTipX0, slot.PrevTipY0, slot.PrevTipX1, slot.PrevTipY1);
+            }
+            if (curHasTip) {
+                DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1, tipX0, tipY0, tipX1, tipY1);
+            }
+        }
+        slot.PrevHadTooltip = curHasTip;
+        slot.PrevTipX0 = tipX0; slot.PrevTipY0 = tipY0; slot.PrevTipX1 = tipX1; slot.PrevTipY1 = tipY1;
+
+        if (!has) { return 0; }
+
+        ux0 = ux0 - 4; uy0 = uy0 - 4; ux1 = ux1 + 4; uy1 = uy1 + 4;
+        if (ux0 < 0) { ux0 = 0; }
+        if (uy0 < 0) { uy0 = 0; }
+        if (ux1 > pkt.WidthPx) { ux1 = pkt.WidthPx; }
+        if (uy1 > pkt.HeightPx) { uy1 = pkt.HeightPx; }
+        if (ux1 <= ux0 || uy1 <= uy0) { return 0; }
+
+        // 若脏区与毛玻璃重叠，退回整帧避免模糊核边缘伪影
+        for (int i = 0; i < cur.Count; i = i + 1) {
+            if (cur[i].Kind == DrawCmdKind.BackdropBlur) {
+                DrawCmd bcmd = cur[i];
+                if (bcmd.X < ux1 && bcmd.X + bcmd.W > ux0 && bcmd.Y < uy1 && bcmd.Y + bcmd.H > uy0) {
+                    return 2;
+                }
+            }
+        }
+
+        long dirtyArea = (long)(ux1 - ux0) * (long)(uy1 - uy0);
+        long totalArea = (long)pkt.WidthPx * (long)pkt.HeightPx;
+        if (totalArea > 0 && dirtyArea * 100L > totalArea * 65L) { return 2; }
+
+        dx0 = ux0; dy0 = uy0; dx1 = ux1; dy1 = uy1;
+        return 1;
+    }
+}

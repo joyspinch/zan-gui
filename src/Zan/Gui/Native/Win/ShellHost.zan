@@ -1,0 +1,1211 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Win;
+
+// Windows 桌面系统外壳完整实现（零 #if）：
+// 系统托盘 (Shell_NotifyIconW + 原生右键菜单)、气泡通知、单实例互斥 (CreateMutexW)、
+// 窗口图标 (CreateIconIndirect + WM_SETICON)、任务栏进度 (ITaskbarList3 COM)、闪烁 (FlashWindowEx)、
+// 置顶/无边框透明/工具窗/最小最大尺寸、多显示器 (EnumDisplayMonitors + GetDpiForMonitor)、
+// 全局快捷键 (RegisterHotKey)、文件夹/多文件对话框、富剪贴板 (CF_DIB/CF_HDROP)、打印 (PrintDlgW)、系统深浅色。
+public class ShellHost : IShellHost {
+    internal const int TrayCallbackMsg = 0x8014; // WM_APP + 20
+
+    internal static ShellHost? activeInstance;
+
+    private bool ready;
+    private nint fnShellNotifyIconW;
+    private nint fnSHBrowseForFolderW;
+    private nint fnSHGetPathFromIDListW;
+    private nint fnDragQueryFileW;
+    private nint fnCreatePopupMenu;
+    private nint fnAppendMenuW;
+    private nint fnTrackPopupMenuEx;
+    private nint fnDestroyMenu;
+    private nint fnGetCursorPos;
+    private nint fnSetForegroundWindow;
+    private nint fnPostMessageW;
+    private nint fnSendMessageW;
+    private nint fnFindWindowW;
+    private nint fnShowWindow;
+    private nint fnIsZoomed;
+    private nint fnSetWindowPos;
+    private nint fnGetWindowRect;
+    private nint fnGetWindowLongPtrW;
+    private nint fnSetWindowLongPtrW;
+    private nint fnFlashWindowEx;
+    private nint fnLoadIconW;
+    private nint fnCreateIconIndirect;
+    private nint fnDestroyIcon;
+    private nint fnEnumDisplayMonitors;
+    private nint fnGetMonitorInfoW;
+    private nint fnRegisterHotKey;
+    private nint fnUnregisterHotKey;
+    private nint fnOpenClipboard;
+    private nint fnCloseClipboard;
+    private nint fnEmptyClipboard;
+    private nint fnGetClipboardData;
+    private nint fnSetClipboardData;
+    private nint fnCreateCompatibleDC;
+    private nint fnDeleteDC;
+    private nint fnCreateDIBSection;
+    private nint fnCreateBitmap;
+    private nint fnDeleteObject;
+    private nint fnStretchDIBits;
+    private nint fnStartDocW;
+    private nint fnEndDoc;
+    private nint fnStartPage;
+    private nint fnEndPage;
+    private nint fnCreateMutexW;
+    private nint fnCloseHandle;
+    private nint fnGetLastError;
+    private nint fnGlobalAlloc;
+    private nint fnGlobalLock;
+    private nint fnGlobalUnlock;
+    private nint fnCoInitializeEx;
+    private nint fnCoCreateInstance;
+    private nint fnCoTaskMemFree;
+    private nint fnGetOpenFileNameW;
+    private nint fnPrintDlgW;
+    private nint fnShellExecuteW;
+    private nint fnSetLayeredWindowAttributes;
+    private nint fnDwmExtendFrameIntoClientArea;
+    private nint fnDwmSetWindowAttribute;
+    private nint fnGetDpiForMonitor;
+    private nint fnRegGetValueW;
+    private nint fnRegCreateKeyExW;
+    private nint fnRegSetValueExW;
+    private nint fnRegDeleteValueW;
+    private nint fnRegCloseKey;
+
+    private nint singleInstanceMutex;
+    private nint taskbarList3;
+    private bool comInited;
+
+    // 托盘注册表（id -> ownerHwnd / hIcon / menuItems）
+    private List<int> trayIds = new List<int>();
+    private List<nint> trayOwners = new List<nint>();
+    private List<nint> trayIcons = new List<nint>();
+    private List<string[]> trayMenus = new List<string[]>();
+
+    // 每窗口最小/最大尺寸约束表（供 WindowHost WM_GETMINMAXINFO 查询）
+    private List<nint> mmHwnds = new List<nint>();
+    private List<int> mmMinW = new List<int>();
+    private List<int> mmMinH = new List<int>();
+    private List<int> mmMaxW = new List<int>();
+    private List<int> mmMaxH = new List<int>();
+
+    // 临时多屏枚举收集缓冲
+    private static List<ScreenInfo>? enumScreensTarget;
+
+    private void EnsureInit() {
+        if (this.ready) { return; }
+        this.ready = true;
+        ShellHost.activeInstance = this;
+        nint user32 = Interop.Load("user32.dll");
+        nint gdi32 = Interop.Load("gdi32.dll");
+        nint kernel32 = Interop.Load("kernel32.dll");
+        nint shell32 = Interop.Load("shell32.dll");
+        nint ole32 = Interop.Load("ole32.dll");
+        nint comdlg32 = Interop.Load("comdlg32.dll");
+        nint dwmapi = Interop.Load("dwmapi.dll");
+        nint shcore = Interop.Load("shcore.dll");
+        nint advapi32 = Interop.Load("advapi32.dll");
+
+        if (shell32 != (nint)0) {
+            this.fnShellNotifyIconW = Interop.Symbol(shell32, "Shell_NotifyIconW");
+            this.fnSHBrowseForFolderW = Interop.Symbol(shell32, "SHBrowseForFolderW");
+            this.fnSHGetPathFromIDListW = Interop.Symbol(shell32, "SHGetPathFromIDListW");
+            this.fnDragQueryFileW = Interop.Symbol(shell32, "DragQueryFileW");
+        }
+        if (user32 != (nint)0) {
+            this.fnCreatePopupMenu = Interop.Symbol(user32, "CreatePopupMenu");
+            this.fnAppendMenuW = Interop.Symbol(user32, "AppendMenuW");
+            this.fnTrackPopupMenuEx = Interop.Symbol(user32, "TrackPopupMenuEx");
+            this.fnDestroyMenu = Interop.Symbol(user32, "DestroyMenu");
+            this.fnGetCursorPos = Interop.Symbol(user32, "GetCursorPos");
+            this.fnSetForegroundWindow = Interop.Symbol(user32, "SetForegroundWindow");
+            this.fnPostMessageW = Interop.Symbol(user32, "PostMessageW");
+            this.fnSendMessageW = Interop.Symbol(user32, "SendMessageW");
+            this.fnFindWindowW = Interop.Symbol(user32, "FindWindowW");
+            this.fnShowWindow = Interop.Symbol(user32, "ShowWindow");
+            this.fnIsZoomed = Interop.Symbol(user32, "IsZoomed");
+            this.fnSetWindowPos = Interop.Symbol(user32, "SetWindowPos");
+            this.fnGetWindowRect = Interop.Symbol(user32, "GetWindowRect");
+            this.fnGetWindowLongPtrW = Interop.Symbol(user32, "GetWindowLongPtrW");
+            this.fnSetWindowLongPtrW = Interop.Symbol(user32, "SetWindowLongPtrW");
+            this.fnFlashWindowEx = Interop.Symbol(user32, "FlashWindowEx");
+            this.fnLoadIconW = Interop.Symbol(user32, "LoadIconW");
+            this.fnCreateIconIndirect = Interop.Symbol(user32, "CreateIconIndirect");
+            this.fnDestroyIcon = Interop.Symbol(user32, "DestroyIcon");
+            this.fnEnumDisplayMonitors = Interop.Symbol(user32, "EnumDisplayMonitors");
+            this.fnGetMonitorInfoW = Interop.Symbol(user32, "GetMonitorInfoW");
+            this.fnRegisterHotKey = Interop.Symbol(user32, "RegisterHotKey");
+            this.fnUnregisterHotKey = Interop.Symbol(user32, "UnregisterHotKey");
+            this.fnOpenClipboard = Interop.Symbol(user32, "OpenClipboard");
+            this.fnCloseClipboard = Interop.Symbol(user32, "CloseClipboard");
+            this.fnEmptyClipboard = Interop.Symbol(user32, "EmptyClipboard");
+            this.fnGetClipboardData = Interop.Symbol(user32, "GetClipboardData");
+            this.fnSetClipboardData = Interop.Symbol(user32, "SetClipboardData");
+        }
+        if (gdi32 != (nint)0) {
+            this.fnCreateCompatibleDC = Interop.Symbol(gdi32, "CreateCompatibleDC");
+            this.fnDeleteDC = Interop.Symbol(gdi32, "DeleteDC");
+            this.fnCreateDIBSection = Interop.Symbol(gdi32, "CreateDIBSection");
+            this.fnCreateBitmap = Interop.Symbol(gdi32, "CreateBitmap");
+            this.fnDeleteObject = Interop.Symbol(gdi32, "DeleteObject");
+            this.fnStretchDIBits = Interop.Symbol(gdi32, "StretchDIBits");
+            this.fnStartDocW = Interop.Symbol(gdi32, "StartDocW");
+            this.fnEndDoc = Interop.Symbol(gdi32, "EndDoc");
+            this.fnStartPage = Interop.Symbol(gdi32, "StartPage");
+            this.fnEndPage = Interop.Symbol(gdi32, "EndPage");
+        }
+        if (kernel32 != (nint)0) {
+            this.fnCreateMutexW = Interop.Symbol(kernel32, "CreateMutexW");
+            this.fnCloseHandle = Interop.Symbol(kernel32, "CloseHandle");
+            this.fnGetLastError = Interop.Symbol(kernel32, "GetLastError");
+            this.fnGlobalAlloc = Interop.Symbol(kernel32, "GlobalAlloc");
+            this.fnGlobalLock = Interop.Symbol(kernel32, "GlobalLock");
+            this.fnGlobalUnlock = Interop.Symbol(kernel32, "GlobalUnlock");
+        }
+        if (ole32 != (nint)0) {
+            this.fnCoInitializeEx = Interop.Symbol(ole32, "CoInitializeEx");
+            this.fnCoCreateInstance = Interop.Symbol(ole32, "CoCreateInstance");
+            this.fnCoTaskMemFree = Interop.Symbol(ole32, "CoTaskMemFree");
+        }
+        if (comdlg32 != (nint)0) {
+            this.fnGetOpenFileNameW = Interop.Symbol(comdlg32, "GetOpenFileNameW");
+            this.fnPrintDlgW = Interop.Symbol(comdlg32, "PrintDlgW");
+        }
+        if (shell32 != (nint)0) {
+            this.fnShellExecuteW = Interop.Symbol(shell32, "ShellExecuteW");
+        }
+        if (user32 != (nint)0) {
+            this.fnSetLayeredWindowAttributes = Interop.Symbol(user32, "SetLayeredWindowAttributes");
+        }
+        if (dwmapi != (nint)0) {
+            this.fnDwmExtendFrameIntoClientArea = Interop.Symbol(dwmapi, "DwmExtendFrameIntoClientArea");
+            this.fnDwmSetWindowAttribute = Interop.Symbol(dwmapi, "DwmSetWindowAttribute");
+        }
+        if (shcore != (nint)0) {
+            this.fnGetDpiForMonitor = Interop.Symbol(shcore, "GetDpiForMonitor");
+        }
+        if (advapi32 != (nint)0) {
+            this.fnRegGetValueW = Interop.Symbol(advapi32, "RegGetValueW");
+            this.fnRegCreateKeyExW = Interop.Symbol(advapi32, "RegCreateKeyExW");
+            this.fnRegSetValueExW = Interop.Symbol(advapi32, "RegSetValueExW");
+            this.fnRegDeleteValueW = Interop.Symbol(advapi32, "RegDeleteValueW");
+            this.fnRegCloseKey = Interop.Symbol(advapi32, "RegCloseKey");
+        }
+    }
+
+    private static nint ToUtf16(string s) {
+        int wLen;
+        return TextRasterizer.Utf8ToUtf16(s != null ? s : "", out wLen);
+    }
+
+    private static void WriteUtf16Field(nint dst, int offset, string text, int maxChars) {
+        if (dst == (nint)0 || text == null || text == "" || maxChars <= 1) { return; }
+        int wLen;
+        nint src = TextRasterizer.Utf8ToUtf16(text, out wLen);
+        if (src == (nint)0) { return; }
+        int copy = wLen < (maxChars - 1) ? wLen : (maxChars - 1);
+        if (copy > 0) {
+            NativeMemory.Copy((nint)((long)dst + (long)offset), src, copy * 2);
+        }
+        Marshal.WriteInt16(dst, offset + copy * 2, (short)0);
+        NativeMemory.Free(src);
+    }
+
+    private nint CreateHIconFromRgba(byte[]? rgba, int w, int h) {
+        if (rgba == null || w <= 0 || h <= 0 || rgba.Length < w * h * 4) {
+            if (this.fnLoadIconW != (nint)0) {
+                return NativeMemory.InvokeWithCC<nint>("c", this.fnLoadIconW, (nint)0, (nint)32512L);
+            }
+            return (nint)0;
+        }
+        if (this.fnCreateCompatibleDC == (nint)0 || this.fnCreateDIBSection == (nint)0 || this.fnCreateBitmap == (nint)0 || this.fnCreateIconIndirect == (nint)0) {
+            return (nint)0;
+        }
+        nint dc = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateCompatibleDC, (nint)0);
+        nint hdr = NativeMemory.Alloc(40);
+        nint bitsOut = NativeMemory.Alloc(8);
+        nint iconInfo = NativeMemory.Alloc(32);
+        nint hIcon = (nint)0;
+        nint colorBmp = (nint)0;
+        nint maskBmp = (nint)0;
+        try {
+            if (dc != (nint)0 && hdr != (nint)0 && bitsOut != (nint)0 && iconInfo != (nint)0) {
+                NativeMemory.Fill(hdr, 0, 40);
+                Marshal.WriteInt32(hdr, 0, 40);
+                Marshal.WriteInt32(hdr, 4, w);
+                Marshal.WriteInt32(hdr, 8, -h);
+                Marshal.WriteInt16(hdr, 12, (short)1);
+                Marshal.WriteInt16(hdr, 14, (short)32);
+                Marshal.WriteIntPtr(bitsOut, 0, (nint)0);
+                colorBmp = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateDIBSection, dc, hdr, 0, bitsOut, (nint)0, 0);
+                nint bits = Marshal.ReadIntPtr(bitsOut, 0);
+                if (colorBmp != (nint)0 && bits != (nint)0) {
+                    int n = w * h;
+                    Span<int> dst = new Span<int>(bits, n);
+                    for (int i = 0; i < n; i = i + 1) {
+                        int o = i * 4;
+                        int r = (int)rgba[o] & 0xFF;
+                        int g = (int)rgba[o + 1] & 0xFF;
+                        int b = (int)rgba[o + 2] & 0xFF;
+                        int a = (int)rgba[o + 3] & 0xFF;
+                        dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    maskBmp = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateBitmap, w, h, 1, 1, (nint)0);
+                    if (maskBmp != (nint)0) {
+                        NativeMemory.Fill(iconInfo, 0, 32);
+                        Marshal.WriteInt32(iconInfo, 0, 1); // fIcon = TRUE
+                        Marshal.WriteIntPtr(iconInfo, 16, maskBmp);
+                        Marshal.WriteIntPtr(iconInfo, 24, colorBmp);
+                        hIcon = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateIconIndirect, iconInfo);
+                    }
+                }
+            }
+        } finally {
+            if (maskBmp != (nint)0 && this.fnDeleteObject != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteObject, maskBmp); }
+            if (colorBmp != (nint)0 && this.fnDeleteObject != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteObject, colorBmp); }
+            if (dc != (nint)0 && this.fnDeleteDC != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteDC, dc); }
+            if (hdr != (nint)0) { NativeMemory.Free(hdr); }
+            if (bitsOut != (nint)0) { NativeMemory.Free(bitsOut); }
+            if (iconInfo != (nint)0) { NativeMemory.Free(iconInfo); }
+        }
+        return hIcon;
+    }
+
+    private int FindTrayIndex(int id) {
+        for (int i = 0; i < this.trayIds.Count; i = i + 1) {
+            if (this.trayIds[i] == id) { return i; }
+        }
+        return -1;
+    }
+
+    public bool CreateTray(int id, nint ownerHwnd, string tooltip, byte[]? rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        if (this.fnShellNotifyIconW == (nint)0 || ownerHwnd == (nint)0) { return false; }
+        nint nid = NativeMemory.Alloc(976);
+        if (nid == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(nid, 0, 976);
+            nint hIcon = this.CreateHIconFromRgba(rgba, iconW, iconH);
+            Marshal.WriteInt32(nid, 0, 976);
+            Marshal.WriteIntPtr(nid, 8, ownerHwnd);
+            Marshal.WriteInt32(nid, 16, id);
+            Marshal.WriteInt32(nid, 20, 0x0007); // NIF_MESSAGE | NIF_ICON | NIF_TIP
+            Marshal.WriteInt32(nid, 24, ShellHost.TrayCallbackMsg);
+            Marshal.WriteIntPtr(nid, 32, hIcon);
+            ShellHost.WriteUtf16Field(nid, 40, tooltip, 128);
+            int idx = this.FindTrayIndex(id);
+            int cmd = idx >= 0 ? 1 : 0; // NIM_MODIFY : NIM_ADD
+            int ok = NativeMemory.InvokeWithCC<int>("c", this.fnShellNotifyIconW, cmd, nid);
+            if (idx >= 0) {
+                if (this.trayIcons[idx] != (nint)0 && this.fnDestroyIcon != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyIcon, this.trayIcons[idx]);
+                }
+                this.trayOwners[idx] = ownerHwnd;
+                this.trayIcons[idx] = hIcon;
+            } else {
+                this.trayIds.Add(id);
+                this.trayOwners.Add(ownerHwnd);
+                this.trayIcons.Add(hIcon);
+                this.trayMenus.Add(new string[0]);
+            }
+            return ok != 0;
+        } finally {
+            NativeMemory.Free(nid);
+        }
+    }
+
+    public void UpdateTrayTooltip(int id, string tooltip) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0 || this.fnShellNotifyIconW == (nint)0) { return; }
+        nint nid = NativeMemory.Alloc(976);
+        if (nid == (nint)0) { return; }
+        try {
+            NativeMemory.Fill(nid, 0, 976);
+            Marshal.WriteInt32(nid, 0, 976);
+            Marshal.WriteIntPtr(nid, 8, this.trayOwners[idx]);
+            Marshal.WriteInt32(nid, 16, id);
+            Marshal.WriteInt32(nid, 20, 0x0004); // NIF_TIP
+            ShellHost.WriteUtf16Field(nid, 40, tooltip, 128);
+            NativeMemory.InvokeWithCC<int>("c", this.fnShellNotifyIconW, 1, nid);
+        } finally {
+            NativeMemory.Free(nid);
+        }
+    }
+
+    public void UpdateTrayIcon(int id, byte[] rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0 || this.fnShellNotifyIconW == (nint)0) { return; }
+        nint hIcon = this.CreateHIconFromRgba(rgba, iconW, iconH);
+        if (hIcon == (nint)0) { return; }
+        nint nid = NativeMemory.Alloc(976);
+        if (nid == (nint)0) { return; }
+        try {
+            NativeMemory.Fill(nid, 0, 976);
+            Marshal.WriteInt32(nid, 0, 976);
+            Marshal.WriteIntPtr(nid, 8, this.trayOwners[idx]);
+            Marshal.WriteInt32(nid, 16, id);
+            Marshal.WriteInt32(nid, 20, 0x0002); // NIF_ICON
+            Marshal.WriteIntPtr(nid, 32, hIcon);
+            NativeMemory.InvokeWithCC<int>("c", this.fnShellNotifyIconW, 1, nid);
+            if (this.trayIcons[idx] != (nint)0 && this.fnDestroyIcon != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnDestroyIcon, this.trayIcons[idx]);
+            }
+            this.trayIcons[idx] = hIcon;
+        } finally {
+            NativeMemory.Free(nid);
+        }
+    }
+
+    public void SetTrayMenu(int id, string[] items) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx >= 0) {
+            this.trayMenus[idx] = items != null ? items : new string[0];
+        }
+    }
+
+    public void RemoveTray(int id) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0) { return; }
+        if (this.fnShellNotifyIconW != (nint)0) {
+            nint nid = NativeMemory.Alloc(976);
+            if (nid != (nint)0) {
+                NativeMemory.Fill(nid, 0, 976);
+                Marshal.WriteInt32(nid, 0, 976);
+                Marshal.WriteIntPtr(nid, 8, this.trayOwners[idx]);
+                Marshal.WriteInt32(nid, 16, id);
+                NativeMemory.InvokeWithCC<int>("c", this.fnShellNotifyIconW, 2, nid); // NIM_DELETE
+                NativeMemory.Free(nid);
+            }
+        }
+        if (this.trayIcons[idx] != (nint)0 && this.fnDestroyIcon != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDestroyIcon, this.trayIcons[idx]);
+        }
+        this.trayIds.RemoveAt(idx);
+        this.trayOwners.RemoveAt(idx);
+        this.trayIcons.RemoveAt(idx);
+        this.trayMenus.RemoveAt(idx);
+    }
+
+    // 供 WindowHost.HandleWndProc 在收到 WM_APP+20 托盘回调时触发原生右键菜单或左键事件
+    internal int HandleTrayMessage(nint hwnd, int trayId, int mouseMsg, out int eventKind, out int eventVal) {
+        eventKind = 0;
+        eventVal = 0;
+        if (mouseMsg == 0x0202) { // WM_LBUTTONUP
+            eventKind = NativeEvent.KindTrayClick;
+            eventVal = 0;
+            return 1;
+        }
+        if (mouseMsg == 0x0203) { // WM_LBUTTONDBLCLK
+            eventKind = NativeEvent.KindTrayClick;
+            eventVal = 1;
+            return 1;
+        }
+        if (mouseMsg == 0x0205) { // WM_RBUTTONUP -> 弹出原生 Win32 右键菜单
+            int idx = this.FindTrayIndex(trayId);
+            if (idx < 0 || this.trayMenus[idx].Length == 0 || this.fnCreatePopupMenu == (nint)0 || this.fnTrackPopupMenuEx == (nint)0) {
+                return 0;
+            }
+            string[] items = this.trayMenus[idx];
+            nint hMenu = NativeMemory.InvokeWithCC<nint>("c", this.fnCreatePopupMenu);
+            if (hMenu == (nint)0) { return 0; }
+            try {
+                for (int i = 0; i < items.Length; i = i + 1) {
+                    string label = items[i];
+                    if (label == "-" || label == "---") {
+                        if (this.fnAppendMenuW != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", this.fnAppendMenuW, hMenu, 0x0800, (nint)0, (nint)0); // MF_SEPARATOR
+                        }
+                    } else if (this.fnAppendMenuW != (nint)0) {
+                        nint ptr = ShellHost.ToUtf16(label);
+                        if (ptr != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", this.fnAppendMenuW, hMenu, 0, (nint)(100 + i), ptr);
+                            NativeMemory.Free(ptr);
+                        }
+                    }
+                }
+                nint pt = NativeMemory.Alloc(8);
+                int cx = 0; int cy = 0;
+                if (pt != (nint)0) {
+                    if (this.fnGetCursorPos != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnGetCursorPos, pt);
+                        cx = Marshal.ReadInt32(pt, 0);
+                        cy = Marshal.ReadInt32(pt, 4);
+                    }
+                    NativeMemory.Free(pt);
+                }
+                if (this.fnSetForegroundWindow != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnSetForegroundWindow, hwnd);
+                }
+                // TPM_RETURNCMD (0x0100) | TPM_RIGHTBUTTON (0x0002) | TPM_NONOTIFY (0x0080)
+                int cmd = NativeMemory.InvokeWithCC<int>("c", this.fnTrackPopupMenuEx, hMenu, 0x0182, cx, cy, hwnd, (nint)0);
+                if (this.fnPostMessageW != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnPostMessageW, hwnd, 0, (nint)0, (nint)0);
+                }
+                if (cmd >= 100 && cmd < 100 + items.Length) {
+                    eventKind = NativeEvent.KindTrayMenu;
+                    eventVal = cmd - 100;
+                    return 1;
+                }
+            } finally {
+                if (this.fnDestroyMenu != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyMenu, hMenu);
+                }
+            }
+        }
+        return 0;
+    }
+
+    public void ShowNotification(nint ownerHwnd, string title, string body) {
+        this.EnsureInit();
+        if (this.fnShellNotifyIconW == (nint)0 || ownerHwnd == (nint)0) { return; }
+        int useId = this.trayIds.Count > 0 ? this.trayIds[0] : 9001;
+        bool tempCreated = false;
+        if (this.trayIds.Count == 0) {
+            this.CreateTray(useId, ownerHwnd, title, null, 0, 0);
+            tempCreated = true;
+        }
+        nint nid = NativeMemory.Alloc(976);
+        if (nid != (nint)0) {
+            NativeMemory.Fill(nid, 0, 976);
+            Marshal.WriteInt32(nid, 0, 976);
+            Marshal.WriteIntPtr(nid, 8, ownerHwnd);
+            Marshal.WriteInt32(nid, 16, useId);
+            Marshal.WriteInt32(nid, 20, 0x0010); // NIF_INFO
+            ShellHost.WriteUtf16Field(nid, 304, body, 256);
+            ShellHost.WriteUtf16Field(nid, 820, title, 64);
+            Marshal.WriteInt32(nid, 948, 1); // NIIF_INFO
+            NativeMemory.InvokeWithCC<int>("c", this.fnShellNotifyIconW, 1, nid);
+            NativeMemory.Free(nid);
+        }
+        if (tempCreated) {
+            // 保留托盘供气泡展示，应用退出时由 TrayIcon.ReleaseAll / Shutdown 清理
+        }
+    }
+
+    public bool TryAcquireSingleInstance(string appId, string existingWindowTitle) {
+        this.EnsureInit();
+        if (this.fnCreateMutexW == (nint)0) { return true; }
+        string name = "Local\\ZanGuiSingle_" + (appId != null ? appId : "Default");
+        nint namePtr = ShellHost.ToUtf16(name);
+        if (namePtr == (nint)0) { return true; }
+        nint hMutex = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateMutexW, (nint)0, 1, namePtr);
+        NativeMemory.Free(namePtr);
+        int err = this.fnGetLastError != (nint)0 ? NativeMemory.InvokeWithCC<int>("c", this.fnGetLastError) : 0;
+        if (hMutex != (nint)0 && err == 183) { // ERROR_ALREADY_EXISTS
+            if (this.fnCloseHandle != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseHandle, hMutex); }
+            if (existingWindowTitle != null && existingWindowTitle != "" && this.fnFindWindowW != (nint)0) {
+                nint titlePtr = ShellHost.ToUtf16(existingWindowTitle);
+                if (titlePtr != (nint)0) {
+                    nint existing = NativeMemory.InvokeWithCC<nint>("c", this.fnFindWindowW, (nint)0, titlePtr);
+                    NativeMemory.Free(titlePtr);
+                    if (existing != (nint)0) {
+                        if (this.fnShowWindow != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, existing, 9); }
+                        if (this.fnSetForegroundWindow != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnSetForegroundWindow, existing); }
+                    }
+                }
+            }
+            return false;
+        }
+        this.singleInstanceMutex = hMutex;
+        return true;
+    }
+
+    public void ReleaseSingleInstance() {
+        if (this.singleInstanceMutex != (nint)0 && this.fnCloseHandle != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnCloseHandle, this.singleInstanceMutex);
+            this.singleInstanceMutex = (nint)0;
+        }
+    }
+
+    public void SetWindowIcon(nint hwnd, byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnSendMessageW == (nint)0) { return; }
+        nint hIcon = this.CreateHIconFromRgba(rgba, w, h);
+        if (hIcon == (nint)0) { return; }
+        // WM_SETICON (0x0080): ICON_SMALL=0, ICON_BIG=1
+        NativeMemory.InvokeWithCC<nint>("c", this.fnSendMessageW, hwnd, 0x0080, (nint)0, hIcon);
+        NativeMemory.InvokeWithCC<nint>("c", this.fnSendMessageW, hwnd, 0x0080, (nint)1, hIcon);
+    }
+
+    public void FlashWindow(nint hwnd, bool urgent) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnFlashWindowEx == (nint)0) { return; }
+        nint fi = NativeMemory.Alloc(32);
+        if (fi == (nint)0) { return; }
+        NativeMemory.Fill(fi, 0, 32);
+        Marshal.WriteInt32(fi, 0, 32);
+        Marshal.WriteIntPtr(fi, 8, hwnd);
+        // FLASHW_ALL (3) | FLASHW_TIMERNOFG (12) = 15
+        Marshal.WriteInt32(fi, 16, urgent ? 15 : 3);
+        Marshal.WriteInt32(fi, 20, urgent ? 5 : 3);
+        Marshal.WriteInt32(fi, 24, 0);
+        NativeMemory.InvokeWithCC<int>("c", this.fnFlashWindowEx, fi);
+        NativeMemory.Free(fi);
+    }
+
+    private void EnsureTaskbarList3() {
+        if (this.taskbarList3 != (nint)0 || this.fnCoCreateInstance == (nint)0) { return; }
+        if (!this.comInited && this.fnCoInitializeEx != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnCoInitializeEx, (nint)0, 2); // COINIT_APARTMENTTHREADED
+            this.comInited = true;
+        }
+        // CLSID_TaskbarList: {56FDF344-FD6D-11D0-958A-006097C9A090}
+        // IID_ITaskbarList3: {EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}
+        nint clsid = NativeMemory.Alloc(16);
+        nint iid = NativeMemory.Alloc(16);
+        nint outPtr = NativeMemory.Alloc(8);
+        try {
+            if (clsid != (nint)0 && iid != (nint)0 && outPtr != (nint)0) {
+                Marshal.WriteInt32(clsid, 0, 0x56FDF344);
+                Marshal.WriteInt16(clsid, 4, unchecked((short)0xFD6D));
+                Marshal.WriteInt16(clsid, 6, (short)0x11D0);
+                Marshal.WriteByte(clsid, 8, (byte)0x95); Marshal.WriteByte(clsid, 9, (byte)0x8A);
+                Marshal.WriteByte(clsid, 10, (byte)0x00); Marshal.WriteByte(clsid, 11, (byte)0x60);
+                Marshal.WriteByte(clsid, 12, (byte)0x97); Marshal.WriteByte(clsid, 13, (byte)0xC9);
+                Marshal.WriteByte(clsid, 14, (byte)0xA0); Marshal.WriteByte(clsid, 15, (byte)0x90);
+
+                Marshal.WriteInt32(iid, 0, unchecked((int)0xEA1AFB91U));
+                Marshal.WriteInt16(iid, 4, unchecked((short)0x9E28));
+                Marshal.WriteInt16(iid, 6, (short)0x4B86);
+                Marshal.WriteByte(iid, 8, (byte)0x90); Marshal.WriteByte(iid, 9, (byte)0xE9);
+                Marshal.WriteByte(iid, 10, (byte)0x9E); Marshal.WriteByte(iid, 11, (byte)0x9F);
+                Marshal.WriteByte(iid, 12, (byte)0x8A); Marshal.WriteByte(iid, 13, (byte)0x5E);
+                Marshal.WriteByte(iid, 14, (byte)0xEF); Marshal.WriteByte(iid, 15, (byte)0xAF);
+
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                int hr = NativeMemory.InvokeWithCC<int>("c", this.fnCoCreateInstance, clsid, (nint)0, 1, iid, outPtr);
+                if (hr == 0) {
+                    nint obj = Marshal.ReadIntPtr(outPtr, 0);
+                    if (obj != (nint)0) {
+                        nint vt = Marshal.ReadIntPtr(obj, 0);
+                        nint fnHrInit = Marshal.ReadIntPtr(vt, 24); // slot 3
+                        NativeMemory.InvokeWithCC<int>("c", fnHrInit, obj);
+                        this.taskbarList3 = obj;
+                    }
+                }
+            }
+        } finally {
+            if (clsid != (nint)0) { NativeMemory.Free(clsid); }
+            if (iid != (nint)0) { NativeMemory.Free(iid); }
+            if (outPtr != (nint)0) { NativeMemory.Free(outPtr); }
+        }
+    }
+
+    public void SetTaskbarProgress(nint hwnd, int state, int value, int max) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        this.EnsureTaskbarList3();
+        if (this.taskbarList3 == (nint)0) { return; }
+        nint vt = Marshal.ReadIntPtr(this.taskbarList3, 0);
+        // state: 0=TBPF_NOPROGRESS(0), 1=TBPF_INDETERMINATE(1), 2=TBPF_NORMAL(2), 3=TBPF_ERROR(4), 4=TBPF_PAUSED(8)
+        int tbp = state == 1 ? 1 : (state == 2 ? 2 : (state == 3 ? 4 : (state == 4 ? 8 : 0)));
+        nint fnSetState = Marshal.ReadIntPtr(vt, 80); // slot 10
+        NativeMemory.InvokeWithCC<int>("c", fnSetState, this.taskbarList3, hwnd, tbp);
+        if (tbp >= 2 && max > 0) {
+            nint fnSetVal = Marshal.ReadIntPtr(vt, 72); // slot 9
+            NativeMemory.InvokeWithCC<int>("c", fnSetVal, this.taskbarList3, hwnd, (long)value, (long)max);
+        }
+    }
+
+    public void SetBadgeCount(nint hwnd, int count) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        if (count > 0) {
+            this.SetTaskbarProgress(hwnd, 2, count > 99 ? 99 : count, 100);
+        } else {
+            this.SetTaskbarProgress(hwnd, 0, 0, 0);
+        }
+    }
+
+    public void SetAlwaysOnTop(nint hwnd, bool top) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnSetWindowPos == (nint)0) { return; }
+        nint insertAfter = top ? (nint)(-1) : (nint)(-2);
+        // SWP_NOMOVE (0x0002) | SWP_NOSIZE (0x0001) | SWP_NOACTIVATE (0x0010) = 0x0013
+        NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, insertAfter, 0, 0, 0, 0, 0x0013);
+    }
+
+    public void SetWindowStyle(nint hwnd, bool frameless, bool transparent, bool toolWindow, bool resizable) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnGetWindowLongPtrW == (nint)0 || this.fnSetWindowLongPtrW == (nint)0) { return; }
+        long style = (long)NativeMemory.InvokeWithCC<nint>("c", this.fnGetWindowLongPtrW, hwnd, -16);
+        long exStyle = (long)NativeMemory.InvokeWithCC<nint>("c", this.fnGetWindowLongPtrW, hwnd, -20);
+        if (resizable) { style = style | 0x00040000L; } else { style = style & (~0x00040000L); }
+        if (toolWindow) { exStyle = exStyle | 0x00000080L; } else { exStyle = exStyle & (~0x00000080L); }
+        if (transparent) { exStyle = exStyle | 0x00080000L; } else { exStyle = exStyle & (~0x00080000L); }
+        NativeMemory.InvokeWithCC<nint>("c", this.fnSetWindowLongPtrW, hwnd, -16, (nint)style);
+        NativeMemory.InvokeWithCC<nint>("c", this.fnSetWindowLongPtrW, hwnd, -20, (nint)exStyle);
+        if (transparent) {
+            if (this.fnSetLayeredWindowAttributes != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetLayeredWindowAttributes, hwnd, 0, 255, 2);
+            }
+            if (this.fnDwmExtendFrameIntoClientArea != (nint)0) {
+                nint m = NativeMemory.Alloc(16);
+                if (m != (nint)0) {
+                    Marshal.WriteInt32(m, 0, -1); Marshal.WriteInt32(m, 4, -1);
+                    Marshal.WriteInt32(m, 8, -1); Marshal.WriteInt32(m, 12, -1);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDwmExtendFrameIntoClientArea, hwnd, m);
+                    NativeMemory.Free(m);
+                }
+            }
+            if (this.fnDwmSetWindowAttribute != (nint)0) {
+                nint backdrop = NativeMemory.Alloc(4);
+                if (backdrop != (nint)0) {
+                    Marshal.WriteInt32(backdrop, 0, 2);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDwmSetWindowAttribute, hwnd, 38, backdrop, 4);
+                    NativeMemory.Free(backdrop);
+                }
+            }
+        }
+        if (this.fnSetWindowPos != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, 0, 0, 0, 0, 0x0037);
+        }
+    }
+
+    public void SetWindowMinMax(nint hwnd, int minW, int minH, int maxW, int maxH) {
+        this.EnsureInit();
+        for (int i = 0; i < this.mmHwnds.Count; i = i + 1) {
+            if (this.mmHwnds[i] == hwnd) {
+                this.mmMinW[i] = minW; this.mmMinH[i] = minH;
+                this.mmMaxW[i] = maxW; this.mmMaxH[i] = maxH;
+                return;
+            }
+        }
+        this.mmHwnds.Add(hwnd);
+        this.mmMinW.Add(minW); this.mmMinH.Add(minH);
+        this.mmMaxW.Add(maxW); this.mmMaxH.Add(maxH);
+    }
+
+    internal bool TryGetMinMax(nint hwnd, out int minW, out int minH, out int maxW, out int maxH) {
+        for (int i = 0; i < this.mmHwnds.Count; i = i + 1) {
+            if (this.mmHwnds[i] == hwnd) {
+                minW = this.mmMinW[i]; minH = this.mmMinH[i];
+                maxW = this.mmMaxW[i]; maxH = this.mmMaxH[i];
+                return true;
+            }
+        }
+        minW = 480; minH = 360; maxW = 0; maxH = 0;
+        return false;
+    }
+
+    public void SetWindowPosition(nint hwnd, int x, int y) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnSetWindowPos == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, x, y, 0, 0, 0x0015);
+    }
+
+    public void SetWindowSize(nint hwnd, int w, int h) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnSetWindowPos == (nint)0 || w <= 0 || h <= 0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, 0, 0, w, h, 0x0016);
+    }
+
+    public bool GetWindowBounds(nint hwnd, out int x, out int y, out int w, out int h) {
+        this.EnsureInit();
+        x = 0; y = 0; w = 0; h = 0;
+        if (hwnd == (nint)0 || this.fnGetWindowRect == (nint)0) { return false; }
+        nint rc = NativeMemory.Alloc(16);
+        if (rc == (nint)0) { return false; }
+        try {
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowRect, hwnd, rc) == 0) { return false; }
+            int l = Marshal.ReadInt32(rc, 0);
+            int t = Marshal.ReadInt32(rc, 4);
+            int r = Marshal.ReadInt32(rc, 8);
+            int b = Marshal.ReadInt32(rc, 12);
+            x = l; y = t; w = r - l; h = b - t;
+            return true;
+        } finally {
+            NativeMemory.Free(rc);
+        }
+    }
+
+    public bool IsWindowMaximized(nint hwnd) {
+        this.EnsureInit();
+        return hwnd != (nint)0 && this.fnIsZoomed != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsZoomed, hwnd) != 0;
+    }
+
+    public void SetWindowMaximized(nint hwnd, bool maximized) {
+        this.EnsureInit();
+        if (hwnd != (nint)0 && this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, hwnd, maximized ? 3 : 9);
+        }
+    }
+
+    private static int MonitorEnumProc(nint hMon, nint hdc, nint lpRect, nint lParam) {
+        ShellHost? sh = ShellHost.activeInstance;
+        List<ScreenInfo>? target = ShellHost.enumScreensTarget;
+        if (sh == null || target == null || sh.fnGetMonitorInfoW == (nint)0) { return 1; }
+        nint mi = NativeMemory.Alloc(40);
+        if (mi != (nint)0) {
+            NativeMemory.Fill(mi, 0, 40);
+            Marshal.WriteInt32(mi, 0, 40);
+            if (NativeMemory.InvokeWithCC<int>("c", sh.fnGetMonitorInfoW, hMon, mi) != 0) {
+                ScreenInfo s = new ScreenInfo();
+                s.X = Marshal.ReadInt32(mi, 4);
+                s.Y = Marshal.ReadInt32(mi, 8);
+                s.Width = Marshal.ReadInt32(mi, 12) - s.X;
+                s.Height = Marshal.ReadInt32(mi, 16) - s.Y;
+                s.WorkX = Marshal.ReadInt32(mi, 20);
+                s.WorkY = Marshal.ReadInt32(mi, 24);
+                s.WorkWidth = Marshal.ReadInt32(mi, 28) - s.WorkX;
+                s.WorkHeight = Marshal.ReadInt32(mi, 32) - s.WorkY;
+                s.Primary = (Marshal.ReadInt32(mi, 36) & 1) != 0;
+                s.Scale = 100;
+                if (sh.fnGetDpiForMonitor != (nint)0) {
+                    nint dpiBuf = NativeMemory.Alloc(8);
+                    if (dpiBuf != (nint)0) {
+                        if (NativeMemory.InvokeWithCC<int>("c", sh.fnGetDpiForMonitor, hMon, 0, dpiBuf, (nint)((long)dpiBuf + 4L)) == 0) {
+                            int dpiX = Marshal.ReadInt32(dpiBuf, 0);
+                            if (dpiX >= 96 && dpiX <= 384) { s.Scale = dpiX * 100 / 96; }
+                        }
+                        NativeMemory.Free(dpiBuf);
+                    }
+                }
+                target.Add(s);
+            }
+            NativeMemory.Free(mi);
+        }
+        return 1;
+    }
+
+    public List<ScreenInfo> GetScreens() {
+        this.EnsureInit();
+        List<ScreenInfo> list = new List<ScreenInfo>();
+        if (this.fnEnumDisplayMonitors != (nint)0) {
+            ShellHost.enumScreensTarget = list;
+            NativeMemory.InvokeWithCC<int>("c", this.fnEnumDisplayMonitors, (nint)0, (nint)0, (nint)ShellHost.MonitorEnumProc, (nint)0);
+            ShellHost.enumScreensTarget = null;
+        }
+        if (list.Count == 0) {
+            ScreenInfo fallback = new ScreenInfo();
+            fallback.Width = 1920; fallback.Height = 1080;
+            fallback.WorkWidth = 1920; fallback.WorkHeight = 1040;
+            fallback.Scale = 100; fallback.Primary = true;
+            list.Add(fallback);
+        }
+        return list;
+    }
+
+    public bool RegisterGlobalHotkey(nint hwnd, int id, int keyCode, int modifiers) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnRegisterHotKey == (nint)0) { return false; }
+        int fsMod = 0x4000; // MOD_NOREPEAT
+        if ((modifiers & NativeEvent.ModCmdCtrl) != 0) { fsMod = fsMod | 0x0002; }
+        if ((modifiers & NativeEvent.ModShift) != 0) { fsMod = fsMod | 0x0004; }
+        if ((modifiers & NativeEvent.ModAlt) != 0) { fsMod = fsMod | 0x0001; }
+        return NativeMemory.InvokeWithCC<int>("c", this.fnRegisterHotKey, hwnd, id, fsMod, keyCode) != 0;
+    }
+
+    public void UnregisterGlobalHotkey(nint hwnd, int id) {
+        this.EnsureInit();
+        if (hwnd != (nint)0 && this.fnUnregisterHotKey != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnUnregisterHotKey, hwnd, id);
+        }
+    }
+
+    public string OpenFolderDialog(string title) {
+        this.EnsureInit();
+        if (this.fnSHBrowseForFolderW == (nint)0 || this.fnSHGetPathFromIDListW == (nint)0) { return ""; }
+        nint bi = NativeMemory.Alloc(64);
+        nint pathBuf = NativeMemory.Alloc(2048);
+        nint titlePtr = ShellHost.ToUtf16(title);
+        if (bi == (nint)0 || pathBuf == (nint)0) {
+            if (bi != (nint)0) { NativeMemory.Free(bi); }
+            if (pathBuf != (nint)0) { NativeMemory.Free(pathBuf); }
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+            return "";
+        }
+        try {
+            NativeMemory.Fill(bi, 0, 64);
+            NativeMemory.Fill(pathBuf, 0, 2048);
+            Marshal.WriteIntPtr(bi, 24, titlePtr);
+            Marshal.WriteInt32(bi, 32, 0x0041); // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+            nint pidl = NativeMemory.InvokeWithCC<nint>("c", this.fnSHBrowseForFolderW, bi);
+            if (pidl == (nint)0) { return ""; }
+            int ok = NativeMemory.InvokeWithCC<int>("c", this.fnSHGetPathFromIDListW, pidl, pathBuf);
+            if (this.fnCoTaskMemFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCoTaskMemFree, pidl); }
+            return ok != 0 ? TextRasterizer.Utf16ToUtf8(pathBuf, 1020) : "";
+        } finally {
+            NativeMemory.Free(bi);
+            NativeMemory.Free(pathBuf);
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+        }
+    }
+
+    internal static nint BuildWinFilterUtf16(string filter) {
+        if (filter == null || filter == "") { return (nint)0; }
+        // 输入格式："PNG 图片|*.png;*.jpg|所有文件|*.*" -> UTF-16 以 \0 分隔并以双 \0 结尾
+        int wLen;
+        nint raw = TextRasterizer.Utf8ToUtf16(filter, out wLen);
+        if (raw == (nint)0 || wLen <= 0) {
+            if (raw != (nint)0) { NativeMemory.Free(raw); }
+            return (nint)0;
+        }
+        nint buf = NativeMemory.Alloc((wLen + 2) * 2);
+        if (buf == (nint)0) { NativeMemory.Free(raw); return (nint)0; }
+        NativeMemory.Fill(buf, 0, (wLen + 2) * 2);
+        for (int i = 0; i < wLen; i = i + 1) {
+            short ch = Marshal.ReadInt16(raw, i * 2);
+            Marshal.WriteInt16(buf, i * 2, ch == (short)'|' ? (short)0 : ch);
+        }
+        NativeMemory.Free(raw);
+        return buf;
+    }
+
+    public string[] OpenFilesDialog(string title, string filter) {
+        this.EnsureInit();
+        if (this.fnGetOpenFileNameW == (nint)0) { return new string[0]; }
+        nint ofn = NativeMemory.Alloc(152);
+        nint fileBuf = NativeMemory.Alloc(65536);
+        nint titlePtr = ShellHost.ToUtf16(title);
+        nint filterPtr = ShellHost.BuildWinFilterUtf16(filter);
+        if (ofn == (nint)0 || fileBuf == (nint)0) {
+            if (ofn != (nint)0) { NativeMemory.Free(ofn); }
+            if (fileBuf != (nint)0) { NativeMemory.Free(fileBuf); }
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+            if (filterPtr != (nint)0) { NativeMemory.Free(filterPtr); }
+            return new string[0];
+        }
+        try {
+            NativeMemory.Fill(ofn, 0, 152);
+            NativeMemory.Fill(fileBuf, 0, 65536);
+            Marshal.WriteInt32(ofn, 0, 152);
+            Marshal.WriteIntPtr(ofn, 24, filterPtr);
+            Marshal.WriteInt32(ofn, 44, filterPtr != (nint)0 ? 1 : 0);
+            Marshal.WriteIntPtr(ofn, 48, fileBuf);
+            Marshal.WriteInt32(ofn, 56, 32760);
+            Marshal.WriteIntPtr(ofn, 88, titlePtr);
+            // OFN_EXPLORER (0x00080000) | OFN_ALLOWMULTISELECT (0x00000200) | OFN_FILEMUSTEXIST (0x00001000) | OFN_PATHMUSTEXIST (0x00000800) | OFN_NOCHANGEDIR (0x00000008)
+            Marshal.WriteInt32(ofn, 96, 0x00081A08);
+            int ok = NativeMemory.InvokeWithCC<int>("c", this.fnGetOpenFileNameW, ofn);
+            if (ok == 0) { return new string[0]; }
+            List<string> results = new List<string>();
+            int off = 0;
+            string first = TextRasterizer.Utf16ToUtf8(fileBuf, 32760);
+            if (first == "") { return new string[0]; }
+            while (off < 32760 && Marshal.ReadInt16(fileBuf, off * 2) != 0) { off = off + 1; }
+            off = off + 1;
+            if (off >= 32760 || Marshal.ReadInt16(fileBuf, off * 2) == 0) {
+                results.Add(first);
+            } else {
+                while (off < 32760 && Marshal.ReadInt16(fileBuf, off * 2) != 0) {
+                    string name = TextRasterizer.Utf16ToUtf8((nint)((long)fileBuf + (long)(off * 2)), 1024);
+                    if (name != "") { results.Add(first + "\\" + name); }
+                    while (off < 32760 && Marshal.ReadInt16(fileBuf, off * 2) != 0) { off = off + 1; }
+                    off = off + 1;
+                }
+            }
+            string[] arr = new string[results.Count];
+            for (int i = 0; i < results.Count; i = i + 1) { arr[i] = results[i]; }
+            return arr;
+        } finally {
+            NativeMemory.Free(ofn);
+            NativeMemory.Free(fileBuf);
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+            if (filterPtr != (nint)0) { NativeMemory.Free(filterPtr); }
+        }
+    }
+
+    public byte[]? GetClipboardImage(out int w, out int h) {
+        this.EnsureInit();
+        w = 0; h = 0;
+        if (this.fnOpenClipboard == (nint)0 || this.fnGetClipboardData == (nint)0 || this.fnGlobalLock == (nint)0) { return null; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, (nint)0) == 0) { return null; }
+        try {
+            nint hMem = NativeMemory.InvokeWithCC<nint>("c", this.fnGetClipboardData, 8); // CF_DIB
+            if (hMem == (nint)0) { return null; }
+            nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalLock, hMem);
+            if (ptr == (nint)0) { return null; }
+            try {
+                int hdrSz = Marshal.ReadInt32(ptr, 0);
+                int bw = Marshal.ReadInt32(ptr, 4);
+                int bhRaw = Marshal.ReadInt32(ptr, 8);
+                int bpp = (int)Marshal.ReadInt16(ptr, 14) & 0xFFFF;
+                int bh = bhRaw < 0 ? -bhRaw : bhRaw;
+                bool topDown = bhRaw < 0;
+                if (hdrSz < 40 || bw <= 0 || bh <= 0 || bw > 8192 || bh > 8192 || (bpp != 24 && bpp != 32)) { return null; }
+                byte[] rgba = new byte[bw * bh * 4];
+                int srcStride = ((bw * bpp + 31) / 32) * 4;
+                long srcBase = (long)ptr + (long)hdrSz;
+                for (int y = 0; y < bh; y = y + 1) {
+                    int sy = topDown ? y : (bh - 1 - y);
+                    long rowPtr = srcBase + (long)(sy * srcStride);
+                    for (int x = 0; x < bw; x = x + 1) {
+                        int so = x * (bpp / 8);
+                        int doff = (y * bw + x) * 4;
+                        rgba[doff] = Marshal.ReadByte((nint)(rowPtr + (long)(so + 2)), 0);
+                        rgba[doff + 1] = Marshal.ReadByte((nint)(rowPtr + (long)(so + 1)), 0);
+                        rgba[doff + 2] = Marshal.ReadByte((nint)(rowPtr + (long)so), 0);
+                        rgba[doff + 3] = bpp == 32 ? Marshal.ReadByte((nint)(rowPtr + (long)(so + 3)), 0) : (byte)255;
+                    }
+                }
+                w = bw; h = bh;
+                return rgba;
+            } finally {
+                if (this.fnGlobalUnlock != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGlobalUnlock, hMem); }
+            }
+        } finally {
+            if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+        }
+    }
+
+    public void SetClipboardImage(byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        if (rgba == null || w <= 0 || h <= 0 || rgba.Length < w * h * 4) { return; }
+        if (this.fnOpenClipboard == (nint)0 || this.fnEmptyClipboard == (nint)0 || this.fnSetClipboardData == (nint)0 || this.fnGlobalAlloc == (nint)0 || this.fnGlobalLock == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, (nint)0) == 0) { return; }
+        try {
+            NativeMemory.InvokeWithCC<int>("c", this.fnEmptyClipboard);
+            int totalBytes = 40 + w * h * 4;
+            nint hMem = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalAlloc, 0x0002, (long)totalBytes);
+            if (hMem != (nint)0) {
+                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalLock, hMem);
+                if (ptr != (nint)0) {
+                    NativeMemory.Fill(ptr, 0, 40);
+                    Marshal.WriteInt32(ptr, 0, 40);
+                    Marshal.WriteInt32(ptr, 4, w);
+                    Marshal.WriteInt32(ptr, 8, -h);
+                    Marshal.WriteInt16(ptr, 12, (short)1);
+                    Marshal.WriteInt16(ptr, 14, (short)32);
+                    Marshal.WriteInt32(ptr, 20, w * h * 4);
+                    Span<int> dst = new Span<int>((nint)((long)ptr + 40L), w * h);
+                    for (int i = 0; i < w * h; i = i + 1) {
+                        int o = i * 4;
+                        int r = (int)rgba[o] & 0xFF;
+                        int g = (int)rgba[o + 1] & 0xFF;
+                        int b = (int)rgba[o + 2] & 0xFF;
+                        int a = (int)rgba[o + 3] & 0xFF;
+                        dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    if (this.fnGlobalUnlock != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGlobalUnlock, hMem); }
+                    NativeMemory.InvokeWithCC<nint>("c", this.fnSetClipboardData, 8, hMem);
+                }
+            }
+        } finally {
+            if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+        }
+    }
+
+    public string[] GetClipboardFiles() {
+        this.EnsureInit();
+        if (this.fnOpenClipboard == (nint)0 || this.fnGetClipboardData == (nint)0 || this.fnDragQueryFileW == (nint)0) { return new string[0]; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, (nint)0) == 0) { return new string[0]; }
+        try {
+            nint hDrop = NativeMemory.InvokeWithCC<nint>("c", this.fnGetClipboardData, 15); // CF_HDROP
+            if (hDrop == (nint)0) { return new string[0]; }
+            int count = NativeMemory.InvokeWithCC<int>("c", this.fnDragQueryFileW, hDrop, -1, (nint)0, 0);
+            if (count <= 0 || count > 256) { return new string[0]; }
+            nint buf = NativeMemory.Alloc(2048);
+            if (buf == (nint)0) { return new string[0]; }
+            try {
+                string[] files = new string[count];
+                for (int i = 0; i < count; i = i + 1) {
+                    int len = NativeMemory.InvokeWithCC<int>("c", this.fnDragQueryFileW, hDrop, i, buf, 1020);
+                    files[i] = len > 0 ? TextRasterizer.Utf16ToUtf8(buf, len) : "";
+                }
+                return files;
+            } finally {
+                NativeMemory.Free(buf);
+            }
+        } finally {
+            if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+        }
+    }
+
+    public void SetClipboardFiles(string[] paths) {
+        this.EnsureInit();
+        if (paths == null || paths.Length == 0) { return; }
+        if (this.fnOpenClipboard == (nint)0 || this.fnEmptyClipboard == (nint)0 || this.fnSetClipboardData == (nint)0 || this.fnGlobalAlloc == (nint)0 || this.fnGlobalLock == (nint)0) { return; }
+        List<nint> u16List = new List<nint>();
+        List<int> lenList = new List<int>();
+        int totalChars = 1;
+        for (int i = 0; i < paths.Length; i = i + 1) {
+            int wl;
+            nint p = TextRasterizer.Utf8ToUtf16(paths[i], out wl);
+            if (p != (nint)0 && wl > 0) {
+                u16List.Add(p);
+                lenList.Add(wl);
+                totalChars = totalChars + wl + 1;
+            } else if (p != (nint)0) {
+                NativeMemory.Free(p);
+            }
+        }
+        if (u16List.Count == 0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, (nint)0) != 0) {
+            try {
+                NativeMemory.InvokeWithCC<int>("c", this.fnEmptyClipboard);
+                int bytes = 20 + totalChars * 2;
+                nint hMem = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalAlloc, 0x0002, (long)bytes);
+                if (hMem != (nint)0) {
+                    nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalLock, hMem);
+                    if (ptr != (nint)0) {
+                        NativeMemory.Fill(ptr, 0, bytes);
+                        Marshal.WriteInt32(ptr, 0, 20); // pFiles offset
+                        Marshal.WriteInt32(ptr, 16, 1); // fWide = TRUE
+                        int off = 20;
+                        for (int i = 0; i < u16List.Count; i = i + 1) {
+                            int bLen = (lenList[i] + 1) * 2;
+                            NativeMemory.Copy((nint)((long)ptr + (long)off), u16List[i], bLen);
+                            off = off + bLen;
+                        }
+                        if (this.fnGlobalUnlock != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGlobalUnlock, hMem); }
+                        NativeMemory.InvokeWithCC<nint>("c", this.fnSetClipboardData, 15, hMem);
+                    }
+                }
+            } finally {
+                if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+            }
+        }
+        for (int i = 0; i < u16List.Count; i = i + 1) { NativeMemory.Free(u16List[i]); }
+    }
+
+    public bool PrintSurface(nint hwnd, Surface surface, string jobName) {
+        this.EnsureInit();
+        if (surface == null || this.fnPrintDlgW == (nint)0 || this.fnStartDocW == (nint)0 || this.fnStretchDIBits == (nint)0) { return false; }
+        nint pd = NativeMemory.Alloc(120);
+        nint docInfo = NativeMemory.Alloc(40);
+        nint dib = NativeMemory.Alloc(40);
+        nint jobPtr = ShellHost.ToUtf16(jobName != null && jobName != "" ? jobName : "Zan Document");
+        if (pd == (nint)0 || docInfo == (nint)0 || dib == (nint)0) {
+            if (pd != (nint)0) { NativeMemory.Free(pd); }
+            if (docInfo != (nint)0) { NativeMemory.Free(docInfo); }
+            if (dib != (nint)0) { NativeMemory.Free(dib); }
+            if (jobPtr != (nint)0) { NativeMemory.Free(jobPtr); }
+            return false;
+        }
+        try {
+            NativeMemory.Fill(pd, 0, 120);
+            Marshal.WriteInt32(pd, 0, 120);
+            Marshal.WriteIntPtr(pd, 8, hwnd);
+            Marshal.WriteInt32(pd, 40, 0x00000100); // PD_RETURNDC
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnPrintDlgW, pd) == 0) { return false; }
+            nint hdc = Marshal.ReadIntPtr(pd, 32);
+            if (hdc == (nint)0) { return false; }
+            try {
+                NativeMemory.Fill(docInfo, 0, 40);
+                Marshal.WriteInt32(docInfo, 0, 40);
+                Marshal.WriteIntPtr(docInfo, 8, jobPtr);
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnStartDocW, hdc, docInfo) <= 0) { return false; }
+                NativeMemory.InvokeWithCC<int>("c", this.fnStartPage, hdc);
+                int sw = surface.Width();
+                int sh = surface.Height();
+                NativeMemory.Fill(dib, 0, 40);
+                Marshal.WriteInt32(dib, 0, 40);
+                Marshal.WriteInt32(dib, 4, sw);
+                Marshal.WriteInt32(dib, 8, -sh);
+                Marshal.WriteInt16(dib, 12, (short)1);
+                Marshal.WriteInt16(dib, 14, (short)32);
+                NativeMemory.InvokeWithCC<int>("c", this.fnStretchDIBits, hdc, 0, 0, sw * 2, sh * 2, 0, 0, sw, sh, surface.PixelsPtr(), dib, 0, 0x00CC0020);
+                if (this.fnEndPage != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnEndPage, hdc); }
+                if (this.fnEndDoc != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnEndDoc, hdc); }
+                return true;
+            } finally {
+                if (this.fnDeleteDC != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteDC, hdc); }
+            }
+        } finally {
+            NativeMemory.Free(pd);
+            NativeMemory.Free(docInfo);
+            NativeMemory.Free(dib);
+            if (jobPtr != (nint)0) { NativeMemory.Free(jobPtr); }
+        }
+    }
+
+    public bool IsSystemDarkMode() {
+        this.EnsureInit();
+        if (this.fnRegGetValueW == (nint)0) { return true; }
+        nint subKey = ShellHost.ToUtf16("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        nint valName = ShellHost.ToUtf16("AppsUseLightTheme");
+        nint outVal = NativeMemory.Alloc(4);
+        nint outSize = NativeMemory.Alloc(4);
+        try {
+            if (subKey == (nint)0 || valName == (nint)0 || outVal == (nint)0 || outSize == (nint)0) { return true; }
+            Marshal.WriteInt32(outVal, 0, 0);
+            Marshal.WriteInt32(outSize, 0, 4);
+            // HKEY_CURRENT_USER = 0x80000001, RRF_RT_REG_DWORD = 0x00000010
+            int rc = NativeMemory.InvokeWithCC<int>("c", this.fnRegGetValueW, (nint)(-2147483647), subKey, valName, 0x00000010, (nint)0, outVal, outSize);
+            if (rc == 0) {
+                return Marshal.ReadInt32(outVal, 0) == 0;
+            }
+            return true;
+        } finally {
+            if (subKey != (nint)0) { NativeMemory.Free(subKey); }
+            if (valName != (nint)0) { NativeMemory.Free(valName); }
+            if (outVal != (nint)0) { NativeMemory.Free(outVal); }
+            if (outSize != (nint)0) { NativeMemory.Free(outSize); }
+        }
+    }
+
+    public bool OpenUrl(string url) {
+        this.EnsureInit();
+        if (this.fnShellExecuteW == (nint)0 || url == null || url == "") { return false; }
+        nint op = ShellHost.ToUtf16("open");
+        nint u = ShellHost.ToUtf16(url);
+        if (op == (nint)0 || u == (nint)0) {
+            if (op != (nint)0) { NativeMemory.Free(op); }
+            if (u != (nint)0) { NativeMemory.Free(u); }
+            return false;
+        }
+        try {
+            long res = (long)NativeMemory.InvokeWithCC<nint>("c", this.fnShellExecuteW, (nint)0, op, u, (nint)0, (nint)0, 1);
+            return res > 32L;
+        } finally {
+            NativeMemory.Free(op);
+            NativeMemory.Free(u);
+        }
+    }
+
+    public bool SetAutoStart(string appName, string execPath, bool enabled) {
+        this.EnsureInit();
+        if (appName == null || appName == "" || this.fnRegCreateKeyExW == (nint)0 || this.fnRegCloseKey == (nint)0) { return false; }
+        nint subKey = ShellHost.ToUtf16("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        nint nameW = ShellHost.ToUtf16(appName);
+        nint hKeyOut = NativeMemory.Alloc(8);
+        if (subKey == (nint)0 || nameW == (nint)0 || hKeyOut == (nint)0) {
+            if (subKey != (nint)0) { NativeMemory.Free(subKey); }
+            if (nameW != (nint)0) { NativeMemory.Free(nameW); }
+            if (hKeyOut != (nint)0) { NativeMemory.Free(hKeyOut); }
+            return false;
+        }
+        try {
+            Marshal.WriteIntPtr(hKeyOut, 0, (nint)0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", this.fnRegCreateKeyExW,
+                (nint)(-2147483647), subKey, 0, (nint)0, 0, 0x0002, (nint)0, hKeyOut, (nint)0);
+            nint hKey = Marshal.ReadIntPtr(hKeyOut, 0);
+            if (rc != 0 || hKey == (nint)0) { return false; }
+            try {
+                if (enabled) {
+                    if (execPath == null || execPath == "" || this.fnRegSetValueExW == (nint)0) { return false; }
+                    int wLen;
+                    nint valW = TextRasterizer.Utf8ToUtf16("\"" + execPath + "\"", out wLen);
+                    if (valW == (nint)0) { return false; }
+                    try {
+                        return NativeMemory.InvokeWithCC<int>("c", this.fnRegSetValueExW, hKey, nameW, 0, 1, valW, (wLen + 1) * 2) == 0;
+                    } finally {
+                        NativeMemory.Free(valW);
+                    }
+                } else {
+                    if (this.fnRegDeleteValueW == (nint)0) { return false; }
+                    int drc = NativeMemory.InvokeWithCC<int>("c", this.fnRegDeleteValueW, hKey, nameW);
+                    return drc == 0 || drc == 2;
+                }
+            } finally {
+                NativeMemory.InvokeWithCC<int>("c", this.fnRegCloseKey, hKey);
+            }
+        } finally {
+            NativeMemory.Free(subKey);
+            NativeMemory.Free(nameW);
+            NativeMemory.Free(hKeyOut);
+        }
+    }
+}

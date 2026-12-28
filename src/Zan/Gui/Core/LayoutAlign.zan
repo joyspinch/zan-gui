@@ -1,0 +1,118 @@
+using System;
+
+namespace Zan.Gui.Core;
+
+// CSS 对齐（justify-content / align-items）与绝对定位（position: absolute/fixed）辅助引擎（单一职责）。
+internal static class LayoutAlign {
+    public static bool IsAbsolute(Node node) {
+        NodeStyle? st = node.Style;
+        return st != null && st.PosMode == 2;
+    }
+
+    public static void LayoutAbsoluteChildren(Node parent, int baseX, int baseY, int baseW, int baseH, int scale) {
+        for (int i = 0; i < parent.Children.Count; i = i + 1) {
+            Node child = parent.Children[i];
+            NodeStyle? st = child.Style;
+            if (st == null || st.PosMode != 2) { continue; }
+            int cw = st.WidthPx > 0 ? (st.WidthPx * scale / 100) : (st.WidthPct > 0 ? (baseW * st.WidthPct / 100) : child.MeasureWidth(scale));
+            if (cw > baseW && baseW > 0) { cw = baseW; }
+            int ch = child.FixedHeight > 0 ? (child.FixedHeight * scale / 100) : (st.HeightPct > 0 ? (baseH * st.HeightPct / 100) : child.MeasureHeight(cw, scale));
+            int cx = st.HasPosRight ? (baseX + baseW - cw - st.PosRight * scale / 100) : (baseX + st.PosLeft * scale / 100);
+            int cy = st.HasPosBottom ? (baseY + baseH - ch - st.PosBottom * scale / 100) : (baseY + st.PosTop * scale / 100);
+            child.Layout(cx, cy, cw, ch, scale);
+        }
+    }
+
+    // 水平行对齐：在无 Flex 子项或存在剩余空间时，应用 justify-content (1=center, 2=end, 3=between, 4=around) 与 align-items (1=start, 2=center, 3=end)。
+    public static void ApplyRowAlign(Node parent, int innerX, int innerY, int innerW, int innerH, int gapPx, int justify, int align, int scale) {
+        if (justify == 0 && align == 0) { return; }
+        int flowCount = 0;
+        int sumW = 0;
+        for (int i = 0; i < parent.Children.Count; i = i + 1) {
+            Node c = parent.Children[i];
+            if (LayoutAlign.IsAbsolute(c)) { continue; }
+            flowCount = flowCount + 1;
+            sumW = sumW + c.W;
+        }
+        if (flowCount == 0) { return; }
+        int extra = innerW - sumW - (flowCount > 1 ? gapPx * (flowCount - 1) : 0);
+        if (extra < 0) { extra = 0; }
+        int startOff = 0;
+        int extraGap = 0;
+        if (justify == 1) {
+            startOff = extra / 2;
+        } else if (justify == 2) {
+            startOff = extra;
+        } else if (justify == 3 && flowCount > 1) {
+            extraGap = extra / (flowCount - 1);
+        } else if (justify == 4 && flowCount > 0) {
+            extraGap = extra / flowCount;
+            startOff = extraGap / 2;
+        }
+        int curX = innerX + startOff;
+        for (int i = 0; i < parent.Children.Count; i = i + 1) {
+            Node c = parent.Children[i];
+            if (LayoutAlign.IsAbsolute(c)) { continue; }
+            int newX = justify != 0 ? curX : c.X;
+            int newY = c.Y;
+            if (align == 1) {
+                newY = innerY;
+            } else if (align == 2) {
+                newY = innerY + (innerH - c.H) / 2;
+            } else if (align == 3) {
+                newY = innerY + innerH - c.H;
+            }
+            if (newX != c.X || newY != c.Y) {
+                LayoutAlign.ShiftSubtree(c, newX - c.X, newY - c.Y);
+            }
+            curX = curX + c.W + gapPx + extraGap;
+        }
+    }
+
+    // 纵向列对齐：应用 align-items (1=start, 2=center, 3=end) 与 justify-content (1=center, 2=end, 3=between)。
+    public static void ApplyColumnAlign(Node parent, int innerX, int innerY, int innerW, int innerH, int gapPx, int justify, int align) {
+        if (justify == 0 && align == 0) { return; }
+        int flowCount = 0;
+        int sumH = 0;
+        for (int i = 0; i < parent.Children.Count; i = i + 1) {
+            Node c = parent.Children[i];
+            if (LayoutAlign.IsAbsolute(c)) { continue; }
+            if (c.Kind == NodeKind.Modal || c.Kind == NodeKind.Toast || c.Kind == NodeKind.Drawer || c.Kind == NodeKind.ContextMenu || c.Kind == NodeKind.FloatButton || c.Kind == NodeKind.Watermark) { continue; }
+            flowCount = flowCount + 1;
+            sumH = sumH + c.H;
+        }
+        if (flowCount == 0) { return; }
+        int extra = innerH - sumH - (flowCount > 1 ? gapPx * (flowCount - 1) : 0);
+        if (extra < 0) { extra = 0; }
+        int startOff = 0;
+        int extraGap = 0;
+        if (justify == 1) { startOff = extra / 2; }
+        else if (justify == 2) { startOff = extra; }
+        else if (justify == 3 && flowCount > 1) { extraGap = extra / (flowCount - 1); }
+        else if (justify == 4 && flowCount > 0) { extraGap = extra / flowCount; startOff = extraGap / 2; }
+
+        int curY = innerY + startOff;
+        for (int i = 0; i < parent.Children.Count; i = i + 1) {
+            Node c = parent.Children[i];
+            if (LayoutAlign.IsAbsolute(c)) { continue; }
+            if (c.Kind == NodeKind.Modal || c.Kind == NodeKind.Toast || c.Kind == NodeKind.Drawer || c.Kind == NodeKind.ContextMenu || c.Kind == NodeKind.FloatButton || c.Kind == NodeKind.Watermark) { continue; }
+            int newY = justify != 0 ? curY : c.Y;
+            int newX = c.X;
+            if (align == 1) { newX = innerX; }
+            else if (align == 2) { newX = innerX + (innerW - c.W) / 2; }
+            else if (align == 3) { newX = innerX + innerW - c.W; }
+            if (newX != c.X || newY != c.Y) {
+                LayoutAlign.ShiftSubtree(c, newX - c.X, newY - c.Y);
+            }
+            curY = curY + c.H + gapPx + extraGap;
+        }
+    }
+
+    private static void ShiftSubtree(Node n, int dx, int dy) {
+        n.X = n.X + dx;
+        n.Y = n.Y + dy;
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            LayoutAlign.ShiftSubtree(n.Children[i], dx, dy);
+        }
+    }
+}

@@ -1,0 +1,507 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Overlay;
+
+// 统一弹层管理器（对应原版 Layer 理念，支持多实例共存、级联错位、标题栏自由拖拽与点击置顶）：
+// Alert / Confirm / Prompt / Window(非模态浮窗) / Loading / Drawer / Msg / Toast / Notify / Tips / ContextMenu。
+public static class Layer {
+    // 动效键的 20 位槽号中，高半区留给弹层，低半区供模板、系统和动态组件使用，每个弹层占 4 个槽位（0=遮罩/关闭按钮，1=确认按钮，2=取消按钮，3=输入框/菜单项）。
+    public const int SlotBase = 524288;
+    private static int nextId = 1;
+
+    private static int AllocId() {
+        int id = Layer.nextId;
+        Layer.nextId = Layer.nextId + 1;
+        return id;
+    }
+
+    private static int Push(Window win, LayerEntry entry) {
+        if (win == null) { return 0; }
+        entry.Id = Layer.AllocId();
+        // 多弹层自动级联错位，避免完全重叠
+        int dialogCount = 0;
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            LayerKind k = win.ActiveLayers[i].Kind;
+            if (k == LayerKind.Alert || k == LayerKind.Confirm || k == LayerKind.Prompt || k == LayerKind.Window) {
+                dialogCount = dialogCount + 1;
+            }
+        }
+        int cascade = (dialogCount % 6) * 28;
+        entry.OffsetX = cascade;
+        entry.OffsetY = cascade;
+        win.AddLayerEntry(entry);
+        return entry.Id;
+    }
+
+    public static int Alert(Window win, string title, string text) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Alert;
+        e.Title = title != "" ? title : "提示";
+        e.Text = text;
+        return Layer.Push(win, e);
+    }
+
+    public static int Confirm(Window win, string title, string text, Action? onYes, Action? onCancel) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Confirm;
+        e.Title = title != "" ? title : "确认";
+        e.Text = text;
+        e.OnYes = onYes;
+        e.OnCancel = onCancel;
+        return Layer.Push(win, e);
+    }
+
+    public static int Prompt(Window win, string title, string defaultValue, Action<string>? onSubmit) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Prompt;
+        e.Title = title != "" ? title : "请输入";
+        e.InputText = defaultValue;
+        e.OnSubmit = onSubmit;
+        return Layer.Push(win, e);
+    }
+
+    // 非模态可多开、可拖动、点击置顶的 Layer 浮窗（无全屏遮罩，可同时打开多个并自由拖动对比）
+    public static int Window(Window win, string title, string text) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Window;
+        e.Title = title != "" ? title : "浮窗";
+        e.Text = text;
+        e.Shade = false;
+        e.ShadeClose = false;
+        e.Draggable = true;
+        return Layer.Push(win, e);
+    }
+
+    public static int Loading(Window win, string text) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Loading;
+        e.Text = text != "" ? text : "加载中...";
+        e.ShadeClose = false;
+        e.Draggable = false;
+        return Layer.Push(win, e);
+    }
+
+    public static int Drawer(Window win, string title, string text, string side) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Drawer;
+        e.Title = title;
+        e.Text = text;
+        e.Side = side == "left" ? "left" : "right";
+        e.Draggable = false;
+        return Layer.Push(win, e);
+    }
+
+    public static int Msg(Window win, string text, int durationMs = 2600) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Msg;
+        e.Text = text;
+        e.Shade = false;
+        e.Draggable = false;
+        e.AutoCloseMs = durationMs;
+        return Layer.Push(win, e);
+    }
+
+    public static int Toast(Window win, string text, int durationMs = 2800) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Toast;
+        e.Text = text;
+        e.Shade = false;
+        e.Draggable = false;
+        e.AutoCloseMs = durationMs;
+        return Layer.Push(win, e);
+    }
+
+    public static int Notify(Window win, string title, string text, int durationMs = 4200) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Notify;
+        e.Title = title;
+        e.Text = text;
+        e.Shade = false;
+        e.Draggable = false;
+        e.AutoCloseMs = durationMs;
+        return Layer.Push(win, e);
+    }
+
+    public static int Tips(Window win, int anchorX, int anchorY, string text, int durationMs = 2500) {
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Tips;
+        e.AnchorX = anchorX;
+        e.AnchorY = anchorY;
+        e.Text = text;
+        e.Shade = false;
+        e.Draggable = false;
+        e.AutoCloseMs = durationMs;
+        return Layer.Push(win, e);
+    }
+
+    public static int ContextMenu(Window win, int x, int y, List<string> items, Action<int>? onSelect) {
+        if (win != null) { win.CloseLayersByKind(LayerKind.ContextMenu); }
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.ContextMenu;
+        e.AnchorX = x;
+        e.AnchorY = y;
+        e.Items = items;
+        e.OnSelect = onSelect;
+        e.Draggable = false;
+        return Layer.Push(win, e);
+    }
+
+    // 系统级皮肤选择抽屉（零硬编码：自动从当前窗口或主窗口 CSS 主题目录发现全部皮肤并实时预览切换）
+    public static int SkinDrawer(Window win) {
+        if (win == null) { return 0; }
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            if (win.ActiveLayers[i].Kind == LayerKind.SkinDrawer) {
+                win.CloseLayerById(win.ActiveLayers[i].Id);
+                return 0;
+            }
+        }
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.SkinDrawer;
+        e.Title = "主题皮肤";
+        e.Side = "right";
+        e.Shade = true;
+        e.ShadeClose = true;
+        e.Draggable = false;
+        return Layer.Push(win, e);
+    }
+
+    public static void Close(Window win, int id) {
+        if (win != null) { win.CloseLayerById(id); }
+    }
+
+    public static void CloseTop(Window win) {
+        if (win != null) { win.CloseTopLayer(); }
+    }
+
+    public static void CloseAll(Window win) {
+        if (win != null) { win.CloseAllLayers(); }
+    }
+
+    private static void EmitPanel(PaintContext ctx, int x, int y, int w, int h, int rad, Theme th, int s, int extraShadow) {
+        int blur = (th.ShadowBlur + extraShadow) * s / 100;
+        if (blur > 0 && th.ShadowColor != 0) {
+            ctx.DropShadow(x, y, w, h, rad, blur, th.ShadowOffsetY * s / 100, th.ShadowColor);
+        }
+        if (th.BackdropBlur > 0) {
+            ctx.BackdropBlur(x, y, w, h, rad, th.BackdropBlur * s / 100);
+        }
+        if (th.SurfaceEnd != 0 && th.SurfaceEnd != th.Surface) {
+            ctx.LinearGradient(x, y, w, h, rad, th.Surface, th.SurfaceEnd, th.SurfaceHorizontal);
+        } else {
+            ctx.FillRoundRect(x, y, w, h, rad, th.Surface);
+        }
+        ctx.Glaze(x, y, w, h, rad, th.GlazeLight, th.GlazeShade);
+        ctx.BorderRoundRect(x, y, w, h, rad, th.SurfaceBorder);
+    }
+
+    internal static void EmitAll(
+        Window win,
+        List<LayerEntry> entries,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int focusedSlot
+    ) {
+        if (entries == null || entries.Count == 0) { return; }
+        int rad = (th.Radius > 0 ? th.Radius : 12) * s / 100;
+        int topInset = pkt.TopInsetPx;
+        int bodyH = pkt.HeightPx - topInset;
+        if (bodyH < 1) { bodyH = pkt.HeightPx; }
+        int topBase = topInset + 10 * s / 100;
+        int topMsgY = topBase;
+        int topRightY = topBase;
+        int botToastY = pkt.HeightPx - 56 * s / 100;
+
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            LayerEntry e = entries[i];
+            int baseSlot = Layer.SlotBase + e.Id * 4;
+            if (e.Kind == LayerKind.ContextMenu && e.Items.Count == 0) { continue; }
+            int offset = th.PanelOffset * s / 100;
+            int slideX = e.Kind == LayerKind.Notify ? offset : 0;
+            int slideY = e.Kind == LayerKind.Msg || e.Kind == LayerKind.ContextMenu ? -offset : offset;
+            if (e.Kind == LayerKind.Notify) { slideY = 0; }
+            bool shade = e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer
+                || (e.Shade && (e.Kind == LayerKind.Alert || e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Window || e.Kind == LayerKind.Prompt));
+            int panel = overlayCtx.BeginPanel(baseSlot, slideX, slideY, shade);
+            if (e.Kind == LayerKind.Msg) {
+                int w = 260 * s / 100;
+                int h = 36 * s / 100;
+                int x = (pkt.WidthPx - w) / 2;
+                Layer.EmitPanel(overlayCtx, x, topMsgY, w, h, h / 2, th, s, 4);
+                overlayCtx.DrawText(x + 14 * s / 100, topMsgY, w - 28 * s / 100, h, e.Text, th.Text, 13 * s / 100, true, true);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, topMsgY, w, h, baseSlot, -1, false);
+                topMsgY = topMsgY + h + 8 * s / 100;
+            } else if (e.Kind == LayerKind.Toast) {
+                int w = 280 * s / 100;
+                int h = 36 * s / 100;
+                int x = (pkt.WidthPx - w) / 2;
+                Layer.EmitPanel(overlayCtx, x, botToastY, w, h, h / 2, th, s, 4);
+                overlayCtx.DrawText(x + 14 * s / 100, botToastY, w - 28 * s / 100, h, e.Text, th.Text, 13 * s / 100, true, true);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, botToastY, w, h, baseSlot, -1, false);
+                botToastY = botToastY - h - 8 * s / 100;
+            } else if (e.Kind == LayerKind.Notify) {
+                int w = 280 * s / 100;
+                int h = 68 * s / 100;
+                int x = pkt.WidthPx - w - 16 * s / 100;
+                Layer.EmitPanel(overlayCtx, x, topRightY, w, h, rad, th, s, 6);
+                overlayCtx.FillRoundRect(x + 1, topRightY + 10 * s / 100, 3 * s / 100, h - 20 * s / 100, 2, th.Accent);
+                overlayCtx.DrawText(x + 14 * s / 100, topRightY + 8 * s / 100, w - 28 * s / 100, 22 * s / 100, e.Title, th.Text, 13 * s / 100, true, false);
+                overlayCtx.DrawText(x + 14 * s / 100, topRightY + 32 * s / 100, w - 28 * s / 100, 28 * s / 100, e.Text, th.Muted, 12 * s / 100, false, false);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, topRightY, w, h, baseSlot, -1, false);
+                topRightY = topRightY + h + 10 * s / 100;
+            } else if (e.Kind == LayerKind.Tips) {
+                int w = 220 * s / 100;
+                int h = 34 * s / 100;
+                int x = e.AnchorX + 10 * s / 100;
+                int y = e.AnchorY - h - 6 * s / 100;
+                if (x + w > pkt.WidthPx - 8) { x = pkt.WidthPx - w - 8; }
+                int minTipsY = topInset + 4 * s / 100;
+                if (y < minTipsY) { y = e.AnchorY + 18 * s / 100; }
+                if (y < minTipsY) { y = minTipsY; }
+                Layer.EmitPanel(overlayCtx, x, y, w, h, 8 * s / 100, th, s, 4);
+                overlayCtx.DrawText(x + 10 * s / 100, y, w - 20 * s / 100, h, e.Text, th.Text, 12 * s / 100, false, true);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
+            } else if (e.Kind == LayerKind.ContextMenu) {
+                int menuW = 176 * s / 100;
+                int itemH = 30 * s / 100;
+                int pad = 6 * s / 100;
+                int menuH = e.Items.Count * itemH + pad * 2;
+                int mx = e.AnchorX;
+                int my = e.AnchorY;
+                if (mx + menuW > pkt.WidthPx - 8) { mx = pkt.WidthPx - menuW - 8; }
+                if (my + menuH > pkt.HeightPx - 8) { my = pkt.HeightPx - menuH - 8; }
+                if (mx < 8) { mx = 8; }
+                int minMenuY = topInset + 4 * s / 100;
+                if (my < minMenuY) { my = minMenuY; }
+                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
+                Layer.EmitPanel(overlayCtx, mx, my, menuW, menuH, rad, th, s, 6);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, mx, my, menuW, menuH, baseSlot, -1, false);
+                for (int k = 0; k < e.Items.Count; k = k + 1) {
+                    int iy = my + pad + k * itemH;
+                    overlayCtx.FillInteractiveRoundRect(mx + pad, iy, menuW - pad * 2, itemH - 2, 6 * s / 100, 0, th.RowHover, baseSlot + 3, k);
+                    overlayCtx.DrawText(mx + pad + 10 * s / 100, iy, menuW - pad * 2 - 16 * s / 100, itemH - 2, e.Items[k], th.Text, 13 * s / 100, false, false);
+                    FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, mx + pad, iy, menuW - pad * 2, itemH - 2, baseSlot + 3, k, false);
+                }
+            } else if (e.Kind == LayerKind.Loading) {
+                overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdrop);
+                FramePacket.AddHitTo(overlayHits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
+                int w = 220 * s / 100;
+                int h = 64 * s / 100;
+                int x = (pkt.WidthPx - w) / 2;
+                int y = topInset + (bodyH - h) / 2;
+                Layer.EmitPanel(overlayCtx, x, y, w, h, rad, th, s, 8);
+                overlayCtx.Spinner(x + 28 * s / 100, y + h / 2, 10 * s / 100, 2 * s / 100, th.Accent);
+                overlayCtx.DrawText(x + 48 * s / 100, y, w - 58 * s / 100, h, e.Text, th.Text, 13 * s / 100, true, false);
+            } else if (e.Kind == LayerKind.Drawer) {
+                overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdropStrong);
+                int dw = 320 * s / 100;
+                if (dw > pkt.WidthPx - 40 * s / 100) { dw = pkt.WidthPx - 40 * s / 100; }
+                int dx = e.Side == "left" ? 0 : (pkt.WidthPx - dw);
+                FramePacket.AddHitTo(overlayHits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
+                overlayCtx.SetPanelSlide(panel, dx == 0 ? -dw : dw);
+                Layer.EmitPanel(overlayCtx, dx, topInset, dw, bodyH, 0, th, s, 10);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, dx, topInset, dw, bodyH, baseSlot, e.Id, false);
+                int pad = 18 * s / 100;
+                overlayCtx.DrawText(dx + pad, topInset + pad, dw - pad * 2, 28 * s / 100, e.Title, th.Text, 16 * s / 100, true, false);
+                overlayCtx.FillRect(dx + pad, topInset + pad + 34 * s / 100, dw - pad * 2, 1, th.SurfaceBorder);
+                List<string> lines = TextLayout.WrapLines(e.Text, dw - pad * 2, 13 * s / 100, false);
+                for (int l = 0; l < lines.Count; l = l + 1) {
+                    overlayCtx.DrawText(dx + pad, topInset + pad + 48 * s / 100 + l * 22 * s / 100, dw - pad * 2, 22 * s / 100, lines[l], th.Muted, 13 * s / 100, false, false);
+                }
+                int btnW = 84 * s / 100;
+                int btnH = 34 * s / 100;
+                int bx = dx + dw - pad - btnW;
+                int by = pkt.HeightPx - pad - btnH;
+                overlayCtx.FillInteractiveRoundRect(bx, by, btnW, btnH, rad / 2, th.Accent, th.AccentHover, th.AccentActive, th.TransitionMs, baseSlot + 1, -1, 11, true);
+                overlayCtx.DrawText(bx, by, btnW, btnH, "关闭", th.AccentText, 13 * s / 100, true, true);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, bx, by, btnW, btnH, baseSlot + 1, -1, false);
+            } else if (e.Kind == LayerKind.SkinDrawer) {
+                overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdrop);
+                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
+                int dw = 336 * s / 100;
+                if (dw > pkt.WidthPx - 40 * s / 100) { dw = pkt.WidthPx - 40 * s / 100; }
+                if (dw < 272 * s / 100) { dw = pkt.WidthPx; }
+                int dx = pkt.WidthPx - dw;
+                overlayCtx.SetPanelSlide(panel, dx == 0 ? -dw : dw);
+                Layer.EmitPanel(overlayCtx, dx, topInset, dw, bodyH, 0, th, s, 10);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, dx, topInset, dw, bodyH, baseSlot, e.Id, false);
+
+                int pad = 16 * s / 100;
+                int headerH = 38 * s / 100;
+                int closeSz = 24 * s / 100;
+                int closeX = dx + dw - pad - closeSz;
+                int closeY = topInset + (headerH - closeSz) / 2;
+                overlayCtx.FillRect(dx, topInset + headerH - 1, dw, 1, th.SurfaceBorder);
+                overlayCtx.DrawText(dx + pad, topInset, dw - pad * 2 - closeSz, headerH, e.Title, th.Text, 14 * s / 100, true, false);
+                overlayCtx.FillInteractiveRoundRect(closeX, closeY, closeSz, closeSz, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, baseSlot, 99);
+                int xIcon = 10 * s / 100;
+                overlayCtx.DrawPath(closeX + (closeSz - xIcon) / 2, closeY + (closeSz - xIcon) / 2, xIcon, xIcon, "close", th.Muted, false, 2 * s / 100);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, closeX, closeY, closeSz, closeSz, baseSlot, 99, false);
+
+                // 动态氛围背景开关卡片
+                int curY = topInset + headerH + 12 * s / 100;
+                int toggleH = 44 * s / 100;
+                overlayCtx.FillRoundRect(dx + pad, curY, dw - pad * 2, toggleH, 8 * s / 100, th.BtnBg);
+                overlayCtx.BorderRoundRect(dx + pad, curY, dw - pad * 2, toggleH, 8 * s / 100, th.SurfaceBorder);
+                overlayCtx.DrawText(dx + pad + 12 * s / 100, curY + 5 * s / 100, dw - pad * 2 - 72 * s / 100, 18 * s / 100, "动态氛围背景", th.Text, 12 * s / 100, true, false);
+                overlayCtx.DrawText(dx + pad + 12 * s / 100, curY + 23 * s / 100, dw - pad * 2 - 72 * s / 100, 16 * s / 100, win.AnimatedBackdrop ? "已开启柔光与微粒动效" : "已切换为纯静态节能模式", th.Muted, 11 * s / 100, false, false);
+                int swW = 38 * s / 100;
+                int swH = 20 * s / 100;
+                int swX = dx + dw - pad - 12 * s / 100 - swW;
+                int swY = curY + (toggleH - swH) / 2;
+                int off = th.SwitchBg != 0 ? th.SwitchBg : th.TrackBg;
+                int offHover = th.SwitchHover != 0 ? th.SwitchHover : off;
+                overlayCtx.FillInteractiveRoundRect(swX, swY, swW, swH, swH / 2, win.AnimatedBackdrop ? th.Accent : off,
+                    win.AnimatedBackdrop ? th.AccentHover : offHover, th.AccentActive, th.TransitionMs, baseSlot + 1, -1);
+                int knobR = 7 * s / 100;
+                int knobX = win.AnimatedBackdrop ? (swX + swW - 3 * s / 100 - knobR) : (swX + 3 * s / 100 + knobR);
+                overlayCtx.FillAnimCircle(knobX, swY + swH / 2, knobR, th.AccentText, baseSlot + 1, 1, th.TransitionMs, th.Spring != 0);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, dx + pad, curY, dw - pad * 2, toggleH, baseSlot + 1, -1, false);
+
+                // 皮肤色板卡片网格（2 列自适应，零硬编码）
+                curY = curY + toggleH + 12 * s / 100;
+                string[] keys = win.DiscoverSkinKeys();
+                string[] names = win.DiscoverSkinNames();
+                int gap = 8 * s / 100;
+                int gridW = dw - pad * 2;
+                int cardH = 54 * s / 100;
+                int rows = (keys.Length + 1) / 2;
+                int available = pkt.HeightPx - curY - gap;
+                if (rows > 0 && rows * (cardH + gap) - gap > available) {
+                    gap = 4 * s / 100;
+                    cardH = (available + gap) / rows - gap;
+                    if (cardH < 16 * s / 100) { cardH = 16 * s / 100; }
+                }
+                int colW = (gridW - gap) / 2;
+                bool compact = cardH < 48 * s / 100;
+                bool inlineBand = cardH < 32 * s / 100;
+                int labelH = 20 * s / 100;
+                if (labelH > cardH) { labelH = cardH; }
+                int swDot = (compact ? 6 : 12) * s / 100;
+                int chkSz = 12 * s / 100;
+                for (int k = 0; k < keys.Length && colW > 0; k = k + 1) {
+                    int col = k % 2;
+                    int row = k / 2;
+                    int cx = dx + pad + col * (colW + gap);
+                    int cy = curY + row * (cardH + gap);
+                    if (cy + cardH > pkt.HeightPx) { break; }
+                    int cw = col == 1 ? (gridW - colW - gap) : colW;
+                    if (col == 0 && k + 1 == keys.Length) { cw = gridW; }
+                    string key = keys[k];
+                    string label = k < names.Length ? names[k] : key;
+                    Theme? pv = win.ResolveThemeForKey(key);
+                    bool active = win.ActiveThemeKey == key;
+                    overlayCtx.FillInteractiveRoundRect(cx, cy, cw, cardH, 8 * s / 100, th.BtnBg, th.BtnHover, active ? th.RowSelected : th.BtnActive, th.TransitionMs, baseSlot + 3, k);
+                    overlayCtx.BorderRoundRect(cx, cy, cw, cardH, 8 * s / 100, active ? th.Accent : th.SurfaceBorder);
+                    int sx = cx + 10 * s / 100;
+                    int sy = cy + (inlineBand ? (cardH - swDot) / 2 : (compact ? (cardH - labelH - swDot) / 3 : 10 * s / 100));
+                    int width = inlineBand ? cw / 4 : cw - 40 * s / 100;
+                    if (inlineBand && cw - width < 94 * s / 100) { width = 0; }
+                    if (pv != null) {
+                        int[]? palette = pv.PreviewColors;
+                        int count = palette != null && palette.Length > 0 ? palette.Length : 3;
+                        for (int j = 0; j < count && width >= count; j = j + 1) {
+                            int color = palette != null && palette.Length > 0 ? palette[j] : (j == 0 ? pv.Bg : (j == 1 ? pv.Surface : pv.Accent));
+                            int left = sx + width * j / count;
+                            int right = sx + width * (j + 1) / count;
+                            int radius = 3 * s / 100;
+                            if (right - left < radius * 2 || count == 1) {
+                                overlayCtx.FillRect(left, sy, right - left, swDot, color);
+                            } else if (j == 0 || j == count - 1) {
+                                overlayCtx.FillRoundRect(left, sy, right - left, swDot, radius, color);
+                                overlayCtx.FillRect(j == 0 ? right - radius : left, sy, radius, swDot, color);
+                            } else {
+                                overlayCtx.FillRect(left, sy, right - left, swDot, color);
+                            }
+                        }
+                    }
+                    if (active) {
+                        int checkY = compact ? cy + (cardH - chkSz) / 2 : sy;
+                        overlayCtx.DrawPath(cx + cw - 10 * s / 100 - chkSz, checkY, chkSz, chkSz, "check", th.Accent, false, 2 * s / 100);
+                    }
+                    int labelY = compact ? cy + (cardH - labelH + (inlineBand ? 0 : swDot)) / 2 : cy + 28 * s / 100;
+                    int labelOffset = inlineBand && width > 0 ? width + 6 * s / 100 : 0;
+                    int labelW = cw - 20 * s / 100 - (compact && active ? chkSz : 0) - labelOffset;
+                    if (labelW > 0) {
+                        overlayCtx.DrawText(sx + labelOffset, labelY, labelW, labelH, label, active ? th.Accent : th.Text, 12 * s / 100, active, false);
+                    }
+                    FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, cx, cy, cw, cardH, baseSlot + 3, k, false);
+                }
+            } else {
+                // Alert / Confirm / Prompt / Window（均支持标题栏自由拖动、多实例级联错位、点击置顶与防鼠标穿透）
+                if (e.Shade) {
+                    overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdrop);
+                    FramePacket.AddHitTo(overlayHits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
+                }
+                int w = 360 * s / 100;
+                if (w > pkt.WidthPx - 40 * s / 100) { w = pkt.WidthPx - 40 * s / 100; }
+                int h = (e.Kind == LayerKind.Prompt ? 186 : 168) * s / 100;
+                int x = (pkt.WidthPx - w) / 2 + e.OffsetX;
+                int y = topInset + (bodyH - h) / 2 + e.OffsetY;
+                int minDialogY = topInset + 8;
+                if (x < 8) { x = 8; }
+                if (y < minDialogY) { y = minDialogY; }
+                if (x + w > pkt.WidthPx - 8) { x = pkt.WidthPx - w - 8; }
+                if (y + h > pkt.HeightPx - 8) { y = pkt.HeightPx - h - 8; }
+
+                Layer.EmitPanel(overlayCtx, x, y, w, h, rad + 2 * s / 100, th, s, 8);
+                // 面板本体遮挡热区：拦截悬停/点击/滚轮/提示穿透到底层，点击任意位置同时触发置顶
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, x, y, w, h, baseSlot, e.Id, false);
+                int pad = 16 * s / 100;
+                int titleH = 38 * s / 100;
+                int closeSz = 24 * s / 100;
+                int closeX = x + w - pad - closeSz;
+                int closeY = y + (titleH - closeSz) / 2;
+
+                // 标题栏分隔线 + 拖拽命中区 + 右上角矢量关闭按钮
+                overlayCtx.FillRect(x + 2, y + titleH, w - 4, 1, th.SurfaceBorder);
+                overlayCtx.DrawText(x + pad, y, w - pad * 2 - closeSz - 6 * s / 100, titleH, e.Title, th.Text, 14 * s / 100, true, false);
+                if (e.Draggable) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.LayerDrag, x, y, w - closeSz - pad, titleH, baseSlot, e.Id, false);
+                }
+                overlayCtx.FillInteractiveRoundRect(closeX, closeY, closeSz, closeSz, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, baseSlot, 99);
+                int xIcon = 10 * s / 100;
+                overlayCtx.DrawPath(closeX + (closeSz - xIcon) / 2, closeY + (closeSz - xIcon) / 2, xIcon, xIcon, "close", th.Muted, false, 2 * s / 100);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, closeX, closeY, closeSz, closeSz, baseSlot, 99, false);
+
+                if (e.Kind == LayerKind.Prompt) {
+                    int inY = y + titleH + 16 * s / 100;
+                    int inH = 36 * s / 100;
+                    bool foc = focusedSlot == baseSlot + 3;
+                    overlayCtx.FillRoundRect(x + pad, inY, w - pad * 2, inH, 8 * s / 100, th.InputBg);
+                    overlayCtx.BorderRoundRect(x + pad, inY, w - pad * 2, inH, 8 * s / 100, foc ? th.Accent : th.SurfaceBorder);
+                    overlayCtx.DrawText(x + pad + 10 * s / 100, inY, w - pad * 2 - 20 * s / 100, inH, e.InputText, th.Text, 13 * s / 100, false, false);
+                    if (foc) {
+                        overlayCtx.Caret(x + pad + 10 * s / 100, inY, w - pad * 2 - 20 * s / 100, inH, th.Accent, 13 * s / 100, e.InputText);
+                    }
+                    FramePacket.AddHitTo(overlayHits, HitKind.Input, x + pad, inY, w - pad * 2, inH, baseSlot + 3, -1, false);
+                } else {
+                    List<string> lines = TextLayout.WrapLines(e.Text, w - pad * 2, 13 * s / 100, false);
+                    for (int l = 0; l < lines.Count && l < 3; l = l + 1) {
+                        overlayCtx.DrawText(x + pad, y + titleH + 14 * s / 100 + l * 20 * s / 100, w - pad * 2, 20 * s / 100, lines[l], th.Muted, 13 * s / 100, false, false);
+                    }
+                }
+                int btnW = 78 * s / 100;
+                int btnH = 34 * s / 100;
+                int btnY = y + h - pad - btnH;
+                int okX = x + w - pad - btnW;
+                overlayCtx.FillInteractiveRoundRect(okX, btnY, btnW, btnH, 8 * s / 100, th.Accent, th.AccentHover, th.AccentActive, th.TransitionMs, baseSlot + 1, -1, 11, true);
+                overlayCtx.DrawText(okX, btnY, btnW, btnH, e.Kind == LayerKind.Window ? "关闭" : "确定", th.AccentText, 13 * s / 100, true, true);
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, okX, btnY, btnW, btnH, baseSlot + 1, -1, false);
+                if (e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Prompt) {
+                    int cancelX = okX - btnW - 10 * s / 100;
+                    overlayCtx.FillInteractiveRoundRect(cancelX, btnY, btnW, btnH, 8 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, baseSlot + 2, -1, 10, true);
+                    overlayCtx.BorderRoundRect(cancelX, btnY, btnW, btnH, 8 * s / 100, th.SurfaceBorder);
+                    overlayCtx.DrawText(cancelX, btnY, btnW, btnH, "取消", th.Text, 13 * s / 100, false, true);
+                    FramePacket.AddHitTo(overlayHits, HitKind.Click, cancelX, btnY, btnW, btnH, baseSlot + 2, -1, false);
+                }
+            }
+            overlayCtx.EndPanel(panel);
+        }
+    }
+}

@@ -1,0 +1,494 @@
+using System;
+
+namespace Zan.Gui.Native;
+
+// 高级材质特效光栅化（渐变、阴影、边框、流光、光斑、聚光灯、旋转指示器）。
+internal static class SurfaceEffects {
+    public static void FillLinearGradient(Surface s, int x, int y, int w, int h, int radius, int colorA, int colorB, bool horizontal) {
+        if (s.pixels == (nint)0 || w <= 0 || h <= 0) { return; }
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        if (x0 >= x1 || y0 >= y1) { return; }
+        int a0 = (colorA >> 24) & 255; int r0 = (colorA >> 16) & 255; int g0 = (colorA >> 8) & 255; int b0 = colorA & 255;
+        int a1 = (colorB >> 24) & 255; int r1 = (colorB >> 16) & 255; int g1 = (colorB >> 8) & 255; int b1 = colorB & 255;
+        int span = horizontal ? (w > 1 ? w - 1 : 1) : (h > 1 ? h - 1 : 1);
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        double fr = (double)r;
+        double cxL = (double)x + fr;
+        double cxR = (double)(x + w) - fr;
+        double cyT = (double)y + fr;
+        double cyB = (double)(y + h) - fr;
+        int leftEnd = x + r;
+        int rightStart = x + w - r;
+        if (leftEnd < x0) { leftEnd = x0; }
+        if (leftEnd > x1) { leftEnd = x1; }
+        if (rightStart < leftEnd) { rightStart = leftEnd; }
+        if (rightStart > x1) { rightStart = x1; }
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            double fy = (double)py + 0.5;
+            double dy = fy < cyT ? (cyT - fy) : (fy > cyB ? (fy - cyB) : 0.0);
+            double dy2 = dy * dy;
+            if (!horizontal) {
+                int tNum = py - y;
+                int ca = a0 + (a1 - a0) * tNum / span;
+                int cr = r0 + (r1 - r0) * tNum / span;
+                int cg = g0 + (g1 - g0) * tNum / span;
+                int cb = b0 + (b1 - b0) * tNum / span;
+                int col = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+                if (dy == 0.0) {
+                    if (ca == 255) {
+                        for (int px = x0; px < x1; px = px + 1) { buf[rowOff + px] = col; }
+                    } else {
+                        for (int px = x0; px < x1; px = px + 1) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, ca); }
+                    }
+                    continue;
+                }
+                for (int px = x0; px < leftEnd; px = px + 1) {
+                    double dx = cxL - ((double)px + 0.5);
+                    double cov = fr + 0.5 - Math.Sqrt(dx * dx + dy2);
+                    if (cov > 0.0) {
+                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
+                        if (a > 0) { buf[rowOff + px] = a == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    }
+                }
+                if (ca == 255) {
+                    for (int px = leftEnd; px < rightStart; px = px + 1) { buf[rowOff + px] = col; }
+                } else {
+                    for (int px = leftEnd; px < rightStart; px = px + 1) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, ca); }
+                }
+                for (int px = rightStart; px < x1; px = px + 1) {
+                    double dx = ((double)px + 0.5) - cxR;
+                    double cov = fr + 0.5 - Math.Sqrt(dx * dx + dy2);
+                    if (cov > 0.0) {
+                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
+                        if (a > 0) { buf[rowOff + px] = a == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    }
+                }
+                continue;
+            }
+            for (int px = x0; px < x1; px = px + 1) {
+                int tNum = px - x;
+                int ca = a0 + (a1 - a0) * tNum / span;
+                int cr = r0 + (r1 - r0) * tNum / span;
+                int cg = g0 + (g1 - g0) * tNum / span;
+                int cb = b0 + (b1 - b0) * tNum / span;
+                int col = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+                double fx = (double)px + 0.5;
+                double dx = fx < cxL ? (cxL - fx) : (fx > cxR ? (fx - cxR) : 0.0);
+                if (dx == 0.0 || dy == 0.0) {
+                    buf[rowOff + px] = ca == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, ca);
+                } else {
+                    double dist = Math.Sqrt(dx * dx + dy2);
+                    double cov = fr + 0.5 - dist;
+                    if (cov > 0.0) {
+                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 零分配解析 SDF 柔和阴影：直边带走 1D 查表零开方零浮点，仅四角区走精确 SDF 抗锯齿。
+    public static void DrawDropShadow(Surface s, int x, int y, int w, int h, int radius, int blur, int offsetY, int argb) {
+        if (s.pixels == (nint)0 || w <= 0 || h <= 0 || blur <= 0) { return; }
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0) { return; }
+        int sx = x;
+        int sy = y + offsetY;
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int bx0 = sx - blur;
+        int by0 = sy - blur;
+        int bx1 = sx + w + blur;
+        int by1 = sy + h + blur;
+        if (bx0 < s.clipX0) { bx0 = s.clipX0; }
+        if (by0 < s.clipY0) { by0 = s.clipY0; }
+        if (bx1 > s.clipX1) { bx1 = s.clipX1; }
+        if (by1 > s.clipY1) { by1 = s.clipY1; }
+        if (bx0 >= bx1 || by0 >= by1) { return; }
+
+        int lutLen = blur + 2;
+        int[]? lut = s.shadowLut;
+        if (lut == null || lut.Length < lutLen) {
+            lut = new int[lutLen];
+            s.shadowLut = lut;
+        }
+        double invBlur = 1.0 / (double)blur;
+        for (int d = 0; d < lutLen; d = d + 1) {
+            double fd = (double)d + 0.5;
+            if (fd >= (double)blur) {
+                lut[d] = 0;
+            } else {
+                double t = 1.0 - fd * invBlur;
+                lut[d] = (int)(t * t * t * 0.72 * (double)baseA + 0.5);
+            }
+        }
+        int maxShadowA = (int)(0.72 * (double)baseA + 0.5);
+
+        double halfW = (double)w * 0.5;
+        double halfH = (double)h * 0.5;
+        double cx = (double)sx + halfW;
+        double cy = (double)sy + halfH;
+        double cardCx = (double)x + halfW;
+        double cardCy = (double)y + halfH;
+        double fr = (double)r;
+        double innerW = halfW - fr;
+        double innerH = halfH - fr;
+        int skipX0 = x + r;
+        int skipX1 = x + w - r;
+        int skipY0 = y + r;
+        int skipY1 = y + h - r;
+        int cardTop = y;
+        int cardBot = y + h;
+        int shTop = sy;
+        int shBot = sy + h;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = by0; py < by1; py = py + 1) {
+            int rowOff = py * s.width;
+            bool inSkipY = py >= skipY0 && py < skipY1;
+            bool pureHorizBand = (py < cardTop || py >= cardBot) && (py < shTop || py >= shBot);
+            if (pureHorizBand && skipX0 < skipX1) {
+                int distY = py < shTop ? (shTop - 1 - py) : (py - shBot);
+                int bandA = distY < 0 ? maxShadowA : (distY < lutLen ? lut[distY] : 0);
+                int mStart = skipX0 > bx0 ? skipX0 : bx0;
+                int mEnd = skipX1 < bx1 ? skipX1 : bx1;
+                if (bandA > 0 && mStart < mEnd) {
+                    for (int px = mStart; px < mEnd; px = px + 1) {
+                        buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, bandA);
+                    }
+                }
+            }
+            if (inSkipY && py >= sy + r && py < sy + h - r) {
+                // 纯左右直边带：整行零开方零浮点，直接查 1D LUT
+                int lEnd = x < bx1 ? x : bx1;
+                for (int px = bx0; px < lEnd; px = px + 1) {
+                    int distX = sx - 1 - px;
+                    int a = distX < 0 ? maxShadowA : (distX < lutLen ? lut[distX] : 0);
+                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                }
+                int rStart = (x + w) > bx0 ? (x + w) : bx0;
+                for (int px = rStart; px < bx1; px = px + 1) {
+                    int distX = px - (sx + w);
+                    int a = distX < 0 ? maxShadowA : (distX < lutLen ? lut[distX] : 0);
+                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                }
+                continue;
+            }
+            double fy = (double)py + 0.5;
+            double qy = Math.Abs(fy - cy) - innerH;
+            double oy = qy > 0.0 ? qy : 0.0;
+            double oy2 = oy * oy;
+            double cqy = Math.Abs(fy - cardCy) - innerH;
+            double coy = cqy > 0.0 ? cqy : 0.0;
+            double coy2 = coy * coy;
+            for (int px = bx0; px < bx1; px = px + 1) {
+                if ((inSkipY || pureHorizBand) && px >= skipX0 && px < skipX1) {
+                    px = skipX1 - 1;
+                    continue;
+                }
+                double fx = (double)px + 0.5;
+                double cqx = Math.Abs(fx - cardCx) - innerW;
+                double cox = cqx > 0.0 ? cqx : 0.0;
+                double cInner = cqx > cqy ? cqx : cqy;
+                if (cInner > 0.0) { cInner = 0.0; }
+                double cardLen = (cox > 0.0 && coy > 0.0) ? Math.Sqrt(cox * cox + coy2) : (cox + coy);
+                double cardSd = cardLen + cInner - fr;
+                if (cardSd <= -0.5) { continue; }
+                double outCov = cardSd < 0.5 ? (cardSd + 0.5) : 1.0;
+
+                double qx = Math.Abs(fx - cx) - innerW;
+                double ox = qx > 0.0 ? qx : 0.0;
+                double shLen = (ox > 0.0 && oy > 0.0) ? Math.Sqrt(ox * ox + oy2) : (ox + oy);
+                double dist = shLen - fr;
+                if (dist >= (double)blur) { continue; }
+                double t = dist <= 0.0 ? 1.0 : (1.0 - dist * invBlur);
+                double falloff = t * t * t * 0.72 * outCov;
+                int a = (int)(falloff * (double)baseA + 0.5);
+                if (a > 0) {
+                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a);
+                }
+            }
+        }
+    }
+
+    // 连续解析圆角盒 SDF 1px 内描边（直边与圆角零接缝、亚像素顺滑抗锯齿）。
+    public static void DrawRoundRectBorder(Surface s, int x, int y, int w, int h, int radius, int argb) {
+        if (s.pixels == (nint)0 || w <= 2 || h <= 2) { return; }
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0) { return; }
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        if (x0 >= x1 || y0 >= y1) { return; }
+        double fr = (double)r;
+        double hw = (double)w * 0.5;
+        double hh = (double)h * 0.5;
+        double cx = (double)x + hw;
+        double cy = (double)y + hh;
+        double bx = hw - fr;
+        double by = hh - fr;
+        int midY0 = y + r + 1;
+        int midY1 = y + h - r - 1;
+        int leftX = x;
+        int rightX = x + w - 1;
+        int skipX0 = x + r + 1;
+        int skipX1 = x + w - r - 1;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            if (py >= midY0 && py < midY1) {
+                if (leftX >= x0 && leftX < x1) {
+                    buf[rowOff + leftX] = Surface.BlendPixel(buf[rowOff + leftX], argb, baseA);
+                }
+                if (rightX >= x0 && rightX < x1) {
+                    buf[rowOff + rightX] = Surface.BlendPixel(buf[rowOff + rightX], argb, baseA);
+                }
+                continue;
+            }
+            bool isTopOrBot = (py == y || py == y + h - 1);
+            if (isTopOrBot && skipX0 < skipX1) {
+                int mStart = skipX0 > x0 ? skipX0 : x0;
+                int mEnd = skipX1 < x1 ? skipX1 : x1;
+                for (int px = mStart; px < mEnd; px = px + 1) {
+                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, baseA);
+                }
+            }
+            double qy = Math.Abs((double)py + 0.5 - cy) - by;
+            double oy = qy > 0.0 ? qy : 0.0;
+            double oy2 = oy * oy;
+            for (int px = x0; px < x1; px = px + 1) {
+                if (skipX0 < skipX1 && px >= skipX0 && px < skipX1) {
+                    px = skipX1 - 1;
+                    continue;
+                }
+                double qx = Math.Abs((double)px + 0.5 - cx) - bx;
+                double ox = qx > 0.0 ? qx : 0.0;
+                double inner = qx > qy ? qx : qy;
+                if (inner > 0.0) { inner = 0.0; }
+                double len = (ox > 0.0 && oy > 0.0) ? Math.Sqrt(ox * ox + oy2) : (ox + oy);
+                double sd = len + inner - fr;
+                double cov = 1.0 - Math.Abs(sd + 0.5);
+                if (cov > 0.0) {
+                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
+                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                }
+            }
+        }
+    }
+
+    // 真实绕边流光彗星（Border-Beam）：连续解析圆角盒 SDF 亚像素抗锯齿 + 双束相向游走拖尾高光彗星。
+    public static void DrawFlowBorder(Surface s, int x, int y, int w, int h, int radius, int colorA, int colorB, double phaseRad) {
+        if (s.pixels == (nint)0 || w <= 4 || h <= 4) { return; }
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        if (x0 >= x1 || y0 >= y1) { return; }
+        double fr = (double)r;
+        double hw = (double)w * 0.5;
+        double hh = (double)h * 0.5;
+        double cx = (double)x + hw;
+        double cy = (double)y + hh;
+        double bx = hw - fr;
+        double by = hh - fr;
+        int r0 = (colorA >> 16) & 255; int g0 = (colorA >> 8) & 255; int b0 = colorA & 255;
+        int r1 = (colorB >> 16) & 255; int g1 = (colorB >> 8) & 255; int b1 = colorB & 255;
+        double twoPi = 6.283185307;
+        int inX0 = x + 3;
+        int inX1 = x + w - 3;
+        int inY0 = y + r + 2;
+        int inY1 = y + h - r - 2;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            bool skipMid = py >= inY0 && py < inY1 && inX0 < inX1;
+            double fy = (double)py + 0.5;
+            double qy = Math.Abs(fy - cy) - by;
+            double oy = qy > 0.0 ? qy : 0.0;
+            double oy2 = oy * oy;
+            for (int px = x0; px < x1; px = px + 1) {
+                if (skipMid && px >= inX0 && px < inX1) {
+                    px = inX1 - 1;
+                    continue;
+                }
+                double fx = (double)px + 0.5;
+                double qx = Math.Abs(fx - cx) - bx;
+                double ox = qx > 0.0 ? qx : 0.0;
+                double inner = qx > qy ? qx : qy;
+                if (inner > 0.0) { inner = 0.0; }
+                double len = (ox > 0.0 && oy > 0.0) ? Math.Sqrt(ox * ox + oy2) : (ox + oy);
+                double sd = len + inner - fr;
+                double edgeCov = 1.25 - Math.Abs(sd + 0.75);
+                if (edgeCov <= 0.0) { continue; }
+                if (edgeCov > 1.0) { edgeCov = 1.0; }
+                double ang = Math.Atan2(fy - cy, fx - cx);
+                double d1 = phaseRad - ang;
+                while (d1 < 0.0) { d1 = d1 + twoPi; }
+                while (d1 >= twoPi) { d1 = d1 - twoPi; }
+                double beam1 = d1 < 1.35 ? (1.0 - d1 / 1.35) : 0.0;
+                beam1 = beam1 * beam1;
+
+                double d2 = (phaseRad + 3.14159265) - ang;
+                while (d2 < 0.0) { d2 = d2 + twoPi; }
+                while (d2 >= twoPi) { d2 = d2 - twoPi; }
+                double beam2 = d2 < 1.35 ? (1.0 - d2 / 1.35) : 0.0;
+                beam2 = beam2 * beam2;
+
+                double energy = beam1 > beam2 ? beam1 : beam2;
+                double mix = 0.5 + 0.5 * Math.Sin(ang + phaseRad);
+                int cr = r0 + (int)((double)(r1 - r0) * mix);
+                int cg = g0 + (int)((double)(g1 - g0) * mix);
+                int cb = b0 + (int)((double)(b1 - b0) * mix);
+                if (energy > 0.55) {
+                    double core = (energy - 0.55) / 0.45;
+                    cr = cr + (int)((double)(255 - cr) * core * 0.65);
+                    cg = cg + (int)((double)(255 - cg) * core * 0.65);
+                    cb = cb + (int)((double)(255 - cb) * core * 0.65);
+                }
+                int alpha = (int)((68.0 + 187.0 * energy) * edgeCov + 0.5);
+                if (alpha > 255) { alpha = 255; }
+                if (alpha > 0) {
+                    int col = (cr << 16) | (cg << 8) | cb;
+                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, alpha);
+                }
+            }
+        }
+    }
+
+    // 氛围柔光球（Bokeh Orb）：仅用于窗口底板底层，配合毛玻璃卡片折射柔和色彩景深（纯整数定点数免浮点开销）。
+    public static void DrawRadialOrb(Surface s, int cx, int cy, int radius, int argb, int maxAlpha) {
+        if (s.pixels == (nint)0 || radius <= 4 || maxAlpha <= 0) { return; }
+        int x0 = cx - radius;
+        int y0 = cy - radius;
+        int x1 = cx + radius;
+        int y1 = cy + radius;
+        if (x0 < s.clipX0) { x0 = s.clipX0; }
+        if (y0 < s.clipY0) { y0 = s.clipY0; }
+        if (x1 > s.clipX1) { x1 = s.clipX1; }
+        if (y1 > s.clipY1) { y1 = s.clipY1; }
+        if (x0 >= x1 || y0 >= y1) { return; }
+        long r2 = (long)radius * (long)radius;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            long dy = (long)(py - cy);
+            long dy2 = dy * dy;
+            for (int px = x0; px < x1; px = px + 1) {
+                long dx = (long)(px - cx);
+                long d2 = dx * dx + dy2;
+                if (d2 >= r2) { continue; }
+                long t = ((r2 - d2) * 256L) / r2;
+                int a = (int)((t * t * (long)maxAlpha) >> 16);
+                if (a > 0) {
+                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a);
+                }
+            }
+        }
+    }
+
+    // 2x 下采样双通可分离均值模糊：高性能真毛玻璃 backdrop-filter，零大块堆分配。
+
+    public static void DrawSpotlight(Surface s, int x, int y, int w, int h, int radius, int mouseX, int mouseY, int spotRadius, int argb) {
+        if (s.pixels == (nint)0 || spotRadius <= 4) { return; }
+        if (mouseX < x - spotRadius || mouseX > x + w + spotRadius || mouseY < y - spotRadius || mouseY > y + h + spotRadius) { return; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        if (mouseX - spotRadius > x0) { x0 = mouseX - spotRadius; }
+        if (mouseY - spotRadius > y0) { y0 = mouseY - spotRadius; }
+        if (mouseX + spotRadius < x1) { x1 = mouseX + spotRadius; }
+        if (mouseY + spotRadius < y1) { y1 = mouseY + spotRadius; }
+        if (x0 >= x1 || y0 >= y1) { return; }
+
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        double sr2 = (double)spotRadius * (double)spotRadius;
+        double invSr2 = 1.0 / sr2;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            int dy = 0;
+            if (py < y + r) { dy = (y + r) - py; }
+            else if (py >= y + h - r) { dy = py - (y + h - r - 1); }
+            double mdy = (double)(py - mouseY);
+            double mdy2 = mdy * mdy;
+            for (int px = x0; px < x1; px = px + 1) {
+                double mdx = (double)(px - mouseX);
+                double d2 = mdx * mdx + mdy2;
+                if (d2 >= sr2) { continue; }
+                int dx = 0;
+                if (px < x + r) { dx = (x + r) - px; }
+                else if (px >= x + w - r) { dx = px - (x + w - r - 1); }
+                if (dx != 0 && dy != 0) {
+                    if (Math.Sqrt((double)(dx * dx + dy * dy)) > (double)r) { continue; }
+                }
+                double falloff = 1.0 - d2 * invSr2;
+                int a = (int)(falloff * falloff * 38.0);
+                if (a > 0) {
+                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a);
+                }
+            }
+        }
+    }
+
+
+    public static void DrawSpinner(Surface s, int cx, int cy, int radius, int thickness, int argb, double phaseRad) {
+        if (s.pixels == (nint)0 || radius <= 2) { return; }
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0) { return; }
+        int th = thickness > 1 ? thickness : 2;
+        double outerR = (double)radius;
+        double innerR = (double)(radius - th);
+        int x0 = cx - radius - 2;
+        int y0 = cy - radius - 2;
+        int x1 = cx + radius + 3;
+        int y1 = cy + radius + 3;
+        if (x0 < s.clipX0) { x0 = s.clipX0; }
+        if (y0 < s.clipY0) { y0 = s.clipY0; }
+        if (x1 > s.clipX1) { x1 = s.clipX1; }
+        if (y1 > s.clipY1) { y1 = s.clipY1; }
+        if (x0 >= x1 || y0 >= y1) { return; }
+        double twoPi = 6.283185307;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            double dy = (double)(py - cy);
+            for (int px = x0; px < x1; px = px + 1) {
+                double dx = (double)(px - cx);
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                if (dist < innerR - 1.0 || dist > outerR + 1.0) { continue; }
+                double covOut = outerR + 0.5 - dist;
+                double covIn = dist - (innerR - 0.5);
+                double cov = covOut < covIn ? covOut : covIn;
+                if (cov <= 0.0) { continue; }
+                if (cov > 1.0) { cov = 1.0; }
+                double ang = Math.Atan2(dy, dx) - phaseRad;
+                while (ang < 0.0) { ang = ang + twoPi; }
+                while (ang >= twoPi) { ang = ang - twoPi; }
+                if (ang <= 4.4) {
+                    double tail = ang / 4.4;
+                    int a = (int)(cov * tail * (double)baseA);
+                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                }
+            }
+        }
+    }
+
+}

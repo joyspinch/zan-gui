@@ -1,0 +1,100 @@
+using System.Collections.Generic;
+
+namespace Zan.Gui.Gpu;
+
+// 帧内零分配对象池 GPU 实例合批器：将大量 2D UI 控件合并为极少 DrawCall（稳态 0 次 new GpuQuad）。
+public class GpuCommandBatch {
+    public List<GpuQuad> Quads = new List<GpuQuad>();
+    private List<GpuQuad> pool = new List<GpuQuad>();
+    public int DrawCalls;
+    private int clipX;
+    private int clipY;
+    private int clipW;
+    private int clipH;
+    private int[] clipStackX = new int[32];
+    private int[] clipStackY = new int[32];
+    private int[] clipStackW = new int[32];
+    private int[] clipStackH = new int[32];
+    private int clipDepth;
+
+    public void Reset(int widthPx, int heightPx) {
+        this.Quads.Clear();
+        this.DrawCalls = 0;
+        this.clipDepth = 0;
+        this.clipX = 0;
+        this.clipY = 0;
+        this.clipW = widthPx;
+        this.clipH = heightPx;
+    }
+
+    public void SetClip(int x, int y, int w, int h) {
+        if (this.clipDepth < 32) {
+            this.clipStackX[this.clipDepth] = this.clipX;
+            this.clipStackY[this.clipDepth] = this.clipY;
+            this.clipStackW[this.clipDepth] = this.clipW;
+            this.clipStackH[this.clipDepth] = this.clipH;
+            this.clipDepth = this.clipDepth + 1;
+        }
+        int x0 = x > this.clipX ? x : this.clipX;
+        int y0 = y > this.clipY ? y : this.clipY;
+        int r0 = x + w;
+        int r1 = this.clipX + this.clipW;
+        int b0 = y + h;
+        int b1 = this.clipY + this.clipH;
+        int x1 = r0 < r1 ? r0 : r1;
+        int y1 = b0 < b1 ? b0 : b1;
+        this.clipX = x0;
+        this.clipY = y0;
+        this.clipW = x1 > x0 ? (x1 - x0) : 0;
+        this.clipH = y1 > y0 ? (y1 - y0) : 0;
+    }
+
+    public void ResetClip(int widthPx, int heightPx) {
+        if (this.clipDepth > 0) {
+            this.clipDepth = this.clipDepth - 1;
+            this.clipX = this.clipStackX[this.clipDepth];
+            this.clipY = this.clipStackY[this.clipDepth];
+            this.clipW = this.clipStackW[this.clipDepth];
+            this.clipH = this.clipStackH[this.clipDepth];
+            return;
+        }
+        this.clipX = 0;
+        this.clipY = 0;
+        this.clipW = widthPx;
+        this.clipH = heightPx;
+    }
+
+    public void Push(int kind, int x, int y, int w, int h, int radius, int colA, int colB, int p0, int p1) {
+        int idx = this.Quads.Count;
+        GpuQuad q;
+        if (idx < this.pool.Count) {
+            q = this.pool[idx];
+        } else {
+            q = new GpuQuad();
+            this.pool.Add(q);
+        }
+        q.Kind = kind;
+        q.X = x;
+        q.Y = y;
+        q.W = w;
+        q.H = h;
+        q.Radius = radius;
+        q.ColorA = colA;
+        q.ColorB = colB;
+        q.Param0 = p0;
+        q.Param1 = p1;
+        q.ClipX = this.clipX;
+        q.ClipY = this.clipY;
+        q.ClipW = this.clipW;
+        q.ClipH = this.clipH;
+        if (idx == 0) {
+            this.DrawCalls = 1;
+        } else {
+            GpuQuad prev = this.Quads[idx - 1];
+            if (prev.ClipX != q.ClipX || prev.ClipY != q.ClipY || prev.ClipW != q.ClipW || prev.ClipH != q.ClipH || prev.Kind == GpuQuad.KindBlur || q.Kind == GpuQuad.KindBlur) {
+                this.DrawCalls = this.DrawCalls + 1;
+            }
+        }
+        this.Quads.Add(q);
+    }
+}

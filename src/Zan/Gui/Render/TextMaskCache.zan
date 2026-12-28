@@ -1,0 +1,58 @@
+using System.Collections.Generic;
+
+namespace Zan.Gui.Render;
+
+// 轻量级文本掩码 LRU 缓存（线程安全，供逻辑线程测宽与渲染线程绘制并发访问）：静止文字 0 次重复调用系统字体引擎。
+public static class TextMaskCache {
+    private const int MaxEntries = 512;
+    private static object cacheLock = new object();
+    private static Dictionary<string, TextMaskEntry> entries = new Dictionary<string, TextMaskEntry>();
+    private static long tick;
+
+    private static string MakeKey(string text, int fontSize, bool bold) {
+        return (bold ? "B:" : "R:") + fontSize.ToString() + ":" + text;
+    }
+
+    public static TextMaskEntry? TryGet(string text, int fontSize, bool bold) {
+        if (text == null || text.Length > 128) { return null; }
+        lock (TextMaskCache.cacheLock) {
+            TextMaskEntry e;
+            if (TextMaskCache.entries.TryGetValue(TextMaskCache.MakeKey(text, fontSize, bold), out e)) {
+                TextMaskCache.tick = TextMaskCache.tick + 1L;
+                e.Stamp = TextMaskCache.tick;
+                return e;
+            }
+            return null;
+        }
+    }
+
+    public static void Put(string text, int fontSize, bool bold, int w, int h, byte[] mask) {
+        if (text == null || text.Length > 128) { return; }
+        lock (TextMaskCache.cacheLock) {
+            if (TextMaskCache.entries.Count >= TextMaskCache.MaxEntries) {
+                TextMaskCache.SweepHalfLocked();
+            }
+            TextMaskCache.tick = TextMaskCache.tick + 1L;
+            TextMaskCache.entries[TextMaskCache.MakeKey(text, fontSize, bold)] = new TextMaskEntry(w, h, mask, TextMaskCache.tick);
+        }
+    }
+
+    private static void SweepHalfLocked() {
+        long cutoff = TextMaskCache.tick - (long)(TextMaskCache.MaxEntries / 2);
+        List<string> drop = new List<string>();
+        foreach (string k in TextMaskCache.entries.Keys) {
+            TextMaskEntry e = TextMaskCache.entries[k];
+            if (e.Stamp <= cutoff) { drop.Add(k); }
+        }
+        for (int i = 0; i < drop.Count; i = i + 1) {
+            TextMaskCache.entries.Remove(drop[i]);
+        }
+    }
+
+    public static void Clear() {
+        lock (TextMaskCache.cacheLock) {
+            TextMaskCache.entries.Clear();
+            TextMaskCache.tick = 0L;
+        }
+    }
+}

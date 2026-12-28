@@ -1,0 +1,200 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Core;
+
+// 极简统一节点树（仅逻辑线程读写，渲染线程永不触碰；支持全套 50 种全自绘组件、流式换行/网格布局与任意容器溢出自动滚动条）。
+public class Node {
+    public NodeKind Kind;
+    public bool IsCompositeHost;
+    public NodeKind CompositeLayoutKind = NodeKind.Column;
+    public int SlotId = -1;
+
+    public NodeKind EffectiveKind() {
+        return this.IsCompositeHost ? this.CompositeLayoutKind : this.Kind;
+    }
+    public int Padding;
+    public int Gap = 10;
+    public int Flex;
+    public int FixedHeight;
+    public bool Disabled;
+    public bool Checked;
+    public bool Borderless;
+    public bool Expanded = true;
+    public bool Visible = true;
+    public int Value;
+    public int MinValue = 0;
+    public int MaxValue = 100;
+    public string Text = "";
+    public string Placeholder = "";
+    public string Columns = "";
+    public string Tooltip = "";
+    public string Icon = "";
+    public string IconPos = "left";
+    public string PrefixIcon = "";
+    public string SuffixIcon = "";
+    public string Variant = "";
+    public string Size = "md";
+    public bool Round;
+    public bool Vertical;
+    public bool Loading;
+    public bool Clearable;
+    public bool Filterable;
+    public bool ReadOnly;
+    public bool Closable;
+    public bool ShowCount;
+    public int MaxLength;
+    public string FilterText = "";
+    public NodeStyle? Style;
+    public List<string> Items = new List<string>();
+    public int SelectedIndex = -1;
+    public bool MultiSelect;
+    public List<int> SelectedIndices = new List<int>();
+    internal int SelectionAnchor = -1;
+    public bool Draggable;
+    internal int DragFromIndex = -1;
+    internal int DragOverIndex = -1;
+    public List<int> ColumnWidths = new List<int>();
+    public int ScrollY;
+    public int ScrollX;
+    public int CaretPos = -1;
+    public int SelAnchor = -1;
+    public string UndoText = "";
+    public List<string> UndoStack = new List<string>();
+    public List<string> RedoStack = new List<string>();
+    public string ImePreedit = "";
+    public int SplitRatio = 50;
+    public int SortCol = -1;
+    public bool SortAsc = true;
+    public int ContentHeightPx;
+    public int ContentWidthPx;
+    internal int ScrollTrackY;
+    internal int ScrollTrackH;
+    internal int ScrollThumbY;
+    internal int ScrollThumbH;
+    internal int ScrollMaxY;
+    internal int ScrollDragGrabOffset;
+    internal int ScrollTrackX;
+    internal int ScrollTrackW;
+    internal int ScrollThumbX;
+    internal int ScrollThumbW;
+    internal int ScrollMaxX;
+    internal int HScrollDragGrabOffset;
+    public int PopupX;
+    public int PopupY;
+    public CustomWidget? Widget;
+    public NativeEmbed? Embed;
+    public ImageData? Image;
+
+    public Action? OnClick;
+    public Action<string>? OnChange;
+    public Action<bool>? OnToggle;
+    public Action? OnSubmit;
+    public Action<int>? OnSelect;
+    public Action<int, int>? OnReorder;
+
+    public List<Node> Children = new List<Node>();
+
+    public int X;
+    public int Y;
+    public int W;
+    public int H;
+    internal int LayoutInX;
+    internal int LayoutInY;
+    internal int LayoutInW;
+    internal int LayoutInH;
+
+    public Node(NodeKind kind) {
+        this.Kind = kind;
+        if (kind == NodeKind.Select || kind == NodeKind.ColorPicker || kind == NodeKind.DatePicker || kind == NodeKind.Popover || kind == NodeKind.TimePicker || kind == NodeKind.Cascader) {
+            this.Expanded = false;
+        }
+        if (kind == NodeKind.InputOtp) {
+            this.MaxValue = 6;
+        }
+    }
+
+    public void Add(Node child) {
+        if (this.Kind == NodeKind.InputBox && (child.Kind == NodeKind.Input || child.Kind == NodeKind.Password)) {
+            child.Borderless = true;
+        }
+        this.Children.Add(child);
+    }
+
+    public bool IsItemSelected(int idx) {
+        if (this.MultiSelect) {
+            for (int i = 0; i < this.SelectedIndices.Count; i = i + 1) {
+                if (this.SelectedIndices[i] == idx) { return true; }
+            }
+            return false;
+        }
+        return idx == this.SelectedIndex;
+    }
+
+    public int GetCaretPos() {
+        string src = this.Text != null ? this.Text : "";
+        int len = src.Length;
+        if (this.CaretPos < 0 || this.CaretPos > len) { return len; }
+        return TextEditor.SnapCharBoundary(src, this.CaretPos);
+    }
+
+    public bool HasSelection() {
+        if (this.SelAnchor < 0) { return false; }
+        int c = this.GetCaretPos();
+        string src = this.Text != null ? this.Text : "";
+        int a = this.SelAnchor > src.Length ? src.Length : TextEditor.SnapCharBoundary(src, this.SelAnchor);
+        return a != c;
+    }
+
+    public int SelMin() {
+        int c = this.GetCaretPos();
+        string src = this.Text != null ? this.Text : "";
+        int a = this.SelAnchor < 0 ? c : (this.SelAnchor > src.Length ? src.Length : TextEditor.SnapCharBoundary(src, this.SelAnchor));
+        return a < c ? a : c;
+    }
+
+    public int SelMax() {
+        int c = this.GetCaretPos();
+        string src = this.Text != null ? this.Text : "";
+        int a = this.SelAnchor < 0 ? c : (this.SelAnchor > src.Length ? src.Length : TextEditor.SnapCharBoundary(src, this.SelAnchor));
+        return a > c ? a : c;
+    }
+
+    public void ClearSelection() { this.SelAnchor = -1; }
+
+    public int HitTestCaret(int localX, int fontSize, bool isPassword) {
+        string src = this.Text != null ? this.Text : "";
+        if (src == "" || localX <= 0) { return 0; }
+        int best = src.Length;
+        int prevW = 0;
+        int prevIdx = 0;
+        string stars = "";
+        int i = 0;
+        while (i < src.Length) {
+            int nextI = TextEditor.NextCharIndex(src, i);
+            if (isPassword) { stars = stars + "*"; }
+            string pref = isPassword ? stars : src.Substring(0, nextI);
+            int w = PlatformHost.MeasureTextWidth(pref, fontSize, false);
+            if (localX <= (prevW + w) / 2) { best = prevIdx; break; }
+            prevW = w;
+            prevIdx = nextI;
+            i = nextI;
+        }
+        return best;
+    }
+
+    public bool HasFocusedDescendant(int focusedSlot) {
+        if (focusedSlot < 0) { return false; }
+        if (this.SlotId == focusedSlot) { return true; }
+        for (int i = 0; i < this.Children.Count; i = i + 1) {
+            if (this.Children[i].HasFocusedDescendant(focusedSlot)) { return true; }
+        }
+        return false;
+    }
+
+    public int MeasureWidth(int scale) { return NodeMeasure.MeasureWidth(this, scale); }
+    public int MeasureHeight(int maxWidthPx, int scale) { return NodeMeasure.MeasureHeight(this, maxWidthPx, scale); }
+    public void ClampScroll(int scale) { NodeMeasure.ClampScroll(this, scale); }
+    public void Layout(int x, int y, int w, int h, int scale) { LayoutEngine.Layout(this, x, y, w, h, scale); }
+}

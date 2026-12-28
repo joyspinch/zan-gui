@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Core;
+
+// 渲染线程原生窗口槽位、子视图挂载与渲染命令执行器（从 WindowRuntime 剥离）。
+internal static class NativeChildHost {
+    internal static RenderWindowSlot? FindSlotByHwnd(nint hwnd) {
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            if (WindowRuntime.renderSlots[i].Hwnd == hwnd) { return WindowRuntime.renderSlots[i]; }
+        }
+        return null;
+    }
+
+    internal static RenderWindowSlot? FindSlotById(int winId) {
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            if (WindowRuntime.renderSlots[i].WindowId == winId) { return WindowRuntime.renderSlots[i]; }
+        }
+        return null;
+    }
+
+    internal static void ApplyInitialWindowProps(nint hwnd, Window w) {
+        if (hwnd == (nint)0 || w == null) { return; }
+        if (w.AlwaysOnTop) { PlatformHost.SetAlwaysOnTop(hwnd, true); }
+        if (w.Transparent || w.ToolWindow || !w.Resizable) {
+            PlatformHost.SetWindowStyle(hwnd, w.CustomTitleBar, w.Transparent, w.ToolWindow, w.Resizable);
+        }
+        if (w.MinWidth != 480 || w.MinHeight != 360 || w.MaxWidth > 0 || w.MaxHeight > 0) {
+            PlatformHost.SetWindowMinMax(hwnd, w.MinWidth, w.MinHeight, w.MaxWidth, w.MaxHeight);
+        }
+    }
+
+    internal static void DetachAllNativeChildren(RenderWindowSlot slot) {
+        for (int i = slot.AttachedEmbeds.Count - 1; i >= 0; i = i - 1) {
+            NativeEmbed emb = slot.AttachedEmbeds[i];
+            if (emb.Attached) {
+                emb.OnDetach();
+                emb.Attached = false;
+                emb.ParentHandle = (nint)0;
+            }
+        }
+        slot.AttachedEmbeds.Clear();
+        for (int i = 0; i < slot.AttachedChildren.Count; i = i + 1) {
+            PlatformHost.DetachNativeChild(slot.Hwnd, slot.AttachedChildren[i]);
+        }
+        slot.AttachedChildren.Clear();
+    }
+
+    internal static void SyncNativeChildren(RenderWindowSlot slot, List<NativeChildRect> desired) {
+        for (int i = slot.AttachedEmbeds.Count - 1; i >= 0; i = i - 1) {
+            NativeEmbed oldEmb = slot.AttachedEmbeds[i];
+            bool keepEmb = false;
+            for (int j = 0; j < desired.Count; j = j + 1) {
+                if (desired[j].Embed == oldEmb) { keepEmb = true; break; }
+            }
+            if (!keepEmb) {
+                if (oldEmb.Attached) {
+                    oldEmb.OnDetach();
+                    oldEmb.Attached = false;
+                    oldEmb.ParentHandle = (nint)0;
+                }
+                slot.AttachedEmbeds.RemoveAt(i);
+            }
+        }
+        for (int j = 0; j < desired.Count; j = j + 1) {
+            NativeChildRect nr = desired[j];
+            NativeEmbed? emb = nr.Embed;
+            if (emb != null) {
+                if (!emb.Attached) {
+                    emb.Attached = true;
+                    emb.ParentHandle = slot.Hwnd;
+                    emb.LastX = nr.X;
+                    emb.LastY = nr.Y;
+                    emb.LastW = nr.W;
+                    emb.LastH = nr.H;
+                    emb.OnAttach(slot.Hwnd, nr.X, nr.Y, nr.W, nr.H);
+                    slot.AttachedEmbeds.Add(emb);
+                } else if (emb.LastX != nr.X || emb.LastY != nr.Y || emb.LastW != nr.W || emb.LastH != nr.H) {
+                    emb.LastX = nr.X;
+                    emb.LastY = nr.Y;
+                    emb.LastW = nr.W;
+                    emb.LastH = nr.H;
+                    emb.OnResize(nr.X, nr.Y, nr.W, nr.H);
+                }
+                if (emb.Handle != (nint)0) {
+                    nr.Handle = emb.Handle;
+                    desired[j] = nr;
+                }
+            }
+        }
+        for (int i = slot.AttachedChildren.Count - 1; i >= 0; i = i - 1) {
+            nint oldH = slot.AttachedChildren[i];
+            bool keep = false;
+            for (int j = 0; j < desired.Count; j = j + 1) {
+                if (desired[j].Handle == oldH) { keep = true; break; }
+            }
+            if (!keep) {
+                PlatformHost.DetachNativeChild(slot.Hwnd, oldH);
+                slot.AttachedChildren.RemoveAt(i);
+            }
+        }
+        for (int j = 0; j < desired.Count; j = j + 1) {
+            NativeChildRect nr = desired[j];
+            if (nr.Handle == (nint)0) { continue; }
+            bool exists = false;
+            for (int i = 0; i < slot.AttachedChildren.Count; i = i + 1) {
+                if (slot.AttachedChildren[i] == nr.Handle) { exists = true; break; }
+            }
+            if (!exists) { slot.AttachedChildren.Add(nr.Handle); }
+            PlatformHost.SyncNativeChild(slot.Hwnd, nr.Handle, nr.X, nr.Y, nr.W, nr.H, nr.Visible);
+        }
+    }
+
+    internal static void CloseSlotOnRender(RenderWindowSlot slot) {
+        NativeChildHost.DetachAllNativeChildren(slot);
+        PlatformHost.CloseWindow(slot.Hwnd);
+        slot.Surface.Dispose();
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            if (WindowRuntime.renderSlots[i].WindowId == slot.WindowId) {
+                WindowRuntime.renderSlots.RemoveAt(i);
+                break;
+            }
+        }
+        LogicMsg closed = new LogicMsg();
+        closed.Kind = 4;
+        closed.WindowId = slot.WindowId;
+        WindowRuntime.EnqueueLogic(closed);
+        if (slot.IsRoot) {
+            for (int i = WindowRuntime.renderSlots.Count - 1; i >= 0; i = i - 1) {
+                RenderWindowSlot child = WindowRuntime.renderSlots[i];
+                NativeChildHost.DetachAllNativeChildren(child);
+                PlatformHost.CloseWindow(child.Hwnd);
+                child.Surface.Dispose();
+                WindowRuntime.renderSlots.RemoveAt(i);
+            }
+            WindowRuntime.running = false;
+        }
+    }
+
+    public static void ProcessRenderCommands() {
+        List<RenderCmd>? cmds = null;
+        lock (WindowRuntime.renderLock) {
+            if (WindowRuntime.renderCmds.Count > 0) {
+                cmds = WindowRuntime.renderCmds;
+                WindowRuntime.renderCmds = new List<RenderCmd>();
+            }
+        }
+        if (cmds == null) { return; }
+        for (int i = 0; i < cmds.Count; i = i + 1) {
+            RenderCmd c = cmds[i];
+            if (c.Kind == 1) {
+                Window? child = c.Win;
+                if (child == null) { continue; }
+                int cid = WindowRuntime.AllocWindowId();
+                child.WindowId = cid;
+                int offset = WindowRuntime.renderSlots.Count * 36;
+                nint hwnd = PlatformHost.CreateWindow(child.Title, child.Width, child.Height, child.Show, offset, offset);
+                child.NativeHwnd = hwnd;
+                NativeChildHost.ApplyInitialWindowProps(hwnd, child);
+                int wPx = PlatformHost.ClientWidthPx(hwnd);
+                int hPx = PlatformHost.ClientHeightPx(hwnd);
+                int scale = PlatformHost.ScaleOf(hwnd);
+                child.ClientWidthPx = wPx;
+                child.ClientHeightPx = hPx;
+                child.Scale = scale;
+                WindowRuntime.renderSlots.Add(new RenderWindowSlot(cid, child, hwnd, wPx, hPx, false));
+                LogicMsg mount = new LogicMsg();
+                mount.Kind = 1;
+                mount.WindowId = cid;
+                mount.Win = child;
+                WindowRuntime.EnqueueLogic(mount);
+            } else if (c.Kind == 2) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { NativeChildHost.CloseSlotOnRender(slot); }
+            } else if (c.Kind == 3) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) {
+                    if (c.Flag) { PlatformHost.ShowWindow(slot.Hwnd); }
+                    else { PlatformHost.HideWindow(slot.Hwnd); }
+                }
+            } else if (c.Kind == 4) {
+                string r = PlatformHost.OpenFileDialog(c.Title, c.Arg);
+                lock (WindowRuntime.renderLock) { c.Result = r; c.Done = true; }
+            } else if (c.Kind == 5) {
+                string r = PlatformHost.SaveFileDialog(c.Title, c.Arg);
+                lock (WindowRuntime.renderLock) { c.Result = r; c.Done = true; }
+            } else if (c.Kind == 6) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.MinimizeWindow(slot.Hwnd); }
+            } else if (c.Kind == 7) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.ToggleMaximizeWindow(slot.Hwnd); }
+            } else if (c.Kind == 8) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                nint ownerHwnd = slot != null ? slot.Hwnd : (nint)0;
+                PlatformHost.CreateTray(c.IntA, ownerHwnd, c.Title, c.Bytes, c.IntB, c.IntC);
+                string[]? initMenu = c.StrArr;
+                if (initMenu != null && initMenu.Length > 0) {
+                    PlatformHost.SetTrayMenu(c.IntA, initMenu);
+                }
+            } else if (c.Kind == 9) {
+                PlatformHost.UpdateTrayTooltip(c.IntA, c.Title);
+            } else if (c.Kind == 10) {
+                byte[]? iconBytes = c.Bytes;
+                if (iconBytes != null) { PlatformHost.UpdateTrayIcon(c.IntA, iconBytes, c.IntB, c.IntC); }
+            } else if (c.Kind == 11) {
+                string[]? menuArr = c.StrArr;
+                if (menuArr != null) { PlatformHost.SetTrayMenu(c.IntA, menuArr); }
+            } else if (c.Kind == 12) {
+                PlatformHost.RemoveTray(c.IntA);
+            } else if (c.Kind == 13) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                nint ownerHwnd = slot != null ? slot.Hwnd : (nint)0;
+                PlatformHost.ShowNotification(ownerHwnd, c.Title, c.Arg);
+            } else if (c.Kind == 14) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                byte[]? winIcon = c.Bytes;
+                if (slot != null && winIcon != null) { PlatformHost.SetWindowIcon(slot.Hwnd, winIcon, c.IntA, c.IntB); }
+            } else if (c.Kind == 15) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.FlashWindow(slot.Hwnd, c.Flag); }
+            } else if (c.Kind == 16) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetTaskbarProgress(slot.Hwnd, c.IntA, c.IntB, c.IntC); }
+            } else if (c.Kind == 17) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetBadgeCount(slot.Hwnd, c.IntA); }
+            } else if (c.Kind == 18) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetAlwaysOnTop(slot.Hwnd, c.Flag); }
+            } else if (c.Kind == 19) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetWindowStyle(slot.Hwnd, c.Flag, c.Flag2, c.Flag3, c.Flag4); }
+            } else if (c.Kind == 20) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetWindowMinMax(slot.Hwnd, c.IntA, c.IntB, c.IntC, c.IntD); }
+            } else if (c.Kind == 21) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetWindowPosition(slot.Hwnd, c.IntA, c.IntB); }
+            } else if (c.Kind == 22) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetWindowSize(slot.Hwnd, c.IntA, c.IntB); }
+            } else if (c.Kind == 23) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.SetWindowMaximized(slot.Hwnd, c.Flag); }
+            } else if (c.Kind == 24) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                bool ok = slot != null && PlatformHost.RegisterGlobalHotkey(slot.Hwnd, c.IntA, c.IntB, c.IntC);
+                lock (WindowRuntime.renderLock) { c.ResultBool = ok; c.Done = true; }
+            } else if (c.Kind == 25) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                if (slot != null) { PlatformHost.UnregisterGlobalHotkey(slot.Hwnd, c.IntA); }
+            } else if (c.Kind == 26) {
+                string r = PlatformHost.OpenFolderDialog(c.Title);
+                lock (WindowRuntime.renderLock) { c.Result = r; c.Done = true; }
+            } else if (c.Kind == 27) {
+                string[] r = PlatformHost.OpenFilesDialog(c.Title, c.Arg);
+                lock (WindowRuntime.renderLock) { c.ResultArr = r; c.Done = true; }
+            } else if (c.Kind == 28) {
+                RenderWindowSlot? slot = NativeChildHost.FindSlotById(c.WindowId);
+                bool ok = slot != null && PlatformHost.PrintSurface(slot.Hwnd, slot.Surface, c.Title);
+                lock (WindowRuntime.renderLock) { c.ResultBool = ok; c.Done = true; }
+            }
+        }
+    }
+
+}

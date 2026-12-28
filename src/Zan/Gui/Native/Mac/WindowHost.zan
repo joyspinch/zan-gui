@@ -1,0 +1,968 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Mac;
+
+// macOS AppKit 原生窗口与事件桥接（支持鼠标、键盘、原生 NSTextInputClient 中文/CJK IME 组合输入、滚轮与高分屏）。
+public class WindowHost : IWindowHost {
+    internal static WindowHost? activeInstance;
+
+    private bool ready;
+    private nint nsApp;
+    private nint fnGetClass;
+    private nint fnSelReg;
+    private nint fnMsgSend;
+    private nint fnPoolPush;
+    private nint fnPoolPop;
+    private nint fnObjcAllocClass;
+    private nint fnClassAddMethod;
+    private nint fnObjcRegClass;
+    private nint fnObjcGetProtocol;
+    private nint fnClassAddProtocol;
+    private nint fnCfDataCreate;
+    private nint fnCfRelease;
+    private nint fnCgColorSpaceRgb;
+    private nint fnCgDataProvider;
+    private nint fnCgDataProviderRelease;
+    private nint fnCgImageCreate;
+    private nint fnCgImageRelease;
+    private nint colorSpace;
+    private nint scratchBuf;
+    private nint imeView;
+    private nint imeContext;
+    private nint imeActiveWin;
+    private string imeMarkedText = "";
+    private bool imeHandledKey;
+    private List<WinRecord> windows = new List<WinRecord>();
+    private List<NativeEvent> events = new List<NativeEvent>();
+    private nint primaryWin;
+    private bool lastDarkKnown;
+    private bool lastDarkMode;
+    private long lastThemePollMs;
+
+    private static string ExtractNsStringOrAttr(WindowHost inst, nint obj) {
+        if (obj == (nint)0 || inst.fnMsgSend == (nint)0) { return ""; }
+        nint strObj = obj;
+        nint attrCls = inst.Cls("NSAttributedString");
+        if (attrCls != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", inst.fnMsgSend, obj, inst.Sel("isKindOfClass:"), attrCls) & 255) != 0) {
+            strObj = inst.Send0(obj, "string");
+        }
+        if (strObj == (nint)0) { return ""; }
+        nint utf8 = inst.Send0(strObj, "UTF8String");
+        if (utf8 == (nint)0) { return ""; }
+        string? s = Marshal.PtrToStringUtf8(utf8);
+        return s != null ? s : "";
+    }
+
+    private static int OnImeAcceptsFirstResponder(nint self, nint cmd) { return 1; }
+
+    private static int OnImeHasMarkedText(nint self, nint cmd) {
+        WindowHost? inst = WindowHost.activeInstance;
+        return inst != null && inst.imeMarkedText.Length > 0 ? 1 : 0;
+    }
+
+    private static NsRange OnImeMarkedRange(nint self, nint cmd) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null || inst.imeMarkedText.Length == 0) {
+            return NsRange.Of(9223372036854775807L, 0L); // NSNotFound
+        }
+        return NsRange.Of(0L, (long)inst.imeMarkedText.Length);
+    }
+
+    private static NsRange OnImeSelectedRange(nint self, nint cmd) {
+        return NsRange.Of(0L, 0L);
+    }
+
+    private static void OnImeUnmarkText(nint self, nint cmd) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null) { return; }
+        if (inst.imeMarkedText != "") {
+            inst.imeMarkedText = "";
+            inst.events.Add(NativeEvent.ImePreeditOf("", inst.imeActiveWin));
+        }
+    }
+
+    private static void OnImeSetMarkedText(nint self, nint cmd, nint textObj, NsRange selRange, NsRange repRange) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null) { return; }
+        string preedit = WindowHost.ExtractNsStringOrAttr(inst, textObj);
+        inst.imeMarkedText = preedit;
+        inst.imeHandledKey = true;
+        inst.events.Add(NativeEvent.ImePreeditOf(preedit, inst.imeActiveWin));
+    }
+
+    private static void OnImeInsertText(nint self, nint cmd, nint textObj, NsRange repRange) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null) { return; }
+        string committed = WindowHost.ExtractNsStringOrAttr(inst, textObj);
+        if (inst.imeMarkedText != "") {
+            inst.imeMarkedText = "";
+            inst.events.Add(NativeEvent.ImePreeditOf("", inst.imeActiveWin));
+        }
+        inst.imeHandledKey = true;
+        if (committed != "") {
+            inst.events.Add(NativeEvent.TextOf(committed, inst.imeActiveWin));
+        }
+    }
+
+    private static NsRect OnImeFirstRect(nint self, nint cmd, NsRange range, nint actualRange) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst != null && inst.imeActiveWin != (nint)0) {
+            double wx = 0.0; double wy = 0.0; double ww = 0.0; double wh = 0.0;
+            if (inst.ReadRect(inst.imeActiveWin, "frame", out wx, out wy, out ww, out wh)) {
+                WinRecord? rec = inst.FindWin(inst.imeActiveWin);
+                double s = rec != null && rec.Scale > 0 ? ((double)rec.Scale / 100.0) : 2.0;
+                if (PlatformHost.ImeCaretH > 0) {
+                    double cxPt = (double)PlatformHost.ImeCaretX / s;
+                    double cyPt = (double)PlatformHost.ImeCaretY / s;
+                    double chPt = (double)PlatformHost.ImeCaretH / s;
+                    double screenX = wx + cxPt;
+                    double screenY = wy + wh - cyPt - chPt;
+                    return NsRect.Of(screenX, screenY, 2.0, chPt > 12.0 ? chPt : 18.0);
+                }
+                return NsRect.Of(wx + 80.0, wy + wh * 0.5, 2.0, 20.0);
+            }
+        }
+        return NsRect.Of(200.0, 200.0, 2.0, 20.0);
+    }
+
+    private static nint OnImeValidAttributes(nint self, nint cmd) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null) { return (nint)0; }
+        return inst.Send0(inst.Cls("NSArray"), "array");
+    }
+
+    private static long OnImeCharIndexForPoint(nint self, nint cmd, double x, double y) {
+        return 0L;
+    }
+
+    private static void OnImeDoCommand(nint self, nint cmd, nint selector) {
+        // 标准编辑命令（退格/回车/方向键）留给 Zan 键盘路由处理，避免重复触发
+    }
+
+    private void EnsureImeClient() {
+        if (this.imeContext != (nint)0 || this.fnGetClass == (nint)0 || this.fnMsgSend == (nint)0) { return; }
+        nint cls = this.Cls("ZanImeView");
+        if (cls == (nint)0 && this.fnObjcAllocClass != (nint)0 && this.fnClassAddMethod != (nint)0 && this.fnObjcRegClass != (nint)0) {
+            nint nsViewCls = this.Cls("NSView");
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanImeView");
+            try {
+                if (nsViewCls != (nint)0 && clsName != (nint)0) {
+                    cls = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcAllocClass, nsViewCls, clsName, 0L);
+                    if (cls != (nint)0) {
+                        this.AddObjcMethod(cls, "acceptsFirstResponder", (nint)WindowHost.OnImeAcceptsFirstResponder, "c@:");
+                        this.AddObjcMethod(cls, "hasMarkedText", (nint)WindowHost.OnImeHasMarkedText, "c@:");
+                        this.AddObjcMethod(cls, "markedRange", (nint)WindowHost.OnImeMarkedRange, "{_NSRange=QQ}@:");
+                        this.AddObjcMethod(cls, "selectedRange", (nint)WindowHost.OnImeSelectedRange, "{_NSRange=QQ}@:");
+                        this.AddObjcMethod(cls, "unmarkText", (nint)WindowHost.OnImeUnmarkText, "v@:");
+                        this.AddObjcMethod(cls, "setMarkedText:selectedRange:replacementRange:", (nint)WindowHost.OnImeSetMarkedText, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
+                        this.AddObjcMethod(cls, "insertText:replacementRange:", (nint)WindowHost.OnImeInsertText, "v@:@{_NSRange=QQ}");
+                        this.AddObjcMethod(cls, "firstRectForCharacterRange:actualRange:", (nint)WindowHost.OnImeFirstRect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
+                        this.AddObjcMethod(cls, "validAttributesForMarkedText", (nint)WindowHost.OnImeValidAttributes, "@@:");
+                        this.AddObjcMethod(cls, "characterIndexForPoint:", (nint)WindowHost.OnImeCharIndexForPoint, "Q@:{CGPoint=dd}");
+                        this.AddObjcMethod(cls, "doCommandBySelector:", (nint)WindowHost.OnImeDoCommand, "v@::");
+                        if (this.fnObjcGetProtocol != (nint)0 && this.fnClassAddProtocol != (nint)0) {
+                            nint pName = Marshal.StringToHGlobalUtf8("NSTextInputClient");
+                            if (pName != (nint)0) {
+                                nint proto = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcGetProtocol, pName);
+                                if (proto != (nint)0) {
+                                    NativeMemory.InvokeWithCC<int>("c", this.fnClassAddProtocol, cls, proto);
+                                }
+                                Marshal.FreeHGlobal(pName);
+                            }
+                        }
+                        NativeMemory.InvokeWithCC<int>("c", this.fnObjcRegClass, cls);
+                    }
+                }
+            } finally {
+                if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+            }
+        }
+        if (cls != (nint)0) {
+            nint alloc = this.Send0(cls, "alloc");
+            this.imeView = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, alloc, this.Sel("initWithFrame:"), NsRect.Of(0.0, 0.0, 1.0, 1.0));
+            if (this.imeView != (nint)0) {
+                nint ctxCls = this.Cls("NSTextInputContext");
+                if (ctxCls != (nint)0) {
+                    this.imeContext = this.Send1(this.Send0(ctxCls, "alloc"), "initWithClient:", this.imeView);
+                }
+            }
+        }
+    }
+
+    private void AddObjcMethod(nint cls, string selName, nint imp, string typeEnc) {
+        if (cls == (nint)0 || imp == (nint)0 || this.fnClassAddMethod == (nint)0) { return; }
+        nint t = Marshal.StringToHGlobalUtf8(typeEnc);
+        if (t != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClassAddMethod, cls, this.Sel(selName), imp, t);
+            Marshal.FreeHGlobal(t);
+        }
+    }
+
+    public bool Init() {
+        if (this.ready) { return this.nsApp != (nint)0; }
+        this.ready = true;
+        WindowHost.activeInstance = this;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint appKit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (objc == (nint)0 || appKit == (nint)0 || cg == (nint)0 || cf == (nint)0) { return false; }
+
+        this.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        this.fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        this.fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+        this.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        this.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        this.fnObjcAllocClass = Interop.Symbol(objc, "objc_allocateClassPair");
+        this.fnClassAddMethod = Interop.Symbol(objc, "class_addMethod");
+        this.fnObjcRegClass = Interop.Symbol(objc, "objc_registerClassPair");
+        this.fnObjcGetProtocol = Interop.Symbol(objc, "objc_getProtocol");
+        this.fnClassAddProtocol = Interop.Symbol(objc, "class_addProtocol");
+        this.fnCfDataCreate = Interop.Symbol(cf, "CFDataCreate");
+        this.fnCfRelease = Interop.Symbol(cf, "CFRelease");
+        this.fnCgColorSpaceRgb = Interop.Symbol(cg, "CGColorSpaceCreateDeviceRGB");
+        this.fnCgDataProvider = Interop.Symbol(cg, "CGDataProviderCreateWithCFData");
+        this.fnCgDataProviderRelease = Interop.Symbol(cg, "CGDataProviderRelease");
+        this.fnCgImageCreate = Interop.Symbol(cg, "CGImageCreate");
+        this.fnCgImageRelease = Interop.Symbol(cg, "CGImageRelease");
+        this.scratchBuf = NativeMemory.Alloc(32);
+        this.colorSpace = NativeMemory.InvokeWithCC<nint>("c", this.fnCgColorSpaceRgb);
+
+        nint appCls = this.Cls("NSApplication");
+        this.nsApp = this.Send0(appCls, "sharedApplication");
+        if (this.nsApp != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("setActivationPolicy:"), 0L);
+            this.InstallNativeAppMenu();
+            this.EnsureImeClient();
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("finishLaunching"));
+        }
+        return this.nsApp != (nint)0;
+    }
+
+    private nint MakeMenuItem(string title, string actionSel, string keyEq) {
+        nint alloc = this.Send0(this.Cls("NSMenuItem"), "alloc");
+        if (alloc == (nint)0) { return (nint)0; }
+        nint sel = actionSel != "" ? this.Sel(actionSel) : (nint)0;
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, alloc,
+            this.Sel("initWithTitle:action:keyEquivalent:"), this.NsStr(title), sel, this.NsStr(keyEq));
+    }
+
+    private void InstallNativeAppMenu() {
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint menuCls = this.Cls("NSMenu");
+            nint mainMenu = this.Send0(this.Send0(menuCls, "alloc"), "init");
+            if (mainMenu == (nint)0) { return; }
+
+            nint appItem = this.MakeMenuItem("", "", "");
+            nint appMenu = this.Send0(this.Send0(menuCls, "alloc"), "init");
+            if (appItem != (nint)0 && appMenu != (nint)0) {
+                this.Send1(appMenu, "addItem:", this.MakeMenuItem("Hide", "hide:", "h"));
+                this.Send1(appMenu, "addItem:", this.MakeMenuItem("Quit", "terminate:", "q"));
+                this.Send1(appItem, "setSubmenu:", appMenu);
+                this.Send1(mainMenu, "addItem:", appItem);
+            }
+
+            nint editItem = this.MakeMenuItem("Edit", "", "");
+            nint editMenu = this.Send1(this.Send0(menuCls, "alloc"), "initWithTitle:", this.NsStr("Edit"));
+            if (editItem != (nint)0 && editMenu != (nint)0) {
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Undo", "undo:", "z"));
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Redo", "redo:", "Z"));
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Cut", "cut:", "x"));
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Copy", "copy:", "c"));
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Paste", "paste:", "v"));
+                this.Send1(editMenu, "addItem:", this.MakeMenuItem("Select All", "selectAll:", "a"));
+                this.Send1(editItem, "setSubmenu:", editMenu);
+                this.Send1(mainMenu, "addItem:", editItem);
+            }
+
+            nint winItem = this.MakeMenuItem("Window", "", "");
+            nint winMenu = this.Send1(this.Send0(menuCls, "alloc"), "initWithTitle:", this.NsStr("Window"));
+            if (winItem != (nint)0 && winMenu != (nint)0) {
+                this.Send1(winMenu, "addItem:", this.MakeMenuItem("Minimize", "performMiniaturize:", "m"));
+                this.Send1(winMenu, "addItem:", this.MakeMenuItem("Close", "performClose:", "w"));
+                this.Send1(winItem, "setSubmenu:", winMenu);
+                this.Send1(mainMenu, "addItem:", winItem);
+            }
+
+            this.Send1(this.nsApp, "setMainMenu:", mainMenu);
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void Shutdown() {
+        for (int i = this.windows.Count - 1; i >= 0; i = i - 1) {
+            this.CloseWindow(this.windows[i].NsWindow);
+        }
+        if (this.imeContext != (nint)0) {
+            this.Send0(this.imeContext, "release");
+            this.imeContext = (nint)0;
+        }
+        if (this.imeView != (nint)0) {
+            this.Send0(this.imeView, "release");
+            this.imeView = (nint)0;
+        }
+        if (this.scratchBuf != (nint)0) {
+            NativeMemory.Free(this.scratchBuf);
+            this.scratchBuf = (nint)0;
+        }
+        WindowHost.activeInstance = null;
+    }
+
+    private nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint Sel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint NsStr(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSString"), this.Sel("stringWithUTF8String:"), p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint Send0(nint obj, string sel) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel));
+    }
+
+    private nint Send1(nint obj, string sel, nint a) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel), a);
+    }
+
+    private int QueryScale(nint win) {
+        double f = 0.0;
+        if (win != (nint)0) {
+            f = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, win, this.Sel("backingScaleFactor"));
+        }
+        if (f <= 1.0) {
+            nint mainScr = this.Send0(this.Cls("NSScreen"), "mainScreen");
+            if (mainScr != (nint)0) {
+                double sf = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, mainScr, this.Sel("backingScaleFactor"));
+                if (sf > f) { f = sf; }
+            }
+        }
+        int s = (int)(f * 100.0 + 0.5);
+        return s >= 100 && s <= 400 ? s : 200;
+    }
+
+    private WinRecord? FindWin(nint hwnd) {
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            if (this.windows[i].NsWindow == hwnd) { return this.windows[i]; }
+        }
+        return null;
+    }
+
+    private bool ReadRect(nint obj, string key, out double x, out double y, out double w, out double h) {
+        x = 0.0; y = 0.0; w = 0.0; h = 0.0;
+        if (obj == (nint)0 || this.scratchBuf == (nint)0) { return false; }
+        nint v = this.Send1(obj, "valueForKey:", this.NsStr(key));
+        if (v == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, v, this.Sel("getValue:size:"), this.scratchBuf, 32L);
+        Span<double> d = new Span<double>(this.scratchBuf, 4);
+        x = d[0]; y = d[1]; w = d[2]; h = d[3];
+        return true;
+    }
+
+    private bool ReadPoint(nint obj, string key, out double x, out double y) {
+        x = 0.0; y = 0.0;
+        if (obj == (nint)0 || this.scratchBuf == (nint)0) { return false; }
+        nint v = this.Send1(obj, "valueForKey:", this.NsStr(key));
+        if (v == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, v, this.Sel("getValue:size:"), this.scratchBuf, 16L);
+        Span<double> d = new Span<double>(this.scratchBuf, 2);
+        x = d[0]; y = d[1];
+        return true;
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        if (!this.Init()) { return (nint)0; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint winAlloc = this.Send0(this.Cls("NSWindow"), "alloc");
+            long mask = 1L | 2L | 4L | 8L | 32768L;
+            nint win = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, winAlloc,
+                this.Sel("initWithContentRect:styleMask:backing:defer:"),
+                NsRect.Of(180.0 + (double)offsetX, 200.0 + (double)offsetY, (double)widthPt, (double)heightPt),
+                mask, 2L, 0);
+            if (win == (nint)0) { return (nint)0; }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, win, this.Sel("setReleasedWhenClosed:"), 0);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, win, this.Sel("setAcceptsMouseMovedEvents:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, win, this.Sel("setTitlebarAppearsTransparent:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, win, this.Sel("setTitleVisibility:"), 1L);
+            for (long bIdx = 0L; bIdx < 3L; bIdx = bIdx + 1L) {
+                nint stdBtn = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, win, this.Sel("standardWindowButton:"), bIdx);
+                if (stdBtn != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, stdBtn, this.Sel("setHidden:"), 1);
+                }
+            }
+            nint nsTitle = this.NsStr(title);
+            this.Send1(win, "setTitle:", nsTitle);
+            this.Send1(win, "setAccessibilityTitle:", nsTitle);
+
+            nint darkName = this.NsStr("NSAppearanceNameDarkAqua");
+            nint darkApp = this.Send1(this.Cls("NSAppearance"), "appearanceNamed:", darkName);
+            if (darkApp != (nint)0) { this.Send1(win, "setAppearance:", darkApp); }
+
+            nint view = this.Send0(win, "contentView");
+            if (view != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 1);
+                this.Send1(view, "setAccessibilityLabel:", nsTitle);
+                nint fileType = this.NsStr("public.file-url");
+                nint typeArr = this.Send1(this.Cls("NSArray"), "arrayWithObject:", fileType);
+                if (typeArr != (nint)0) {
+                    this.Send1(win, "registerForDraggedTypes:", typeArr);
+                }
+            }
+            int scale = this.QueryScale(win);
+            int wPx = widthPt * scale / 100;
+            int hPx = heightPt * scale / 100;
+            WinRecord rec = new WinRecord(win, view, wPx, hPx, scale, false);
+            this.windows.Add(rec);
+            if (this.primaryWin == (nint)0) { this.primaryWin = win; }
+            if (showNow) { this.ShowWindow(win); }
+            return win;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void ShowWindow(nint hwnd) {
+        WinRecord? rec = this.FindWin(hwnd);
+        if (rec == null) { return; }
+        rec.Visible = true;
+        this.Send1(hwnd, "makeKeyAndOrderFront:", (nint)0);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+        int ns = this.QueryScale(hwnd);
+        if (ns != rec.Scale) {
+            rec.Scale = ns;
+            double bx = 0.0; double by = 0.0; double bw = 0.0; double bh = 0.0;
+            if (this.ReadRect(rec.ContentView, "bounds", out bx, out by, out bw, out bh) && bw > 1.0 && bh > 1.0) {
+                rec.WidthPx = (int)(bw * (double)rec.Scale / 100.0 + 0.5);
+                rec.HeightPx = (int)(bh * (double)rec.Scale / 100.0 + 0.5);
+                this.events.Add(NativeEvent.Of(NativeEvent.KindResize, rec.WidthPx, rec.HeightPx, hwnd));
+            }
+        }
+    }
+
+    public void HideWindow(nint hwnd) {
+        WinRecord? rec = this.FindWin(hwnd);
+        if (rec == null) { return; }
+        rec.Visible = false;
+        this.Send1(hwnd, "orderOut:", (nint)0);
+    }
+
+    public void CloseWindow(nint hwnd) {
+        if (hwnd == (nint)0) { return; }
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            if (this.windows[i].NsWindow == hwnd) {
+                WinRecord rec = this.windows[i];
+                if (rec.PresentLayer != (nint)0) {
+                    this.Send1(rec.PresentLayer, "setContents:", (nint)0);
+                    this.Send0(rec.PresentLayer, "removeFromSuperlayer");
+                    this.Send0(rec.PresentLayer, "release");
+                    rec.PresentLayer = (nint)0;
+                }
+                this.windows.RemoveAt(i);
+                break;
+            }
+        }
+        this.Send1(hwnd, "orderOut:", (nint)0);
+        this.Send0(hwnd, "close");
+        if (this.primaryWin == hwnd) {
+            this.primaryWin = this.windows.Count > 0 ? this.windows[0].NsWindow : (nint)0;
+        }
+    }
+
+    public int ClientWidthPx(nint hwnd) {
+        WinRecord? rec = this.FindWin(hwnd);
+        return rec != null ? rec.WidthPx : 0;
+    }
+
+    public int ClientHeightPx(nint hwnd) {
+        WinRecord? rec = this.FindWin(hwnd);
+        return rec != null ? rec.HeightPx : 0;
+    }
+
+    public int ScaleOf(nint hwnd) {
+        WinRecord? rec = this.FindWin(hwnd);
+        return rec != null ? rec.Scale : 200;
+    }
+
+    public void Present(nint hwnd, Surface surface) {
+        WinRecord? rec = this.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0 || surface == null) { return; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint pixels = surface.PixelsPtr();
+        if (pixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint rootLayer = this.Send0(rec.ContentView, "layer");
+            double scaleF = (double)rec.Scale / 100.0;
+            if (rootLayer != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rootLayer, this.Sel("setContentsScale:"), scaleF);
+            }
+            if (rec.PresentLayer == (nint)0) {
+                if (rootLayer == (nint)0) { return; }
+                nint layer = this.Send0(this.Send0(this.Cls("CALayer"), "alloc"), "init");
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setAnchorPoint:"), 0.0, 0.0);
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setOpaque:"), 1);
+                nint nearest = this.NsStr("nearest");
+                this.Send1(layer, "setMagnificationFilter:", nearest);
+                this.Send1(layer, "setMinificationFilter:", nearest);
+                this.Send1(rootLayer, "addSublayer:", layer);
+                rec.PresentLayer = layer;
+            }
+            long bytes = (long)sw * (long)sh * 4L;
+            nint cfData = NativeMemory.InvokeWithCC<nint>("c", this.fnCfDataCreate, (nint)0, pixels, bytes);
+            if (cfData == (nint)0) { return; }
+            nint prov = NativeMemory.InvokeWithCC<nint>("c", this.fnCgDataProvider, cfData);
+            if (prov != (nint)0 && this.colorSpace != (nint)0) {
+                nint cgImg = NativeMemory.InvokeWithCC<nint>("c", this.fnCgImageCreate,
+                    (long)sw, (long)sh, 8L, 32L, (long)(sw * 4), this.colorSpace, 0x2002U, prov, (nint)0, 0, 0);
+                if (cgImg != (nint)0) {
+                    nint tx = this.Cls("CATransaction");
+                    this.Send0(tx, "begin");
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, tx, this.Sel("setDisableActions:"), 1);
+                    double wPt = (double)sw / scaleF;
+                    double hPt = (double)sh / scaleF;
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.PresentLayer, this.Sel("setBounds:"), NsRect.Of(0.0, 0.0, wPt, hPt));
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.PresentLayer, this.Sel("setPosition:"), 0.0, 0.0);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.PresentLayer, this.Sel("setContentsScale:"), scaleF);
+                    this.Send1(rec.PresentLayer, "setContents:", cgImg);
+                    this.Send0(tx, "commit");
+                    NativeMemory.InvokeWithCC<int>("c", this.fnCgImageRelease, cgImg);
+                }
+                NativeMemory.InvokeWithCC<int>("c", this.fnCgDataProviderRelease, prov);
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnCfRelease, cfData);
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void Wake() {
+        if (!this.ready || this.nsApp == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint ev = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSEvent"),
+                this.Sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+                15L, 0.0, 0.0, 0L, 0.0, 0L, (nint)0, 0, 0L, 0L);
+            if (ev != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("postEvent:atStart:"), ev, 1);
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.events.Clear();
+        if (!this.ready || this.nsApp == (nint)0) { return this.events; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint dateCls = this.Cls("NSDate");
+            nint untilDate = timeoutMs > 0
+                ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, dateCls, this.Sel("dateWithTimeIntervalSinceNow:"), (double)timeoutMs / 1000.0)
+                : this.Send0(dateCls, "distantPast");
+            nint mode = this.NsStr("kCFRunLoopDefaultMode");
+            nint selNext = this.Sel("nextEventMatchingMask:untilDate:inMode:dequeue:");
+            nint selSend = this.Sel("sendEvent:");
+            nint selType = this.Sel("type");
+            nint selWin = this.Sel("window");
+            nint selPast = this.Sel("distantPast");
+            nint selChars = this.Sel("characters");
+            nint selUtf8 = this.Sel("UTF8String");
+            nint selScrollY = this.Sel("scrollingDeltaY");
+
+            while (true) {
+                nint ev = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.nsApp, selNext, -1L, untilDate, mode, 1);
+                if (ev == (nint)0) { break; }
+                long evType = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, selType);
+                if (evType == 15L) {
+                    untilDate = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, dateCls, selPast);
+                    continue;
+                }
+                nint evWin = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, ev, selWin);
+                if (evWin == (nint)0) { evWin = this.Send0(this.nsApp, "keyWindow"); }
+                nint win = evWin != (nint)0 ? evWin : this.primaryWin;
+                WinRecord? rec = this.FindWin(win);
+                if (rec != null && (evType == 1L || evType == 2L || evType == 3L || evType == 5L || evType == 6L)) {
+                    double lx = 0.0; double ly = 0.0;
+                    if (this.ReadPoint(ev, "locationInWindow", out lx, out ly)) {
+                        double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
+                        int px = 0; int py = 0;
+                        if (this.ReadRect(rec.ContentView, "frame", out vx, out vy, out vw, out vh) && vh > 1.0) {
+                            px = (int)((lx - vx) * (double)rec.Scale / 100.0 + 0.5);
+                            py = (int)((vh - (ly - vy)) * (double)rec.Scale / 100.0 + 0.5);
+                        }
+                        if (evType == 1L && py >= 0 && py < rec.HeightPx) {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindDown, px, py, win));
+                            long clicks = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("clickCount"));
+                            if (clicks >= 2L) {
+                                NativeEvent dc = NativeEvent.Of(NativeEvent.KindDoubleClick, px, py, win);
+                                dc.KeyCode = (int)clicks;
+                                this.events.Add(dc);
+                            }
+                        } else if (evType == 2L) {
+                            NativeEvent upEv = NativeEvent.Of(NativeEvent.KindUp, px, py, win);
+                            long uMods = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
+                            int m = 0;
+                            if (((uMods & 0x100000L) != 0L) || ((uMods & 0x40000L) != 0L)) { m = m | NativeEvent.ModCmdCtrl; }
+                            if ((uMods & 0x20000L) != 0L) { m = m | NativeEvent.ModShift; }
+                            if ((uMods & 0x80000L) != 0L) { m = m | NativeEvent.ModAlt; }
+                            upEv.Modifiers = m;
+                            this.events.Add(upEv);
+                        } else if (evType == 3L && py >= 0 && py < rec.HeightPx) {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindRightDown, px, py, win));
+                        } else if (evType == 5L || evType == 6L) {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindMove, px, py, win));
+                        }
+                    }
+                } else if (rec != null && evType == 10L) {
+                    // NSEventTypeKeyDown: 优先走 NSTextInputContext 原生 IME 组合/上屏，未消费则回退直接字符与控制键路由
+                    long modFlags = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
+                    int mods = 0;
+                    if (((modFlags & 0x100000L) != 0L) || ((modFlags & 0x40000L) != 0L)) { mods = mods | NativeEvent.ModCmdCtrl; }
+                    if ((modFlags & 0x20000L) != 0L) { mods = mods | NativeEvent.ModShift; }
+                    if ((modFlags & 0x80000L) != 0L) { mods = mods | NativeEvent.ModAlt; }
+                    bool hasCmdCtrl = (mods & NativeEvent.ModCmdCtrl) != 0;
+                    nint nsChars = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, ev, selChars);
+                    string s = "";
+                    if (nsChars != (nint)0) {
+                        nint utf8Ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, nsChars, selUtf8);
+                        if (utf8Ptr != (nint)0) {
+                            string? raw = Marshal.PtrToStringUtf8(utf8Ptr);
+                            if (raw != null) { s = raw; }
+                        }
+                    }
+                    int ch0 = s.Length > 0 ? (int)s[0] : 0;
+                    bool isControlKey = ch0 == 127 || ch0 == 8 || ch0 == 9 || ch0 == 25 || ch0 == 13 || ch0 == 10 || ch0 == 27
+                        || ch0 == 0xF700 || ch0 == 0xF701 || ch0 == 0xF702 || ch0 == 0xF703 || ch0 == 0xF728 || ch0 == 0xF729 || ch0 == 0xF72B;
+                    bool imeConsumed = false;
+                    if (!hasCmdCtrl && this.imeContext != (nint)0 && (!isControlKey || this.imeMarkedText != "")) {
+                        this.imeActiveWin = win;
+                        this.imeHandledKey = false;
+                        int handled = NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.imeContext, this.Sel("handleEvent:"), ev) & 255;
+                        imeConsumed = this.imeHandledKey || (handled != 0 && this.imeMarkedText != "");
+                    }
+                    if (!imeConsumed && s.Length > 0) {
+                        if (hasCmdCtrl) {
+                            int upper = ch0 >= 97 && ch0 <= 122 ? (ch0 - 32) : ch0;
+                            this.events.Add(NativeEvent.KeyMod(upper, mods, win));
+                        } else if (ch0 == 127 || ch0 == 8) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyBackspace, mods, win));
+                        } else if (ch0 == 9) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyTab, mods, win));
+                        } else if (ch0 == 25) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyTab, mods | NativeEvent.ModShift, win));
+                        } else if (ch0 == 13 || ch0 == 10) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEnter, mods, win));
+                        } else if (ch0 == 27) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEsc, mods, win));
+                        } else if (ch0 == 0xF700) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyUp, mods, win));
+                        } else if (ch0 == 0xF701) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyDown, mods, win));
+                        } else if (ch0 == 0xF702) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyLeft, mods, win));
+                        } else if (ch0 == 0xF703) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyRight, mods, win));
+                        } else if (ch0 == 0xF728) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyDelete, mods, win));
+                        } else if (ch0 == 0xF729) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyHome, mods, win));
+                        } else if (ch0 == 0xF72B) {
+                            this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEnd, mods, win));
+                        } else if (ch0 >= 32 && ch0 < 0xF700) {
+                            this.events.Add(NativeEvent.TextOf(s, win));
+                        }
+                    }
+                } else if (rec != null && evType == 22L) {
+                    // NSEventTypeScrollWheel：支持垂直滚动、触控板水平滚动与 Shift+滚轮水平滚动
+                    double dy = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, ev, selScrollY);
+                    double dx = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, ev, this.Sel("scrollingDeltaX"));
+                    long sMods = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
+                    int deltaY = (int)(dy * 6.0);
+                    int deltaX = (int)(dx * 6.0);
+                    if ((sMods & 0x20000L) != 0L && deltaX == 0 && deltaY != 0) {
+                        this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, deltaY, 0, win));
+                    } else {
+                        if (deltaY != 0) {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, win));
+                        }
+                        if (deltaX != 0) {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, deltaX, 0, win));
+                        }
+                    }
+                }
+
+                if (evType != 10L) {
+                    NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.nsApp, selSend, ev);
+                }
+                untilDate = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, dateCls, selPast);
+            }
+
+            nint selVis = this.Sel("isVisible");
+            nint selMini = this.Sel("isMiniaturized");
+            for (int i = 0; i < this.windows.Count; i = i + 1) {
+                WinRecord rec = this.windows[i];
+                bool vis = (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selVis) & 255) != 0
+                    || (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selMini) & 255) != 0;
+                if (rec.Visible && !vis) {
+                    rec.Visible = false;
+                    this.events.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, rec.NsWindow));
+                }
+                int curScale = this.QueryScale(rec.NsWindow);
+                bool scaleChanged = curScale != rec.Scale;
+                if (scaleChanged) { rec.Scale = curScale; }
+                double bx = 0.0; double by = 0.0; double bw = 0.0; double bh = 0.0;
+                if (this.ReadRect(rec.ContentView, "bounds", out bx, out by, out bw, out bh) && bw > 1.0 && bh > 1.0) {
+                    int nw = (int)(bw * (double)rec.Scale / 100.0 + 0.5);
+                    int nh = (int)(bh * (double)rec.Scale / 100.0 + 0.5);
+                    if (scaleChanged || nw != rec.WidthPx || nh != rec.HeightPx) {
+                        rec.WidthPx = nw;
+                        rec.HeightPx = nh;
+                        this.events.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, rec.NsWindow));
+                    }
+                }
+            }
+            ShellHost.DrainPendingEvents(this.events);
+            long nowMs = Stopwatch.GetMilliseconds();
+            if (!this.lastDarkKnown || nowMs - this.lastThemePollMs >= 600) {
+                this.lastThemePollMs = nowMs;
+                bool isDark = true;
+                nint eff = this.Send0(this.nsApp, "effectiveAppearance");
+                nint name = eff != (nint)0 ? this.Send0(eff, "name") : (nint)0;
+                nint utf8 = name != (nint)0 ? this.Send0(name, "UTF8String") : (nint)0;
+                if (utf8 != (nint)0) {
+                    string? s = Marshal.PtrToStringUtf8(utf8);
+                    if (s != null) { isDark = s.IndexOf("Dark") >= 0; }
+                }
+                if (this.lastDarkKnown && isDark != this.lastDarkMode) {
+                    this.events.Add(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, isDark ? 1 : 0, 0, this.primaryWin));
+                }
+                this.lastDarkMode = isDark;
+                this.lastDarkKnown = true;
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+        return this.events;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return TextRasterizer.MeasureWidth(text, fontSize, bold);
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        TextRasterizer.DrawText(surface, x, y, maxW, maxH, text, argb, fontSize, bold, centered);
+    }
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
+        WinRecord? rec = this.FindWin(parentHwnd);
+        if (rec == null || rec.ContentView == (nint)0 || childHandle == (nint)0) { return; }
+        nint superView = this.Send0(childHandle, "superview");
+        if (superView != rec.ContentView) {
+            this.Send1(rec.ContentView, "addSubview:", childHandle);
+        }
+        double s = (double)rec.Scale / 100.0;
+        double xPt = (double)xPx / s;
+        double wPt = (double)wPx / s;
+        double hPt = (double)hPx / s;
+        double contentHPt = (double)rec.HeightPx / s;
+        double yPt = contentHPt - ((double)yPx / s) - hPt;
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, childHandle, this.Sel("setFrame:"), NsRect.Of(xPt, yPt, wPt, hPt));
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, childHandle, this.Sel("setHidden:"), visible ? 0 : 1);
+    }
+
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) {
+        if (childHandle == (nint)0) { return; }
+        this.Send0(childHandle, "removeFromSuperview");
+    }
+
+    public string GetClipboardText() {
+        if (!this.Init()) { return ""; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+            if (pb == (nint)0) { return ""; }
+            nint nsStr = this.Send1(pb, "stringForType:", this.NsStr("public.utf8-plain-text"));
+            if (nsStr == (nint)0) { return ""; }
+            nint utf8 = this.Send0(nsStr, "UTF8String");
+            if (utf8 == (nint)0) { return ""; }
+            string? s = Marshal.PtrToStringUtf8(utf8);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetClipboardText(string text) {
+        if (!this.Init()) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+            if (pb == (nint)0) { return; }
+            this.Send0(pb, "clearContents");
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, pb, this.Sel("setString:forType:"),
+                this.NsStr(text != null ? text : ""), this.NsStr("public.utf8-plain-text"));
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    // 使用 NSModalSession 非阻塞泵送原生面板：打开/保存文件对话框期间主窗口 60fps 动效持续流畅渲染不卡死。
+    private long RunModalPanelAnimated(nint panel) {
+        nint session = this.Send1(this.nsApp, "beginModalSessionForWindow:", panel);
+        if (session == (nint)0) {
+            return NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, panel, this.Sel("runModal"));
+        }
+        nint selRun = this.Sel("runModalSession:");
+        long res = 0L;
+        long lastTickMs = 0;
+        while (true) {
+            res = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, this.nsApp, selRun, session);
+            if (res != -1002L) { break; }
+            long nowMs = Stopwatch.GetMilliseconds();
+            if (nowMs - lastTickMs >= 16) {
+                lastTickMs = nowMs;
+                Action? tick = PlatformHost.OnModalTick;
+                if (tick != null) { tick(); }
+            }
+            Thread.Sleep(4);
+        }
+        this.Send1(this.nsApp, "endModalSession:", session);
+        return res;
+    }
+
+    public string OpenFileDialog(string title, string filter) {
+        if (!this.Init()) { return ""; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint panel = this.Send0(this.Cls("NSOpenPanel"), "openPanel");
+            if (panel == (nint)0) { return ""; }
+            if (title != "") {
+                nint nsTitle = this.NsStr(title);
+                this.Send1(panel, "setTitle:", nsTitle);
+                this.Send1(panel, "setMessage:", nsTitle);
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseFiles:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseDirectories:"), 0);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setResolvesAliases:"), 1);
+            if (filter != null && filter != "") {
+                nint extArr = this.Send0(this.Cls("NSMutableArray"), "array");
+                int p = 0;
+                while (p < filter.Length) {
+                    int sep = p;
+                    while (sep < filter.Length && filter[sep] != ',' && filter[sep] != ';' && filter[sep] != '|' && filter[sep] != ' ') { sep = sep + 1; }
+                    if (sep > p) {
+                        string tok = filter.Substring(p, sep - p);
+                        if (tok.StartsWith("*.")) { tok = tok.Substring(2); }
+                        else if (tok.StartsWith(".")) { tok = tok.Substring(1); }
+                        if (tok != "" && tok != "*" && extArr != (nint)0) {
+                            this.Send1(extArr, "addObject:", this.NsStr(tok));
+                        }
+                    }
+                    p = sep + 1;
+                }
+                if (extArr != (nint)0 && NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, extArr, this.Sel("count")) > 0L) {
+                    this.Send1(panel, "setAllowedFileTypes:", extArr);
+                }
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+            this.Send0(panel, "orderFrontRegardless");
+            long res = this.RunModalPanelAnimated(panel);
+            this.Send1(panel, "orderOut:", (nint)0);
+            if (this.primaryWin != (nint)0) { this.Send1(this.primaryWin, "makeKeyAndOrderFront:", (nint)0); }
+            if (res != 1L) { return ""; }
+            nint url = this.Send0(panel, "URL");
+            nint path = url != (nint)0 ? this.Send0(url, "path") : (nint)0;
+            nint utf8 = path != (nint)0 ? this.Send0(path, "UTF8String") : (nint)0;
+            if (utf8 == (nint)0) { return ""; }
+            string? s = Marshal.PtrToStringUtf8(utf8);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public string SaveFileDialog(string title, string defaultName) {
+        if (!this.Init()) { return ""; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint panel = this.Send0(this.Cls("NSSavePanel"), "savePanel");
+            if (panel == (nint)0) { return ""; }
+            if (title != "") {
+                nint nsTitle = this.NsStr(title);
+                this.Send1(panel, "setTitle:", nsTitle);
+                this.Send1(panel, "setMessage:", nsTitle);
+            }
+            if (defaultName != "") { this.Send1(panel, "setNameFieldStringValue:", this.NsStr(defaultName)); }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanCreateDirectories:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+            this.Send0(panel, "orderFrontRegardless");
+            long res = this.RunModalPanelAnimated(panel);
+            this.Send1(panel, "orderOut:", (nint)0);
+            if (this.primaryWin != (nint)0) { this.Send1(this.primaryWin, "makeKeyAndOrderFront:", (nint)0); }
+            if (res != 1L) { return ""; }
+            nint url = this.Send0(panel, "URL");
+            nint path = url != (nint)0 ? this.Send0(url, "path") : (nint)0;
+            nint utf8 = path != (nint)0 ? this.Send0(path, "UTF8String") : (nint)0;
+            if (utf8 == (nint)0) { return ""; }
+            string? s = Marshal.PtrToStringUtf8(utf8);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetCursor(int cursorKind) {
+        if (!this.ready || this.nsApp == (nint)0) { return; }
+        nint cls = this.Cls("NSCursor");
+        if (cls == (nint)0) { return; }
+        string sel = cursorKind == NativeEvent.CursorPointer ? "pointingHandCursor"
+            : (cursorKind == NativeEvent.CursorIBeam ? "IBeamCursor"
+            : (cursorKind == NativeEvent.CursorResizeH ? "resizeLeftRightCursor"
+            : (cursorKind == NativeEvent.CursorResizeV ? "resizeUpDownCursor"
+            : (cursorKind == NativeEvent.CursorCrosshair ? "crosshairCursor"
+            : (cursorKind == NativeEvent.CursorGrab ? "openHandCursor" : "arrowCursor")))));
+        nint cur = this.Send0(cls, sel);
+        if (cur != (nint)0) { this.Send0(cur, "set"); }
+    }
+
+    public void MinimizeWindow(nint hwnd) {
+        if (hwnd == (nint)0) { return; }
+        this.Send1(hwnd, "miniaturize:", (nint)0);
+    }
+
+    public void ToggleMaximizeWindow(nint hwnd) {
+        if (hwnd == (nint)0) { return; }
+        this.Send1(hwnd, "zoom:", (nint)0);
+    }
+
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) {
+        if (hwnd == (nint)0 || (dxPx == 0 && dyPx == 0)) { return; }
+        WinRecord? rec = this.FindWin(hwnd);
+        if (rec == null) { return; }
+        double wx = 0.0; double wy = 0.0; double ww = 0.0; double wh = 0.0;
+        if (!this.ReadRect(hwnd, "frame", out wx, out wy, out ww, out wh)) { return; }
+        double s = (double)rec.Scale / 100.0;
+        if (s <= 0.1) { s = 2.0; }
+        double nx = wx + (double)dxPx / s;
+        double ny = wy - (double)dyPx / s;
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setFrameOrigin:"), nx, ny);
+    }
+}

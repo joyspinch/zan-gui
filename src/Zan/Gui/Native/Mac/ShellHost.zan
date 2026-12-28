@@ -1,0 +1,947 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Mac;
+
+// macOS Cocoa / AppKit / Carbon / POSIX 系统外壳完整实现（零 #if）：
+// - NSStatusBar 托盘图标 + NSMenu 原生菜单 + ObjC Target/Action 真实点击回调
+// - Carbon RegisterEventHotKey 系统级全局快捷键 + 回调派发
+// - NSUserNotification 通知、flock 单实例互斥、Dock 图标/角标/弹跳提醒
+// - 置顶/透明/工具窗/最小最大尺寸、NSScreen 多屏枚举、NSModalSession 非阻塞文件夹与多文件选择（含 filter 解析）
+// - NSPasteboard 图片/文件列表、NSPrintOperation 打印、EffectiveAppearance 深浅色检测、NSWorkspace OpenUrl 与 LaunchAgents 开机自启
+public class ShellHost : IShellHost {
+    internal static ShellHost? activeInstance;
+
+    private bool ready;
+    private nint nsApp;
+    private nint fnGetClass;
+    private nint fnSelReg;
+    private nint fnMsgSend;
+    private nint fnPoolPush;
+    private nint fnPoolPop;
+    private nint fnObjcAllocClass;
+    private nint fnClassAddMethod;
+    private nint fnObjcRegClass;
+    private nint fnCfDataCreate;
+    private nint fnCfRelease;
+    private nint fnCgColorSpaceRgb;
+    private nint fnCgDataProvider;
+    private nint fnCgDataProviderRelease;
+    private nint fnCgImageCreate;
+    private nint fnCgImageRelease;
+    private nint fnOpen;
+    private nint fnFlock;
+    private nint fnClose;
+
+    // Carbon 全局快捷键函数指针
+    private nint fnGetAppTarget;
+    private nint fnInstallEventHandler;
+    private nint fnRegisterEventHotKey;
+    private nint fnUnregisterEventHotKey;
+    private nint fnGetEventParameter;
+    private bool carbonHandlerInstalled;
+
+    private nint colorSpace;
+    private nint scratchBuf;
+    private nint trayTarget;
+    private int lockFd = -1;
+
+    private List<int> trayIds = new List<int>();
+    private List<nint> trayItems = new List<nint>();
+    private List<int> hotkeyIds = new List<int>();
+    private List<nint> hotkeyRefs = new List<nint>();
+    private List<nint> hotkeyHwnds = new List<nint>();
+    private List<NativeEvent> pendingEvents = new List<NativeEvent>();
+
+    internal static void DrainPendingEvents(List<NativeEvent> dst) {
+        ShellHost? inst = ShellHost.activeInstance;
+        if (inst == null || inst.pendingEvents.Count == 0) { return; }
+        for (int i = 0; i < inst.pendingEvents.Count; i = i + 1) {
+            dst.Add(inst.pendingEvents[i]);
+        }
+        inst.pendingEvents.Clear();
+    }
+
+    private static void OnObjcTrayMenu(nint self, nint cmd, nint sender) {
+        ShellHost? inst = ShellHost.activeInstance;
+        if (inst == null || sender == (nint)0 || inst.fnMsgSend == (nint)0) { return; }
+        long tag = NativeMemory.InvokeWithCC<long>("c", inst.fnMsgSend, sender, inst.Sel("tag"));
+        int trayId = (int)(tag >> 16);
+        int itemIdx = (int)(tag & 0xFFFFL);
+        if (trayId > 0) {
+            inst.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindTrayMenu, trayId, itemIdx, (nint)0));
+        }
+    }
+
+    private static int OnCarbonHotKey(nint nextHandler, nint theEvent, nint userData) {
+        ShellHost? inst = ShellHost.activeInstance;
+        if (inst == null || theEvent == (nint)0 || inst.fnGetEventParameter == (nint)0) { return 0; }
+        nint buf = NativeMemory.Alloc(8);
+        if (buf != (nint)0) {
+            NativeMemory.Fill(buf, 0, 8);
+            // kEventParamDirectObject = '----' (0x2D2D2D2D), typeEventHotKeyID = 'hkid' (0x686B6964)
+            int st = NativeMemory.InvokeWithCC<int>("c", inst.fnGetEventParameter,
+                theEvent, 0x2D2D2D2D, 0x686B6964, (nint)0, 8L, (nint)0, buf);
+            if (st == 0) {
+                int hkId = Marshal.ReadInt32(buf, 4);
+                nint targetHwnd = (nint)0;
+                for (int i = 0; i < inst.hotkeyIds.Count; i = i + 1) {
+                    if (inst.hotkeyIds[i] == hkId) { targetHwnd = inst.hotkeyHwnds[i]; break; }
+                }
+                NativeEvent ev = NativeEvent.Of(NativeEvent.KindGlobalHotkey, hkId, 0, targetHwnd);
+                ev.KeyCode = hkId;
+                inst.pendingEvents.Add(ev);
+            }
+            NativeMemory.Free(buf);
+        }
+        return 0;
+    }
+
+    private void EnsureInit() {
+        if (this.ready) { return; }
+        this.ready = true;
+        ShellHost.activeInstance = this;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint appKit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        nint carbon = Interop.Load("/System/Library/Frameworks/Carbon.framework/Carbon");
+        nint libc = Interop.Load("/usr/lib/libSystem.B.dylib");
+        if (objc != (nint)0) {
+            this.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+            this.fnSelReg = Interop.Symbol(objc, "sel_registerName");
+            this.fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+            this.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+            this.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+            this.fnObjcAllocClass = Interop.Symbol(objc, "objc_allocateClassPair");
+            this.fnClassAddMethod = Interop.Symbol(objc, "class_addMethod");
+            this.fnObjcRegClass = Interop.Symbol(objc, "objc_registerClassPair");
+        }
+        if (cf != (nint)0) {
+            this.fnCfDataCreate = Interop.Symbol(cf, "CFDataCreate");
+            this.fnCfRelease = Interop.Symbol(cf, "CFRelease");
+        }
+        if (cg != (nint)0) {
+            this.fnCgColorSpaceRgb = Interop.Symbol(cg, "CGColorSpaceCreateDeviceRGB");
+            this.fnCgDataProvider = Interop.Symbol(cg, "CGDataProviderCreateWithCFData");
+            this.fnCgDataProviderRelease = Interop.Symbol(cg, "CGDataProviderRelease");
+            this.fnCgImageCreate = Interop.Symbol(cg, "CGImageCreate");
+            this.fnCgImageRelease = Interop.Symbol(cg, "CGImageRelease");
+            if (this.fnCgColorSpaceRgb != (nint)0) {
+                this.colorSpace = NativeMemory.InvokeWithCC<nint>("c", this.fnCgColorSpaceRgb);
+            }
+        }
+        if (carbon != (nint)0) {
+            this.fnGetAppTarget = Interop.Symbol(carbon, "GetApplicationEventTarget");
+            this.fnInstallEventHandler = Interop.Symbol(carbon, "InstallEventHandler");
+            this.fnRegisterEventHotKey = Interop.Symbol(carbon, "RegisterEventHotKey");
+            this.fnUnregisterEventHotKey = Interop.Symbol(carbon, "UnregisterEventHotKey");
+            this.fnGetEventParameter = Interop.Symbol(carbon, "GetEventParameter");
+        }
+        if (libc != (nint)0) {
+            this.fnOpen = Interop.Symbol(libc, "open");
+            this.fnFlock = Interop.Symbol(libc, "flock");
+            this.fnClose = Interop.Symbol(libc, "close");
+        }
+        this.scratchBuf = NativeMemory.Alloc(32);
+        if (appKit != (nint)0 && this.fnGetClass != (nint)0) {
+            this.nsApp = this.Send0(this.Cls("NSApplication"), "sharedApplication");
+        }
+        this.EnsureTrayTarget();
+    }
+
+    private void EnsureTrayTarget() {
+        if (this.trayTarget != (nint)0 || this.fnGetClass == (nint)0 || this.fnMsgSend == (nint)0) { return; }
+        nint cls = this.Cls("ZanTrayTarget");
+        if (cls == (nint)0 && this.fnObjcAllocClass != (nint)0 && this.fnClassAddMethod != (nint)0 && this.fnObjcRegClass != (nint)0) {
+            nint nsObj = this.Cls("NSObject");
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanTrayTarget");
+            nint types = Marshal.StringToHGlobalUtf8("v@:@");
+            try {
+                if (nsObj != (nint)0 && clsName != (nint)0 && types != (nint)0) {
+                    cls = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcAllocClass, nsObj, clsName, 0L);
+                    if (cls != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnClassAddMethod, cls, this.Sel("onTrayMenu:"), (nint)ShellHost.OnObjcTrayMenu, types);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnObjcRegClass, cls);
+                    }
+                }
+            } finally {
+                if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+                if (types != (nint)0) { Marshal.FreeHGlobal(types); }
+            }
+        }
+        if (cls != (nint)0) {
+            this.trayTarget = this.Send0(this.Send0(cls, "alloc"), "init");
+        }
+    }
+
+    private nint Cls(string name) {
+        if (this.fnGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint Sel(string name) {
+        if (this.fnSelReg == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint NsStr(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSString"), this.Sel("stringWithUTF8String:"), p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint Send0(nint obj, string sel) {
+        if (obj == (nint)0 || this.fnMsgSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel));
+    }
+
+    private nint Send1(nint obj, string sel, nint a) {
+        if (obj == (nint)0 || this.fnMsgSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel), a);
+    }
+
+    private nint CreateNsImageFromRgba(byte[]? rgba, int w, int h) {
+        if (rgba == null || w <= 0 || h <= 0 || rgba.Length < w * h * 4) { return (nint)0; }
+        if (this.fnCfDataCreate == (nint)0 || this.fnCgDataProvider == (nint)0 || this.fnCgImageCreate == (nint)0 || this.colorSpace == (nint)0) { return (nint)0; }
+        int bytes = w * h * 4;
+        nint buf = NativeMemory.Alloc(bytes);
+        if (buf == (nint)0) { return (nint)0; }
+        try {
+            for (int i = 0; i < bytes; i = i + 1) { Marshal.WriteByte(buf, i, rgba[i]); }
+            nint cfData = NativeMemory.InvokeWithCC<nint>("c", this.fnCfDataCreate, (nint)0, buf, (long)bytes);
+            if (cfData == (nint)0) { return (nint)0; }
+            nint prov = NativeMemory.InvokeWithCC<nint>("c", this.fnCgDataProvider, cfData);
+            nint nsImg = (nint)0;
+            if (prov != (nint)0) {
+                nint cgImg = NativeMemory.InvokeWithCC<nint>("c", this.fnCgImageCreate,
+                    (long)w, (long)h, 8L, 32L, (long)(w * 4), this.colorSpace, 0x4001U, prov, (nint)0, 0, 0);
+                if (cgImg != (nint)0) {
+                    nint alloc = this.Send0(this.Cls("NSImage"), "alloc");
+                    nsImg = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, alloc, this.Sel("initWithCGImage:size:"), cgImg, (double)w, (double)h);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnCgImageRelease, cgImg);
+                }
+                NativeMemory.InvokeWithCC<int>("c", this.fnCgDataProviderRelease, prov);
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnCfRelease, cfData);
+            return nsImg;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+
+    private int FindTrayIndex(int id) {
+        for (int i = 0; i < this.trayIds.Count; i = i + 1) {
+            if (this.trayIds[i] == id) { return i; }
+        }
+        return -1;
+    }
+
+    public bool CreateTray(int id, nint ownerHwnd, string tooltip, byte[]? rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return false; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint bar = this.Send0(this.Cls("NSStatusBar"), "systemStatusBar");
+            if (bar == (nint)0) { return false; }
+            nint item = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, bar, this.Sel("statusItemWithLength:"), -1.0);
+            if (item == (nint)0) { return false; }
+            this.Send0(item, "retain");
+            nint btn = this.Send0(item, "button");
+            if (btn != (nint)0) {
+                nint img = this.CreateNsImageFromRgba(rgba, iconW, iconH);
+                if (img != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, img, this.Sel("setSize:"), 18.0, 18.0);
+                    this.Send1(btn, "setImage:", img);
+                    this.Send0(img, "release");
+                } else {
+                    this.Send1(btn, "setTitle:", this.NsStr(tooltip != "" ? tooltip : "Zan"));
+                }
+                this.Send1(btn, "setToolTip:", this.NsStr(tooltip));
+            }
+            int idx = this.FindTrayIndex(id);
+            if (idx >= 0) {
+                this.Send1(bar, "removeStatusItem:", this.trayItems[idx]);
+                this.Send0(this.trayItems[idx], "release");
+                this.trayItems[idx] = item;
+            } else {
+                this.trayIds.Add(id);
+                this.trayItems.Add(item);
+            }
+            return true;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void UpdateTrayTooltip(int id, string tooltip) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint btn = this.Send0(this.trayItems[idx], "button");
+            if (btn != (nint)0) { this.Send1(btn, "setToolTip:", this.NsStr(tooltip)); }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void UpdateTrayIcon(int id, byte[] rgba, int iconW, int iconH) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint btn = this.Send0(this.trayItems[idx], "button");
+            nint img = this.CreateNsImageFromRgba(rgba, iconW, iconH);
+            if (btn != (nint)0 && img != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, img, this.Sel("setSize:"), 18.0, 18.0);
+                this.Send1(btn, "setImage:", img);
+                this.Send0(img, "release");
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetTrayMenu(int id, string[] items) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0 || items == null) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint menu = this.Send0(this.Send0(this.Cls("NSMenu"), "alloc"), "init");
+            if (menu == (nint)0) { return; }
+            nint actSel = this.trayTarget != (nint)0 ? this.Sel("onTrayMenu:") : (nint)0;
+            for (int i = 0; i < items.Length; i = i + 1) {
+                string label = items[i];
+                if (label == "-" || label == "---") {
+                    nint sep = this.Send0(this.Cls("NSMenuItem"), "separatorItem");
+                    this.Send1(menu, "addItem:", sep);
+                } else {
+                    nint miAlloc = this.Send0(this.Cls("NSMenuItem"), "alloc");
+                    nint mi = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, miAlloc,
+                        this.Sel("initWithTitle:action:keyEquivalent:"), this.NsStr(label), actSel, this.NsStr(""));
+                    if (mi != (nint)0) {
+                        if (this.trayTarget != (nint)0) {
+                            this.Send1(mi, "setTarget:", this.trayTarget);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, mi, this.Sel("setTag:"), ((long)id << 16) | (long)(i & 0xFFFF));
+                        }
+                        this.Send1(menu, "addItem:", mi);
+                        this.Send0(mi, "release");
+                    }
+                }
+            }
+            this.Send1(this.trayItems[idx], "setMenu:", menu);
+            this.Send0(menu, "release");
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void RemoveTray(int id) {
+        this.EnsureInit();
+        int idx = this.FindTrayIndex(id);
+        if (idx < 0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint bar = this.Send0(this.Cls("NSStatusBar"), "systemStatusBar");
+            if (bar != (nint)0) { this.Send1(bar, "removeStatusItem:", this.trayItems[idx]); }
+            this.Send0(this.trayItems[idx], "release");
+            this.trayIds.RemoveAt(idx);
+            this.trayItems.RemoveAt(idx);
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void ShowNotification(nint ownerHwnd, string title, string body) {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint cls = this.Cls("NSUserNotification");
+            nint ctrCls = this.Cls("NSUserNotificationCenter");
+            if (cls == (nint)0 || ctrCls == (nint)0) { return; }
+            nint n = this.Send0(this.Send0(cls, "alloc"), "init");
+            if (n == (nint)0) { return; }
+            this.Send1(n, "setTitle:", this.NsStr(title));
+            this.Send1(n, "setInformativeText:", this.NsStr(body));
+            nint ctr = this.Send0(ctrCls, "defaultUserNotificationCenter");
+            if (ctr != (nint)0) { this.Send1(ctr, "deliverNotification:", n); }
+            this.Send0(n, "release");
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool TryAcquireSingleInstance(string appId, string existingWindowTitle) {
+        this.EnsureInit();
+        if (this.fnOpen == (nint)0 || this.fnFlock == (nint)0) { return true; }
+        string path = "/tmp/zan_gui_" + (appId != null && appId != "" ? appId : "default") + ".lock";
+        nint p = Marshal.StringToHGlobalUtf8(path);
+        try {
+            int fd = NativeMemory.InvokeWithCC<int>("c", this.fnOpen, p, 0x202, 0x180);
+            if (fd < 0) { return true; }
+            int rc = NativeMemory.InvokeWithCC<int>("c", this.fnFlock, fd, 6);
+            if (rc != 0) {
+                if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
+                return false;
+            }
+            this.lockFd = fd;
+            return true;
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    public void ReleaseSingleInstance() {
+        if (this.lockFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.lockFd);
+            this.lockFd = -1;
+        }
+    }
+
+    public void SetWindowIcon(nint hwnd, byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        if (this.nsApp == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint img = this.CreateNsImageFromRgba(rgba, w, h);
+            if (img != (nint)0) {
+                this.Send1(this.nsApp, "setApplicationIconImage:", img);
+                this.Send0(img, "release");
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void FlashWindow(nint hwnd, bool urgent) {
+        this.EnsureInit();
+        if (this.nsApp == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, this.nsApp, this.Sel("requestUserAttention:"), urgent ? 0L : 10L);
+    }
+
+    public void SetTaskbarProgress(nint hwnd, int state, int value, int max) {
+        this.EnsureInit();
+        if (state == 0 || max <= 0) { this.SetBadgeCount(hwnd, 0); return; }
+        int pct = value * 100 / max;
+        if (pct < 0) { pct = 0; }
+        if (pct > 100) { pct = 100; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint dock = this.Send0(this.nsApp, "dockTile");
+            if (dock != (nint)0) {
+                this.Send1(dock, "setBadgeLabel:", this.NsStr(pct.ToString() + "%"));
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetBadgeCount(nint hwnd, int count) {
+        this.EnsureInit();
+        if (this.nsApp == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint dock = this.Send0(this.nsApp, "dockTile");
+            if (dock != (nint)0) {
+                nint lbl = count > 0 ? this.NsStr(count.ToString()) : this.NsStr("");
+                this.Send1(dock, "setBadgeLabel:", lbl);
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetAlwaysOnTop(nint hwnd, bool top) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setLevel:"), top ? 3L : 0L);
+    }
+
+    public void SetWindowStyle(nint hwnd, bool frameless, bool transparent, bool toolWindow, bool resizable) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            if (transparent) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setOpaque:"), 0);
+                nint clear = this.Send0(this.Cls("NSColor"), "clearColor");
+                if (clear != (nint)0) { this.Send1(hwnd, "setBackgroundColor:", clear); }
+            }
+            long mask = frameless ? 0L : (1L | 2L | 4L | 32768L);
+            if (resizable) { mask = mask | 8L; }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setStyleMask:"), mask);
+            if (toolWindow) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setCollectionBehavior:"), 8L);
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetWindowMinMax(nint hwnd, int minW, int minH, int maxW, int maxH) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        if (minW > 0 && minH > 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setMinSize:"), (double)minW, (double)minH);
+        }
+        if (maxW > 0 && maxH > 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setMaxSize:"), (double)maxW, (double)maxH);
+        }
+    }
+
+    public void SetWindowPosition(nint hwnd, int x, int y) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setFrameOrigin:"), (double)x, (double)y);
+    }
+
+    public void SetWindowSize(nint hwnd, int w, int h) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || w <= 0 || h <= 0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setContentSize:"), (double)w, (double)h);
+    }
+
+    private bool ReadRect(nint obj, string key, out double x, out double y, out double w, out double h) {
+        x = 0.0; y = 0.0; w = 0.0; h = 0.0;
+        if (obj == (nint)0 || this.scratchBuf == (nint)0) { return false; }
+        nint v = this.Send1(obj, "valueForKey:", this.NsStr(key));
+        if (v == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, v, this.Sel("getValue:size:"), this.scratchBuf, 32L);
+        Span<double> d = new Span<double>(this.scratchBuf, 4);
+        x = d[0]; y = d[1]; w = d[2]; h = d[3];
+        return true;
+    }
+
+    public bool GetWindowBounds(nint hwnd, out int x, out int y, out int w, out int h) {
+        this.EnsureInit();
+        x = 0; y = 0; w = 0; h = 0;
+        if (hwnd == (nint)0) { return false; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            double rx; double ry; double rw; double rh;
+            if (!this.ReadRect(hwnd, "frame", out rx, out ry, out rw, out rh)) { return false; }
+            x = (int)rx; y = (int)ry; w = (int)rw; h = (int)rh;
+            return true;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool IsWindowMaximized(nint hwnd) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("isZoomed")) & 255) != 0;
+    }
+
+    public void SetWindowMaximized(nint hwnd, bool maximized) {
+        this.EnsureInit();
+        if (hwnd == (nint)0) { return; }
+        if (this.IsWindowMaximized(hwnd) != maximized) {
+            this.Send1(hwnd, "zoom:", (nint)0);
+        }
+    }
+
+    public List<ScreenInfo> GetScreens() {
+        this.EnsureInit();
+        List<ScreenInfo> list = new List<ScreenInfo>();
+        if (this.fnMsgSend == (nint)0) { return list; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint screens = this.Send0(this.Cls("NSScreen"), "screens");
+            if (screens != (nint)0) {
+                long count = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, screens, this.Sel("count"));
+                for (long i = 0L; i < count; i = i + 1L) {
+                    nint scr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, screens, this.Sel("objectAtIndex:"), i);
+                    if (scr == (nint)0) { continue; }
+                    ScreenInfo info = new ScreenInfo();
+                    double fx; double fy; double fw; double fh;
+                    if (this.ReadRect(scr, "frame", out fx, out fy, out fw, out fh)) {
+                        info.X = (int)fx; info.Y = (int)fy; info.Width = (int)fw; info.Height = (int)fh;
+                    }
+                    double vx; double vy; double vw; double vh;
+                    if (this.ReadRect(scr, "visibleFrame", out vx, out vy, out vw, out vh)) {
+                        info.WorkX = (int)vx; info.WorkY = (int)vy; info.WorkWidth = (int)vw; info.WorkHeight = (int)vh;
+                    }
+                    double sf = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, scr, this.Sel("backingScaleFactor"));
+                    int sc = (int)(sf * 100.0 + 0.5);
+                    info.Scale = sc >= 100 && sc <= 400 ? sc : 200;
+                    info.Primary = i == 0L;
+                    list.Add(info);
+                }
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+        return list;
+    }
+
+    private static int MapAsciiToMacVk(int keyCode) {
+        int c = keyCode >= 97 && keyCode <= 122 ? (keyCode - 32) : keyCode;
+        if (c == 'A') { return 0; } if (c == 'S') { return 1; } if (c == 'D') { return 2; } if (c == 'F') { return 3; }
+        if (c == 'H') { return 4; } if (c == 'G') { return 5; } if (c == 'Z') { return 6; } if (c == 'X') { return 7; }
+        if (c == 'C') { return 8; } if (c == 'V') { return 9; } if (c == 'B') { return 11; } if (c == 'Q') { return 12; }
+        if (c == 'W') { return 13; } if (c == 'E') { return 14; } if (c == 'R') { return 15; } if (c == 'Y') { return 16; }
+        if (c == 'T') { return 17; } if (c == '1') { return 18; } if (c == '2') { return 19; } if (c == '3') { return 20; }
+        if (c == '4') { return 21; } if (c == '6') { return 22; } if (c == '5') { return 23; } if (c == '9') { return 25; }
+        if (c == '7') { return 26; } if (c == '8') { return 28; } if (c == '0') { return 29; } if (c == 'O') { return 31; }
+        if (c == 'U') { return 32; } if (c == 'I') { return 34; } if (c == 'P') { return 35; } if (c == 'L') { return 37; }
+        if (c == 'J') { return 38; } if (c == 'K') { return 40; } if (c == 'N') { return 45; } if (c == 'M') { return 46; }
+        if (c == NativeEvent.KeySpace) { return 49; }
+        return 0;
+    }
+
+    public bool RegisterGlobalHotkey(nint hwnd, int id, int keyCode, int modifiers) {
+        this.EnsureInit();
+        if (id <= 0 || this.fnGetAppTarget == (nint)0 || this.fnRegisterEventHotKey == (nint)0) { return false; }
+        nint target = NativeMemory.InvokeWithCC<nint>("c", this.fnGetAppTarget);
+        if (target == (nint)0) { return false; }
+        if (!this.carbonHandlerInstalled && this.fnInstallEventHandler != (nint)0) {
+            nint evType = NativeMemory.Alloc(8);
+            if (evType != (nint)0) {
+                Marshal.WriteInt32(evType, 0, 0x6B657962); // kEventClassKeyboard = 'keyb'
+                Marshal.WriteInt32(evType, 4, 5);          // kEventHotKeyPressed = 5
+                NativeMemory.InvokeWithCC<int>("c", this.fnInstallEventHandler, target, (nint)ShellHost.OnCarbonHotKey, 1, evType, (nint)0, (nint)0);
+                NativeMemory.Free(evType);
+                this.carbonHandlerInstalled = true;
+            }
+        }
+        this.UnregisterGlobalHotkey(hwnd, id);
+        int vk = ShellHost.MapAsciiToMacVk(keyCode);
+        int cMods = 0;
+        if ((modifiers & NativeEvent.ModCmdCtrl) != 0) { cMods = cMods | 0x0100; } // cmdKey
+        if ((modifiers & NativeEvent.ModShift) != 0) { cMods = cMods | 0x0200; }   // shiftKey
+        if ((modifiers & NativeEvent.ModAlt) != 0) { cMods = cMods | 0x0800; }     // optionKey
+        // EventHotKeyID = { uint32 signature ('ZGUI'), uint32 id } packed into 64-bit value
+        long hkIdPacked = ((long)id << 32) | 0x5A475549L;
+        nint outRef = NativeMemory.Alloc(8);
+        if (outRef == (nint)0) { return false; }
+        try {
+            Marshal.WriteIntPtr(outRef, 0, (nint)0);
+            int st = NativeMemory.InvokeWithCC<int>("c", this.fnRegisterEventHotKey, vk, cMods, hkIdPacked, target, 0, outRef);
+            nint hRef = Marshal.ReadIntPtr(outRef, 0);
+            if (st == 0 && hRef != (nint)0) {
+                this.hotkeyIds.Add(id);
+                this.hotkeyRefs.Add(hRef);
+                this.hotkeyHwnds.Add(hwnd);
+                return true;
+            }
+            return false;
+        } finally {
+            NativeMemory.Free(outRef);
+        }
+    }
+
+    public void UnregisterGlobalHotkey(nint hwnd, int id) {
+        for (int i = this.hotkeyIds.Count - 1; i >= 0; i = i - 1) {
+            if (this.hotkeyIds[i] == id) {
+                if (this.hotkeyRefs[i] != (nint)0 && this.fnUnregisterEventHotKey != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnUnregisterEventHotKey, this.hotkeyRefs[i]);
+                }
+                this.hotkeyIds.RemoveAt(i);
+                this.hotkeyRefs.RemoveAt(i);
+                this.hotkeyHwnds.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    private long RunModalPanelAnimated(nint panel) {
+        if (this.nsApp == (nint)0) {
+            return NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, panel, this.Sel("runModal"));
+        }
+        nint session = this.Send1(this.nsApp, "beginModalSessionForWindow:", panel);
+        if (session == (nint)0) {
+            return NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, panel, this.Sel("runModal"));
+        }
+        nint selRun = this.Sel("runModalSession:");
+        long res = 0L;
+        long lastTickMs = 0;
+        while (true) {
+            res = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, this.nsApp, selRun, session);
+            if (res != -1002L) { break; }
+            long nowMs = Stopwatch.GetMilliseconds();
+            if (nowMs - lastTickMs >= 16) {
+                lastTickMs = nowMs;
+                Action? tick = PlatformHost.OnModalTick;
+                if (tick != null) { tick(); }
+            }
+            Thread.Sleep(4);
+        }
+        this.Send1(this.nsApp, "endModalSession:", session);
+        return res;
+    }
+
+    public string OpenFolderDialog(string title) {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return ""; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint panel = this.Send0(this.Cls("NSOpenPanel"), "openPanel");
+            if (panel == (nint)0) { return ""; }
+            if (title != "") {
+                nint nsT = this.NsStr(title);
+                this.Send1(panel, "setTitle:", nsT);
+                this.Send1(panel, "setMessage:", nsT);
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseFiles:"), 0);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseDirectories:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanCreateDirectories:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+            this.Send0(panel, "orderFrontRegardless");
+            long res = this.RunModalPanelAnimated(panel);
+            this.Send1(panel, "orderOut:", (nint)0);
+            if (res != 1L) { return ""; }
+            nint url = this.Send0(panel, "URL");
+            nint path = url != (nint)0 ? this.Send0(url, "path") : (nint)0;
+            nint utf8 = path != (nint)0 ? this.Send0(path, "UTF8String") : (nint)0;
+            if (utf8 == (nint)0) { return ""; }
+            string? s = Marshal.PtrToStringUtf8(utf8);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public string[] OpenFilesDialog(string title, string filter) {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return new string[0]; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint panel = this.Send0(this.Cls("NSOpenPanel"), "openPanel");
+            if (panel == (nint)0) { return new string[0]; }
+            if (title != "") {
+                nint nsT = this.NsStr(title);
+                this.Send1(panel, "setTitle:", nsT);
+                this.Send1(panel, "setMessage:", nsT);
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseFiles:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setCanChooseDirectories:"), 0);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, panel, this.Sel("setAllowsMultipleSelection:"), 1);
+            if (filter != null && filter != "") {
+                nint extArr = this.Send0(this.Cls("NSMutableArray"), "array");
+                int p = 0;
+                while (p < filter.Length) {
+                    int sep = p;
+                    while (sep < filter.Length && filter[sep] != ',' && filter[sep] != ';' && filter[sep] != '|' && filter[sep] != ' ') { sep = sep + 1; }
+                    if (sep > p) {
+                        string tok = filter.Substring(p, sep - p);
+                        if (tok.StartsWith("*.")) { tok = tok.Substring(2); }
+                        else if (tok.StartsWith(".")) { tok = tok.Substring(1); }
+                        if (tok != "" && tok != "*" && extArr != (nint)0) {
+                            this.Send1(extArr, "addObject:", this.NsStr(tok));
+                        }
+                    }
+                    p = sep + 1;
+                }
+                if (extArr != (nint)0 && NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, extArr, this.Sel("count")) > 0L) {
+                    this.Send1(panel, "setAllowedFileTypes:", extArr);
+                }
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+            this.Send0(panel, "orderFrontRegardless");
+            long res = this.RunModalPanelAnimated(panel);
+            this.Send1(panel, "orderOut:", (nint)0);
+            if (res != 1L) { return new string[0]; }
+            nint urls = this.Send0(panel, "URLs");
+            if (urls == (nint)0) { return new string[0]; }
+            long cnt = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, urls, this.Sel("count"));
+            string[] outArr = new string[(int)cnt];
+            for (long i = 0L; i < cnt; i = i + 1L) {
+                nint url = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, urls, this.Sel("objectAtIndex:"), i);
+                nint path = url != (nint)0 ? this.Send0(url, "path") : (nint)0;
+                nint utf8 = path != (nint)0 ? this.Send0(path, "UTF8String") : (nint)0;
+                string? s = utf8 != (nint)0 ? Marshal.PtrToStringUtf8(utf8) : "";
+                outArr[(int)i] = s != null ? s : "";
+            }
+            return outArr;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public byte[]? GetClipboardImage(out int w, out int h) {
+        this.EnsureInit();
+        w = 0; h = 0;
+        if (this.fnMsgSend == (nint)0) { return null; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+            if (pb == (nint)0) { return null; }
+            nint data = this.Send1(pb, "dataForType:", this.NsStr("public.tiff"));
+            if (data == (nint)0) { return null; }
+            nint rep = this.Send1(this.Cls("NSBitmapImageRep"), "imageRepWithData:", data);
+            if (rep == (nint)0) { return null; }
+            long pw = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, rep, this.Sel("pixelsWide"));
+            long ph = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, rep, this.Sel("pixelsHigh"));
+            long spp = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, rep, this.Sel("samplesPerPixel"));
+            nint bmpPtr = this.Send0(rep, "bitmapData");
+            if (pw <= 0L || ph <= 0L || pw > 8192L || ph > 8192L || bmpPtr == (nint)0 || (spp != 3L && spp != 4L)) { return null; }
+            int iw = (int)pw; int ih = (int)ph;
+            byte[] rgba = new byte[iw * ih * 4];
+            for (int i = 0; i < iw * ih; i = i + 1) {
+                int so = i * (int)spp;
+                int doff = i * 4;
+                rgba[doff] = Marshal.ReadByte(bmpPtr, so);
+                rgba[doff + 1] = Marshal.ReadByte(bmpPtr, so + 1);
+                rgba[doff + 2] = Marshal.ReadByte(bmpPtr, so + 2);
+                rgba[doff + 3] = spp == 4L ? Marshal.ReadByte(bmpPtr, so + 3) : (byte)255;
+            }
+            w = iw; h = ih;
+            return rgba;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetClipboardImage(byte[] rgba, int w, int h) {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint img = this.CreateNsImageFromRgba(rgba, w, h);
+            if (img == (nint)0) { return; }
+            nint tiff = this.Send0(img, "TIFFRepresentation");
+            if (tiff != (nint)0) {
+                nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+                if (pb != (nint)0) {
+                    this.Send0(pb, "clearContents");
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, pb, this.Sel("setData:forType:"), tiff, this.NsStr("public.tiff"));
+                }
+            }
+            this.Send0(img, "release");
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public string[] GetClipboardFiles() {
+        this.EnsureInit();
+        if (this.fnMsgSend == (nint)0) { return new string[0]; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+            if (pb == (nint)0) { return new string[0]; }
+            nint clsArr = this.Send1(this.Cls("NSArray"), "arrayWithObject:", this.Cls("NSURL"));
+            nint urls = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, pb, this.Sel("readObjectsForClasses:options:"), clsArr, (nint)0);
+            if (urls == (nint)0) { return new string[0]; }
+            long cnt = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, urls, this.Sel("count"));
+            string[] outArr = new string[(int)cnt];
+            for (long i = 0L; i < cnt; i = i + 1L) {
+                nint url = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, urls, this.Sel("objectAtIndex:"), i);
+                nint path = url != (nint)0 ? this.Send0(url, "path") : (nint)0;
+                nint utf8 = path != (nint)0 ? this.Send0(path, "UTF8String") : (nint)0;
+                string? s = utf8 != (nint)0 ? Marshal.PtrToStringUtf8(utf8) : "";
+                outArr[(int)i] = s != null ? s : "";
+            }
+            return outArr;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public void SetClipboardFiles(string[] paths) {
+        this.EnsureInit();
+        if (paths == null || paths.Length == 0 || this.fnMsgSend == (nint)0) { return; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint arr = this.Send0(this.Cls("NSMutableArray"), "array");
+            for (int i = 0; i < paths.Length; i = i + 1) {
+                nint url = this.Send1(this.Cls("NSURL"), "fileURLWithPath:", this.NsStr(paths[i]));
+                if (url != (nint)0) { this.Send1(arr, "addObject:", url); }
+            }
+            nint pb = this.Send0(this.Cls("NSPasteboard"), "generalPasteboard");
+            if (pb != (nint)0) {
+                this.Send0(pb, "clearContents");
+                this.Send1(pb, "writeObjects:", arr);
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool PrintSurface(nint hwnd, Surface surface, string jobName) {
+        this.EnsureInit();
+        if (hwnd == (nint)0 || this.fnMsgSend == (nint)0) { return false; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint view = this.Send0(hwnd, "contentView");
+            if (view == (nint)0) { return false; }
+            nint op = this.Send1(this.Cls("NSPrintOperation"), "printOperationWithView:", view);
+            if (op == (nint)0) { return false; }
+            if (jobName != "") { this.Send1(op, "setJobTitle:", this.NsStr(jobName)); }
+            return (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, op, this.Sel("runOperation")) & 255) != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool IsSystemDarkMode() {
+        this.EnsureInit();
+        if (this.nsApp == (nint)0 || this.fnMsgSend == (nint)0) { return true; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint app = this.Send0(this.nsApp, "effectiveAppearance");
+            if (app == (nint)0) { return true; }
+            nint name = this.Send0(app, "name");
+            nint utf8 = name != (nint)0 ? this.Send0(name, "UTF8String") : (nint)0;
+            if (utf8 == (nint)0) { return true; }
+            string? s = Marshal.PtrToStringUtf8(utf8);
+            return s != null && s.Contains("Dark");
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool OpenUrl(string url) {
+        this.EnsureInit();
+        if (url == null || url == "" || this.fnMsgSend == (nint)0) { return false; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            nint ws = this.Send0(this.Cls("NSWorkspace"), "sharedWorkspace");
+            nint nsUrl = this.Send1(this.Cls("NSURL"), "URLWithString:", this.NsStr(url));
+            if (ws == (nint)0 || nsUrl == (nint)0) { return false; }
+            return (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, ws, this.Sel("openURL:"), nsUrl) & 255) != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+    }
+
+    public bool SetAutoStart(string appName, string execPath, bool enabled) {
+        if (appName == null || appName == "") { return false; }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home == "") { return false; }
+        string dir = home + "/Library/LaunchAgents";
+        string plist = dir + "/com.zan." + appName + ".plist";
+        try {
+            if (!enabled) {
+                if (File.Exists(plist)) { File.Delete(plist); }
+                return true;
+            }
+            if (execPath == null || execPath == "") { return false; }
+            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+            string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\"><dict>\n"
+                + "<key>Label</key><string>com.zan." + appName + "</string>\n"
+                + "<key>ProgramArguments</key><array><string>" + execPath + "</string></array>\n"
+                + "<key>RunAtLoad</key><true/>\n"
+                + "</dict></plist>\n";
+            File.WriteAllText(plist, xml);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+}

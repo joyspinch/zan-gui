@@ -1,0 +1,67 @@
+using System.Collections.Generic;
+using Zan.Gui.Core;
+
+namespace Zan.Gui.Render;
+
+// 只保留绘制快照，不持有窗口、业务节点、事件或命中表。反向时从上一帧的进度接续。
+internal class PanelMotion {
+    internal int Slot;
+    internal int Index;
+    internal List<DrawCmd> Commands;
+    internal bool Seen;
+    internal bool Closing;
+    internal double Progress;
+    private double drift;
+    private double startDrift;
+    private double start;
+    private long since;
+
+    internal PanelMotion(List<DrawCmd> commands, int index, long now) {
+        this.Commands = commands;
+        this.Index = index;
+        this.Slot = commands[index].SlotId;
+        this.since = now;
+    }
+
+    internal void Update(long now, Theme theme) {
+        bool closing = !this.Seen;
+        if (this.Closing != closing) {
+            this.Closing = closing;
+            this.start = this.Progress;
+            this.startDrift = this.drift;
+            this.since = now;
+        }
+        double duration = this.Closing ? theme.PanelExitMs * this.start : theme.PanelEnterMs * (1.0 - this.start);
+        double t = duration > 0.0 ? (double)(now - this.since) / duration : 1.0;
+        this.drift = 0.0;
+        if (t >= 1.0) { this.Progress = this.Closing ? 0.0 : 1.0; return; }
+        if (t < 0.0) { t = 0.0; }
+        // 反向时保留回弹中的实际位置，否则切换方向这一帧会跳回基础曲线。
+        this.drift = this.startDrift * (1.0 - t);
+        // 回弹仅作用于位移，透明度始终单调，抽屉的外缘始终贴合窗口。
+        if (!this.Closing && theme.Spring != 0 && this.Commands[this.Index].X == 0) {
+            this.drift = this.drift + (1.0 - this.start) * (AnimEngine.EaseOutBack(t) - AnimEngine.EaseOutCubic(t));
+        }
+        this.Progress = this.Closing ? this.start * (1.0 - t * t)
+            : this.start + (1.0 - this.start) * AnimEngine.EaseOutCubic(t);
+    }
+
+    internal int Offset(int distance) {
+        return (int)((double)distance * (1.0 - this.Progress - this.drift));
+    }
+
+    // 移动中的面板不使用已到位的命中区域，避免点击穿透及误触尚未进场的控件。
+    internal bool Blocks(int x, int y) {
+        if (!this.Closing && this.Progress >= 1.0) { return false; }
+        DrawCmd group = this.Commands[this.Index];
+        if (group.W == 0) { return false; }
+        DrawCmd bounds = this.Commands[this.Index + 1];
+        int dx = this.Offset(group.X);
+        int dy = this.Offset(group.Y);
+        int left = bounds.X + (dx < 0 ? dx : 0);
+        int top = bounds.Y + (dy < 0 ? dy : 0);
+        int right = bounds.X + bounds.W + (dx > 0 ? dx : 0);
+        int bottom = bounds.Y + bounds.H + (dy > 0 ? dy : 0);
+        return x >= left && x < right && y >= top && y < bottom;
+    }
+}

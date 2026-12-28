@@ -1,0 +1,111 @@
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Tests;
+
+// 内存无头宿主实现：用于自动化回归测试与 --arc-guard --check-leaks 零泄漏验收。
+public class MockWindowHost : IWindowHost {
+    private object qLock = new object();
+    private List<NativeEvent> queued = new List<NativeEvent>();
+    private List<NativeEvent> drained = new List<NativeEvent>();
+    private int nextHwnd = 100;
+    public int CreatedCount;
+    public int ClosedCount;
+    public int PresentCount;
+    public nint LastHwnd;
+    public List<nint> ActiveHwnds = new List<nint>();
+
+    public bool Init() { return true; }
+    public void Shutdown() {
+        this.ActiveHwnds.Clear();
+        lock (this.qLock) { this.queued.Clear(); }
+        this.drained.Clear();
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        nint h = (nint)this.nextHwnd;
+        this.nextHwnd = this.nextHwnd + 1;
+        this.CreatedCount = this.CreatedCount + 1;
+        this.LastHwnd = h;
+        this.ActiveHwnds.Add(h);
+        return h;
+    }
+
+    public void ShowWindow(nint hwnd) { }
+    public void HideWindow(nint hwnd) { }
+
+    public void CloseWindow(nint hwnd) {
+        this.ClosedCount = this.ClosedCount + 1;
+        for (int i = 0; i < this.ActiveHwnds.Count; i = i + 1) {
+            if (this.ActiveHwnds[i] == hwnd) {
+                this.ActiveHwnds.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    public int ClientWidthPx(nint hwnd) { return 1160; }
+    public int ClientHeightPx(nint hwnd) { return 1040; }
+    public int ScaleOf(nint hwnd) { return 200; }
+
+    public void Present(nint hwnd, Surface surface) {
+        this.PresentCount = this.PresentCount + 1;
+    }
+
+    public void Wake() { }
+
+    public void PushEvent(NativeEvent ev) {
+        lock (this.qLock) {
+            this.queued.Add(ev);
+        }
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.drained.Clear();
+        lock (this.qLock) {
+            for (int i = 0; i < this.queued.Count; i = i + 1) {
+                this.drained.Add(this.queued[i]);
+            }
+            this.queued.Clear();
+        }
+        if (this.drained.Count == 0 && timeoutMs > 0) {
+            Thread.Sleep(4);
+        }
+        return this.drained;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return text != null ? text.Length * fontSize / 2 : 0;
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) { }
+
+    public int NativeChildSyncCount;
+    public int NativeChildDetachCount;
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
+        this.NativeChildSyncCount = this.NativeChildSyncCount + 1;
+    }
+
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) {
+        this.NativeChildDetachCount = this.NativeChildDetachCount + 1;
+    }
+
+    public string ClipboardText = "";
+    public string MockOpenFileResult = "/Users/demo/project.zan";
+    public string MockSaveFileResult = "/Users/demo/export.json";
+
+    public string GetClipboardText() { return this.ClipboardText; }
+    public void SetClipboardText(string text) { this.ClipboardText = text != null ? text : ""; }
+    public string OpenFileDialog(string title, string filter) { return this.MockOpenFileResult; }
+    public string SaveFileDialog(string title, string defaultName) { return this.MockSaveFileResult; }
+    public int LastCursor = -1;
+    public int MinimizeCount;
+    public int MaximizeCount;
+    public int MoveCount;
+    public void SetCursor(int cursorKind) { this.LastCursor = cursorKind; }
+    public void MinimizeWindow(nint hwnd) { this.MinimizeCount = this.MinimizeCount + 1; }
+    public void ToggleMaximizeWindow(nint hwnd) { this.MaximizeCount = this.MaximizeCount + 1; }
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) { this.MoveCount = this.MoveCount + 1; }
+}

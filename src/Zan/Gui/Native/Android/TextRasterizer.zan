@@ -1,0 +1,134 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Android;
+
+// Android FreeType (libft2.so / libfreetype.so + 系统 Noto/Roboto 字体) 原生文字光栅化器（零 #if）。
+public static class TextRasterizer {
+    private static bool initDone;
+    private static bool ready;
+    private static nint ftLib;
+    private static nint ftFace;
+    private static nint fnInit;
+    private static nint fnNewFace;
+    private static nint fnSetPixelSizes;
+    private static nint fnLoadChar;
+
+    private static bool TryLoadFace(string path) {
+        nint p = Marshal.StringToHGlobalUtf8(path);
+        nint box = NativeMemory.Alloc(8);
+        try {
+            if (p == (nint)0 || box == (nint)0) { return false; }
+            Marshal.WriteIntPtr(box, 0, (nint)0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnNewFace, TextRasterizer.ftLib, p, 0L, box);
+            nint face = Marshal.ReadIntPtr(box, 0);
+            if (rc == 0 && face != (nint)0) {
+                TextRasterizer.ftFace = face;
+                return true;
+            }
+            return false;
+        } finally {
+            if (box != (nint)0) { NativeMemory.Free(box); }
+            if (p != (nint)0) { Marshal.FreeHGlobal(p); }
+        }
+    }
+
+    private static bool EnsureFreeType() {
+        if (TextRasterizer.initDone) { return TextRasterizer.ready; }
+        TextRasterizer.initDone = true;
+        nint lib = Interop.Load("libft2.so");
+        if (lib == (nint)0) { lib = Interop.Load("libfreetype.so"); }
+        if (lib == (nint)0) { return false; }
+        TextRasterizer.fnInit = Interop.Symbol(lib, "FT_Init_FreeType");
+        TextRasterizer.fnNewFace = Interop.Symbol(lib, "FT_New_Face");
+        TextRasterizer.fnSetPixelSizes = Interop.Symbol(lib, "FT_Set_Pixel_Sizes");
+        TextRasterizer.fnLoadChar = Interop.Symbol(lib, "FT_Load_Char");
+        if (TextRasterizer.fnInit == (nint)0 || TextRasterizer.fnNewFace == (nint)0 || TextRasterizer.fnLoadChar == (nint)0) {
+            return false;
+        }
+        nint libBox = NativeMemory.Alloc(8);
+        if (libBox == (nint)0) { return false; }
+        Marshal.WriteIntPtr(libBox, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnInit, libBox);
+        TextRasterizer.ftLib = Marshal.ReadIntPtr(libBox, 0);
+        NativeMemory.Free(libBox);
+        if (rc != 0 || TextRasterizer.ftLib == (nint)0) { return false; }
+
+        bool ok = TextRasterizer.TryLoadFace("/system/fonts/NotoSansCJK-Regular.ttc")
+            || TextRasterizer.TryLoadFace("/system/fonts/DroidSansFallback.ttf")
+            || TextRasterizer.TryLoadFace("/system/fonts/Roboto-Regular.ttf");
+        TextRasterizer.ready = ok && TextRasterizer.ftFace != (nint)0;
+        return TextRasterizer.ready;
+    }
+
+    public static int MeasureWidth(string text, int fontSize, bool bold) {
+        if (text == null || text == "" || fontSize <= 0) { return 0; }
+        if (!TextRasterizer.EnsureFreeType()) { return text.Length * fontSize * 55 / 100; }
+        NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnSetPixelSizes, TextRasterizer.ftFace, 0U, (uint)fontSize);
+        int total = 0;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            uint cp = (uint)text[i];
+            if (NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnLoadChar, TextRasterizer.ftFace, (long)cp, 0) != 0) { continue; }
+            nint slot = Marshal.ReadIntPtr(TextRasterizer.ftFace, 152);
+            if (slot == (nint)0) { continue; }
+            int advX = (int)(Marshal.ReadInt64(slot, 128) >> 6);
+            total = total + advX;
+        }
+        return total;
+    }
+
+    public static void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        nint pixels = surface.PixelsPtr();
+        int surfW = surface.Width();
+        int surfH = surface.Height();
+        if (pixels == (nint)0 || text == null || text == "" || fontSize <= 0) { return; }
+        if (!TextRasterizer.EnsureFreeType()) { return; }
+
+        NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnSetPixelSizes, TextRasterizer.ftFace, 0U, (uint)fontSize);
+        int totalW = centered ? TextRasterizer.MeasureWidth(text, fontSize, bold) : 0;
+        int penX = centered ? (x + (maxW - totalW) / 2) : x;
+        int baselineY = y + (maxH + fontSize * 7 / 10) / 2;
+        int baseA = (argb >> 24) & 255;
+        Span<int> dst = new Span<int>(pixels, surfW * surfH);
+        int clipX0 = x > surface.ClipX0() ? x : surface.ClipX0();
+        int clipY0 = y > surface.ClipY0() ? y : surface.ClipY0();
+        int clipX1 = x + maxW < surface.ClipX1() ? x + maxW : surface.ClipX1();
+        int clipY1 = y + maxH < surface.ClipY1() ? y + maxH : surface.ClipY1();
+
+        for (int i = 0; i < text.Length; i = i + 1) {
+            uint cp = (uint)text[i];
+            if (NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnLoadChar, TextRasterizer.ftFace, (long)cp, 4) != 0) { continue; }
+            nint slot = Marshal.ReadIntPtr(TextRasterizer.ftFace, 152);
+            if (slot == (nint)0) { continue; }
+            int advX = (int)(Marshal.ReadInt64(slot, 128) >> 6);
+            int rows = Marshal.ReadInt32(slot, 152);
+            int width = Marshal.ReadInt32(slot, 156);
+            int pitch = Marshal.ReadInt32(slot, 160);
+            nint buf = Marshal.ReadIntPtr(slot, 168);
+            int bmpLeft = Marshal.ReadInt32(slot, 192);
+            int bmpTop = Marshal.ReadInt32(slot, 196);
+            if (buf != (nint)0 && rows > 0 && width > 0 && pitch > 0) {
+                Span<byte> mask = new Span<byte>(buf, rows * pitch);
+                int gx0 = penX + bmpLeft;
+                int gy0 = baselineY - bmpTop;
+                for (int sy = 0; sy < rows; sy = sy + 1) {
+                    int py = gy0 + sy;
+                    if (py < clipY0 || py >= clipY1) { continue; }
+                    int dRow = py * surfW;
+                    int mRow = sy * pitch;
+                    for (int sx = 0; sx < width; sx = sx + 1) {
+                        int px = gx0 + sx;
+                        if (px < clipX0 || px >= clipX1) { continue; }
+                        int cov = (int)mask[mRow + sx];
+                        if (cov > 0) {
+                            int a = (cov * baseA) / 255;
+                            dst[dRow + px] = Surface.BlendPixel(dst[dRow + px], argb, a);
+                        }
+                    }
+                }
+            }
+            penX = penX + advX;
+            if (penX >= clipX1) { break; }
+        }
+    }
+}

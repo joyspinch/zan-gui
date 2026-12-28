@@ -1,0 +1,263 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Widgets;
+
+// 文本输入原子组件（Input / Password / Textarea / InputOtp）。
+internal static class TextInputWidget {
+    internal static void EmitClearButton(PaintContext ctx, int cx, int cy, int size, int icon, int slotId, int s, Theme th) {
+        int item = HitRegion.FeedbackIndex(HitKind.ClearBtn, -1);
+        ctx.FillInteractiveRoundRect(cx - size / 2, cy - size / 2, size, size, size / 2,
+            th.RowHover, th.RowSelected, th.BtnActive, th.TransitionMs, slotId, item);
+        ctx.DrawPath(cx - icon / 2, cy - icon / 2, icon, icon, "close", th.Text, false, 2 * s / 100);
+    }
+
+    private static List<string> SplitLines(string s) {
+        List<string> res = new List<string>();
+        if (s == null || s == "") { return res; }
+        int start = 0;
+        for (int i = 0; i <= s.Length; i = i + 1) {
+            if (i == s.Length || s[i] == '\n') {
+                res.Add(s.Substring(start, i - start));
+                start = i + 1;
+            }
+        }
+        return res;
+    }
+
+    private static string RepeatStar(int count) {
+        string s = "";
+        for (int i = 0; i < count; i = i + 1) { s = s + "*"; }
+        return s;
+    }
+
+
+    public static bool TryEmit(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int rad,
+        int focusedSlot
+    ) {
+        if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password) {
+            bool focused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+            NodeStyle? st = node.Style;
+            int r = (st != null && st.Radius >= 0) ? (st.Radius * s / 100) : rad;
+            int focusCol = (st != null && st.FocusBorderColor != 0) ? st.FocusBorderColor : th.Accent;
+            if (!node.Borderless) {
+                int bg = node.Disabled
+                    ? ((st != null && st.DisabledBg != 0) ? st.DisabledBg : th.BtnDisabled)
+                    : (focused && st != null && st.FocusBg != 0 ? st.FocusBg : (node.ReadOnly ? th.BtnBg : ((st != null && st.Bg != 0) ? st.Bg : th.InputBg)));
+                int bc = focused ? focusCol : ((st != null && st.BorderColor != 0) ? st.BorderColor : th.SurfaceBorder);
+                ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
+                ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bc);
+                if (focused) {
+                    ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, node.H - 2, r > 1 ? r - 1 : 0, NodeStyle.ApplyOpacity(focusCol, 110));
+                }
+            }
+            int padX = (node.Borderless ? 6 : 12) * s / 100;
+            int fontSize = 14 * s / 100;
+            int leftOff = padX;
+            int rightOff = padX;
+            int icoSz = 14 * s / 100;
+            if (node.PrefixIcon != "") {
+                ctx.DrawPath(node.X + leftOff, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.PrefixIcon, focused ? th.Accent : th.Muted, false, 2 * s / 100);
+                leftOff = leftOff + icoSz + 6 * s / 100;
+            }
+            bool hasText = node.Text != null && node.Text != "";
+            if (node.SuffixIcon != "") {
+                int sx = node.X + node.W - rightOff - icoSz;
+                ctx.DrawPath(sx, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.SuffixIcon, th.Muted, false, 2 * s / 100);
+                rightOff = rightOff + icoSz + 6 * s / 100;
+            }
+            if (node.ShowCount) {
+                int len = hasText ? TextEditor.CountChars(node.Text) : 0;
+                string cntStr = node.MaxLength > 0 ? (len.ToString() + "/" + node.MaxLength.ToString()) : len.ToString();
+                int cw = PlatformHost.MeasureTextWidth(cntStr, 11 * s / 100, false) + 6 * s / 100;
+                ctx.DrawText(node.X + node.W - rightOff - cw, node.Y, cw, node.H, cntStr, th.Muted, 11 * s / 100, false, true);
+                rightOff = rightOff + cw + 4 * s / 100;
+            }
+            int clearBtnX = -1;
+            int clearBtnW = 0;
+            if (node.Clearable && hasText && !node.Disabled && !node.ReadOnly && node.W - leftOff - rightOff >= 38 * s / 100) {
+                int clSz = 11 * s / 100;
+                int btnSz = 20 * s / 100;
+                clearBtnX = node.X + node.W - rightOff - btnSz;
+                clearBtnW = btnSz;
+                TextInputWidget.EmitClearButton(ctx, clearBtnX + btnSz / 2, node.Y + node.H / 2, 16 * s / 100, clSz, node.SlotId, s, th);
+                rightOff = rightOff + btnSz + 4 * s / 100;
+            }
+            int textX = node.X + leftOff;
+            int textW = node.W - leftOff - rightOff;
+            if (textW < 10) { textW = 10; }
+            bool hasPreedit = focused && !node.ReadOnly && node.ImePreedit != null && node.ImePreedit != "";
+            bool isPwd = node.Kind == NodeKind.Password;
+            string shown = hasText ? (isPwd ? TextInputWidget.RepeatStar(TextEditor.CountChars(node.Text)) : node.Text) : (hasPreedit ? "" : node.Placeholder);
+            int fg = hasText ? th.Text : th.Muted;
+            ctx.SetClip(textX - 2, node.Y + 2, textW + 4, node.H - 4);
+            if (focused && hasText && node.HasSelection()) {
+                int s0 = isPwd ? TextEditor.ByteIndexToCharIndex(node.Text, node.SelMin()) : node.SelMin();
+                int s1 = isPwd ? TextEditor.ByteIndexToCharIndex(node.Text, node.SelMax()) : node.SelMax();
+                if (s1 > shown.Length) { s1 = shown.Length; }
+                int x0 = s0 > 0 ? PlatformHost.MeasureTextWidth(shown.Substring(0, s0), fontSize, false) : 0;
+                int x1 = PlatformHost.MeasureTextWidth(shown.Substring(0, s1), fontSize, false);
+                int selH = 20 * s / 100;
+                int selY = node.Y + (node.H - selH) / 2;
+                if (x1 > x0) {
+                    ctx.FillRoundRect(textX + x0, selY, x1 - x0, selH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 95));
+                }
+            }
+            if (shown != "") {
+                ctx.DrawText(textX, node.Y, textW, node.H, shown, fg, fontSize, false, false);
+            }
+            if (focused && !node.ReadOnly) {
+                int caretRaw = hasText ? node.GetCaretPos() : 0;
+                int caret = (hasText && isPwd) ? TextEditor.ByteIndexToCharIndex(node.Text, caretRaw) : caretRaw;
+                if (caret > shown.Length) { caret = shown.Length; }
+                string prefix = (hasText && caret > 0) ? shown.Substring(0, caret) : "";
+                if (hasPreedit) {
+                    int preX = textX + (prefix != "" ? PlatformHost.MeasureTextWidth(prefix, fontSize, false) : 0);
+                    int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, false) + 4 * s / 100;
+                    int preH = 20 * s / 100;
+                    int preY = node.Y + (node.H - preH) / 2;
+                    ctx.FillRoundRect(preX, preY, preW, preH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 42));
+                    ctx.DrawText(preX + 2, node.Y, preW, node.H, node.ImePreedit, th.Accent, fontSize, false, false);
+                    ctx.FillRect(preX, preY + preH - 1, preW, 2, th.Accent);
+                } else {
+                    ctx.Caret(textX, node.Y, textW, node.H, th.Accent, fontSize, prefix);
+                }
+            }
+            ctx.ResetClip();
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.Input, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+                if (clearBtnX >= 0) {
+                    FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearBtnX, node.Y, clearBtnW + 4 * s / 100, node.H, node.SlotId, -1, false);
+                }
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.Textarea) {
+            bool focused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, rad, node.ReadOnly ? th.BtnBg : th.InputBg);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, focused ? th.Accent : th.SurfaceBorder);
+            if (focused) {
+                ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, node.H - 2, rad > 1 ? rad - 1 : 0, NodeStyle.ApplyOpacity(th.Accent, 110));
+            }
+            int padX = 10 * s / 100;
+            int padY = 8 * s / 100;
+            int lineH = 20 * s / 100;
+            int fontSize = 13 * s / 100;
+            ctx.SetClip(node.X + 2, node.Y + 2, node.W - 4, node.H - 4);
+            bool hasText = node.Text != null && node.Text != "";
+            bool hasPreedit = focused && !node.ReadOnly && node.ImePreedit != null && node.ImePreedit != "";
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+                FramePacket.AddHitTo(hits, HitKind.Input, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+            }
+            if (!hasText) {
+                if (hasPreedit) {
+                    int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, false) + 4 * s / 100;
+                    ctx.FillRoundRect(node.X + padX, node.Y + padY, preW, lineH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 42));
+                    ctx.DrawText(node.X + padX + 2, node.Y + padY, preW, lineH, node.ImePreedit, th.Accent, fontSize, false, false);
+                    ctx.FillRect(node.X + padX, node.Y + padY + lineH - 1, preW, 2, th.Accent);
+                } else {
+                    ctx.DrawText(node.X + padX, node.Y + padY, node.W - padX * 2, lineH, node.Placeholder, th.Muted, fontSize, false, false);
+                    if (focused && !node.ReadOnly) { ctx.Caret(node.X + padX, node.Y + padY, node.W - padX * 2, lineH, th.Accent, fontSize, ""); }
+                }
+            } else {
+                List<string> lines = TextInputWidget.SplitLines(node.Text);
+                int caret = node.GetCaretPos();
+                int caretLine = lines.Count - 1;
+                int caretCol = lines.Count > 0 ? lines[caretLine].Length : 0;
+                int acc = 0;
+                for (int li = 0; li < lines.Count; li = li + 1) {
+                    int lineLen = lines[li].Length;
+                    if (caret <= acc + lineLen) {
+                        caretLine = li;
+                        caretCol = TextEditor.SnapCharBoundary(lines[li], caret - acc);
+                        break;
+                    }
+                    acc = acc + lineLen + 1;
+                }
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    int ly = node.Y + padY + i * lineH - node.ScrollY;
+                    if (ly + lineH < node.Y || ly > node.Y + node.H) { continue; }
+                    ctx.DrawText(node.X + padX, ly, node.W - padX * 2, lineH, lines[i], th.Text, fontSize, false, false);
+                    if (focused && !node.ReadOnly && i == caretLine) {
+                        string pref = caretCol > 0 && caretCol <= lines[i].Length ? lines[i].Substring(0, caretCol) : "";
+                        if (hasPreedit) {
+                            int preX = node.X + padX + (pref != "" ? PlatformHost.MeasureTextWidth(pref, fontSize, false) : 0);
+                            int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, false) + 4 * s / 100;
+                            ctx.FillRoundRect(preX, ly, preW, lineH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 42));
+                            ctx.DrawText(preX + 2, ly, preW, lineH, node.ImePreedit, th.Accent, fontSize, false, false);
+                            ctx.FillRect(preX, ly + lineH - 1, preW, 2, th.Accent);
+                        } else {
+                            ctx.Caret(node.X + padX, ly, node.W - padX * 2, lineH, th.Accent, fontSize, pref);
+                        }
+                    }
+                }
+                PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, node.Y + padY, node.H - padY * 2, lines.Count * lineH, node.ScrollY, th, s);
+            }
+            if (node.ShowCount) {
+                int len = hasText ? TextEditor.CountChars(node.Text) : 0;
+                string cntStr = node.MaxLength > 0 ? (len.ToString() + "/" + node.MaxLength.ToString()) : len.ToString();
+                int cw = PlatformHost.MeasureTextWidth(cntStr, 10 * s / 100, false) + 8 * s / 100;
+                ctx.DrawText(node.X + node.W - cw - 6 * s / 100, node.Y + node.H - 18 * s / 100, cw, 16 * s / 100, cntStr, th.Muted, 10 * s / 100, false, true);
+            }
+            ctx.ResetClip();
+            return true;
+        }
+        if (node.Kind == NodeKind.InputOtp) {
+            bool focused = !node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot;
+            NodeStyle? st = node.Style;
+            int focusCol = st != null && st.FocusBorderColor != 0 ? st.FocusBorderColor : th.Accent;
+            int count = NodeMeasure.OtpDigits(node);
+            int width = NodeMeasure.OtpWidth(count, s);
+            if (width > node.W) { width = node.W; }
+            int gap = NodeMeasure.OtpGap(s);
+            if (gap > width / (4 * count)) { gap = width / (4 * count); }
+            int cells = width - gap * (count - 1);
+            int minSide = cells / count;
+            if (minSide > node.H) { minSide = node.H; }
+            if (minSide < 6) { return true; }
+            if (rad > minSide / 2) { rad = minSide / 2; }
+            int fontPx = 16 * s / 100;
+            if (fontPx > minSide - 4) { fontPx = minSide - 4; }
+            string cur = node.Text != null ? node.Text : "";
+            int charCount = TextEditor.CountChars(cur);
+            int activeIdx = charCount < count ? charCount : (count - 1);
+            int byteCursor = 0;
+            for (int i = 0; i < count; i = i + 1) {
+                // 将余下的像素分配给各格，使末格右边界与命中区重合。
+                int bx = node.X + i * gap + cells * i / count;
+                int boxW = cells * (i + 1) / count - cells * i / count;
+                bool isActive = focused && i == activeIdx;
+                ctx.FillRoundRect(bx, node.Y, boxW, node.H, rad, node.Disabled ? th.BtnDisabled : th.InputBg);
+                ctx.BorderRoundRect(bx, node.Y, boxW, node.H, rad, isActive ? focusCol : (i < charCount && !node.Disabled ? NodeStyle.ApplyOpacity(th.Accent, 130) : th.SurfaceBorder));
+                if (isActive) {
+                    ctx.BorderRoundRect(bx + 1, node.Y + 1, boxW - 2, node.H - 2, rad > 1 ? rad - 1 : 0, NodeStyle.ApplyOpacity(focusCol, 110));
+                }
+                if (byteCursor < cur.Length) {
+                    int nextByte = TextEditor.NextCharIndex(cur, byteCursor);
+                    string ch = cur.Substring(byteCursor, nextByte - byteCursor);
+                    byteCursor = nextByte;
+                    ctx.DrawText(bx, node.Y, boxW, node.H, ch, node.Disabled ? th.Muted : th.Text, fontPx, true, true);
+                } else if (isActive && !node.ReadOnly && node.H >= 18 * s / 100) {
+                    ctx.Caret(bx + boxW / 2 - 2, node.Y, 6, node.H, focusCol, fontPx, "");
+                }
+            }
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.Input, node.X, node.Y, width, node.H, node.SlotId, -1, node.Disabled);
+            }
+            return true;
+        }
+        return false;
+    }
+}

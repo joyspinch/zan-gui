@@ -1,0 +1,177 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Gpu;
+
+// GPU 统一纹理图集（1024x1024 BGRA32 货架式打包，供 Metal / D3D12 / Vulkan 共享上传文字字形与图片）。
+public class GpuTextureAtlas : IDisposable {
+    public const int AtlasSize = 1024;
+    private nint pixels;
+    private int cursorX = 1;
+    private int cursorY = 1;
+    private int shelfH;
+    private Dictionary<string, long> regions = new Dictionary<string, long>();
+    public int Version;
+    public int EntryCount;
+
+    public GpuTextureAtlas() {
+        this.pixels = NativeMemory.Alloc(GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize * 4);
+        if (this.pixels != (nint)0) {
+            NativeMemory.Fill(this.pixels, 0, GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize * 4);
+        }
+    }
+
+    public nint PixelsPtr() { return this.pixels; }
+    public int StrideBytes() { return GpuTextureAtlas.AtlasSize * 4; }
+
+    public void Clear() {
+        this.regions.Clear();
+        this.cursorX = 1;
+        this.cursorY = 1;
+        this.shelfH = 0;
+        this.EntryCount = 0;
+        if (this.pixels != (nint)0) {
+            NativeMemory.Fill(this.pixels, 0, GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize * 4);
+        }
+        this.Version = this.Version + 1;
+    }
+
+    private bool AllocRect(int w, int h, out int ox, out int oy) {
+        ox = 0;
+        oy = 0;
+        if (w <= 0 || h <= 0 || w > GpuTextureAtlas.AtlasSize - 2 || h > GpuTextureAtlas.AtlasSize - 2) { return false; }
+        if (this.cursorX + w + 1 > GpuTextureAtlas.AtlasSize) {
+            this.cursorX = 1;
+            this.cursorY = this.cursorY + this.shelfH + 1;
+            this.shelfH = 0;
+        }
+        if (this.cursorY + h + 1 > GpuTextureAtlas.AtlasSize) {
+            this.Clear();
+        }
+        ox = this.cursorX;
+        oy = this.cursorY;
+        this.cursorX = this.cursorX + w + 1;
+        if (h > this.shelfH) { this.shelfH = h; }
+        return true;
+    }
+
+    private static long PackRegion(int x, int y, int w, int h) {
+        long p0 = ((long)(x & 0xFFFF) << 16) | (long)(y & 0xFFFF);
+        long p1 = ((long)((x + w) & 0xFFFF) << 16) | (long)((y + h) & 0xFFFF);
+        return (p0 << 32) | (p1 & 0xFFFFFFFFL);
+    }
+
+    public bool PackAlphaMask(string key, int mw, int mh, byte[] mask, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        if (this.pixels == (nint)0 || mask == null || mw <= 0 || mh <= 0) { return false; }
+        long cached;
+        if (this.regions.TryGetValue(key, out cached)) {
+            p0 = (int)((cached >> 32) & 0xFFFFFFFFL);
+            p1 = (int)(cached & 0xFFFFFFFFL);
+            return true;
+        }
+        int ox;
+        int oy;
+        if (!this.AllocRect(mw, mh, out ox, out oy)) { return false; }
+        Span<int> dst = new Span<int>(this.pixels, GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize);
+        for (int sy = 0; sy < mh; sy = sy + 1) {
+            int dRow = (oy + sy) * GpuTextureAtlas.AtlasSize + ox;
+            int sRow = sy * mw;
+            for (int sx = 0; sx < mw; sx = sx + 1) {
+                int a = (int)mask[sRow + sx];
+                dst[dRow + sx] = (a << 24) | 0x00FFFFFF;
+            }
+        }
+        long packed = GpuTextureAtlas.PackRegion(ox, oy, mw, mh);
+        this.regions[key] = packed;
+        this.EntryCount = this.EntryCount + 1;
+        this.Version = this.Version + 1;
+        p0 = (int)((packed >> 32) & 0xFFFFFFFFL);
+        p1 = (int)(packed & 0xFFFFFFFFL);
+        return true;
+    }
+
+    public bool PackImage(string key, ImageData img, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        if (this.pixels == (nint)0 || img == null || img.Pixels == null || img.Width <= 0 || img.Height <= 0) { return false; }
+        long cached;
+        if (this.regions.TryGetValue(key, out cached)) {
+            p0 = (int)((cached >> 32) & 0xFFFFFFFFL);
+            p1 = (int)(cached & 0xFFFFFFFFL);
+            return true;
+        }
+        int ox;
+        int oy;
+        if (!this.AllocRect(img.Width, img.Height, out ox, out oy)) { return false; }
+        Span<int> dst = new Span<int>(this.pixels, GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize);
+        for (int sy = 0; sy < img.Height; sy = sy + 1) {
+            int dRow = (oy + sy) * GpuTextureAtlas.AtlasSize + ox;
+            int sRow = sy * img.Width;
+            for (int sx = 0; sx < img.Width; sx = sx + 1) {
+                dst[dRow + sx] = img.Pixels[sRow + sx];
+            }
+        }
+        long packed = GpuTextureAtlas.PackRegion(ox, oy, img.Width, img.Height);
+        this.regions[key] = packed;
+        this.EntryCount = this.EntryCount + 1;
+        this.Version = this.Version + 1;
+        p0 = (int)((packed >> 32) & 0xFFFFFFFFL);
+        p1 = (int)(packed & 0xFFFFFFFFL);
+        return true;
+    }
+
+    public bool TryGet(string key, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        long cached;
+        if (this.regions.TryGetValue(key, out cached)) {
+            p0 = (int)((cached >> 32) & 0xFFFFFFFFL);
+            p1 = (int)(cached & 0xFFFFFFFFL);
+            return true;
+        }
+        return false;
+    }
+
+    public bool PackSurface(string key, Surface surf, int w, int h, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        if (this.pixels == (nint)0 || surf == null || w <= 0 || h <= 0) { return false; }
+        if (this.TryGet(key, out p0, out p1)) { return true; }
+        int sw = surf.Width();
+        int sh = surf.Height();
+        int copyW = w < sw ? w : sw;
+        int copyH = h < sh ? h : sh;
+        int ox;
+        int oy;
+        if (!this.AllocRect(copyW, copyH, out ox, out oy)) { return false; }
+        nint srcPtr = surf.PixelsPtr();
+        if (srcPtr == (nint)0) { return false; }
+        Span<int> src = new Span<int>(srcPtr, sw * sh);
+        Span<int> dst = new Span<int>(this.pixels, GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize);
+        for (int sy = 0; sy < copyH; sy = sy + 1) {
+            int dRow = (oy + sy) * GpuTextureAtlas.AtlasSize + ox;
+            int sRow = sy * sw;
+            for (int sx = 0; sx < copyW; sx = sx + 1) {
+                dst[dRow + sx] = src[sRow + sx];
+            }
+        }
+        long packed = GpuTextureAtlas.PackRegion(ox, oy, copyW, copyH);
+        this.regions[key] = packed;
+        this.EntryCount = this.EntryCount + 1;
+        this.Version = this.Version + 1;
+        p0 = (int)((packed >> 32) & 0xFFFFFFFFL);
+        p1 = (int)(packed & 0xFFFFFFFFL);
+        return true;
+    }
+
+    public void Dispose() {
+        this.regions.Clear();
+        if (this.pixels != (nint)0) {
+            NativeMemory.Free(this.pixels);
+            this.pixels = (nint)0;
+        }
+    }
+}

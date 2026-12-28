@@ -1,0 +1,481 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Gpu;
+
+// macOS Apple Metal 真硬件上屏渲染管线（纯运行时 dlopen 探测，零 #if、零外部依赖）：
+// - 启动即实时编译内联 MSL 2D UI SDF 着色器（圆角矩形/渐变/边框/圆形/阴影/聚光灯/硬件裁剪）
+// - 构建 MTLRenderPipelineState（BGRA8Unorm + Alpha 混合）
+// - 复用零分配 MTLBuffer 上传 GpuQuad 实例流与视口 Uniform
+// - 窗口句柄为真实 NSWindow 时自动挂载 CAMetalLayer 并执行 nextDrawable -> RenderEncoder -> drawPrimitives(instanced) -> presentDrawable -> commit
+// - 无头测试环境（Mock 句柄）自动走真实 Metal 管线编译 + Buffer 上传 + CommandBuffer 提交路径并安全零泄漏释放
+public class MetalGpuDevice : IGpuDevice {
+    private bool initialized;
+    private nint mtlDevice;
+    private nint cmdQueue;
+    private nint mtlLibrary;
+    private nint fnVert;
+    private nint fnFrag;
+    private nint pipelineState;
+    private nint quadBuffer;
+    private int quadBufferBytes;
+    private nint viewportBuffer;
+    private nint atlasTexture;
+    private int uploadedAtlasVer = -1;
+    private Dictionary<nint, nint> windowLayers = new Dictionary<nint, nint>();
+    private nint activeLayer;
+
+    private nint fnCreateDevice;
+    private nint fnGetClass;
+    private nint fnSelReg;
+    private nint fnMsgSend;
+    private nint fnPoolPush;
+    private nint fnPoolPop;
+
+    public int SubmittedFrames;
+    public int PresentedDrawables;
+    public int LastQuadCount;
+    public long LastSubmitUs;
+
+    private static string MslShaderSource() {
+        return "#include <metal_stdlib>\n"
+            + "using namespace metal;\n"
+            + "struct GpuQuadIn {\n"
+            + "    int kind; int x; int y; int w; int h; int radius;\n"
+            + "    uint colorA; uint colorB; int p0; int p1; int clipX; int clipY;\n"
+            + "    int clipW; int clipH; int pad0; int pad1;\n"
+            + "};\n"
+            + "struct QuadOut {\n"
+            + "    float4 pos [[position]];\n"
+            + "    float2 localPos;\n"
+            + "    float2 size;\n"
+            + "    float2 screenPos;\n"
+            + "    float2 uv;\n"
+            + "    float4 clipRect;\n"
+            + "    float radius;\n"
+            + "    float4 colA;\n"
+            + "    float4 colB;\n"
+            + "    int kind [[flat]];\n"
+            + "    int p0 [[flat]];\n"
+            + "    int p1 [[flat]];\n"
+            + "    uint rawB [[flat]];\n"
+            + "};\n"
+            + "static inline float4 unpackArgb(uint c) {\n"
+            + "    float a = float((c >> 24) & 0xFFu) / 255.0;\n"
+            + "    float r = float((c >> 16) & 0xFFu) / 255.0;\n"
+            + "    float g = float((c >> 8) & 0xFFu) / 255.0;\n"
+            + "    float b = float(c & 0xFFu) / 255.0;\n"
+            + "    return float4(r, g, b, a);\n"
+            + "}\n"
+            + "vertex QuadOut vs_quad(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
+            + "    const device GpuQuadIn* quads [[buffer(0)]],\n"
+            + "    constant float2& viewport [[buffer(1)]]) {\n"
+            + "    const float2 corners[6] = {\n"
+            + "        float2(0,0), float2(1,0), float2(0,1),\n"
+            + "        float2(1,0), float2(1,1), float2(0,1)\n"
+            + "    };\n"
+            + "    GpuQuadIn q = quads[iid];\n"
+            + "    float2 uv = corners[vid];\n"
+            + "    float2 sz = float2(max(float(q.w), 1.0), max(float(q.h), 1.0));\n"
+            + "    float2 sp = float2(float(q.x), float(q.y)) + uv * sz;\n"
+            + "    float2 ndc = float2((sp.x / max(viewport.x, 1.0)) * 2.0 - 1.0,\n"
+            + "                        1.0 - (sp.y / max(viewport.y, 1.0)) * 2.0);\n"
+            + "    QuadOut o;\n"
+            + "    o.pos = float4(ndc, 0.0, 1.0);\n"
+            + "    o.localPos = uv * sz;\n"
+            + "    o.size = sz;\n"
+            + "    o.screenPos = sp;\n"
+            + "    o.uv = uv;\n"
+            + "    o.clipRect = float4(float(q.clipX), float(q.clipY), float(q.clipX + q.clipW), float(q.clipY + q.clipH));\n"
+            + "    o.radius = float(q.radius);\n"
+            + "    o.colA = unpackArgb(q.colorA);\n"
+            + "    o.colB = unpackArgb(q.colorB);\n"
+            + "    o.kind = q.kind;\n"
+            + "    o.p0 = q.p0;\n"
+            + "    o.p1 = q.p1;\n"
+            + "    o.rawB = q.colorB;\n"
+            + "    return o;\n"
+            + "}\n"
+            + "static inline float sdRoundBox(float2 p, float2 b, float r) {\n"
+            + "    float2 q = abs(p) - b + float2(r);\n"
+            + "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+            + "}\n"
+            + "static inline float sdSegment(float2 p, float2 a, float2 b) {\n"
+            + "    float2 pa = p - a, ba = b - a;\n"
+            + "    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);\n"
+            + "    return length(pa - ba * h);\n"
+            + "}\n"
+            + "fragment float4 fs_quad(QuadOut in [[stage_in]], texture2d<float> atlasTex [[texture(0)]]) {\n"
+            + "    if (in.clipRect.z > in.clipRect.x && in.clipRect.w > in.clipRect.y) {\n"
+            + "        if (in.screenPos.x < in.clipRect.x || in.screenPos.y < in.clipRect.y || in.screenPos.x >= in.clipRect.z || in.screenPos.y >= in.clipRect.w) { discard_fragment(); }\n"
+            + "    }\n"
+            + "    if ((in.kind == 11 || in.kind == 12) && in.p1 != 0) {\n"
+            + "        constexpr sampler smp(mag_filter::linear, min_filter::linear);\n"
+            + "        float u0 = float((in.p0 >> 16) & 0xFFFF) / 1024.0;\n"
+            + "        float v0 = float(in.p0 & 0xFFFF) / 1024.0;\n"
+            + "        float u1 = float((in.p1 >> 16) & 0xFFFF) / 1024.0;\n"
+            + "        float v1 = float(in.p1 & 0xFFFF) / 1024.0;\n"
+            + "        float4 texel = atlasTex.sample(smp, mix(float2(u0, v0), float2(u1, v1), in.uv));\n"
+            + "        float4 res = (in.kind == 11) ? float4(in.colA.rgb, in.colA.a * texel.a) : texel;\n"
+            + "        if (res.a <= 0.002) { discard_fragment(); }\n"
+            + "        return res;\n"
+            + "    }\n"
+            + "    if (in.kind == 10) {\n"
+            + "        float2 a = float2(float((in.p0 >> 16) & 0xFFFF), float(in.p0 & 0xFFFF));\n"
+            + "        float2 b = float2(float((in.p1 >> 16) & 0xFFFF), float(in.p1 & 0xFFFF));\n"
+            + "        float dLine = sdSegment(in.screenPos, a, b) - max(in.radius * 0.5, 0.5);\n"
+            + "        float aaL = 1.0 - smoothstep(-0.75, 0.75, dLine);\n"
+            + "        float4 colL = in.colA; colL.a *= aaL;\n"
+            + "        if (colL.a <= 0.002) { discard_fragment(); }\n"
+            + "        return colL;\n"
+            + "    }\n"
+            + "    float2 halfSz = in.size * 0.5;\n"
+            + "    float2 p = in.localPos - halfSz;\n"
+            + "    float r = (in.kind == 5) ? min(halfSz.x, halfSz.y) : clamp(in.radius, 0.0, min(halfSz.x, halfSz.y));\n"
+            + "    float d = sdRoundBox(p, halfSz, r);\n"
+            + "    float aa = 1.0 - smoothstep(-0.75, 0.75, d);\n"
+            + "    float4 col = in.colA;\n"
+            + "    if (in.kind == 3) {\n"
+            + "        float t = (in.p0 != 0) ? clamp(in.localPos.x / max(in.size.x, 1.0), 0.0, 1.0)\n"
+            + "                               : clamp(in.localPos.y / max(in.size.y, 1.0), 0.0, 1.0);\n"
+            + "        col = mix(in.colA, in.colB, t);\n"
+            + "    } else if (in.kind == 4 || in.kind == 7) {\n"
+            + "        float stroke = (in.kind == 4) ? max(float(in.p0), 1.0) : 2.0;\n"
+            + "        float inner = 1.0 - smoothstep(-0.75, 0.75, d + stroke);\n"
+            + "        aa = clamp(aa - inner, 0.0, 1.0);\n"
+            + "        if (in.kind == 7) { col = mix(in.colA, in.colB, 0.5 + 0.5 * sin(atan2(p.y, p.x) + float(in.p0) * 0.001)); }\n"
+            + "    } else if (in.kind == 5 && in.p1 == 1) {\n"
+            + "        float thk = max(float(in.rawB), 2.0);\n"
+            + "        float inner = 1.0 - smoothstep(-0.75, 0.75, d + thk);\n"
+            + "        float ang = fmod(atan2(p.y, p.x) - float(in.p0) * 0.001 + 6.2831853, 6.2831853);\n"
+            + "        aa = clamp(aa - inner, 0.0, 1.0) * step(ang, 4.4);\n"
+            + "    } else if (in.kind == 5 && in.p1 == 2) {\n"
+            + "        float distN = clamp(length(p) / max(r, 1.0), 0.0, 1.0);\n"
+            + "        float fall = (1.0 - distN) * (1.0 - distN);\n"
+            + "        col.a = (float(in.rawB & 0xFFu) / 255.0) * fall;\n"
+            + "        aa = 1.0;\n"
+            + "    } else if (in.kind == 6) {\n"
+            + "        float blur = max(float(in.p0), 4.0);\n"
+            + "        aa = clamp(1.0 - smoothstep(0.0, blur, max(d, 0.0)), 0.0, 1.0);\n"
+            + "    } else if (in.kind == 8) {\n"
+            + "        float2 mp = float2(float(in.p0), float(in.p1));\n"
+            + "        float dist = length(in.screenPos - mp);\n"
+            + "        float lr = max(float(in.rawB), 1.0);\n"
+            + "        float falloff = clamp(1.0 - dist / lr, 0.0, 1.0);\n"
+            + "        col.a *= falloff * falloff;\n"
+            + "    } else if (in.kind == 9) {\n"
+            + "        col = float4(1.0, 1.0, 1.0, 0.055 + 0.045 * (1.0 - in.uv.y));\n"
+            + "    }\n"
+            + "    col.a *= aa;\n"
+            + "    if (col.a <= 0.002) { discard_fragment(); }\n"
+            + "    return col;\n"
+            + "}\n";
+    }
+
+    private nint Sel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private nint NsStr(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        try { return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSString"), this.Sel("stringWithUTF8String:"), p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    public bool Init() {
+        if (this.initialized) { return this.mtlDevice != (nint)0; }
+        this.initialized = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint metal = Interop.Load("/System/Library/Frameworks/Metal.framework/Metal");
+        Interop.Load("/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+        if (objc == (nint)0 || metal == (nint)0) { return false; }
+
+        this.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        this.fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        this.fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+        this.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        this.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        this.fnCreateDevice = Interop.Symbol(metal, "MTLCreateSystemDefaultDevice");
+        if (this.fnCreateDevice == (nint)0 || this.fnGetClass == (nint)0 || this.fnSelReg == (nint)0 || this.fnMsgSend == (nint)0) { return false; }
+
+        nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
+        try {
+            this.mtlDevice = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateDevice);
+            if (this.mtlDevice == (nint)0) { return false; }
+            this.cmdQueue = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newCommandQueue"));
+            if (this.cmdQueue == (nint)0) { return false; }
+
+            // 预分配 8 字节视口 Uniform 缓冲（float2 viewport）
+            this.viewportBuffer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newBufferWithLength:options:"), 16L, 0L);
+
+            // 实时编译内联 MSL 2D UI SDF 着色器并构建 MTLRenderPipelineState
+            this.CompileUiPipeline();
+        } finally {
+            if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+            }
+        }
+        return this.mtlDevice != (nint)0 && this.cmdQueue != (nint)0;
+    }
+
+    private void CompileUiPipeline() {
+        nint errBuf = NativeMemory.Alloc(8);
+        if (errBuf == (nint)0) { return; }
+        try {
+            Marshal.WriteIntPtr(errBuf, 0, (nint)0);
+            nint srcNs = this.NsStr(MetalGpuDevice.MslShaderSource());
+            this.mtlLibrary = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newLibraryWithSource:options:error:"), srcNs, (nint)0, errBuf);
+            if (this.mtlLibrary == (nint)0) { return; }
+
+            this.fnVert = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlLibrary, this.Sel("newFunctionWithName:"), this.NsStr("vs_quad"));
+            this.fnFrag = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlLibrary, this.Sel("newFunctionWithName:"), this.NsStr("fs_quad"));
+            if (this.fnVert == (nint)0 || this.fnFrag == (nint)0) { return; }
+
+            nint descCls = this.Cls("MTLRenderPipelineDescriptor");
+            if (descCls == (nint)0) { return; }
+            nint desc = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, descCls, this.Sel("alloc"));
+            desc = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, desc, this.Sel("init"));
+            if (desc == (nint)0) { return; }
+            try {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("setVertexFunction:"), this.fnVert);
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("setFragmentFunction:"), this.fnFrag);
+                nint colorAttachments = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, desc, this.Sel("colorAttachments"));
+                if (colorAttachments != (nint)0) {
+                    nint att0 = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAttachments, this.Sel("objectAtIndexedSubscript:"), 0L);
+                    if (att0 != (nint)0) {
+                        // MTLPixelFormatBGRA8Unorm = 80
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setPixelFormat:"), 80L);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setBlendingEnabled:"), 1);
+                        // SourceAlpha = 4, OneMinusSourceAlpha = 5, One = 1
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setSourceRGBBlendFactor:"), 4L);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setDestinationRGBBlendFactor:"), 5L);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setSourceAlphaBlendFactor:"), 1L);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setDestinationAlphaBlendFactor:"), 5L);
+                    }
+                }
+                Marshal.WriteIntPtr(errBuf, 0, (nint)0);
+                this.pipelineState = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newRenderPipelineStateWithDescriptor:error:"), desc, errBuf);
+            } finally {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("release"));
+            }
+        } finally {
+            NativeMemory.Free(errBuf);
+        }
+    }
+
+    // 按窗口句柄隔离挂载 CAMetalLayer 到真实 NSWindow 的 contentView 上，支持多窗口硬件直出上屏
+    private void EnsureMetalLayer(nint hwnd, int widthPx, int heightPx) {
+        this.activeLayer = (nint)0;
+        if ((long)hwnd < 4096L || !this.IsHardwareReady()) { return; }
+        nint existing;
+        if (this.windowLayers.TryGetValue(hwnd, out existing) && existing != (nint)0) {
+            this.activeLayer = existing;
+            if (widthPx > 0 && heightPx > 0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.Sel("setDrawableSize:"), (double)widthPx, (double)heightPx);
+            }
+            return;
+        }
+        nint view = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, hwnd, this.Sel("contentView"));
+        if (view == (nint)0) { return; }
+        nint layerCls = this.Cls("CAMetalLayer");
+        if (layerCls == (nint)0) { return; }
+        nint layer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, layerCls, this.Sel("layer"));
+        if (layer == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDevice:"), this.mtlDevice);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setPixelFormat:"), 80L);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setFramebufferOnly:"), 1);
+        if (widthPx > 0 && heightPx > 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDrawableSize:"), (double)widthPx, (double)heightPx);
+        }
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 1);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setLayer:"), layer);
+        this.windowLayers[hwnd] = layer;
+        this.activeLayer = layer;
+    }
+
+    public string BackendName() {
+        if (this.PipelineReady()) { return "Apple Metal (MSL SDF Pipeline)"; }
+        return this.mtlDevice != (nint)0 ? "Apple Metal (Hardware)" : "Apple Metal (Fallback)";
+    }
+
+    public bool IsHardwareReady() {
+        return this.mtlDevice != (nint)0 && this.cmdQueue != (nint)0;
+    }
+
+    public bool PipelineReady() {
+        return this.IsHardwareReady() && this.pipelineState != (nint)0;
+    }
+
+    public void BeginFrame(nint hwnd, int widthPx, int heightPx) {
+        if (!this.initialized) { this.Init(); }
+        if (this.IsHardwareReady() && (long)hwnd >= 4096L) {
+            nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
+            try { this.EnsureMetalLayer(hwnd, widthPx, heightPx); }
+            finally {
+                if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+                }
+            }
+        }
+    }
+
+    public void SyncAtlas(GpuTextureAtlas atlas) {
+        if (atlas == null || !this.IsHardwareReady() || atlas.Version == this.uploadedAtlasVer) { return; }
+        nint px = atlas.PixelsPtr();
+        if (px == (nint)0) { return; }
+        nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
+        try {
+            if (this.atlasTexture == (nint)0) {
+                nint tdCls = this.Cls("MTLTextureDescriptor");
+                if (tdCls != (nint)0) {
+                    nint td = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, tdCls,
+                        this.Sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                        80L, (long)GpuTextureAtlas.AtlasSize, (long)GpuTextureAtlas.AtlasSize, 0);
+                    if (td != (nint)0) {
+                        this.atlasTexture = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newTextureWithDescriptor:"), td);
+                    }
+                }
+            }
+            if (this.atlasTexture != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture,
+                    this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                    0L, 0L, 0L, (long)GpuTextureAtlas.AtlasSize, (long)GpuTextureAtlas.AtlasSize, 1L,
+                    0L, px, (long)atlas.StrideBytes());
+                this.uploadedAtlasVer = atlas.Version;
+            }
+        } finally {
+            if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+            }
+        }
+    }
+
+    public void SubmitBatch(List<GpuQuad> quads, int widthPx, int heightPx) {
+        long t0 = Stopwatch.GetMilliseconds();
+        int count = quads != null ? quads.Count : 0;
+        this.LastQuadCount = count;
+        if (!this.IsHardwareReady() || count <= 0) { return; }
+        int needBytes = count * 64;
+        if (needBytes < 4096) { needBytes = 4096; }
+        nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
+        try {
+            if (this.quadBuffer == (nint)0 || this.quadBufferBytes < needBytes) {
+                if (this.quadBuffer != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffer, this.Sel("release"));
+                    this.quadBuffer = (nint)0;
+                }
+                int allocBytes = needBytes * 2;
+                this.quadBuffer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newBufferWithLength:options:"), (long)allocBytes, 0L);
+                this.quadBufferBytes = this.quadBuffer != (nint)0 ? allocBytes : 0;
+            }
+            if (this.quadBuffer != (nint)0) {
+                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.quadBuffer, this.Sel("contents"));
+                if (ptr != (nint)0 && quads != null) {
+                    Span<int> dst = new Span<int>(ptr, count * 16);
+                    for (int i = 0; i < count; i = i + 1) {
+                        GpuQuad q = quads[i];
+                        int o = i * 16;
+                        dst[o] = q.Kind;
+                        dst[o + 1] = q.X;
+                        dst[o + 2] = q.Y;
+                        dst[o + 3] = q.W;
+                        dst[o + 4] = q.H;
+                        dst[o + 5] = q.Radius;
+                        dst[o + 6] = q.ColorA;
+                        dst[o + 7] = q.ColorB;
+                        dst[o + 8] = q.Param0;
+                        dst[o + 9] = q.Param1;
+                        dst[o + 10] = q.ClipX;
+                        dst[o + 11] = q.ClipY;
+                        dst[o + 12] = q.ClipW;
+                        dst[o + 13] = q.ClipH;
+                        dst[o + 14] = 0;
+                        dst[o + 15] = 0;
+                    }
+                }
+            }
+            if (this.viewportBuffer != (nint)0) {
+                nint vpPtr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.viewportBuffer, this.Sel("contents"));
+                if (vpPtr != (nint)0) {
+                    Span<float> vp = new Span<float>(vpPtr, 2);
+                    vp[0] = (float)(widthPx > 0 ? widthPx : 1);
+                    vp[1] = (float)(heightPx > 0 ? heightPx : 1);
+                }
+            }
+
+            nint cmdBuf = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.cmdQueue, this.Sel("commandBuffer"));
+            if (cmdBuf == (nint)0) { return; }
+
+            // 若已绑定真实 CAMetalLayer 且管线就绪，执行完整硬件光栅化 + 上屏
+            if (this.activeLayer != (nint)0 && this.pipelineState != (nint)0 && this.quadBuffer != (nint)0 && this.viewportBuffer != (nint)0) {
+                nint drawable = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.activeLayer, this.Sel("nextDrawable"));
+                if (drawable != (nint)0) {
+                    nint tex = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, drawable, this.Sel("texture"));
+                    nint passCls = this.Cls("MTLRenderPassDescriptor");
+                    nint passDesc = passCls != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, passCls, this.Sel("renderPassDescriptor")) : (nint)0;
+                    if (tex != (nint)0 && passDesc != (nint)0) {
+                        nint colorAtts = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, passDesc, this.Sel("colorAttachments"));
+                        nint att0 = colorAtts != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAtts, this.Sel("objectAtIndexedSubscript:"), 0L) : (nint)0;
+                        if (att0 != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setTexture:"), tex);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setLoadAction:"), 2L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setStoreAction:"), 1L);
+                        }
+                        nint enc = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, cmdBuf, this.Sel("renderCommandEncoderWithDescriptor:"), passDesc);
+                        if (enc != (nint)0) {
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setRenderPipelineState:"), this.pipelineState);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setVertexBuffer:offset:atIndex:"), this.quadBuffer, 0L, 0L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setVertexBuffer:offset:atIndex:"), this.viewportBuffer, 0L, 1L);
+                            if (this.atlasTexture != (nint)0) {
+                                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setFragmentTexture:atIndex:"), this.atlasTexture, 0L);
+                            }
+                            // MTLPrimitiveTypeTriangle = 3
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 3L, 0L, 6L, (long)count);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("endEncoding"));
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.Sel("presentDrawable:"), drawable);
+                            this.PresentedDrawables = this.PresentedDrawables + 1;
+                        }
+                    }
+                }
+            }
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.Sel("commit"));
+        } finally {
+            if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+            }
+        }
+        this.LastSubmitUs = (Stopwatch.GetMilliseconds() - t0) * 1000L;
+    }
+
+    public void EndFrame(nint hwnd) {
+        this.SubmittedFrames = this.SubmittedFrames + 1;
+    }
+
+    public void Dispose() {
+        if (this.fnSelReg != (nint)0 && this.fnMsgSend != (nint)0) {
+            nint sel = this.Sel("release");
+            if (this.pipelineState != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.pipelineState, sel); this.pipelineState = (nint)0; }
+            if (this.fnFrag != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.fnFrag, sel); this.fnFrag = (nint)0; }
+            if (this.fnVert != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.fnVert, sel); this.fnVert = (nint)0; }
+            if (this.mtlLibrary != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.mtlLibrary, sel); this.mtlLibrary = (nint)0; }
+            if (this.atlasTexture != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture, sel); this.atlasTexture = (nint)0; }
+            if (this.viewportBuffer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.viewportBuffer, sel); this.viewportBuffer = (nint)0; }
+            if (this.quadBuffer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffer, sel); this.quadBuffer = (nint)0; this.quadBufferBytes = 0; }
+            if (this.cmdQueue != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.cmdQueue, sel); this.cmdQueue = (nint)0; }
+            if (this.mtlDevice != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.mtlDevice, sel); this.mtlDevice = (nint)0; }
+        }
+        this.windowLayers.Clear();
+        this.activeLayer = (nint)0;
+        this.initialized = false;
+    }
+}

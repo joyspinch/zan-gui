@@ -1,0 +1,127 @@
+using System.Collections.Generic;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Core;
+
+// 不可变帧包：主层与浮层（Select 下拉 / Modal / Layer 弹层）分层收集后合并，确保浮层永远置顶且优先拦截点击。
+public class FramePacket {
+    public int WidthPx;
+    public int HeightPx;
+    public int Scale;
+    public int TopInsetPx;
+    public Theme Theme;
+    public bool AnimatedBackdrop = true;
+    public List<DrawCmd> Cmds = new List<DrawCmd>();
+    public List<HitRegion> Hits = new List<HitRegion>();
+    public List<NativeChildRect> NativeChildren = new List<NativeChildRect>();
+
+    public FramePacket(int wPx, int hPx, int scale, Theme theme) {
+        this.WidthPx = wPx;
+        this.HeightPx = hPx;
+        this.Scale = scale;
+        this.Theme = theme.Clone();
+    }
+
+    internal static void AddHitTo(List<HitRegion> list, HitKind kind, int x, int y, int w, int h, int slotId, int itemIdx, bool disabled) {
+        HitRegion hr = new HitRegion();
+        hr.Kind = kind;
+        hr.X = x;
+        hr.Y = y;
+        hr.W = w;
+        hr.H = h;
+        hr.SlotId = slotId;
+        hr.ItemIndex = itemIdx;
+        hr.Disabled = disabled;
+        list.Add(hr);
+    }
+
+    internal static void AddTooltipTo(List<HitRegion> list, int x, int y, int w, int h, string text) {
+        if (text == "" || w <= 0 || h <= 0) { return; }
+        HitRegion hr = new HitRegion();
+        hr.Kind = HitKind.Tooltip;
+        hr.X = x;
+        hr.Y = y;
+        hr.W = w;
+        hr.H = h;
+        hr.SlotId = -1;
+        hr.ItemIndex = -1;
+        hr.Tooltip = text;
+        list.Add(hr);
+    }
+
+    public static FramePacket Build(Node root, int wPx, int hPx, int scale, Theme theme, int focusedSlot, int topInsetPx = 0) {
+        FramePacket pkt = new FramePacket(wPx, hPx, scale, theme);
+        pkt.TopInsetPx = topInsetPx;
+        List<DrawCmd> overlayCmds = new List<DrawCmd>();
+        List<HitRegion> overlayHits = new List<HitRegion>();
+        PaintContext mainCtx = new PaintContext(pkt.Cmds);
+        PaintContext overlayCtx = new PaintContext(overlayCmds);
+        WidgetPainter.EmitNode(root, mainCtx, pkt.Hits, overlayCtx, overlayHits, pkt, pkt.Theme, scale > 0 ? scale : 200, focusedSlot);
+        for (int i = 0; i < overlayCmds.Count; i = i + 1) { pkt.Cmds.Add(overlayCmds[i]); }
+        for (int i = 0; i < overlayHits.Count; i = i + 1) { pkt.Hits.Add(overlayHits[i]); }
+        return pkt;
+    }
+
+    internal static void ClipHitsRange(List<HitRegion> list, int startIndex, int clipX, int clipY, int clipW, int clipH) {
+        if (startIndex < 0) { startIndex = 0; }
+        int clipR = clipX + clipW;
+        int clipB = clipY + clipH;
+        for (int i = list.Count - 1; i >= startIndex; i = i - 1) {
+            HitRegion h = list[i];
+            int nx = h.X > clipX ? h.X : clipX;
+            int ny = h.Y > clipY ? h.Y : clipY;
+            int nr = (h.X + h.W) < clipR ? (h.X + h.W) : clipR;
+            int nb = (h.Y + h.H) < clipB ? (h.Y + h.H) : clipB;
+            if (nr <= nx || nb <= ny) {
+                list.RemoveAt(i);
+            } else if (nx != h.X || ny != h.Y || (nr - nx) != h.W || (nb - ny) != h.H) {
+                h.X = nx;
+                h.Y = ny;
+                h.W = nr - nx;
+                h.H = nb - ny;
+                list[i] = h;
+            }
+        }
+    }
+
+    public bool HitTest(int x, int y, out HitRegion found) {
+        for (int i = this.Hits.Count - 1; i >= 0; i = i - 1) {
+            HitRegion h = this.Hits[i];
+            if (h.Kind == HitKind.ScrollArea || h.Kind == HitKind.Tooltip) { continue; }
+            if (x >= h.X && x < h.X + h.W && y >= h.Y && y < h.Y + h.H) {
+                found = h;
+                return true;
+            }
+        }
+        found = new HitRegion();
+        return false;
+    }
+
+    public int HitScrollArea(int x, int y) {
+        for (int i = this.Hits.Count - 1; i >= 0; i = i - 1) {
+            HitRegion h = this.Hits[i];
+            if (x < h.X || x >= h.X + h.W || y < h.Y || y >= h.Y + h.H) { continue; }
+            if (h.Kind == HitKind.ScrollArea) {
+                return h.SlotId;
+            }
+            if (h.Kind == HitKind.Blocker || h.Kind == HitKind.ModalBackdrop || h.Kind == HitKind.LayerDrag) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    public string HitTooltip(int x, int y) {
+        for (int i = this.Hits.Count - 1; i >= 0; i = i - 1) {
+            HitRegion h = this.Hits[i];
+            if (x < h.X || x >= h.X + h.W || y < h.Y || y >= h.Y + h.H) { continue; }
+            if (h.Kind == HitKind.Tooltip && h.Tooltip != "") {
+                return h.Tooltip;
+            }
+            if (h.Kind == HitKind.Blocker || h.Kind == HitKind.ModalBackdrop || h.Kind == HitKind.LayerDrag) {
+                return "";
+            }
+        }
+        return "";
+    }
+}

@@ -1,0 +1,673 @@
+using System;
+using Zan.Gui.Native;
+using Zan.Gui.Overlay;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Core;
+
+// 窗口控件交互事件路由器（点击、滑块/分栏拖拽、清空、下拉/日期/颜色/时间/级联/树选择与滚动）。
+internal static class InteractionRouter {
+    public static void HandleClickSlot(Window w, int slotId) {
+        if (w.Closed) { return; }
+        if (slotId == Window.SysSlotAnimToggle) {
+            w.ToggleAnimatedBackdrop();
+            return;
+        }
+        if (slotId == Window.SysSlotSkinDrawer) {
+            Layer.SkinDrawer(w);
+            return;
+        }
+        if (slotId == Window.SysSlotMinimize) {
+            w.Minimize();
+            return;
+        }
+        if (slotId == Window.SysSlotMaximize) {
+            w.ToggleMaximize();
+            return;
+        }
+        if (slotId == Window.SysSlotClose) {
+            w.Close();
+            return;
+        }
+        if (slotId >= Layer.SlotBase) {
+            int offset = slotId - Layer.SlotBase;
+            int id = offset / 4;
+            int sub = offset % 4;
+            LayerEntry? le = w.FindLayerById(id);
+            if (le == null) { return; }
+            if (le.Kind == LayerKind.SkinDrawer && sub == 1) {
+                w.ToggleAnimatedBackdrop();
+                return;
+            }
+            if (sub == 0) {
+                Action? cancelCb = le.OnCancel;
+                w.CloseLayerById(id);
+                if (cancelCb != null) {
+                    try { cancelCb(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            } else if (sub == 1) {
+                Action? yesCb = le.OnYes;
+                Action<string>? subCb = le.OnSubmit;
+                string val = le.InputText;
+                w.CloseLayerById(id);
+                if (yesCb != null) {
+                    try { yesCb(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (subCb != null) {
+                    try { subCb(val); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            } else if (sub == 2) {
+                Action? cancelCb = le.OnCancel;
+                w.CloseLayerById(id);
+                if (cancelCb != null) {
+                    try { cancelCb(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        if ((node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton) && node.Loading) { return; }
+        if (node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch) {
+            node.Checked = !node.Checked;
+            Action<bool>? onToggle = node.OnToggle;
+            if (onToggle != null) {
+                try { onToggle(node.Checked); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        bool isPopup = node.Kind == NodeKind.Select || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover;
+        if (isPopup || node.Kind == NodeKind.Collapse || node.Kind == NodeKind.Ribbon) {
+            node.Expanded = !node.Expanded;
+            if (isPopup) {
+                if (node.Expanded) {
+                    InteractionRouter.CollapseAllSelects(w, slotId);
+                    if (node.Kind == NodeKind.Select && node.Filterable) {
+                        w.FocusedSlot = slotId;
+                    }
+                } else if (node.Kind == NodeKind.Select) {
+                    node.FilterText = "";
+                }
+            }
+            if (node.Kind == NodeKind.Collapse) {
+                Action<bool>? onToggleC = node.OnToggle;
+                if (onToggleC != null) {
+                    try { onToggleC(node.Expanded); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Modal || node.Kind == NodeKind.Drawer || node.Kind == NodeKind.ContextMenu) {
+            node.Visible = false;
+            Action<bool>? onToggle = node.OnToggle;
+            if (onToggle != null) {
+                try { onToggle(false); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action? handlerM = node.OnClick;
+            if (handlerM != null) {
+                try { handlerM(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        Action? handler = node.OnClick;
+        if (handler == null) { return; }
+        try { handler(); }
+        catch (Exception ex) { w.NotifyError(ex); }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomClick(Window w, int slotId, int mouseX, int mouseY) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        if (node.Kind == NodeKind.Split) {
+            int ratio = node.W > 0 ? ((mouseX - node.X) * 100 / node.W) : 50;
+            if (ratio < 15) { ratio = 15; }
+            if (ratio > 85) { ratio = 85; }
+            if (ratio != node.SplitRatio) {
+                node.SplitRatio = ratio;
+                Action<int>? onSelS = node.OnSelect;
+                if (onSelS != null) {
+                    try { onSelS(ratio); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+            }
+            return;
+        }
+        if (node.Kind == NodeKind.Slider) {
+            int span = node.MaxValue - node.MinValue;
+            if (span <= 0) { span = 100; }
+            int ratio = node.W > 0 ? ((mouseX - node.X) * span / node.W) : 0;
+            int val = node.MinValue + ratio;
+            if (val < node.MinValue) { val = node.MinValue; }
+            if (val > node.MaxValue) { val = node.MaxValue; }
+            node.Value = val;
+            Action<int>? onSel = node.OnSelect;
+            if (onSel != null) {
+                try { onSel(val); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnClick(mouseX - node.X, mouseY - node.Y, node.W, node.H); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        Action? handler = node.OnClick;
+        if (handler != null) {
+            try { handler(); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomMouseDown(Window w, int slotId, int mouseX, int mouseY, int button, int modifiers) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnMouseDown(mouseX - node.X, mouseY - node.Y, node.W, node.H, button, modifiers); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomMouseMove(Window w, int slotId, int mouseX, int mouseY, bool dragging, int modifiers) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnMouseMove(mouseX - node.X, mouseY - node.Y, node.W, node.H, dragging, modifiers); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomMouseUp(Window w, int slotId, int mouseX, int mouseY, int button, int modifiers, bool fireClick) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnMouseUp(mouseX - node.X, mouseY - node.Y, node.W, node.H, button, modifiers); }
+            catch (Exception ex) { w.NotifyError(ex); }
+            if (fireClick) {
+                try { cw.OnClick(mouseX - node.X, mouseY - node.Y, node.W, node.H); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+        }
+        if (fireClick) {
+            Action? handler = node.OnClick;
+            if (handler != null) {
+                try { handler(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomDoubleClick(Window w, int slotId, int mouseX, int mouseY, int modifiers) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnDoubleClick(mouseX - node.X, mouseY - node.Y, node.W, node.H, modifiers); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleCustomWheel(Window w, int slotId, int mouseX, int mouseY, int deltaX, int deltaY, int modifiers) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        CustomWidget? cw = node.Widget;
+        if (cw != null) {
+            try { cw.OnWheel(mouseX - node.X, mouseY - node.Y, node.W, node.H, deltaX, deltaY, modifiers); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleStepDelta(Window w, int slotId, int delta) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Stepper) { return; }
+        int next = node.Value + delta;
+        if (next < node.MinValue) { next = node.MinValue; }
+        if (next > node.MaxValue) { next = node.MaxValue; }
+        node.Value = next;
+        Action<int>? onSel = node.OnSelect;
+        if (onSel != null) {
+            try { onSel(next); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    internal static void CollapseAllSelects(Window w, int exceptSlot) {
+        for (int i = 0; i < w.Slots.Length; i = i + 1) {
+            if (i == exceptSlot) { continue; }
+            Node? n = w.Slots[i];
+            if (n != null && n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover)) {
+                n.Expanded = false;
+                if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
+            }
+        }
+        for (int i = 0; i < w.DynamicSlots.Count; i = i + 1) {
+            Node n = w.DynamicSlots[i];
+            if (n.SlotId == exceptSlot) { continue; }
+            if (n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover)) {
+                n.Expanded = false;
+                if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
+            }
+        }
+    }
+
+    public static void HandleClearSlot(Window w, int slotId) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea) {
+            if (node.ReadOnly) { return; }
+            node.UndoText = node.Text != null ? node.Text : "";
+            node.CaretPos = 0;
+            node.ClearSelection();
+            TextEditor.NotifyTextChanged(w, node, "");
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Select) {
+            node.SelectedIndex = -1;
+            node.Value = -1;
+            node.FilterText = "";
+            node.Expanded = false;
+            Action<int>? onSel = node.OnSelect;
+            if (onSel != null) {
+                try { onSel(-1); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Tag && node.Closable) {
+            node.Visible = false;
+            Action? onClk = node.OnClick;
+            if (onClk != null) {
+                try { onClk(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+        }
+    }
+
+    public static void HandlePopupNav(Window w, int slotId, int delta) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        if (node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.Calendar) {
+            int y; int m; int d;
+            PickerWidget.DecodeDateValue(node, out y, out m, out d);
+            m = m + delta;
+            if (m < 1) { m = 12; y = y - 1; }
+            if (m > 12) { m = 1; y = y + 1; }
+            int maxD = PickerWidget.DaysInMonth(y, m);
+            if (d > maxD) { d = maxD; }
+            node.Value = y * 10000 + m * 100 + d;
+            node.Text = PickerWidget.FormatDate(y, m, d);
+            w.SyncAndPublish();
+            return;
+        }
+        if (node.Kind == NodeKind.Carousel && node.Items.Count > 0) {
+            int cnt = node.Items.Count;
+            int cur = node.SelectedIndex >= 0 && node.SelectedIndex < cnt ? node.SelectedIndex : 0;
+            int nxt = (cur + delta + cnt) % cnt;
+            node.SelectedIndex = nxt;
+            node.Value = nxt;
+            Action<int>? onSelC = node.OnSelect;
+            if (onSelC != null) {
+                try { onSelC(nxt); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+        }
+    }
+
+    public static void HandleSelectList(Window w, int slotId, int itemIdx, int modifiers = 0) {
+        if (w.Closed) { return; }
+        if (slotId >= Layer.SlotBase) {
+            int id = (slotId - Layer.SlotBase) / 4;
+            LayerEntry? le = w.FindLayerById(id);
+            if (le == null) { return; }
+            if (le.Kind == LayerKind.SkinDrawer) {
+                string[] keys = w.DiscoverSkinKeys();
+                if (itemIdx >= 0 && itemIdx < keys.Length) {
+                    w.SetTheme(keys[itemIdx]);
+                }
+                return;
+            }
+            Action<int>? onSelL = le.OnSelect;
+            w.CloseLayerById(id);
+            if (onSelL != null) {
+                try { onSelL(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null) { return; }
+        if (node.Kind == NodeKind.Ribbon) {
+            if (itemIdx >= 1000) {
+                node.Value = itemIdx - 1000;
+            } else {
+                node.SelectedIndex = itemIdx;
+            }
+            Action<int>? onSelR = node.OnSelect;
+            if (onSelR != null) {
+                try { onSelR(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.CheckboxGroup || node.Kind == NodeKind.Transfer) {
+            if (itemIdx < 0 || itemIdx >= node.Items.Count) { return; }
+            node.Value = node.Value ^ (1 << itemIdx);
+            node.SelectedIndex = itemIdx;
+            Action<int>? onSelB = node.OnSelect;
+            if (onSelB != null) {
+                try { onSelB(node.Value); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.ColorPicker) {
+            node.Value = itemIdx;
+            node.Text = PickerWidget.PaletteHex(itemIdx, w.Theme);
+            node.Expanded = false;
+            Action<string>? onChgC = node.OnChange;
+            if (onChgC != null) {
+                try { onChgC(node.Text); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelC = node.OnSelect;
+            if (onSelC != null) {
+                try { onSelC(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.Calendar) {
+            int y; int m; int oldD;
+            PickerWidget.DecodeDateValue(node, out y, out m, out oldD);
+            int maxD = PickerWidget.DaysInMonth(y, m);
+            int day = itemIdx < 1 ? 1 : (itemIdx > maxD ? maxD : itemIdx);
+            node.Value = y * 10000 + m * 100 + day;
+            node.Text = PickerWidget.FormatDate(y, m, day);
+            if (node.Kind == NodeKind.DatePicker) { node.Expanded = false; }
+            Action<string>? onChgD = node.OnChange;
+            if (onChgD != null) {
+                try { onChgD(node.Text); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelD = node.OnSelect;
+            if (onSelD != null) {
+                try { onSelD(node.Value); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.TimePicker) {
+            int mins = itemIdx < 0 ? 540 : itemIdx;
+            int hh = (mins / 60) % 24;
+            int mm = mins % 60;
+            string hStr = hh < 10 ? ("0" + hh.ToString()) : hh.ToString();
+            string mStr = mm < 10 ? ("0" + mm.ToString()) : mm.ToString();
+            node.Value = mins;
+            node.Text = hStr + ":" + mStr;
+            node.Expanded = false;
+            Action<string>? onChgT = node.OnChange;
+            if (onChgT != null) {
+                try { onChgT(node.Text); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelT = node.OnSelect;
+            if (onSelT != null) {
+                try { onSelT(mins); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Cascader) {
+            if (itemIdx >= 1000) {
+                node.Value = itemIdx - 1000;
+                w.SyncAndPublish();
+                return;
+            }
+            if (itemIdx < 0 || itemIdx >= node.Items.Count) { return; }
+            node.SelectedIndex = itemIdx;
+            node.Expanded = false;
+            Action<int>? onSelCas = node.OnSelect;
+            if (onSelCas != null) {
+                try { onSelCas(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Tree && itemIdx >= 0 && itemIdx < node.Items.Count) {
+            string curT = node.Items[itemIdx];
+            int curLvl = (curT.Length >= 2 && curT[1] == ':' && curT[0] >= '0' && curT[0] <= '6') ? ((int)curT[0] - (int)'0') : 0;
+            if (itemIdx + 1 < node.Items.Count && itemIdx < 31) {
+                string nxtT = node.Items[itemIdx + 1];
+                int nxtLvl = (nxtT.Length >= 2 && nxtT[1] == ':' && nxtT[0] >= '0' && nxtT[0] <= '6') ? ((int)nxtT[0] - (int)'0') : 0;
+                if (nxtLvl > curLvl) {
+                    node.Value = node.Value ^ (1 << itemIdx);
+                }
+            }
+        }
+        bool valueIndexed = node.Kind == NodeKind.Pagination || node.Kind == NodeKind.Rating;
+        if (!valueIndexed && (itemIdx < 0 || itemIdx >= node.Items.Count)) { return; }
+        if (node.MultiSelect && (node.Kind == NodeKind.List || node.Kind == NodeKind.Table)) {
+            bool ctrl = (modifiers & NativeEvent.ModCmdCtrl) != 0;
+            bool shift = (modifiers & NativeEvent.ModShift) != 0;
+            if (shift && node.SelectionAnchor >= 0) {
+                node.SelectedIndices.Clear();
+                int a = node.SelectionAnchor < itemIdx ? node.SelectionAnchor : itemIdx;
+                int b = node.SelectionAnchor > itemIdx ? node.SelectionAnchor : itemIdx;
+                for (int k = a; k <= b; k = k + 1) { node.SelectedIndices.Add(k); }
+            } else if (ctrl) {
+                int found = -1;
+                for (int k = 0; k < node.SelectedIndices.Count; k = k + 1) {
+                    if (node.SelectedIndices[k] == itemIdx) { found = k; break; }
+                }
+                if (found >= 0) { node.SelectedIndices.RemoveAt(found); }
+                else { node.SelectedIndices.Add(itemIdx); }
+                node.SelectionAnchor = itemIdx;
+            } else {
+                node.SelectedIndices.Clear();
+                node.SelectedIndices.Add(itemIdx);
+                node.SelectionAnchor = itemIdx;
+            }
+        }
+        node.SelectedIndex = itemIdx;
+        if (valueIndexed || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.Segmented || node.Kind == NodeKind.ButtonGroup || node.Kind == NodeKind.RadioGroup || node.Kind == NodeKind.Select || node.Kind == NodeKind.Breadcrumb || node.Kind == NodeKind.Steps || node.Kind == NodeKind.Carousel) {
+            node.Value = itemIdx;
+        }
+        if (node.Kind == NodeKind.Select) {
+            node.Expanded = false;
+            node.FilterText = "";
+        }
+        if (node.Kind == NodeKind.ContextMenu) {
+            node.Visible = false;
+        }
+        Action<int>? onSelect = node.OnSelect;
+        if (onSelect != null) {
+            try { onSelect(itemIdx); }
+            catch (Exception ex) { w.NotifyError(ex); }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleScrollList(Window w, int slotId, int deltaY) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null) { return; }
+        int prev = node.ScrollY;
+        node.ScrollY = node.ScrollY - deltaY;
+        node.ClampScroll(w.EffectiveScale());
+        if (node.ScrollY != prev) {
+            w.PublishScrollOnly(node);
+        }
+    }
+
+    public static void HandleScrollbarDrag(Window w, int slotId, int mouseY, bool isPress) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        int travel = node.ScrollTrackH - node.ScrollThumbH;
+        if (travel <= 0 || node.ScrollMaxY <= 0) { return; }
+        if (isPress) {
+            if (mouseY >= node.ScrollThumbY && mouseY <= node.ScrollThumbY + node.ScrollThumbH) {
+                // 命中滑块内部：记录抓取偏移，拖动零跳动
+                node.ScrollDragGrabOffset = mouseY - node.ScrollThumbY;
+                return;
+            }
+            // 点击轨道空白区：滑块中心瞬间对齐点击位置并可继续顺滑拖拽
+            node.ScrollDragGrabOffset = node.ScrollThumbH / 2;
+        }
+        int rel = (mouseY - node.ScrollDragGrabOffset) - node.ScrollTrackY;
+        if (rel < 0) { rel = 0; }
+        if (rel > travel) { rel = travel; }
+        int nextScroll = (int)((long)rel * (long)node.ScrollMaxY / (long)travel);
+        if (nextScroll != node.ScrollY) {
+            node.ScrollY = nextScroll;
+            node.ClampScroll(w.EffectiveScale());
+            w.PublishScrollOnly(node);
+        }
+    }
+
+    public static void HandleHScroll(Window w, int slotId, int deltaX) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.ScrollMaxX <= 0) { return; }
+        int prev = node.ScrollX;
+        int next = prev - deltaX;
+        if (next < 0) { next = 0; }
+        if (next > node.ScrollMaxX) { next = node.ScrollMaxX; }
+        if (next != prev) {
+            node.ScrollX = next;
+            w.PublishScrollOnly(node);
+        }
+    }
+
+    public static void HandleHScrollbarDrag(Window w, int slotId, int mouseX, bool isPress) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled) { return; }
+        int travel = node.ScrollTrackW - node.ScrollThumbW;
+        if (travel <= 0 || node.ScrollMaxX <= 0) { return; }
+        if (isPress) {
+            if (mouseX >= node.ScrollThumbX && mouseX <= node.ScrollThumbX + node.ScrollThumbW) {
+                node.HScrollDragGrabOffset = mouseX - node.ScrollThumbX;
+                return;
+            }
+            node.HScrollDragGrabOffset = node.ScrollThumbW / 2;
+        }
+        int rel = (mouseX - node.HScrollDragGrabOffset) - node.ScrollTrackX;
+        if (rel < 0) { rel = 0; }
+        if (rel > travel) { rel = travel; }
+        int nextScroll = (int)((long)rel * (long)node.ScrollMaxX / (long)travel);
+        if (nextScroll != node.ScrollX) {
+            node.ScrollX = nextScroll;
+            w.PublishScrollOnly(node);
+        }
+    }
+
+    public static void HandleListDragReorder(Window w, int slotId, int fromIdx, int mouseY, bool drop) {
+        if (w.Closed) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || !node.Draggable || node.Kind != NodeKind.List) { return; }
+        if (fromIdx < 0 || fromIdx >= node.Items.Count) { return; }
+        int s = w.EffectiveScale();
+        int pad = 6 * s / 100;
+        int rowH = 30 * s / 100;
+        if (rowH < 1) { rowH = 1; }
+        int targetIdx = (mouseY - (node.Y + pad) + node.ScrollY + rowH / 2) / rowH;
+        if (targetIdx < 0) { targetIdx = 0; }
+        if (targetIdx > node.Items.Count) { targetIdx = node.Items.Count; }
+        if (!drop) {
+            if (node.DragFromIndex != fromIdx || node.DragOverIndex != targetIdx) {
+                node.DragFromIndex = fromIdx;
+                node.DragOverIndex = targetIdx;
+                w.PublishScrollOnly(node);
+            }
+            return;
+        }
+        node.DragFromIndex = -1;
+        node.DragOverIndex = -1;
+        int insertAt = targetIdx > fromIdx ? (targetIdx - 1) : targetIdx;
+        if (insertAt < 0) { insertAt = 0; }
+        if (insertAt >= node.Items.Count) { insertAt = node.Items.Count - 1; }
+        if (insertAt != fromIdx) {
+            string item = node.Items[fromIdx];
+            node.Items.RemoveAt(fromIdx);
+            node.Items.Insert(insertAt, item);
+            node.SelectedIndex = insertAt;
+            Action<int, int>? cb = node.OnReorder;
+            if (cb != null) {
+                try { cb(fromIdx, insertAt); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+        }
+        if (!w.Closed) { w.SyncAndPublish(); }
+    }
+
+    public static void HandleTableColResize(Window w, int slotId, int colIdx, int dxPx) {
+        if (w.Closed || dxPx == 0) { return; }
+        Node? node = w.ResolveSlot(slotId);
+        if (node == null || node.Disabled || node.Kind != NodeKind.Table) { return; }
+        int s = w.EffectiveScale();
+        if (s < 50) { s = 100; }
+        int colCount = TableCalendarWidget.SplitPipe(node.Columns).Count;
+        if (colCount <= 0 || colIdx < 0 || colIdx >= colCount) { return; }
+        int padX = 10 * s / 100;
+        int defW = (node.W - padX * 2) * 100 / (colCount * s);
+        if (defW < 40) { defW = 40; }
+        while (node.ColumnWidths.Count < colCount) {
+            node.ColumnWidths.Add(defW);
+        }
+        int curW = node.ColumnWidths[colIdx] > 0 ? node.ColumnWidths[colIdx] : defW;
+        int nextW = curW + (dxPx * 100 / s);
+        if (nextW < 40) { nextW = 40; }
+        if (nextW > 1200) { nextW = 1200; }
+        if (nextW != curW) {
+            node.ColumnWidths[colIdx] = nextW;
+            w.PublishScrollOnly(node);
+        }
+    }
+}

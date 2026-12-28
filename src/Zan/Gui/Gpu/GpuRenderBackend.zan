@@ -1,0 +1,179 @@
+using System;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Gpu;
+
+// 包内分层解耦的 GPU 渲染后端（实现 IRenderBackend）：
+// 将 18 个永恒 2D 图元合批为 GpuQuad 实例流，并通过 GpuTextureAtlas 打包文字字形与图片上传给 Metal / D3D12 / Vulkan。
+public class GpuRenderBackend : IRenderBackend, IDisposable {
+    private IGpuDevice device;
+    public GpuCommandBatch Batch = new GpuCommandBatch();
+    public GpuTextureAtlas Atlas = new GpuTextureAtlas();
+    private Surface? scratchTextSurf;
+    private Surface? scratchSvgSurf;
+    private int frameW;
+    private int frameH;
+    public int TotalFrames;
+
+    public GpuRenderBackend(IGpuDevice device) {
+        this.device = device;
+    }
+
+    public string Name() { return this.device.BackendName(); }
+
+    public void BeginFrame(nint hwnd, int widthPx, int heightPx) {
+        this.frameW = widthPx;
+        this.frameH = heightPx;
+        this.Batch.Reset(widthPx, heightPx);
+        this.device.BeginFrame(hwnd, widthPx, heightPx);
+    }
+
+    public void SetClip(int x, int y, int w, int h) { this.Batch.SetClip(x, y, w, h); }
+    public void ResetClip() { this.Batch.ResetClip(this.frameW, this.frameH); }
+
+    public void Clear(int argb) {
+        this.Batch.Push(GpuQuad.KindRect, 0, 0, this.frameW, this.frameH, 0, argb, 0, 0, 0);
+    }
+
+    public void FillRect(int x, int y, int w, int h, int argb) {
+        this.Batch.Push(GpuQuad.KindRect, x, y, w, h, 0, argb, 0, 0, 0);
+    }
+
+    public void FillRoundRect(int x, int y, int w, int h, int radius, int argb) {
+        this.Batch.Push(GpuQuad.KindRoundRect, x, y, w, h, radius, argb, 0, 0, 0);
+    }
+
+    public void FillLinearGradient(int x, int y, int w, int h, int radius, int topArgb, int botArgb, bool horizontal) {
+        this.Batch.Push(GpuQuad.KindGradient, x, y, w, h, radius, topArgb, botArgb, horizontal ? 1 : 0, 0);
+    }
+
+    public void DrawRoundRectBorder(int x, int y, int w, int h, int radius, int argb) {
+        this.Batch.Push(GpuQuad.KindBorder, x, y, w, h, radius, argb, 0, 1, 0);
+    }
+
+    public void DrawFlowBorder(int x, int y, int w, int h, int radius, int colA, int colB, double phase) {
+        this.Batch.Push(GpuQuad.KindFlowBorder, x, y, w, h, radius, colA, colB, (int)(phase * 1000.0), 0);
+    }
+
+    public void DrawDropShadow(int x, int y, int w, int h, int radius, int blur, int offsetY, int argb) {
+        this.Batch.Push(GpuQuad.KindShadow, x, y, w, h, radius, argb, 0, blur, offsetY);
+    }
+
+    public void BlurRoundRect(int x, int y, int w, int h, int radius, int blurRadius) {
+        this.Batch.Push(GpuQuad.KindBlur, x, y, w, h, radius, 0, 0, blurRadius, 0);
+    }
+
+    public void DrawSpotlight(int x, int y, int w, int h, int radius, int mouseX, int mouseY, int lightRadius, int argb) {
+        this.Batch.Push(GpuQuad.KindSpotlight, x, y, w, h, radius, argb, lightRadius, mouseX, mouseY);
+    }
+
+    public void DrawRadialOrb(int cx, int cy, int radius, int argb, int maxAlpha) {
+        this.Batch.Push(GpuQuad.KindCircle, cx - radius, cy - radius, radius * 2, radius * 2, radius, argb, maxAlpha, 0, 2);
+    }
+
+    public void FillCircle(int cx, int cy, int r, int argb) {
+        this.Batch.Push(GpuQuad.KindCircle, cx - r, cy - r, r * 2, r * 2, r, argb, 0, 0, 0);
+    }
+
+    public void DrawSpinner(int cx, int cy, int r, int thickness, int argb, double phase) {
+        this.Batch.Push(GpuQuad.KindCircle, cx - r, cy - r, r * 2, r * 2, r, argb, thickness, (int)(phase * 1000.0), 1);
+    }
+
+    public void DrawText(int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        if (text == "" || maxW <= 0 || maxH <= 0 || fontSize <= 0) { return; }
+        TextMaskEntry? cached = TextMaskCache.TryGet(text, fontSize, bold);
+        if (cached == null) {
+            if (this.scratchTextSurf == null) { this.scratchTextSurf = new Surface(4, 4); }
+            Surface? srf = this.scratchTextSurf;
+            if (srf != null) { PlatformHost.DrawText(srf, 0, 0, 4, 4, text, argb, fontSize, bold, false); }
+            cached = TextMaskCache.TryGet(text, fontSize, bold);
+        }
+        int p0 = 0;
+        int p1 = 0;
+        int drawX = x;
+        int drawY = y;
+        int drawW = maxW;
+        int drawH = maxH;
+        if (cached != null) {
+            string key = (bold ? "B:" : "R:") + fontSize.ToString() + ":" + text;
+            if (this.Atlas.PackAlphaMask(key, cached.Width, cached.Height, cached.Mask, out p0, out p1)) {
+                drawX = centered ? (x + (maxW - cached.Width) / 2) : x;
+                drawY = y + (maxH - cached.Height) / 2;
+                drawW = cached.Width;
+                drawH = cached.Height;
+            }
+        }
+        this.Batch.Push(GpuQuad.KindTextQuad, drawX, drawY, drawW, drawH, fontSize, argb, 0, p0, p1);
+    }
+
+    public void DrawImage(int x, int y, int w, int h, ImageData? img) {
+        if (img == null || w <= 0 || h <= 0) { return; }
+        int p0 = 0;
+        int p1 = 0;
+        string key = "IMG:" + img.Width.ToString() + "x" + img.Height.ToString() + ":" + (img.Pixels != null && img.Pixels.Length > 0 ? img.Pixels[0].ToString() : "0");
+        this.Atlas.PackImage(key, img, out p0, out p1);
+        this.Batch.Push(GpuQuad.KindImageQuad, x, y, w, h, 0, unchecked((int)0xFFFFFFFFU), 0, p0, p1);
+    }
+
+    public void DrawLine(int x1, int y1, int x2, int y2, int thickness, int argb) {
+        int thk = thickness > 0 ? thickness : 1;
+        int minX = (x1 < x2 ? x1 : x2) - thk - 1;
+        int minY = (y1 < y2 ? y1 : y2) - thk - 1;
+        int maxX = (x1 > x2 ? x1 : x2) + thk + 1;
+        int maxY = (y1 > y2 ? y1 : y2) + thk + 1;
+        int p0 = ((x1 & 0xFFFF) << 16) | (y1 & 0xFFFF);
+        int p1 = ((x2 & 0xFFFF) << 16) | (y2 & 0xFFFF);
+        this.Batch.Push(GpuQuad.KindLine, minX, minY, maxX - minX, maxY - minY, thk, argb, 0, p0, p1);
+    }
+
+    public void DrawPath(int x, int y, int w, int h, string pathOrIcon, int argb, bool fill, int strokeWidth) {
+        if (pathOrIcon == "" || w <= 0 || h <= 0) { return; }
+        int rw = w > 128 ? 128 : w;
+        int rh = h > 128 ? 128 : h;
+        string key = "SVG:" + rw.ToString() + "x" + rh.ToString() + ":" + (fill ? "F" : "S") + strokeWidth.ToString() + ":" + pathOrIcon;
+        int p0;
+        int p1;
+        if (!this.Atlas.TryGet(key, out p0, out p1)) {
+            Surface? existing = this.scratchSvgSurf;
+            if (existing == null || existing.Width() < rw || existing.Height() < rh) {
+                if (existing != null) { existing.Dispose(); }
+                int sw = rw > 64 ? rw : 64;
+                int sh = rh > 64 ? rh : 64;
+                this.scratchSvgSurf = new Surface(sw, sh);
+                existing = this.scratchSvgSurf;
+            }
+            if (existing != null) {
+                existing.ClearClipStack();
+                existing.Clear(0);
+                VectorPath.Rasterize(existing, 0, 0, rw, rh, pathOrIcon, unchecked((int)0xFFFFFFFFU), fill, strokeWidth);
+                this.Atlas.PackSurface(key, existing, rw, rh, out p0, out p1);
+            }
+        }
+        if (p1 != 0) {
+            this.Batch.Push(GpuQuad.KindTextQuad, x, y, w, h, 0, argb, 0, p0, p1);
+        }
+    }
+
+    public void EndFrame(nint hwnd) {
+        this.device.SyncAtlas(this.Atlas);
+        this.device.SubmitBatch(this.Batch.Quads, this.frameW, this.frameH);
+        this.device.EndFrame(hwnd);
+        this.TotalFrames = this.TotalFrames + 1;
+    }
+
+    public void Dispose() {
+        this.Atlas.Dispose();
+        Surface? srf = this.scratchTextSurf;
+        if (srf != null) {
+            srf.Dispose();
+            this.scratchTextSurf = null;
+        }
+        Surface? svgSrf = this.scratchSvgSurf;
+        if (svgSrf != null) {
+            svgSrf.Dispose();
+            this.scratchSvgSurf = null;
+        }
+    }
+}

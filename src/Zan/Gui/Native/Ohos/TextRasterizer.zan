@@ -1,0 +1,160 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Ohos;
+
+// HarmonyOS Native Drawing (libnative_drawing.so: OH_Drawing_Bitmap / Canvas / Font / TextBlob) 原生文字光栅化器（零 #if）。
+public static class TextRasterizer {
+    private static bool initDone;
+    private static bool ready;
+    private static nint fnBmpCreate;
+    private static nint fnBmpDestroy;
+    private static nint fnBmpBuild;
+    private static nint fnBmpPixels;
+    private static nint fnCanvasCreate;
+    private static nint fnCanvasDestroy;
+    private static nint fnCanvasBind;
+    private static nint fnCanvasClear;
+    private static nint fnCanvasAttachBrush;
+    private static nint fnCanvasDrawTextBlob;
+    private static nint fnBrushCreate;
+    private static nint fnBrushDestroy;
+    private static nint fnBrushSetColor;
+    private static nint fnBrushSetAA;
+    private static nint fnFontCreate;
+    private static nint fnFontDestroy;
+    private static nint fnFontSetSize;
+    private static nint fnFontMeasureText;
+    private static nint fnTextBlobCreate;
+    private static nint fnTextBlobDestroy;
+    private static nint formatScratch;
+    private static nint widthOut;
+
+    private static bool EnsureDrawing() {
+        if (TextRasterizer.initDone) { return TextRasterizer.ready; }
+        TextRasterizer.initDone = true;
+        nint lib = Interop.Load("libnative_drawing.so");
+        if (lib == (nint)0) { return false; }
+        TextRasterizer.fnBmpCreate = Interop.Symbol(lib, "OH_Drawing_BitmapCreate");
+        TextRasterizer.fnBmpDestroy = Interop.Symbol(lib, "OH_Drawing_BitmapDestroy");
+        TextRasterizer.fnBmpBuild = Interop.Symbol(lib, "OH_Drawing_BitmapBuild");
+        TextRasterizer.fnBmpPixels = Interop.Symbol(lib, "OH_Drawing_BitmapGetPixels");
+        TextRasterizer.fnCanvasCreate = Interop.Symbol(lib, "OH_Drawing_CanvasCreate");
+        TextRasterizer.fnCanvasDestroy = Interop.Symbol(lib, "OH_Drawing_CanvasDestroy");
+        TextRasterizer.fnCanvasBind = Interop.Symbol(lib, "OH_Drawing_CanvasBind");
+        TextRasterizer.fnCanvasClear = Interop.Symbol(lib, "OH_Drawing_CanvasClear");
+        TextRasterizer.fnCanvasAttachBrush = Interop.Symbol(lib, "OH_Drawing_CanvasAttachBrush");
+        TextRasterizer.fnCanvasDrawTextBlob = Interop.Symbol(lib, "OH_Drawing_CanvasDrawTextBlob");
+        TextRasterizer.fnBrushCreate = Interop.Symbol(lib, "OH_Drawing_BrushCreate");
+        TextRasterizer.fnBrushDestroy = Interop.Symbol(lib, "OH_Drawing_BrushDestroy");
+        TextRasterizer.fnBrushSetColor = Interop.Symbol(lib, "OH_Drawing_BrushSetColor");
+        TextRasterizer.fnBrushSetAA = Interop.Symbol(lib, "OH_Drawing_BrushSetAntiAlias");
+        TextRasterizer.fnFontCreate = Interop.Symbol(lib, "OH_Drawing_FontCreate");
+        TextRasterizer.fnFontDestroy = Interop.Symbol(lib, "OH_Drawing_FontDestroy");
+        TextRasterizer.fnFontSetSize = Interop.Symbol(lib, "OH_Drawing_FontSetTextSize");
+        TextRasterizer.fnFontMeasureText = Interop.Symbol(lib, "OH_Drawing_FontMeasureText");
+        TextRasterizer.fnTextBlobCreate = Interop.Symbol(lib, "OH_Drawing_TextBlobCreateFromString");
+        TextRasterizer.fnTextBlobDestroy = Interop.Symbol(lib, "OH_Drawing_TextBlobDestroy");
+        TextRasterizer.formatScratch = NativeMemory.Alloc(8);
+        TextRasterizer.widthOut = NativeMemory.Alloc(8);
+        if (TextRasterizer.formatScratch != (nint)0) {
+            Marshal.WriteInt32(TextRasterizer.formatScratch, 0, 4); // COLOR_FORMAT_RGBA_8888
+            Marshal.WriteInt32(TextRasterizer.formatScratch, 4, 2); // ALPHA_FORMAT_PREMUL
+        }
+        TextRasterizer.ready = TextRasterizer.fnBmpCreate != (nint)0 && TextRasterizer.fnCanvasCreate != (nint)0 && TextRasterizer.fnTextBlobCreate != (nint)0;
+        return TextRasterizer.ready;
+    }
+
+    public static int MeasureWidth(string text, int fontSize, bool bold) {
+        if (text == null || text == "" || fontSize <= 0) { return 0; }
+        if (!TextRasterizer.EnsureDrawing() || TextRasterizer.fnFontMeasureText == (nint)0) {
+            return text.Length * fontSize * 55 / 100;
+        }
+        nint font = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnFontCreate);
+        if (font == (nint)0) { return text.Length * fontSize * 55 / 100; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text);
+        int result = text.Length * fontSize * 55 / 100;
+        try {
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnFontSetSize, font, (float)fontSize);
+            if (utf8 != (nint)0 && TextRasterizer.widthOut != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnFontMeasureText,
+                    font, utf8, (long)text.Length, 0, (nint)0, TextRasterizer.widthOut);
+                int bits = Marshal.ReadInt32(TextRasterizer.widthOut, 0);
+                if (bits != 0) {
+                    float w = BitConverter.Int32BitsToSingle(bits);
+                    if (w > 0.0f) { result = (int)Math.Ceiling((double)w); }
+                }
+            }
+        } finally {
+            if (utf8 != (nint)0) { Marshal.FreeHGlobal(utf8); }
+            if (TextRasterizer.fnFontDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnFontDestroy, font); }
+        }
+        return result;
+    }
+
+    public static void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        nint pixels = surface.PixelsPtr();
+        int surfW = surface.Width();
+        int surfH = surface.Height();
+        if (pixels == (nint)0 || text == null || text == "" || fontSize <= 0) { return; }
+        if (!TextRasterizer.EnsureDrawing()) { return; }
+
+        int mw = TextRasterizer.MeasureWidth(text, fontSize, bold) + 8;
+        int mh = fontSize + 8;
+        if (mw <= 0 || mh <= 0 || mw > 4096 || mh > 512) { return; }
+
+        nint bmp = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnBmpCreate);
+        nint canvas = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCanvasCreate);
+        nint brush = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnBrushCreate);
+        nint font = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnFontCreate);
+        nint utf8 = Marshal.StringToHGlobalUtf8(text);
+        nint blob = (nint)0;
+        try {
+            if (bmp == (nint)0 || canvas == (nint)0 || brush == (nint)0 || font == (nint)0 || utf8 == (nint)0) { return; }
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnBmpBuild, bmp, (uint)mw, (uint)mh, TextRasterizer.formatScratch);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCanvasBind, canvas, bmp);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCanvasClear, canvas, 0U);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnBrushSetAA, brush, 1);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnBrushSetColor, brush, 0xFFFFFFFFU);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCanvasAttachBrush, canvas, brush);
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnFontSetSize, font, (float)fontSize);
+            blob = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnTextBlobCreate, utf8, font, 0);
+            if (blob == (nint)0) { return; }
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCanvasDrawTextBlob, canvas, blob, 2.0f, (float)(fontSize + 1));
+
+            nint srcPtr = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnBmpPixels, bmp);
+            if (srcPtr == (nint)0) { return; }
+            int dstX = centered ? (x + (maxW - mw) / 2) : x;
+            int dstY = y + (maxH - mh) / 2;
+            int baseA = (argb >> 24) & 255;
+            Span<int> src = new Span<int>(srcPtr, mw * mh);
+            Span<int> dst = new Span<int>(pixels, surfW * surfH);
+            int clipX0 = x > surface.ClipX0() ? x : surface.ClipX0();
+            int clipY0 = y > surface.ClipY0() ? y : surface.ClipY0();
+            int clipX1 = x + maxW < surface.ClipX1() ? x + maxW : surface.ClipX1();
+            int clipY1 = y + maxH < surface.ClipY1() ? y + maxH : surface.ClipY1();
+            for (int sy = 0; sy < mh; sy = sy + 1) {
+                int py = dstY + sy;
+                if (py < clipY0 || py >= clipY1) { continue; }
+                int dRow = py * surfW;
+                int sRow = sy * mw;
+                for (int sx = 0; sx < mw; sx = sx + 1) {
+                    int px = dstX + sx;
+                    if (px < clipX0 || px >= clipX1) { continue; }
+                    int cov = (src[sRow + sx] >> 24) & 255;
+                    if (cov > 0) {
+                        int a = (cov * baseA) / 255;
+                        dst[dRow + px] = Surface.BlendPixel(dst[dRow + px], argb, a);
+                    }
+                }
+            }
+        } finally {
+            if (blob != (nint)0 && TextRasterizer.fnTextBlobDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnTextBlobDestroy, blob); }
+            if (utf8 != (nint)0) { Marshal.FreeHGlobal(utf8); }
+            if (font != (nint)0 && TextRasterizer.fnFontDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnFontDestroy, font); }
+            if (brush != (nint)0 && TextRasterizer.fnBrushDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnBrushDestroy, brush); }
+            if (canvas != (nint)0 && TextRasterizer.fnCanvasDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCanvasDestroy, canvas); }
+            if (bmp != (nint)0 && TextRasterizer.fnBmpDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnBmpDestroy, bmp); }
+        }
+    }
+}

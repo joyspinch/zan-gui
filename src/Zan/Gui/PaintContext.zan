@@ -1,0 +1,420 @@
+using System.Collections.Generic;
+using System.Text;
+using Zan.Gui.Core;
+
+namespace Zan.Gui;
+
+// 开放绘图上下文：供内置组件与所有第三方 CustomWidget 发射 2D 图元与补间动画指令。
+public class PaintContext {
+    private List<DrawCmd> cmds;
+    private int[] clipX0s = new int[16];
+    private int[] clipY0s = new int[16];
+    private int[] clipX1s = new int[16];
+    private int[] clipY1s = new int[16];
+    private int clipDepth;
+    internal bool HasClip;
+    internal int ClipX0;
+    internal int ClipY0;
+    internal int ClipX1;
+    internal int ClipY1;
+
+    internal PaintContext(List<DrawCmd> cmds) {
+        this.cmds = cmds;
+    }
+
+    internal void MergeFrom(List<DrawCmd> other) {
+        for (int i = 0; i < other.Count; i = i + 1) {
+            this.cmds.Add(other[i]);
+        }
+    }
+
+    // 记录完整面板的指令区间。首条遮罩只淡入淡出，面板内的位置、裁剪随内容一起移动。
+    internal int BeginPanel(int slotId, int fromX, int fromY, bool hasShade) {
+        if (slotId < 0) { return -1; }
+        int index = this.cmds.Count;
+        DrawCmd group = new DrawCmd();
+        group.Kind = DrawCmdKind.Panel;
+        group.SlotId = slotId;
+        group.X = fromX;
+        group.Y = fromY;
+        group.Centered = hasShade;
+        this.cmds.Add(group);
+        return index;
+    }
+
+    internal void SetPanelSlide(int index, int distance) {
+        if (index < 0) { return; }
+        DrawCmd group = this.cmds[index];
+        group.X = distance;
+        group.Y = 0;
+        this.cmds[index] = group;
+    }
+
+    internal void EndPanel(int index) {
+        if (index < 0) { return; }
+        DrawCmd group = this.cmds[index];
+        group.W = this.cmds.Count - index - 1;
+        this.cmds[index] = group;
+    }
+
+    public void FillRect(int x, int y, int w, int h, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void FillRoundRect(int x, int y, int w, int h, int radius, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillRoundRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void FillAnimRoundRect(int x, int y, int w, int h, int radius, int color, int slotId, int animProp, int durationMs, bool spring) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillRoundRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius; c.Color = color;
+        c.SlotId = slotId; c.ItemIndex = -1;
+        c.AnimProp = animProp; c.AnimDurationMs = durationMs; c.Spring = spring;
+        this.cmds.Add(c);
+    }
+
+    internal void FillInteractiveRoundRect(int x, int y, int w, int h, int radius, int color, int hoverColor, int slotId, int itemIdx) {
+        this.FillInteractiveRoundRect(x, y, w, h, radius, color, hoverColor, 0, 0, slotId, itemIdx);
+    }
+
+    internal void FillInteractiveRoundRect(int x, int y, int w, int h, int radius, int color, int hoverColor, int activeColor, int durationMs, int slotId, int itemIdx, int colorProp = 10, bool rim = false) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillRoundRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = color; c.HoverColor = hoverColor; c.ActiveColor = activeColor;
+        c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx;
+        c.InteractiveRim = rim; c.AnimProp = colorProp; c.AnimDurationMs = durationMs;
+        this.cmds.Add(c);
+    }
+
+    public void DropShadow(int x, int y, int w, int h, int radius, int blur, int offsetY, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DropShadow;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.FontSize = blur; c.ItemIndex = offsetY; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void LinearGradient(int x, int y, int w, int h, int radius, int colorA, int colorB, bool horizontal) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.LinearGradient;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = colorA; c.HoverColor = colorB; c.Centered = horizontal;
+        this.cmds.Add(c);
+    }
+
+    public void AnimLinearGradient(int x, int y, int w, int h, int radius, int colorA, int colorB, bool horizontal, int slotId, int animProp, int durationMs) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.LinearGradient;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = colorA; c.HoverColor = colorB; c.Centered = horizontal;
+        c.SlotId = slotId; c.ItemIndex = -1;
+        c.AnimProp = animProp; c.AnimDurationMs = durationMs;
+        this.cmds.Add(c);
+    }
+
+    internal void Glaze(int x, int y, int w, int h, int radius, int light, int shade) {
+        if (light == 0 && shade == 0) { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.Glaze;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = light; c.HoverColor = shade;
+        this.cmds.Add(c);
+    }
+
+    public void BorderRoundRect(int x, int y, int w, int h, int radius, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.BorderRoundRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    // 细腻液态玻璃流光细边（仅沿圆角 1-2px 轮廓缓慢游走虹彩微光，绝无大光柱）。
+    public void FlowBorder(int x, int y, int w, int h, int radius, int colorA, int colorB) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FlowBorder;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = colorA; c.HoverColor = colorB;
+        this.cmds.Add(c);
+    }
+
+    // 真毛玻璃背景模糊（由 CSS backdrop-filter: blur(Npx) 驱动）。
+    public void BackdropBlur(int x, int y, int w, int h, int radius, int blurPx) {
+        if (blurPx <= 0) { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.BackdropBlur;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.FontSize = blurPx;
+        this.cmds.Add(c);
+    }
+
+    // 鼠标跟随柔和光晕（由 CSS --interactive-spotlight 驱动，裁切在圆角容器内部）。
+    public void Spotlight(int x, int y, int w, int h, int radius, int color, int spotRadius) {
+        if (color == 0 || spotRadius <= 0) { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.Spotlight;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = color; c.FontSize = spotRadius;
+        this.cmds.Add(c);
+    }
+
+    public void FillCircle(int cx, int cy, int radius, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillCircle;
+        c.X = cx; c.Y = cy; c.Radius = radius; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void FillAnimCircle(int cx, int cy, int radius, int color, int slotId, int animProp, int durationMs, bool spring) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillCircle;
+        c.X = cx; c.Y = cy; c.Radius = radius; c.Color = color;
+        c.SlotId = slotId; c.ItemIndex = -1;
+        c.AnimProp = animProp; c.AnimDurationMs = durationMs; c.Spring = spring;
+        this.cmds.Add(c);
+    }
+
+    public void DrawText(int x, int y, int w, int h, string text, int color, int fontSize, bool bold, bool centered) {
+        if (text == null || text == "") { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawText;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Text = text; c.Color = color; c.FontSize = fontSize;
+        c.Bold = bold; c.Centered = centered;
+        this.cmds.Add(c);
+    }
+
+    // 同宽的横向选项共享一个移动底色。文字保持原位，仅对底色覆盖的部分换色。
+    internal void DrawTextOnMovingFill(int x, int y, int w, int h, string text, int color, int fontSize, bool bold, int slotId) {
+        if (text == null || text == "") { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawText;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Text = text; c.Color = color; c.FontSize = fontSize;
+        c.Bold = bold; c.Centered = true;
+        c.SlotId = slotId; c.ItemIndex = -1; c.AnimProp = 1;
+        this.cmds.Add(c);
+    }
+
+    public void DrawImage(int x, int y, int w, int h, ImageData? image) {
+        if (image == null) { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawImage;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Image = image;
+        this.cmds.Add(c);
+    }
+
+    public void SetClip(int x, int y, int w, int h) {
+        int nx0 = x;
+        int ny0 = y;
+        int nx1 = x + w;
+        int ny1 = y + h;
+        if (this.clipDepth > 0) {
+            if (nx0 < this.ClipX0) { nx0 = this.ClipX0; }
+            if (ny0 < this.ClipY0) { ny0 = this.ClipY0; }
+            if (nx1 > this.ClipX1) { nx1 = this.ClipX1; }
+            if (ny1 > this.ClipY1) { ny1 = this.ClipY1; }
+        }
+        if (this.clipDepth < 16) {
+            this.clipX0s[this.clipDepth] = nx0;
+            this.clipY0s[this.clipDepth] = ny0;
+            this.clipX1s[this.clipDepth] = nx1;
+            this.clipY1s[this.clipDepth] = ny1;
+        }
+        this.clipDepth = this.clipDepth + 1;
+        this.HasClip = true;
+        this.ClipX0 = nx0;
+        this.ClipY0 = ny0;
+        this.ClipX1 = nx1;
+        this.ClipY1 = ny1;
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.SetClip;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        this.cmds.Add(c);
+    }
+
+    public void ResetClip() {
+        if (this.clipDepth > 0) {
+            this.clipDepth = this.clipDepth - 1;
+        }
+        if (this.clipDepth > 0 && this.clipDepth <= 16) {
+            int top = this.clipDepth - 1;
+            this.HasClip = true;
+            this.ClipX0 = this.clipX0s[top];
+            this.ClipY0 = this.clipY0s[top];
+            this.ClipX1 = this.clipX1s[top];
+            this.ClipY1 = this.clipY1s[top];
+        } else {
+            this.HasClip = false;
+        }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.ResetClip;
+        this.cmds.Add(c);
+    }
+
+    public void PulseDot(int x, int y, int w, int h, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.PulseDot;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void Spinner(int cx, int cy, int radius, int thickness, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.Spinner;
+        c.X = cx; c.Y = cy; c.Radius = radius; c.FontSize = thickness; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    public void Caret(int x, int y, int w, int h, int color, int fontSize, string prefixText) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.Caret;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Color = color; c.FontSize = fontSize; c.Text = prefixText;
+        this.cmds.Add(c);
+    }
+
+    public void DrawLine(int x0, int y0, int x1, int y1, int thickness, int color) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawLine;
+        c.X = x0; c.Y = y0; c.W = x1; c.H = y1;
+        c.Radius = thickness; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    // 图标跟随同一槽位的透明底色通道，避免前景与背景同时插值，途中变成同色。
+    internal void DrawPathOnHoverFill(int x, int y, int size, string icon, int color, int onFill, int strokeWidth, int slotId, int itemIdx, int colorProp = 10) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawPath;
+        c.X = x; c.Y = y; c.W = size; c.H = size;
+        c.Text = icon; c.Color = color; c.HoverColor = onFill; c.FontSize = strokeWidth;
+        c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx; c.AnimProp = colorProp;
+        this.cmds.Add(c);
+    }
+
+    public void DrawPath(int x, int y, int w, int h, string iconOrPath, int color, bool fill, int strokeWidth) {
+        if (iconOrPath == null || iconOrPath == "") { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawPath;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Text = iconOrPath; c.Color = color; c.Bold = fill; c.FontSize = strokeWidth;
+        this.cmds.Add(c);
+    }
+
+    // ---- 矢量与画布高级原语（Charts / DataTable / Workflow / CAD / Industrial 共用，直驱 CPU 与 GPU 管线） ----
+    public int MeasureText(string text, int fontSize, bool bold = false) {
+        return Zan.Gui.Native.PlatformHost.MeasureTextWidth(text, fontSize, bold);
+    }
+
+    public void DrawPolyline(int[] xs, int[] ys, int count, int thickness, int color) {
+        if (xs == null || ys == null || count < 2) { return; }
+        int n = count;
+        if (n > xs.Length) { n = xs.Length; }
+        if (n > ys.Length) { n = ys.Length; }
+        for (int i = 0; i + 1 < n; i = i + 1) {
+            this.DrawLine(xs[i], ys[i], xs[i + 1], ys[i + 1], thickness, color);
+        }
+    }
+
+    public void DrawBezier(int x0, int y0, int cx1, int cy1, int cx2, int cy2, int x1, int y1, int thickness, int color, int segments = 20) {
+        int steps = segments < 4 ? 4 : (segments > 64 ? 64 : segments);
+        int px = x0;
+        int py = y0;
+        for (int i = 1; i <= steps; i = i + 1) {
+            double t = (double)i / (double)steps;
+            double mt = 1.0 - t;
+            double mt2 = mt * mt;
+            double t2 = t * t;
+            int nx = (int)(mt2 * mt * (double)x0 + 3.0 * mt2 * t * (double)cx1 + 3.0 * mt * t2 * (double)cx2 + t2 * t * (double)x1 + 0.5);
+            int ny = (int)(mt2 * mt * (double)y0 + 3.0 * mt2 * t * (double)cy1 + 3.0 * mt * t2 * (double)cy2 + t2 * t * (double)y1 + 0.5);
+            this.DrawLine(px, py, nx, ny, thickness, color);
+            px = nx;
+            py = ny;
+        }
+    }
+
+    public void DrawArc(int cx, int cy, int radius, double startDeg, double sweepDeg, int thickness, int color) {
+        if (radius <= 0 || sweepDeg == 0.0) { return; }
+        double absSweep = sweepDeg < 0.0 ? -sweepDeg : sweepDeg;
+        if (absSweep > 360.0) { absSweep = 360.0; sweepDeg = sweepDeg < 0.0 ? -360.0 : 360.0; }
+        int steps = (int)(absSweep / 6.0) + 6;
+        if (steps < 8) { steps = 8; }
+        if (steps > 72) { steps = 72; }
+        double degToRad = 0.017453292519943295;
+        double a0 = startDeg * degToRad;
+        int px = cx + (int)(System.Math.Cos(a0) * (double)radius + 0.5);
+        int py = cy + (int)(System.Math.Sin(a0) * (double)radius + 0.5);
+        for (int i = 1; i <= steps; i = i + 1) {
+            double a = (startDeg + sweepDeg * (double)i / (double)steps) * degToRad;
+            int nx = cx + (int)(System.Math.Cos(a) * (double)radius + 0.5);
+            int ny = cy + (int)(System.Math.Sin(a) * (double)radius + 0.5);
+            this.DrawLine(px, py, nx, ny, thickness, color);
+            px = nx;
+            py = ny;
+        }
+    }
+
+    public void StrokeCircle(int cx, int cy, int radius, int thickness, int color) {
+        this.DrawArc(cx, cy, radius, 0.0, 360.0, thickness, color);
+    }
+
+    public void FillPolygon(int[] xs, int[] ys, int count, int color) {
+        if (xs == null || ys == null || count < 3) { return; }
+        int n = count;
+        if (n > xs.Length) { n = xs.Length; }
+        if (n > ys.Length) { n = ys.Length; }
+        if (n < 3) { return; }
+        int minX = xs[0]; int maxX = xs[0];
+        int minY = ys[0]; int maxY = ys[0];
+        for (int i = 1; i < n; i = i + 1) {
+            if (xs[i] < minX) { minX = xs[i]; }
+            if (xs[i] > maxX) { maxX = xs[i]; }
+            if (ys[i] < minY) { minY = ys[i]; }
+            if (ys[i] > maxY) { maxY = ys[i]; }
+        }
+        int bw = maxX - minX;
+        int bh = maxY - minY;
+        if (bw <= 0 || bh <= 0) { return; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i = i + 1) {
+            double ux = (double)(xs[i] - minX) * 24.0 / (double)bw;
+            double uy = (double)(ys[i] - minY) * 24.0 / (double)bh;
+            sb.Append(i == 0 ? "M " : " L ");
+            sb.Append(ux.ToString());
+            sb.Append(" ");
+            sb.Append(uy.ToString());
+        }
+        sb.Append(" Z");
+        this.DrawPath(minX, minY, bw, bh, sb.ToString(), color, true, 1);
+    }
+
+    public void FillPie(int cx, int cy, int radius, double startDeg, double sweepDeg, int color) {
+        if (radius <= 0 || sweepDeg == 0.0) { return; }
+        double absSweep = sweepDeg < 0.0 ? -sweepDeg : sweepDeg;
+        if (absSweep >= 359.9) {
+            this.FillCircle(cx, cy, radius, color);
+            return;
+        }
+        double degToRad = 0.017453292519943295;
+        double a0 = startDeg * degToRad;
+        double a1 = (startDeg + sweepDeg) * degToRad;
+        double x0 = 12.0 + 12.0 * System.Math.Cos(a0);
+        double y0 = 12.0 + 12.0 * System.Math.Sin(a0);
+        double x1 = 12.0 + 12.0 * System.Math.Cos(a1);
+        double y1 = 12.0 + 12.0 * System.Math.Sin(a1);
+        int largeArc = absSweep > 180.0 ? 1 : 0;
+        int sweepFlag = sweepDeg > 0.0 ? 1 : 0;
+        string d = "M 12 12 L " + x0.ToString() + " " + y0.ToString()
+            + " A 12 12 0 " + largeArc.ToString() + " " + sweepFlag.ToString()
+            + " " + x1.ToString() + " " + y1.ToString() + " Z";
+        this.DrawPath(cx - radius, cy - radius, radius * 2, radius * 2, d, color, true, 1);
+    }
+}

@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Gpu;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+internal class ExtProbeWidget : CustomWidget {
+    public int DownCount;
+    public int MoveCount;
+    public int DragCount;
+    public int UpCount;
+    public int DblCount;
+    public int WheelDy;
+    public int FocusCount;
+    public int BlurCount;
+    public int LastKey;
+    public int LastMods;
+    public int TickCount;
+
+    public ExtProbeWidget() {
+        this.WantsHover = true;
+        this.WantsWheel = true;
+        this.WantsTick = true;
+        this.Focusable = true;
+        this.CursorKind = NativeEvent.CursorCrosshair;
+    }
+
+    public override void Paint(PaintContext ctx, Theme theme, int x, int y, int w, int h, int scale) {
+        int[] xs = new int[4];
+        int[] ys = new int[4];
+        xs[0] = x + 10; ys[0] = y + 40;
+        xs[1] = x + 40; ys[1] = y + 10;
+        xs[2] = x + 80; ys[2] = y + 30;
+        xs[3] = x + 110; ys[3] = y + 15;
+        ctx.DrawPolyline(xs, ys, 4, 2, theme.Accent);
+        ctx.DrawBezier(x + 10, y + 60, x + 40, y + 20, x + 80, y + 80, x + 120, y + 50, 2, theme.Success, 16);
+        ctx.DrawArc(x + 60, y + 60, 28, -90.0, 210.0, 3, theme.Accent);
+        ctx.StrokeCircle(x + 60, y + 60, 34, 1, theme.SurfaceBorder);
+        ctx.FillPolygon(xs, ys, 4, theme.Accent);
+        ctx.FillPie(x + 140, y + 60, 26, 0.0, 135.0, theme.Success);
+        int tw = ctx.MeasureText("Charts", 14, true);
+        if (tw > 0) {
+            ctx.DrawText(x + 8, y + 8, w - 16, 20, "Charts", theme.Text, 14, true, false);
+        }
+    }
+
+    public override void OnMouseDown(int localX, int localY, int widthPx, int heightPx, int button, int modifiers) {
+        this.DownCount = this.DownCount + 1;
+    }
+
+    public override void OnMouseMove(int localX, int localY, int widthPx, int heightPx, bool dragging, int modifiers) {
+        this.MoveCount = this.MoveCount + 1;
+        if (dragging) { this.DragCount = this.DragCount + 1; }
+    }
+
+    public override void OnMouseUp(int localX, int localY, int widthPx, int heightPx, int button, int modifiers) {
+        this.UpCount = this.UpCount + 1;
+    }
+
+    public override void OnDoubleClick(int localX, int localY, int widthPx, int heightPx, int modifiers) {
+        this.DblCount = this.DblCount + 1;
+    }
+
+    public override void OnWheel(int localX, int localY, int widthPx, int heightPx, int deltaX, int deltaY, int modifiers) {
+        this.WheelDy = this.WheelDy + deltaY;
+    }
+
+    public override void OnFocus() { this.FocusCount = this.FocusCount + 1; }
+    public override void OnBlur() { this.BlurCount = this.BlurCount + 1; }
+
+    public override void OnKeyDown(int keyCode, int modifiers) {
+        this.LastKey = keyCode;
+        this.LastMods = modifiers;
+    }
+
+    public override bool OnTick(long nowMs, int deltaMs) {
+        this.TickCount = this.TickCount + 1;
+        return false;
+    }
+}
+
+internal class ExtProbeEmbed : NativeEmbed {
+    public int AttachCount;
+    public int ResizeCount;
+    public int DetachCount;
+
+    public override void OnAttach(nint parentHandle, int x, int y, int w, int h) {
+        this.AttachCount = this.AttachCount + 1;
+        this.Handle = (nint)7777;
+    }
+
+    public override void OnResize(int x, int y, int w, int h) {
+        this.ResizeCount = this.ResizeCount + 1;
+    }
+
+    public override void OnDetach() {
+        this.DetachCount = this.DetachCount + 1;
+        this.Handle = (nint)0;
+    }
+}
+
+public static class Phase1ExtTest {
+    public static bool Run() {
+        Window w = new Window();
+        w.Width = 400;
+        w.Height = 300;
+        w.CustomTitleBar = false;
+
+        ExtProbeWidget cw = new ExtProbeWidget();
+        ExtProbeEmbed emb = new ExtProbeEmbed();
+
+        Node root = new Node(NodeKind.Column);
+        Node cn = new Node(NodeKind.Custom);
+        cn.SlotId = 0;
+        cn.Widget = cw;
+        cn.Flex = 1;
+        Node en = new Node(NodeKind.NativeView);
+        en.SlotId = 1;
+        en.Embed = emb;
+        en.Flex = 1;
+        root.Add(cn);
+        root.Add(en);
+        w.RootNode = root;
+        w.Slots = new Node?[2];
+        w.Slots[0] = cn;
+        w.Slots[1] = en;
+
+        root.Layout(0, 0, 400, 300, 100);
+        FramePacket pkt = FramePacket.Build(root, 400, 300, 100, w.Theme, 0, 0);
+
+        // 1. PaintContext vector primitives + Caret IME tracking on CPU & GPU
+        Surface cpuSurf = new Surface(400, 300);
+        CpuRenderBackend cpu = new CpuRenderBackend(cpuSurf);
+        AnimEngine anim = new AnimEngine();
+        PaintContext caretCtx = new PaintContext(pkt.Cmds);
+        caretCtx.Caret(20, 40, 120, 28, w.Theme.Text, 14, "abc");
+        PlatformHost.ImeCaretH = 0;
+        FrameReplayer.Replay(cpu, (nint)1, pkt, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+        bool imeCaretTracked = PlatformHost.ImeCaretH > 0 && PlatformHost.ImeCaretX > 20;
+        cpuSurf.Dispose();
+
+        MetalGpuDevice mdev = new MetalGpuDevice();
+        GpuRenderBackend gpu = new GpuRenderBackend(mdev);
+        FrameReplayer.Replay(gpu, (nint)1, pkt, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+        bool gpuVectorOk = gpu.Batch.Quads.Count > 20;
+        gpu.Dispose();
+        mdev.Dispose();
+
+        // 2. CustomWidget full interaction + focus/blur + tick
+        w.HandleCustomMouseDown(0, 25, 25, 0, NativeEvent.ModShift);
+        w.HandleCustomMouseMove(0, 35, 30, false, 0);
+        w.HandleCustomMouseMove(0, 45, 35, true, 0);
+        w.HandleCustomMouseUp(0, 45, 35, 0, 0, true);
+        w.HandleCustomDoubleClick(0, 45, 35, 0);
+        w.HandleCustomWheel(0, 45, 35, 0, -120, NativeEvent.ModCmdCtrl);
+        w.HandleFocusSlot(0);
+        w.HandleKeyDown(65, NativeEvent.ModCmdCtrl);
+        w.HandleFocusSlot(-1);
+        w.HasTickingWidgets = true;
+        w.TickCustomWidgets(200L, 16);
+        bool cwOk = cw.DownCount == 1 && cw.MoveCount == 2 && cw.DragCount == 1 && cw.UpCount == 1
+            && cw.DblCount == 1 && cw.WheelDy == -120 && cw.FocusCount == 1 && cw.BlurCount == 1
+            && cw.LastKey == 65 && cw.LastMods == NativeEvent.ModCmdCtrl && cw.TickCount == 1;
+
+        // 3. NativeEmbed OnAttach / OnResize / OnDetach
+        RenderWindowSlot slot = new RenderWindowSlot(99, w, (nint)100, 400, 300, false);
+        NativeChildHost.SyncNativeChildren(slot, pkt.NativeChildren);
+        List<NativeChildRect> resized = new List<NativeChildRect>();
+        NativeChildRect nr2 = pkt.NativeChildren[0];
+        nr2.W = 360;
+        resized.Add(nr2);
+        NativeChildHost.SyncNativeChildren(slot, resized);
+        NativeChildHost.DetachAllNativeChildren(slot);
+        slot.Surface.Dispose();
+        bool embOk = emb.AttachCount == 1 && emb.ResizeCount == 1 && emb.DetachCount == 1 && !emb.Attached;
+
+        w.ReleaseTree();
+
+        if (!imeCaretTracked || !gpuVectorOk || !cwOk || !embOk) {
+            Console.WriteLine("FAIL: Phase1ExtTest ime=" + imeCaretTracked.ToString()
+                + ", gpuVec=" + gpuVectorOk.ToString()
+                + ", cw=" + cwOk.ToString()
+                + ", emb=" + embOk.ToString());
+            return false;
+        }
+        return true;
+    }
+}

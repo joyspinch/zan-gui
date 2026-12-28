@@ -1,0 +1,639 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Render;
+
+// 完整纯 Zan SVG 1.1 矢量路径引擎（支持 M/m, L/l, H/h, V/v, Q/q, T/t, C/c, S/s, A/a, Z/z 及内联 <svg>/<path>）：
+// 内置完整 1,000 枚 Tabler 24x24 高清 SVG 矢量图标（IconCatalog），零第三方依赖；
+// 描边走单通道覆盖率掩码 max 合成（彻底消除曲线/圆弧接点叠色与毛刺），填充走 4x 垂直超采样 + 水平亚像素边缘抗锯齿，
+// 并按 (图标/路径, 宽高, 填充/描边, 线宽) 缓存 256 枚字形级 Alpha 掩码，稳态 60fps 零重复解析与零重光栅化。
+internal class VectorMaskEntry {
+    public int Width;
+    public int Height;
+    public int Pad;
+    public byte[] Mask = new byte[0];
+}
+
+public static class VectorPath {
+    private static object maskCacheLock = new object();
+    private static Dictionary<string, VectorMaskEntry> maskCache = new Dictionary<string, VectorMaskEntry>();
+    private static Func<string, string>? iconResolver = null;
+
+    public static void SetIconResolver(Func<string, string>? resolver) {
+        VectorPath.iconResolver = resolver;
+    }
+
+    public static void ClearCache() {
+        lock (VectorPath.maskCacheLock) {
+            VectorPath.maskCache.Clear();
+        }
+    }
+
+    public static int IconCount() { return IconCatalog.Count(); }
+    public static List<string> IconNames() { return IconCatalog.AllNames(); }
+    public static bool HasIcon(string name) { return IconCatalog.Has(name); }
+
+    public static string ResolveIcon(string nameOrPath) {
+        if (nameOrPath == null || nameOrPath == "") { return ""; }
+        Func<string, string>? res = VectorPath.iconResolver;
+        if (res != null) {
+            string fromRes = res(nameOrPath);
+            if (fromRes != "") { return fromRes; }
+        }
+        if (nameOrPath.Contains("<path") || nameOrPath.Contains("<svg")) {
+            string extracted = VectorPath.ExtractPathsFromSvg(nameOrPath);
+            if (extracted != "") { return extracted; }
+        }
+        return nameOrPath;
+    }
+
+    private static string ExtractPathsFromSvg(string svg) {
+        string acc = "";
+        int i = 0;
+        int len = svg.Length;
+        while (i + 3 < len) {
+            if ((svg[i] == ' ' || svg[i] == '\t' || svg[i] == '\n') && svg[i + 1] == 'd' && svg[i + 2] == '='
+                && (svg[i + 3] == '"' || svg[i + 3] == '\'')) {
+                char q = svg[i + 3];
+                int start = i + 4;
+                int end = start;
+                while (end < len && svg[end] != q) { end = end + 1; }
+                if (end > start) {
+                    string seg = svg.Substring(start, end - start);
+                    acc = acc == "" ? seg : (acc + " " + seg);
+                }
+                i = end + 1;
+                continue;
+            }
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    private static void SkipSep(string s, int i, out int nextIdx) {
+        while (i < s.Length && (s[i] == ' ' || s[i] == ',' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
+            i = i + 1;
+        }
+        nextIdx = i;
+    }
+
+    private static bool HasNextNum(string s, int start) {
+        int i;
+        VectorPath.SkipSep(s, start, out i);
+        if (i >= s.Length) { return false; }
+        char c = s[i];
+        return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.';
+    }
+
+    private static double ParseNum(string s, int start, out int nextIdx) {
+        int i;
+        VectorPath.SkipSep(s, start, out i);
+        bool neg = false;
+        if (i < s.Length && (s[i] == '-' || s[i] == '+')) {
+            neg = s[i] == '-';
+            i = i + 1;
+        }
+        double val = 0.0;
+        while (i < s.Length && s[i] >= '0' && s[i] <= '9') {
+            val = val * 10.0 + (double)((int)s[i] - (int)'0');
+            i = i + 1;
+        }
+        if (i < s.Length && s[i] == '.') {
+            i = i + 1;
+            double frac = 0.1;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9') {
+                val = val + (double)((int)s[i] - (int)'0') * frac;
+                frac = frac * 0.1;
+                i = i + 1;
+            }
+        }
+        if (i < s.Length && (s[i] == 'e' || s[i] == 'E')) {
+            int save = i;
+            i = i + 1;
+            bool eneg = false;
+            if (i < s.Length && (s[i] == '-' || s[i] == '+')) { eneg = s[i] == '-'; i = i + 1; }
+            int exp = 0;
+            bool hasDig = false;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9') {
+                exp = exp * 10 + ((int)s[i] - (int)'0');
+                hasDig = true;
+                i = i + 1;
+            }
+            if (hasDig) {
+                double p = 1.0;
+                for (int k = 0; k < exp && k < 12; k = k + 1) { p = p * 10.0; }
+                val = eneg ? (val / p) : (val * p);
+            } else {
+                i = save;
+            }
+        }
+        nextIdx = i;
+        return neg ? -val : val;
+    }
+
+    private static int ParseFlag(string s, int start, out int nextIdx) {
+        int i;
+        VectorPath.SkipSep(s, start, out i);
+        if (i < s.Length && (s[i] == '0' || s[i] == '1')) {
+            nextIdx = i + 1;
+            return s[i] == '1' ? 1 : 0;
+        }
+        nextIdx = i;
+        return 0;
+    }
+
+    private static void EmitSeg(
+        Surface surf, byte[]? covMask, int maskX, int maskY, int maskW, int maskH,
+        double ox, double oy, double sx, double sy,
+        double x0, double y0, double x1, double y1,
+        double sw, int argb, bool fill, List<double> polyX, List<double> polyY
+    ) {
+        double ax0 = ox + x0 * sx;
+        double ay0 = oy + y0 * sy;
+        double ax1 = ox + x1 * sx;
+        double ay1 = oy + y1 * sy;
+        if (!fill) {
+            if (covMask != null) {
+                SurfaceBlurAndLines.RasterizeLineToMask(covMask, maskW, maskH, ax0 - (double)maskX, ay0 - (double)maskY, ax1 - (double)maskX, ay1 - (double)maskY, sw);
+            } else {
+                surf.DrawLineF(ax0, ay0, ax1, ay1, sw, argb);
+            }
+        }
+        polyX.Add(ax1);
+        polyY.Add(ay1);
+    }
+
+    // 标准 W3C SVG 1.1 F.6.5 椭圆弧端点转圆心参数化光栅化
+    private static void EmitArc(
+        Surface surf, byte[]? covMask, int maskX, int maskY, int maskW, int maskH,
+        double ox, double oy, double sx, double sy,
+        double x1, double y1, double rxIn, double ryIn, double phiDeg,
+        int largeArc, int sweep, double x2, double y2,
+        double sw, int argb, bool fill, List<double> polyX, List<double> polyY
+    ) {
+        double dx2 = (x1 - x2) * 0.5;
+        double dy2 = (y1 - y2) * 0.5;
+        if (Math.Abs(dx2) < 0.0001 && Math.Abs(dy2) < 0.0001) { return; }
+        double rx = Math.Abs(rxIn);
+        double ry = Math.Abs(ryIn);
+        if (rx < 0.0001 || ry < 0.0001) {
+            VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, x1, y1, x2, y2, sw, argb, fill, polyX, polyY);
+            return;
+        }
+        double phi = phiDeg * 3.141592653589793 / 180.0;
+        double cosPhi = Math.Cos(phi);
+        double sinPhi = Math.Sin(phi);
+        double x1p = cosPhi * dx2 + sinPhi * dy2;
+        double y1p = -sinPhi * dx2 + cosPhi * dy2;
+        double rx2 = rx * rx;
+        double ry2 = ry * ry;
+        double x1p2 = x1p * x1p;
+        double y1p2 = y1p * y1p;
+        double lam = x1p2 / rx2 + y1p2 / ry2;
+        if (lam > 1.0) {
+            double sLam = Math.Sqrt(lam);
+            rx = rx * sLam;
+            ry = ry * sLam;
+            rx2 = rx * rx;
+            ry2 = ry * ry;
+        }
+        double num = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2;
+        double den = rx2 * y1p2 + ry2 * x1p2;
+        double coef = den > 0.000001 ? Math.Sqrt(num > 0.0 ? (num / den) : 0.0) : 0.0;
+        if (largeArc == sweep) { coef = -coef; }
+        double cxp = coef * (rx * y1p / ry);
+        double cyp = coef * (-(ry * x1p / rx));
+        double cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5;
+        double cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5;
+
+        double ux = (x1p - cxp) / rx;
+        double uy = (y1p - cyp) / ry;
+        double vx = (-x1p - cxp) / rx;
+        double vy = (-y1p - cyp) / ry;
+        double theta1 = Math.Atan2(uy, ux);
+        double theta2 = Math.Atan2(vy, vx);
+        double dTheta = theta2 - theta1;
+        double twoPi = 6.283185307179586;
+        if (sweep == 0 && dTheta > 0.0) { dTheta = dTheta - twoPi; }
+        else if (sweep == 1 && dTheta < 0.0) { dTheta = dTheta + twoPi; }
+        if (Math.Abs(dTheta) < 0.0001) { dTheta = sweep == 1 ? twoPi : -twoPi; }
+
+        int steps = (int)(Math.Abs(dTheta) * 9.0) + 8;
+        if (steps < 12) { steps = 12; }
+        if (steps > 48) { steps = 48; }
+        double px0 = x1;
+        double py0 = y1;
+        for (int k = 1; k <= steps; k = k + 1) {
+            double ang = theta1 + dTheta * (double)k / (double)steps;
+            double ca = Math.Cos(ang);
+            double sa = Math.Sin(ang);
+            double nx = cosPhi * rx * ca - sinPhi * ry * sa + cx;
+            double ny = sinPhi * rx * ca + cosPhi * ry * sa + cy;
+            VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, px0, py0, nx, ny, sw, argb, fill, polyX, polyY);
+            px0 = nx;
+            py0 = ny;
+        }
+    }
+
+    public static void Rasterize(Surface surf, int x, int y, int w, int h, string nameOrPath, int argb, bool fill, int strokeWidth) {
+        if (nameOrPath == null || nameOrPath == "" || w <= 2 || h <= 2) { return; }
+        double sw = strokeWidth > 0 ? (double)strokeWidth : ((double)w / 12.0);
+        if (sw < 1.2) { sw = 1.2; }
+        if (sw > 8.0) { sw = 8.0; }
+        int pad = fill ? 1 : ((int)Math.Ceiling(sw) + 3);
+        int maskW = w + pad * 2;
+        int maskH = h + pad * 2;
+        bool cacheable = maskW > 0 && maskH > 0 && maskW <= 128 && maskH <= 128;
+        string cacheKey = "";
+        if (cacheable) {
+            cacheKey = nameOrPath + "|" + w.ToString() + "|" + h.ToString() + (fill ? "|F|" : "|S|") + strokeWidth.ToString();
+            VectorMaskEntry? hit = null;
+            lock (VectorPath.maskCacheLock) {
+                VectorMaskEntry found;
+                if (VectorPath.maskCache.TryGetValue(cacheKey, out found)) {
+                    hit = found;
+                }
+            }
+            if (hit != null) {
+                surf.BlitAlphaMask(x - hit.Pad, y - hit.Pad, hit.Width, hit.Height, hit.Width, hit.Height, hit.Mask, argb, false);
+                return;
+            }
+        }
+
+        string d = VectorPath.ResolveIcon(nameOrPath);
+        if (d == "") { return; }
+        double sx = (double)w / 24.0;
+        double sy = (double)h / 24.0;
+        double ox = (double)x;
+        double oy = (double)y;
+        int maskX = x - pad;
+        int maskY = y - pad;
+
+        // 描边使用局部覆盖率掩码（max 合并）；可缓存尺寸直接分配持久化掩码入缓存，稳态零重复光栅化
+        byte[]? covMask = null;
+        if (!fill && maskW > 0 && maskH > 0 && maskW <= 256 && maskH <= 256) {
+            covMask = cacheable ? new byte[maskW * maskH] : surf.RentPathCov(maskW * maskH);
+        }
+
+        List<double> polyX = new List<double>();
+        List<double> polyY = new List<double>();
+        List<int> subStarts = new List<int>();
+
+        double curX = 0.0; double curY = 0.0;
+        double startX = 0.0; double startY = 0.0;
+        double lastCtrlX = 0.0; double lastCtrlY = 0.0;
+        char prevCmd = ' ';
+        int i = 0;
+        char cmd = 'M';
+        while (i < d.Length) {
+            VectorPath.SkipSep(d, i, out i);
+            if (i >= d.Length) { break; }
+            char ch = d[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+                cmd = ch;
+                i = i + 1;
+                if (cmd == 'Z' || cmd == 'z') {
+                    VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, curX, curY, startX, startY, sw, argb, fill, polyX, polyY);
+                    curX = startX; curY = startY;
+                    prevCmd = cmd;
+                    continue;
+                }
+            } else if (!VectorPath.HasNextNum(d, i)) {
+                i = i + 1;
+                continue;
+            }
+
+            if (cmd == 'M' || cmd == 'm') {
+                int ni;
+                double nx = VectorPath.ParseNum(d, i, out ni);
+                double ny = VectorPath.ParseNum(d, ni, out i);
+                curX = cmd == 'm' ? curX + nx : nx;
+                curY = cmd == 'm' ? curY + ny : ny;
+                startX = curX; startY = curY;
+                subStarts.Add(polyX.Count);
+                polyX.Add(ox + curX * sx);
+                polyY.Add(oy + curY * sy);
+                prevCmd = cmd;
+                cmd = cmd == 'm' ? 'l' : 'L';
+            } else if (cmd == 'L' || cmd == 'l') {
+                int ni;
+                double nx = VectorPath.ParseNum(d, i, out ni);
+                double ny = VectorPath.ParseNum(d, ni, out i);
+                double tx = cmd == 'l' ? curX + nx : nx;
+                double ty = cmd == 'l' ? curY + ny : ny;
+                VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, curX, curY, tx, ty, sw, argb, fill, polyX, polyY);
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'H' || cmd == 'h') {
+                double nx = VectorPath.ParseNum(d, i, out i);
+                double tx = cmd == 'h' ? curX + nx : nx;
+                VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, curX, curY, tx, curY, sw, argb, fill, polyX, polyY);
+                curX = tx;
+                prevCmd = cmd;
+            } else if (cmd == 'V' || cmd == 'v') {
+                double ny = VectorPath.ParseNum(d, i, out i);
+                double ty = cmd == 'v' ? curY + ny : ny;
+                VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, curX, curY, curX, ty, sw, argb, fill, polyX, polyY);
+                curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'Q' || cmd == 'q') {
+                int n1; int n2; int n3;
+                double cx = VectorPath.ParseNum(d, i, out n1);
+                double cy = VectorPath.ParseNum(d, n1, out n2);
+                double tx = VectorPath.ParseNum(d, n2, out n3);
+                double ty = VectorPath.ParseNum(d, n3, out i);
+                if (cmd == 'q') { cx = curX + cx; cy = curY + cy; tx = curX + tx; ty = curY + ty; }
+                double px0 = curX; double py0 = curY;
+                int steps = 16;
+                for (int s = 1; s <= steps; s = s + 1) {
+                    double t = (double)s / (double)steps;
+                    double mt = 1.0 - t;
+                    double qx = mt * mt * curX + 2.0 * mt * t * cx + t * t * tx;
+                    double qy = mt * mt * curY + 2.0 * mt * t * cy + t * t * ty;
+                    VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, px0, py0, qx, qy, sw, argb, fill, polyX, polyY);
+                    px0 = qx; py0 = qy;
+                }
+                lastCtrlX = cx; lastCtrlY = cy;
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'T' || cmd == 't') {
+                int n1;
+                double tx = VectorPath.ParseNum(d, i, out n1);
+                double ty = VectorPath.ParseNum(d, n1, out i);
+                if (cmd == 't') { tx = curX + tx; ty = curY + ty; }
+                bool prevQ = prevCmd == 'Q' || prevCmd == 'q' || prevCmd == 'T' || prevCmd == 't';
+                double cx = prevQ ? (2.0 * curX - lastCtrlX) : curX;
+                double cy = prevQ ? (2.0 * curY - lastCtrlY) : curY;
+                double px0 = curX; double py0 = curY;
+                int steps = 16;
+                for (int s = 1; s <= steps; s = s + 1) {
+                    double t = (double)s / (double)steps;
+                    double mt = 1.0 - t;
+                    double qx = mt * mt * curX + 2.0 * mt * t * cx + t * t * tx;
+                    double qy = mt * mt * curY + 2.0 * mt * t * cy + t * t * ty;
+                    VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, px0, py0, qx, qy, sw, argb, fill, polyX, polyY);
+                    px0 = qx; py0 = qy;
+                }
+                lastCtrlX = cx; lastCtrlY = cy;
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'C' || cmd == 'c') {
+                int n1; int n2; int n3; int n4; int n5;
+                double c1x = VectorPath.ParseNum(d, i, out n1);
+                double c1y = VectorPath.ParseNum(d, n1, out n2);
+                double c2x = VectorPath.ParseNum(d, n2, out n3);
+                double c2y = VectorPath.ParseNum(d, n3, out n4);
+                double tx = VectorPath.ParseNum(d, n4, out n5);
+                double ty = VectorPath.ParseNum(d, n5, out i);
+                if (cmd == 'c') {
+                    c1x = curX + c1x; c1y = curY + c1y;
+                    c2x = curX + c2x; c2y = curY + c2y;
+                    tx = curX + tx; ty = curY + ty;
+                }
+                double px0 = curX; double py0 = curY;
+                int steps = 20;
+                for (int s = 1; s <= steps; s = s + 1) {
+                    double t = (double)s / (double)steps;
+                    double mt = 1.0 - t;
+                    double mt2 = mt * mt;
+                    double t2 = t * t;
+                    double bx = mt2 * mt * curX + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * tx;
+                    double by = mt2 * mt * curY + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * ty;
+                    VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, px0, py0, bx, by, sw, argb, fill, polyX, polyY);
+                    px0 = bx; py0 = by;
+                }
+                lastCtrlX = c2x; lastCtrlY = c2y;
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'S' || cmd == 's') {
+                int n1; int n2; int n3;
+                double c2x = VectorPath.ParseNum(d, i, out n1);
+                double c2y = VectorPath.ParseNum(d, n1, out n2);
+                double tx = VectorPath.ParseNum(d, n2, out n3);
+                double ty = VectorPath.ParseNum(d, n3, out i);
+                if (cmd == 's') { c2x = curX + c2x; c2y = curY + c2y; tx = curX + tx; ty = curY + ty; }
+                bool prevC = prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's';
+                double c1x = prevC ? (2.0 * curX - lastCtrlX) : curX;
+                double c1y = prevC ? (2.0 * curY - lastCtrlY) : curY;
+                double px0 = curX; double py0 = curY;
+                int steps = 20;
+                for (int s = 1; s <= steps; s = s + 1) {
+                    double t = (double)s / (double)steps;
+                    double mt = 1.0 - t;
+                    double mt2 = mt * mt;
+                    double t2 = t * t;
+                    double bx = mt2 * mt * curX + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * tx;
+                    double by = mt2 * mt * curY + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * ty;
+                    VectorPath.EmitSeg(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, px0, py0, bx, by, sw, argb, fill, polyX, polyY);
+                    px0 = bx; py0 = by;
+                }
+                lastCtrlX = c2x; lastCtrlY = c2y;
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else if (cmd == 'A' || cmd == 'a') {
+                int n1; int n2; int n3; int n4; int n5; int n6;
+                double rx = VectorPath.ParseNum(d, i, out n1);
+                double ry = VectorPath.ParseNum(d, n1, out n2);
+                double rot = VectorPath.ParseNum(d, n2, out n3);
+                int largeArc = VectorPath.ParseFlag(d, n3, out n4);
+                int sweep = VectorPath.ParseFlag(d, n4, out n5);
+                double tx = VectorPath.ParseNum(d, n5, out n6);
+                double ty = VectorPath.ParseNum(d, n6, out i);
+                if (cmd == 'a') { tx = curX + tx; ty = curY + ty; }
+                VectorPath.EmitArc(surf, covMask, maskX, maskY, maskW, maskH, ox, oy, sx, sy, curX, curY, rx, ry, rot, largeArc, sweep, tx, ty, sw, argb, fill, polyX, polyY);
+                curX = tx; curY = ty;
+                prevCmd = cmd;
+            } else {
+                int ni;
+                double skip = VectorPath.ParseNum(d, i, out ni);
+                if (ni == i) { i = i + 1; } else { i = ni; }
+            }
+        }
+
+        if (covMask != null) {
+            if (cacheable) {
+                VectorPath.PutMaskCache(cacheKey, maskW, maskH, pad, covMask);
+            }
+            surf.BlitAlphaMask(maskX, maskY, maskW, maskH, maskW, maskH, covMask, argb, false);
+        }
+        if (fill && polyX.Count >= 3) {
+            if (cacheable) {
+                byte[] fillMask = new byte[maskW * maskH];
+                VectorPath.FillPolygonToMask(fillMask, maskX, maskY, maskW, maskH, polyX, polyY, subStarts);
+                VectorPath.PutMaskCache(cacheKey, maskW, maskH, pad, fillMask);
+                surf.BlitAlphaMask(maskX, maskY, maskW, maskH, maskW, maskH, fillMask, argb, false);
+            } else {
+                VectorPath.FillPolygonScanline(surf, polyX, polyY, subStarts, x, y, w, h, argb);
+            }
+        }
+    }
+
+    private static void PutMaskCache(string key, int mw, int mh, int pad, byte[] mask) {
+        VectorMaskEntry entry = new VectorMaskEntry();
+        entry.Width = mw;
+        entry.Height = mh;
+        entry.Pad = pad;
+        entry.Mask = mask;
+        lock (VectorPath.maskCacheLock) {
+            if (VectorPath.maskCache.Count >= 256) { VectorPath.maskCache.Clear(); }
+            VectorPath.maskCache[key] = entry;
+        }
+    }
+
+    // 4x 垂直超采样 + 水平亚像素边缘覆盖写入可缓存单通道掩码（首次光栅化后稳态 O(1) Blit）
+    private static void FillPolygonToMask(byte[] mask, int maskX, int maskY, int maskW, int maskH, List<double> xs, List<double> ys, List<int> subStarts) {
+        int n = xs.Count;
+        int[] rowCov = new int[maskW];
+        List<double> nodes = new List<double>();
+        int subCount = subStarts.Count;
+        for (int my = 0; my < maskH; my = my + 1) {
+            for (int c = 0; c < maskW; c = c + 1) { rowCov[c] = 0; }
+            int py = maskY + my;
+            for (int sub = 0; sub < 4; sub = sub + 1) {
+                double fy = (double)py + ((double)sub + 0.5) * 0.25;
+                nodes.Clear();
+                if (subCount <= 1) {
+                    int j = n - 1;
+                    for (int i = 0; i < n; i = i + 1) {
+                        if ((ys[i] < fy && ys[j] >= fy) || (ys[j] < fy && ys[i] >= fy)) {
+                            double ix = xs[i] + (fy - ys[i]) / (ys[j] - ys[i]) * (xs[j] - xs[i]);
+                            nodes.Add(ix);
+                        }
+                        j = i;
+                    }
+                } else {
+                    for (int s = 0; s < subCount; s = s + 1) {
+                        int st = subStarts[s];
+                        int ed = (s + 1 < subCount) ? subStarts[s + 1] : n;
+                        if (ed - st < 3) { continue; }
+                        int j = ed - 1;
+                        for (int i = st; i < ed; i = i + 1) {
+                            if ((ys[i] < fy && ys[j] >= fy) || (ys[j] < fy && ys[i] >= fy)) {
+                                double ix = xs[i] + (fy - ys[i]) / (ys[j] - ys[i]) * (xs[j] - xs[i]);
+                                nodes.Add(ix);
+                            }
+                            j = i;
+                        }
+                    }
+                }
+                for (int a = 1; a < nodes.Count; a = a + 1) {
+                    double key = nodes[a];
+                    int b = a - 1;
+                    while (b >= 0 && nodes[b] > key) {
+                        nodes[b + 1] = nodes[b];
+                        b = b - 1;
+                    }
+                    nodes[b + 1] = key;
+                }
+                for (int k = 0; k + 1 < nodes.Count; k = k + 2) {
+                    double lx = nodes[k];
+                    double rx = nodes[k + 1];
+                    int ix0 = (int)Math.Floor(lx);
+                    int ix1 = (int)Math.Floor(rx);
+                    if (ix0 < maskX) { ix0 = maskX; }
+                    if (ix1 >= maskX + maskW) { ix1 = maskX + maskW - 1; }
+                    for (int px = ix0; px <= ix1; px = px + 1) {
+                        double left = (double)px > lx ? (double)px : lx;
+                        double right = (double)(px + 1) < rx ? (double)(px + 1) : rx;
+                        if (right > left) {
+                            rowCov[px - maskX] = rowCov[px - maskX] + (int)((right - left) * 64.0 + 0.5);
+                        }
+                    }
+                }
+            }
+            int mRow = my * maskW;
+            for (int c = 0; c < maskW; c = c + 1) {
+                int cov = rowCov[c];
+                if (cov > 0) {
+                    if (cov > 255) { cov = 255; }
+                    mask[mRow + c] = (byte)cov;
+                }
+            }
+        }
+    }
+
+    // 4x 垂直超采样 + 水平亚像素边缘覆盖抗锯齿扫描线填充（按子路径独立闭合，彻底消除多子路径伪线与毛刺）
+    private static void FillPolygonScanline(Surface surf, List<double> xs, List<double> ys, List<int> subStarts, int bx, int by, int bw, int bh, int argb) {
+        int n = xs.Count;
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0 || bw <= 0 || bh <= 0) { return; }
+        int y0 = by < surf.ClipY0() ? surf.ClipY0() : by;
+        int y1 = by + bh > surf.ClipY1() ? surf.ClipY1() : by + bh;
+        int x0 = bx < surf.ClipX0() ? surf.ClipX0() : bx;
+        int x1 = bx + bw > surf.ClipX1() ? surf.ClipX1() : bx + bw;
+        if (x0 >= x1 || y0 >= y1) { return; }
+        int spanW = x1 - x0;
+        int[] rowCov = new int[spanW];
+        List<double> nodes = new List<double>();
+        Span<int> buf = new Span<int>(surf.PixelsPtr(), surf.Width() * surf.Height());
+        int surfW = surf.Width();
+        int subCount = subStarts.Count;
+        for (int py = y0; py < y1; py = py + 1) {
+            for (int c = 0; c < spanW; c = c + 1) { rowCov[c] = 0; }
+            for (int sub = 0; sub < 4; sub = sub + 1) {
+                double fy = (double)py + ((double)sub + 0.5) * 0.25;
+                nodes.Clear();
+                if (subCount <= 1) {
+                    int j = n - 1;
+                    for (int i = 0; i < n; i = i + 1) {
+                        if ((ys[i] < fy && ys[j] >= fy) || (ys[j] < fy && ys[i] >= fy)) {
+                            double ix = xs[i] + (fy - ys[i]) / (ys[j] - ys[i]) * (xs[j] - xs[i]);
+                            nodes.Add(ix);
+                        }
+                        j = i;
+                    }
+                } else {
+                    for (int s = 0; s < subCount; s = s + 1) {
+                        int st = subStarts[s];
+                        int ed = (s + 1 < subCount) ? subStarts[s + 1] : n;
+                        if (ed - st < 3) { continue; }
+                        int j = ed - 1;
+                        for (int i = st; i < ed; i = i + 1) {
+                            if ((ys[i] < fy && ys[j] >= fy) || (ys[j] < fy && ys[i] >= fy)) {
+                                double ix = xs[i] + (fy - ys[i]) / (ys[j] - ys[i]) * (xs[j] - xs[i]);
+                                nodes.Add(ix);
+                            }
+                            j = i;
+                        }
+                    }
+                }
+                for (int a = 1; a < nodes.Count; a = a + 1) {
+                    double key = nodes[a];
+                    int b = a - 1;
+                    while (b >= 0 && nodes[b] > key) {
+                        nodes[b + 1] = nodes[b];
+                        b = b - 1;
+                    }
+                    nodes[b + 1] = key;
+                }
+                for (int k = 0; k + 1 < nodes.Count; k = k + 2) {
+                    double lx = nodes[k];
+                    double rx = nodes[k + 1];
+                    int ix0 = (int)Math.Floor(lx);
+                    int ix1 = (int)Math.Floor(rx);
+                    if (ix0 < x0) { ix0 = x0; }
+                    if (ix1 >= x1) { ix1 = x1 - 1; }
+                    for (int px = ix0; px <= ix1; px = px + 1) {
+                        double left = (double)px > lx ? (double)px : lx;
+                        double right = (double)(px + 1) < rx ? (double)(px + 1) : rx;
+                        if (right > left) {
+                            rowCov[px - x0] = rowCov[px - x0] + (int)((right - left) * 64.0 + 0.5);
+                        }
+                    }
+                }
+            }
+            int rowOff = py * surfW;
+            for (int c = 0; c < spanW; c = c + 1) {
+                int cov = rowCov[c];
+                if (cov > 0) {
+                    if (cov > 256) { cov = 256; }
+                    int a = (cov * baseA) >> 8;
+                    if (a > 0) {
+                        buf[rowOff + x0 + c] = Surface.BlendPixel(buf[rowOff + x0 + c], argb, a);
+                    }
+                }
+            }
+        }
+    }
+}

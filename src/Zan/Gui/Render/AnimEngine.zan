@@ -1,0 +1,266 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+using Zan.Gui.Core;
+
+namespace Zan.Gui.Render;
+
+// 渲染线程轻量级动效引擎（零组件耦合）：负责属性缓动/弹簧补间、RGBA 色彩平滑过渡与点击涟漪。
+public class AnimEngine {
+    private Dictionary<long, AnimChannel> floats = new Dictionary<long, AnimChannel>();
+    private Dictionary<long, int> colorStart = new Dictionary<long, int>();
+    private Dictionary<long, int> colorTarget = new Dictionary<long, int>();
+    private Dictionary<long, long> colorStartMs = new Dictionary<long, long>();
+    private Dictionary<long, int> colorDurMs = new Dictionary<long, int>();
+    private List<RippleState> ripples = new List<RippleState>();
+    internal List<PanelMotion> Panels = new List<PanelMotion>();
+    private List<DrawCmd>? panelCommands;
+    private int panelWidth;
+    private int panelHeight;
+    private int panelScale;
+    private int paletteBg;
+    private int paletteText;
+    private int paletteAccent;
+    public bool ActiveThisFrame;
+
+    public bool HasAnimatingPanelsOrRipples() {
+        if (this.ripples.Count > 0) { return true; }
+        for (int i = 0; i < this.Panels.Count; i = i + 1) {
+            if (this.Panels[i].Closing || this.Panels[i].Progress < 1.0) { return true; }
+        }
+        return false;
+    }
+
+    internal PanelMotion? FindPanel(int slot) {
+        for (int i = 0; i < this.Panels.Count; i = i + 1) {
+            if (this.Panels[i].Slot == slot) { return this.Panels[i]; }
+        }
+        return null;
+    }
+
+    internal bool BlocksPointer(int x, int y) {
+        for (int i = 0; i < this.Panels.Count; i = i + 1) {
+            if (this.Panels[i].Blocks(x, y)) { return true; }
+        }
+        return false;
+    }
+
+    private void CollectPanels(FramePacket pkt, long now) {
+        this.panelCommands = pkt.Cmds;
+        for (int i = 0; i < this.Panels.Count; i = i + 1) { this.Panels[i].Seen = false; }
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            if (pkt.Cmds[i].Kind != DrawCmdKind.Panel) { continue; }
+            DrawCmd cmd = pkt.Cmds[i];
+            PanelMotion? panel = this.FindPanel(cmd.SlotId);
+            if (panel == null) {
+                panel = new PanelMotion(pkt.Cmds, i, now);
+                this.Panels.Add(panel);
+            }
+            panel.Commands = pkt.Cmds;
+            panel.Index = i;
+            panel.Seen = true;
+            i = i + cmd.W;
+        }
+    }
+
+    internal void SyncPanels(FramePacket pkt, long now) {
+        bool resized = this.panelWidth != pkt.WidthPx || this.panelHeight != pkt.HeightPx || this.panelScale != pkt.Scale;
+        this.panelWidth = pkt.WidthPx;
+        this.panelHeight = pkt.HeightPx;
+        this.panelScale = pkt.Scale;
+        // 同一不可变帧包的补间只推进时间，无需重新扫描全部绘制指令。
+        if (this.panelCommands != pkt.Cmds) { this.CollectPanels(pkt, now); }
+        for (int i = this.Panels.Count - 1; i >= 0; i = i - 1) {
+            PanelMotion panel = this.Panels[i];
+            panel.Update(now, pkt.Theme);
+            if (panel.Closing && (resized || panel.Progress <= 0.0)) {
+                this.Panels.RemoveAt(i);
+            } else if (panel.Closing || panel.Progress < 1.0) {
+                this.ActiveThisFrame = true;
+            }
+        }
+    }
+
+    public static long MakeKey(int slotId, int itemIdx, int propId) {
+        return (((long)(slotId + 1) & 0xFFFFFL) << 24) | (((long)(itemIdx + 2) & 0xFFFFL) << 8) | ((long)propId & 0xFFL);
+    }
+
+    public static double EaseOutCubic(double t) {
+        if (t <= 0.0) { return 0.0; }
+        if (t >= 1.0) { return 1.0; }
+        double u = 1.0 - t;
+        return 1.0 - u * u * u;
+    }
+
+    public static double EaseOutBack(double t) {
+        if (t <= 0.0) { return 0.0; }
+        if (t >= 1.0) { return 1.0; }
+        double u = t - 1.0;
+        double c1 = 1.25;
+        double c3 = c1 + 1.0;
+        return 1.0 + c3 * u * u * u + c1 * u * u;
+    }
+
+    public static int LerpColor(int c0, int c1, double t) {
+        if (t <= 0.0) { return c0; }
+        if (t >= 1.0) { return c1; }
+        int a0 = (c0 >> 24) & 255; int r0 = (c0 >> 16) & 255; int g0 = (c0 >> 8) & 255; int b0 = c0 & 255;
+        int a1 = (c1 >> 24) & 255; int r1 = (c1 >> 16) & 255; int g1 = (c1 >> 8) & 255; int b1 = c1 & 255;
+        // 无底色的列表行与按钮从透明过渡，透明端不应贡献黑色。
+        if (a0 == 0) { r0 = r1; g0 = g1; b0 = b1; }
+        if (a1 == 0) { r1 = r0; g1 = g0; b1 = b0; }
+        int a = a0 + (int)((double)(a1 - a0) * t);
+        int r = r0 + (int)((double)(r1 - r0) * t);
+        int g = g0 + (int)((double)(g1 - g0) * t);
+        int b = b0 + (int)((double)(b1 - b0) * t);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    public void BeginFrame() {
+        this.ActiveThisFrame = false;
+    }
+
+    public double SampleFloat(long key, double target, int durationMs, long nowMs, bool spring) {
+        if (durationMs <= 0) { return target; }
+        AnimChannel ch;
+        if (!this.floats.TryGetValue(key, out ch)) {
+            ch = new AnimChannel();
+            ch.StartVal = target;
+            ch.CurVal = target;
+            ch.TargetVal = target;
+            ch.StartMs = nowMs;
+            ch.DurationMs = durationMs;
+            this.floats[key] = ch;
+            return target;
+        }
+        if (Math.Abs(ch.TargetVal - target) > 0.5) {
+            ch.StartVal = ch.CurVal;
+            ch.TargetVal = target;
+            ch.StartMs = nowMs;
+            ch.DurationMs = durationMs;
+        }
+        long elapsed = nowMs - ch.StartMs;
+        if (elapsed >= (long)ch.DurationMs) {
+            ch.CurVal = ch.TargetVal;
+            this.floats[key] = ch;
+            return ch.CurVal;
+        }
+        double t = elapsed <= 0L ? 0.0 : (double)elapsed / (double)ch.DurationMs;
+        double e = spring ? AnimEngine.EaseOutBack(t) : AnimEngine.EaseOutCubic(t);
+        ch.CurVal = ch.StartVal + (ch.TargetVal - ch.StartVal) * e;
+        this.floats[key] = ch;
+        this.ActiveThisFrame = true;
+        return ch.CurVal;
+    }
+
+    internal int CurrentColor(long key, long nowMs) {
+        int target = 0;
+        if (!this.colorTarget.TryGetValue(key, out target)) { return 0; }
+        return this.InterpolateColor(key, target, nowMs - this.colorStartMs[key], this.colorDurMs[key]);
+    }
+
+    internal int CurrentX(long key, int fallback) {
+        AnimChannel ch;
+        return this.floats.TryGetValue(key, out ch) ? (int)ch.CurVal : fallback;
+    }
+
+    private int InterpolateColor(long key, int target, long elapsed, int durationMs) {
+        if (elapsed >= (long)durationMs) { return target; }
+        double t = AnimEngine.EaseOutCubic((double)elapsed / (double)durationMs);
+        return AnimEngine.LerpColor(this.colorStart[key], target, t);
+    }
+
+    public int SampleColor(long key, int target, int durationMs, long nowMs) {
+        if (durationMs <= 0) { return target; }
+        int curTarget = 0;
+        if (!this.colorTarget.TryGetValue(key, out curTarget)) {
+            this.colorStart[key] = target;
+            this.colorTarget[key] = target;
+            this.colorStartMs[key] = nowMs;
+            this.colorDurMs[key] = durationMs;
+            return target;
+        }
+        long sMs = this.colorStartMs[key];
+        int dMs = this.colorDurMs[key];
+        int curCol = this.InterpolateColor(key, curTarget, nowMs - sMs, dMs);
+        if (curTarget != target) {
+            this.colorStart[key] = curCol;
+            this.colorTarget[key] = target;
+            this.colorStartMs[key] = nowMs;
+            this.colorDurMs[key] = durationMs;
+            this.ActiveThisFrame = true;
+            return curCol;
+        }
+        if (nowMs - sMs < (long)dMs) {
+            this.ActiveThisFrame = true;
+            return curCol;
+        }
+        return target;
+    }
+
+    public void SpawnRipple(int clipX, int clipY, int clipW, int clipH, int cx, int cy, int color, long nowMs) {
+        if (clipW <= 0 || clipH <= 0) { return; }
+        RippleState rp = new RippleState();
+        rp.ClipX = clipX;
+        rp.ClipY = clipY;
+        rp.ClipW = clipW;
+        rp.ClipH = clipH;
+        rp.CenterX = cx;
+        rp.CenterY = cy;
+        rp.MaxRadius = (clipW > clipH ? clipW : clipH) * 65 / 100;
+        if (rp.MaxRadius < 24) { rp.MaxRadius = 24; }
+        rp.Color = color;
+        rp.StartMs = nowMs;
+        rp.DurationMs = 260;
+        this.ripples.Add(rp);
+        this.ActiveThisFrame = true;
+    }
+
+    public void DrawRipplesTo(IRenderBackend backend, long nowMs) {
+        if (this.ripples.Count == 0) { return; }
+        for (int i = this.ripples.Count - 1; i >= 0; i = i - 1) {
+            RippleState rp = this.ripples[i];
+            long elapsed = nowMs - rp.StartMs;
+            if (elapsed >= (long)rp.DurationMs) {
+                this.ripples.RemoveAt(i);
+                continue;
+            }
+            double t = elapsed <= 0L ? 0.0 : (double)elapsed / (double)rp.DurationMs;
+            double e = AnimEngine.EaseOutCubic(t);
+            int rad = (int)((double)rp.MaxRadius * e);
+            int alpha = (int)(56.0 * (1.0 - t));
+            if (rad > 1 && alpha > 0) {
+                int col = (alpha << 24) | (rp.Color & 0x00FFFFFF);
+                backend.SetClip(rp.ClipX, rp.ClipY, rp.ClipW, rp.ClipH);
+                backend.FillCircle(rp.CenterX, rp.CenterY, rad, col);
+                backend.ResetClip();
+            }
+            this.ActiveThisFrame = true;
+        }
+    }
+
+    // 换肤时文字和面板立即更新，交互底色也必须从同一套配色开始。
+    internal void SyncPalette(Theme theme) {
+        if (this.paletteBg == theme.Bg && this.paletteText == theme.Text && this.paletteAccent == theme.Accent) { return; }
+        this.paletteBg = theme.Bg;
+        this.paletteText = theme.Text;
+        this.paletteAccent = theme.Accent;
+        this.ClearColors();
+    }
+
+    private void ClearColors() {
+        this.colorStart.Clear();
+        this.colorTarget.Clear();
+        this.colorStartMs.Clear();
+        this.colorDurMs.Clear();
+    }
+
+    public void Clear() {
+        this.floats.Clear();
+        this.ClearColors();
+        this.ripples.Clear();
+        this.Panels.Clear();
+        this.panelCommands = null;
+        this.ActiveThisFrame = false;
+    }
+}

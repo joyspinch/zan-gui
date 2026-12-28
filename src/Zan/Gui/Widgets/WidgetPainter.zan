@@ -1,0 +1,129 @@
+using System.Collections.Generic;
+using Zan.Gui.Core;
+
+namespace Zan.Gui.Widgets;
+
+// 原子组件绘制总分发器：
+// 支持 display:none / visibility:hidden、overflow:hidden 裁切、z-index 子节点分层渲染，并按职责分发到各原子组件文件。
+internal static class WidgetPainter {
+    public static void EmitNode(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int focusedSlot
+    ) {
+        if (!node.Visible) { return; }
+        NodeStyle? st = node.Style;
+        if (st != null && (st.Hidden || st.Invisible)) { return; }
+        // 递归视口裁剪：当节点完全位于当前裁切视口外（留阴影余量）且非全局浮层时，整棵子树跳过绘制与命中构建
+        if (ctx.HasClip && node.W > 0 && node.H > 0) {
+            NodeKind k = node.Kind;
+            bool isOverlay = k == NodeKind.Modal || k == NodeKind.Drawer || k == NodeKind.ContextMenu
+                || k == NodeKind.Toast || k == NodeKind.FloatButton || k == NodeKind.Watermark
+                || ((k == NodeKind.Select || k == NodeKind.Cascader || k == NodeKind.ColorPicker
+                    || k == NodeKind.DatePicker || k == NodeKind.TimePicker || k == NodeKind.Popover) && node.Expanded);
+            if (!isOverlay) {
+                int margin = 24 * s / 100;
+                if (node.X + node.W + margin <= ctx.ClipX0 || node.X - margin >= ctx.ClipX1
+                    || node.Y + node.H + margin <= ctx.ClipY0 || node.Y - margin >= ctx.ClipY1) {
+                    PanelSurface.CollectOffscreenNativeViews(node, pkt);
+                    return;
+                }
+            }
+        }
+        int rad = th.Radius * s / 100;
+        if (rad < 2) { rad = 2; }
+
+        bool clipOverflow = st != null && st.OverflowHidden && node.W > 0 && node.H > 0;
+        if (clipOverflow) {
+            ctx.SetClip(node.X, node.Y, node.W, node.H);
+        }
+
+        if (node.IsCompositeHost) {
+            if (node.CompositeLayoutKind == NodeKind.Card) {
+                PanelSurface.EmitCardSurface(node, ctx, hits, th, s, rad);
+            }
+            WidgetPainter.EmitChildren(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+            if (clipOverflow) { ctx.ResetClip(); }
+            return;
+        }
+
+        bool handled = OverlayWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || ContainerWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || ButtonWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || TextInputWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || ToggleWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || SelectWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || PickerWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || TypographyWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || FeedbackWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || RichTextWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || NavWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || RibbonWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || ListTreeWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot)
+            || TableCalendarWidget.TryEmit(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot);
+
+        if (!handled) {
+            WidgetPainter.EmitChildren(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+        }
+        // 全控件键盘焦点环（文本框自身已绘制焦点边框，此处为其余交互控件绘制统一高对比度外环）
+        if (focusedSlot >= 0 && node.SlotId == focusedSlot && !node.Disabled && node.W > 0 && node.H > 0
+            && node.Kind != NodeKind.Input && node.Kind != NodeKind.Password && node.Kind != NodeKind.Textarea
+            && node.Kind != NodeKind.InputOtp && node.Kind != NodeKind.Switch && node.Kind != NodeKind.Checkbox) {
+            int pad = 2 * s / 100;
+            if (pad < 1) { pad = 1; }
+            ctx.BorderRoundRect(node.X - pad, node.Y - pad, node.W + pad * 2, node.H + pad * 2, rad + pad, th.Accent);
+        }
+        if (clipOverflow) { ctx.ResetClip(); }
+    }
+
+    // 默认 O(n) 零分配顺序绘制；仅当容器存在 z-index != 0 的子节点时按 z-index 升序分层绘制。
+    internal static void EmitChildren(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int focusedSlot
+    ) {
+        int n = node.Children.Count;
+        bool hasZ = false;
+        for (int i = 0; i < n; i = i + 1) {
+            NodeStyle? cst = node.Children[i].Style;
+            if (cst != null && cst.ZIndex != 0) { hasZ = true; break; }
+        }
+        if (!hasZ) {
+            for (int i = 0; i < n; i = i + 1) {
+                WidgetPainter.EmitNode(node.Children[i], ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+            }
+            return;
+        }
+        int[] order = new int[n];
+        for (int i = 0; i < n; i = i + 1) { order[i] = i; }
+        for (int i = 1; i < n; i = i + 1) {
+            int key = order[i];
+            NodeStyle? ks = node.Children[key].Style;
+            int kz = ks != null ? ks.ZIndex : 0;
+            int j = i - 1;
+            while (j >= 0) {
+                NodeStyle? js = node.Children[order[j]].Style;
+                int jz = js != null ? js.ZIndex : 0;
+                if (jz <= kz) { break; }
+                order[j + 1] = order[j];
+                j = j - 1;
+            }
+            order[j + 1] = key;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            WidgetPainter.EmitNode(node.Children[order[i]], ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+        }
+    }
+}

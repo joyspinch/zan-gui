@@ -1,0 +1,846 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Gpu;
+
+// Windows Direct3D 12 完整硬件渲染管线实现（纯运行时 LoadLibrary + COM 虚表调用，零 #if、零外部依赖）：
+// - 创建 ID3D12Device、IDXGIFactory4、DIRECT ID3D12CommandQueue、CommandAllocator、GraphicsCommandList 与 Fence
+// - 通过 D3DCompile 运行时编译内联 HLSL 5.0 2D UI SDF 着色器（全 12 种图元 + 硬件裁切 + 1024x1024 图集采样）
+// - 序列化并创建 ID3D12RootSignature（Root SRV t0 + DescriptorTable SRV t1 + Static Sampler s0）与 ID3D12PipelineState
+// - 创建 RTV/SRV DescriptorHeap、1024x1024 BGRA8 GPU 纹理图集 + Upload Heap CopyTextureRegion、
+//   双缓冲 DXGI SwapChain（FlipDiscard + ResizeBuffers 动态尺寸重建）与实例缓冲，执行 DrawInstanced + Present + Fence 同步
+public class D3D12GpuDevice : IGpuDevice {
+    private bool initialized;
+    private nint fnSerializeRootSig;
+    private nint d3dDevice;
+    private nint dxgiFactory;
+    private nint cmdQueue;
+    private nint cmdAlloc;
+    private nint cmdList;
+    private nint fence;
+    private long fenceValue;
+    private nint rootSig;
+    private nint pso;
+    private nint rtvHeap;
+    private int rtvDescSize;
+    private nint srvHeap;
+    private nint atlasTex;
+    private nint atlasUploadRes;
+    private nint atlasUploadMapped;
+    private bool atlasNeedsUpload;
+    private nint swapChain;
+    private nint backBuf0;
+    private nint backBuf1;
+    private int swapW;
+    private int swapH;
+    private int curBackIdx;
+    private nint attachedHwnd;
+    private nint quadUploadRes;
+    private nint quadMappedPtr;
+    private long quadGpuVa;
+    private int quadCapBytes;
+    private nint vsBlob;
+    private nint psBlob;
+    private nint stagingBuf;
+    private int stagingBytes;
+    private nint atlasStagingBuf;
+    private int syncedAtlasVer = -1;
+    public int SubmittedFrames;
+    public int LastQuadCount;
+
+    public static string HlslShaderSource() {
+        return "struct GpuQuadIn {\n"
+            + "    int kind; int x; int y; int w; int h; int radius;\n"
+            + "    uint colorA; uint colorB; int p0; int p1; int clipX; int clipY;\n"
+            + "    int clipW; int clipH; int vw; int vh;\n"
+            + "};\n"
+            + "StructuredBuffer<GpuQuadIn> quads : register(t0);\n"
+            + "Texture2D atlasTex : register(t1);\n"
+            + "SamplerState atlasSmp : register(s0);\n"
+            + "struct QuadOut {\n"
+            + "    float4 pos : SV_POSITION;\n"
+            + "    float2 localPos : TEXCOORD0;\n"
+            + "    float2 size : TEXCOORD1;\n"
+            + "    float2 screenPos : TEXCOORD2;\n"
+            + "    float2 uv : TEXCOORD3;\n"
+            + "    float4 clipRect : TEXCOORD4;\n"
+            + "    float radius : TEXCOORD5;\n"
+            + "    float4 colA : COLOR0;\n"
+            + "    float4 colB : COLOR1;\n"
+            + "    nointerpolation int kind : TEXCOORD6;\n"
+            + "    nointerpolation int p0 : TEXCOORD7;\n"
+            + "    nointerpolation int p1 : TEXCOORD8;\n"
+            + "    nointerpolation uint rawB : TEXCOORD9;\n"
+            + "};\n"
+            + "float4 unpackArgb(uint c) {\n"
+            + "    return float4(float((c >> 16) & 0xFFu), float((c >> 8) & 0xFFu), float(c & 0xFFu), float((c >> 24) & 0xFFu)) / 255.0;\n"
+            + "}\n"
+            + "QuadOut vs_quad(uint vid : SV_VertexID, uint iid : SV_InstanceID) {\n"
+            + "    static const float2 corners[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
+            + "    GpuQuadIn q = quads[iid];\n"
+            + "    float2 uv = corners[vid];\n"
+            + "    float2 sz = float2(max(float(q.w), 1.0), max(float(q.h), 1.0));\n"
+            + "    float2 sp = float2(float(q.x), float(q.y)) + uv * sz;\n"
+            + "    float2 ndc = float2((sp.x / max(float(q.vw), 1.0)) * 2.0 - 1.0, 1.0 - (sp.y / max(float(q.vh), 1.0)) * 2.0);\n"
+            + "    QuadOut o;\n"
+            + "    o.pos = float4(ndc, 0.0, 1.0); o.localPos = uv * sz; o.size = sz; o.screenPos = sp; o.uv = uv;\n"
+            + "    o.clipRect = float4(float(q.clipX), float(q.clipY), float(q.clipX + q.clipW), float(q.clipY + q.clipH));\n"
+            + "    o.radius = float(q.radius); o.colA = unpackArgb(q.colorA); o.colB = unpackArgb(q.colorB);\n"
+            + "    o.kind = q.kind; o.p0 = q.p0; o.p1 = q.p1; o.rawB = q.colorB;\n"
+            + "    return o;\n"
+            + "}\n"
+            + "float sdRoundBox(float2 p, float2 b, float r) {\n"
+            + "    float2 q = abs(p) - b + float2(r, r);\n"
+            + "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+            + "}\n"
+            + "float sdSegment(float2 p, float2 a, float2 b) {\n"
+            + "    float2 pa = p - a, ba = b - a;\n"
+            + "    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 0.0001));\n"
+            + "    return length(pa - ba * h);\n"
+            + "}\n"
+            + "float4 fs_quad(QuadOut inp) : SV_TARGET {\n"
+            + "    if (inp.clipRect.z > inp.clipRect.x && inp.clipRect.w > inp.clipRect.y) {\n"
+            + "        if (inp.screenPos.x < inp.clipRect.x || inp.screenPos.y < inp.clipRect.y || inp.screenPos.x >= inp.clipRect.z || inp.screenPos.y >= inp.clipRect.w) discard;\n"
+            + "    }\n"
+            + "    if ((inp.kind == 11 || inp.kind == 12) && inp.p1 != 0) {\n"
+            + "        float2 uv0 = float2(float((inp.p0 >> 16) & 0xFFFF), float(inp.p0 & 0xFFFF)) / 1024.0;\n"
+            + "        float2 uv1 = float2(float((inp.p1 >> 16) & 0xFFFF), float(inp.p1 & 0xFFFF)) / 1024.0;\n"
+            + "        float4 texel = atlasTex.Sample(atlasSmp, lerp(uv0, uv1, inp.uv));\n"
+            + "        float4 res = (inp.kind == 11) ? float4(inp.colA.rgb, inp.colA.a * texel.a) : texel;\n"
+            + "        if (res.a <= 0.002) discard;\n"
+            + "        return res;\n"
+            + "    }\n"
+            + "    if (inp.kind == 10) {\n"
+            + "        float2 a = float2(float((inp.p0 >> 16) & 0xFFFF), float(inp.p0 & 0xFFFF));\n"
+            + "        float2 b = float2(float((inp.p1 >> 16) & 0xFFFF), float(inp.p1 & 0xFFFF));\n"
+            + "        float dLine = sdSegment(inp.screenPos, a, b) - max(inp.radius * 0.5, 0.5);\n"
+            + "        float aaL = 1.0 - smoothstep(-0.75, 0.75, dLine);\n"
+            + "        float4 colL = inp.colA; colL.a *= aaL;\n"
+            + "        if (colL.a <= 0.002) discard;\n"
+            + "        return colL;\n"
+            + "    }\n"
+            + "    float2 halfSz = inp.size * 0.5;\n"
+            + "    float2 p = inp.localPos - halfSz;\n"
+            + "    float r = (inp.kind == 5) ? min(halfSz.x, halfSz.y) : clamp(inp.radius, 0.0, min(halfSz.x, halfSz.y));\n"
+            + "    float d = sdRoundBox(p, halfSz, r);\n"
+            + "    float aa = 1.0 - smoothstep(-0.75, 0.75, d);\n"
+            + "    float4 col = inp.colA;\n"
+            + "    if (inp.kind == 3) {\n"
+            + "        float t = (inp.p0 != 0) ? saturate(inp.localPos.x / max(inp.size.x, 1.0)) : saturate(inp.localPos.y / max(inp.size.y, 1.0));\n"
+            + "        col = lerp(inp.colA, inp.colB, t);\n"
+            + "    } else if (inp.kind == 4 || inp.kind == 7) {\n"
+            + "        float stroke = (inp.kind == 4) ? max(float(inp.p0), 1.0) : 2.0;\n"
+            + "        aa = saturate(aa - (1.0 - smoothstep(-0.75, 0.75, d + stroke)));\n"
+            + "        if (inp.kind == 7) { col = lerp(inp.colA, inp.colB, 0.5 + 0.5 * sin(atan2(p.y, p.x) + float(inp.p0) * 0.001)); }\n"
+            + "    } else if (inp.kind == 5 && inp.p1 == 1) {\n"
+            + "        float thk = max(float(inp.rawB), 2.0);\n"
+            + "        float inner = 1.0 - smoothstep(-0.75, 0.75, d + thk);\n"
+            + "        float ang = fmod(atan2(p.y, p.x) - float(inp.p0) * 0.001 + 6.2831853, 6.2831853);\n"
+            + "        aa = saturate(aa - inner) * step(ang, 4.4);\n"
+            + "    } else if (inp.kind == 5 && inp.p1 == 2) {\n"
+            + "        float distN = saturate(length(p) / max(r, 1.0));\n"
+            + "        float fall = (1.0 - distN) * (1.0 - distN);\n"
+            + "        col.a = (float(inp.rawB & 0xFFu) / 255.0) * fall;\n"
+            + "        aa = 1.0;\n"
+            + "    } else if (inp.kind == 6) {\n"
+            + "        aa = saturate(1.0 - smoothstep(0.0, max(float(inp.p0), 4.0), max(d, 0.0)));\n"
+            + "    } else if (inp.kind == 8) {\n"
+            + "        float2 mp = float2(float(inp.p0), float(inp.p1));\n"
+            + "        float dist = length(inp.screenPos - mp);\n"
+            + "        float lr = max(float(inp.rawB), 1.0);\n"
+            + "        float falloff = saturate(1.0 - dist / lr);\n"
+            + "        col.a *= falloff * falloff;\n"
+            + "    } else if (inp.kind == 9) {\n"
+            + "        col = float4(1.0, 1.0, 1.0, 0.055 + 0.045 * (1.0 - inp.uv.y));\n"
+            + "    }\n"
+            + "    col.a *= aa;\n"
+            + "    if (col.a <= 0.002) discard;\n"
+            + "    return col;\n"
+            + "}\n";
+    }
+
+    private static nint VtableFn(nint comObj, int slot) {
+        if (comObj == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(comObj, 0);
+        if (vt == (nint)0) { return (nint)0; }
+        return Marshal.ReadIntPtr(vt, slot * 8);
+    }
+
+    private static void ComRelease(nint comObj) {
+        if (comObj == (nint)0) { return; }
+        nint fn = D3D12GpuDevice.VtableFn(comObj, 2);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fn, comObj); }
+    }
+
+    private static nint BlobPtr(nint blob) {
+        if (blob == (nint)0) { return (nint)0; }
+        nint fn = D3D12GpuDevice.VtableFn(blob, 3);
+        return fn != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fn, blob) : (nint)0;
+    }
+
+    private static long BlobSize(nint blob) {
+        if (blob == (nint)0) { return 0L; }
+        nint fn = D3D12GpuDevice.VtableFn(blob, 4);
+        return fn != (nint)0 ? NativeMemory.InvokeWithCC<long>("c", fn, blob) : 0L;
+    }
+
+    private static void WriteGuid(nint buf, int d1, int d2, int d3, int b0, int b1, int b2, int b3, int b4, int b5, int b6, int b7) {
+        Marshal.WriteInt32(buf, 0, d1);
+        Marshal.WriteInt16(buf, 4, (short)d2);
+        Marshal.WriteInt16(buf, 6, (short)d3);
+        Marshal.WriteByte(buf, 8, (byte)b0); Marshal.WriteByte(buf, 9, (byte)b1);
+        Marshal.WriteByte(buf, 10, (byte)b2); Marshal.WriteByte(buf, 11, (byte)b3);
+        Marshal.WriteByte(buf, 12, (byte)b4); Marshal.WriteByte(buf, 13, (byte)b5);
+        Marshal.WriteByte(buf, 14, (byte)b6); Marshal.WriteByte(buf, 15, (byte)b7);
+    }
+
+    private void WaitGpuIdle() {
+        if (this.fence == (nint)0 || this.cmdQueue == (nint)0) { return; }
+        this.fenceValue = this.fenceValue + 1L;
+        nint fnSignal = D3D12GpuDevice.VtableFn(this.cmdQueue, 14);
+        nint fnGetCompleted = D3D12GpuDevice.VtableFn(this.fence, 8);
+        if (fnSignal != (nint)0 && fnGetCompleted != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", fnSignal, this.cmdQueue, this.fence, this.fenceValue);
+            int spins = 0;
+            while (NativeMemory.InvokeWithCC<long>("c", fnGetCompleted, this.fence) < this.fenceValue && spins < 5000) {
+                spins = spins + 1;
+            }
+        }
+    }
+
+    public bool Init() {
+        if (this.initialized) { return this.d3dDevice != (nint)0; }
+        this.initialized = true;
+        nint d3d12 = Interop.Load("d3d12.dll");
+        nint dxgi = Interop.Load("dxgi.dll");
+        if (d3d12 == (nint)0 || dxgi == (nint)0) { return false; }
+        nint fnCreateDevice = Interop.Symbol(d3d12, "D3D12CreateDevice");
+        this.fnSerializeRootSig = Interop.Symbol(d3d12, "D3D12SerializeRootSignature");
+        nint fnCreateFactory = Interop.Symbol(dxgi, "CreateDXGIFactory1");
+        if (fnCreateDevice == (nint)0 || fnCreateFactory == (nint)0) { return false; }
+
+        nint iid = NativeMemory.Alloc(16);
+        nint outPtr = NativeMemory.Alloc(8);
+        if (iid != (nint)0 && outPtr != (nint)0) {
+            D3D12GpuDevice.WriteGuid(iid, 0x189819F1, 0x1DB6, 0x4B57, 0xBE, 0x54, 0x18, 0x21, 0x33, 0x9B, 0x85, 0xF7);
+            Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnCreateDevice, (nint)0, 0xB000, iid, outPtr) == 0) {
+                this.d3dDevice = Marshal.ReadIntPtr(outPtr, 0);
+            }
+            D3D12GpuDevice.WriteGuid(iid, 0x1BC6EA02, 0xEF36, 0x464F, 0xBF, 0x0C, 0x21, 0xCA, 0x39, 0xE5, 0x16, 0x8A);
+            Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnCreateFactory, iid, outPtr) == 0) {
+                this.dxgiFactory = Marshal.ReadIntPtr(outPtr, 0);
+            }
+            if (this.d3dDevice != (nint)0) {
+                nint qDesc = NativeMemory.Alloc(16);
+                if (qDesc != (nint)0) {
+                    NativeMemory.Fill(qDesc, 0, 16);
+                    D3D12GpuDevice.WriteGuid(iid, 0x0EC870A6, 0x5D7E, 0x4C22, 0x8C, 0xFC, 0x5B, 0xAA, 0xE0, 0x76, 0x16, 0xED);
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    nint fnCQ = D3D12GpuDevice.VtableFn(this.d3dDevice, 8);
+                    if (fnCQ != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCQ, this.d3dDevice, qDesc, iid, outPtr) == 0) {
+                        this.cmdQueue = Marshal.ReadIntPtr(outPtr, 0);
+                    }
+                    NativeMemory.Free(qDesc);
+                }
+                D3D12GpuDevice.WriteGuid(iid, 0x6102DEE4, 0xAF59, 0x4B09, 0xB9, 0x99, 0xB4, 0x4D, 0x73, 0xF0, 0x9B, 0x24);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                nint fnCA = D3D12GpuDevice.VtableFn(this.d3dDevice, 9);
+                if (fnCA != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCA, this.d3dDevice, 0, iid, outPtr) == 0) {
+                    this.cmdAlloc = Marshal.ReadIntPtr(outPtr, 0);
+                }
+                nint hd = NativeMemory.Alloc(16);
+                if (hd != (nint)0) {
+                    // RTV heap (2 swapchain buffers)
+                    NativeMemory.Fill(hd, 0, 16);
+                    Marshal.WriteInt32(hd, 0, 2); // D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+                    Marshal.WriteInt32(hd, 4, 2);
+                    D3D12GpuDevice.WriteGuid(iid, 0x8EFB471D, 0x616C, 0x4F49, 0x90, 0xF7, 0x12, 0x7B, 0xB7, 0x63, 0xFA, 0x51);
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    nint fnHeap = D3D12GpuDevice.VtableFn(this.d3dDevice, 14);
+                    if (fnHeap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHeap, this.d3dDevice, hd, iid, outPtr) == 0) {
+                        this.rtvHeap = Marshal.ReadIntPtr(outPtr, 0);
+                        nint fnInc = D3D12GpuDevice.VtableFn(this.d3dDevice, 15);
+                        if (fnInc != (nint)0) { this.rtvDescSize = NativeMemory.InvokeWithCC<int>("c", fnInc, this.d3dDevice, 2); }
+                    }
+                    // Shader-visible CBV_SRV_UAV heap (1 descriptor for 1024x1024 atlas texture at t1)
+                    NativeMemory.Fill(hd, 0, 16);
+                    Marshal.WriteInt32(hd, 0, 0); // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                    Marshal.WriteInt32(hd, 4, 1);
+                    Marshal.WriteInt32(hd, 8, 1); // D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    if (fnHeap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHeap, this.d3dDevice, hd, iid, outPtr) == 0) {
+                        this.srvHeap = Marshal.ReadIntPtr(outPtr, 0);
+                    }
+                    NativeMemory.Free(hd);
+                }
+                D3D12GpuDevice.WriteGuid(iid, 0x0A753DCF, 0xC4D8, 0x4B91, 0xAD, 0xF6, 0xBE, 0x5A, 0x60, 0xD9, 0x5A, 0x76);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                nint fnFence = D3D12GpuDevice.VtableFn(this.d3dDevice, 36);
+                if (fnFence != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnFence, this.d3dDevice, 0L, 0, iid, outPtr) == 0) {
+                    this.fence = Marshal.ReadIntPtr(outPtr, 0);
+                }
+                this.CreateAtlasResources(iid, outPtr);
+                this.CompileHlslShaders();
+                this.CreateRootSigAndPso(iid, outPtr);
+                if (this.cmdAlloc != (nint)0) {
+                    D3D12GpuDevice.WriteGuid(iid, 0x5B160D0F, 0xAC1B, 0x4185, 0x8B, 0xA8, 0xB3, 0xAE, 0x42, 0xA5, 0xA4, 0x55);
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    nint fnCL = D3D12GpuDevice.VtableFn(this.d3dDevice, 12);
+                    if (fnCL != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCL, this.d3dDevice, 0, 0, this.cmdAlloc, this.pso, iid, outPtr) == 0) {
+                        this.cmdList = Marshal.ReadIntPtr(outPtr, 0);
+                        nint fnClose = D3D12GpuDevice.VtableFn(this.cmdList, 9);
+                        if (fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnClose, this.cmdList); }
+                    }
+                }
+            }
+        }
+        if (iid != (nint)0) { NativeMemory.Free(iid); }
+        if (outPtr != (nint)0) { NativeMemory.Free(outPtr); }
+        return this.d3dDevice != (nint)0;
+    }
+
+    private void CreateAtlasResources(nint iid, nint outPtr) {
+        if (this.d3dDevice == (nint)0 || this.srvHeap == (nint)0) { return; }
+        int atlasBytes = GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize * 4;
+        nint hp = NativeMemory.Alloc(20);
+        nint rd = NativeMemory.Alloc(56);
+        nint srvDesc = NativeMemory.Alloc(40);
+        if (hp != (nint)0 && rd != (nint)0 && srvDesc != (nint)0) {
+            D3D12GpuDevice.WriteGuid(iid, 0x696442BE, 0xA72E, 0x4059, 0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD);
+            nint fnCr = D3D12GpuDevice.VtableFn(this.d3dDevice, 27);
+            if (fnCr != (nint)0) {
+                // Default Heap 1024x1024 BGRA8 Texture2D
+                NativeMemory.Fill(hp, 0, 20);
+                Marshal.WriteInt32(hp, 0, 1); // D3D12_HEAP_TYPE_DEFAULT
+                NativeMemory.Fill(rd, 0, 56);
+                Marshal.WriteInt32(rd, 0, 3); // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                Marshal.WriteInt64(rd, 16, (long)GpuTextureAtlas.AtlasSize);
+                Marshal.WriteInt32(rd, 24, GpuTextureAtlas.AtlasSize);
+                Marshal.WriteInt16(rd, 28, (short)1);
+                Marshal.WriteInt16(rd, 30, (short)1);
+                Marshal.WriteInt32(rd, 32, 87); // DXGI_FORMAT_B8G8R8A8_UNORM
+                Marshal.WriteInt32(rd, 36, 1);  // SampleDesc.Count = 1
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCr, this.d3dDevice, hp, 0, rd, 0x80, (nint)0, iid, outPtr) == 0) {
+                    this.atlasTex = Marshal.ReadIntPtr(outPtr, 0);
+                }
+
+                // Upload Heap staging buffer for CopyTextureRegion
+                NativeMemory.Fill(hp, 0, 20);
+                Marshal.WriteInt32(hp, 0, 2); // D3D12_HEAP_TYPE_UPLOAD
+                NativeMemory.Fill(rd, 0, 56);
+                Marshal.WriteInt32(rd, 0, 1); // D3D12_RESOURCE_DIMENSION_BUFFER
+                Marshal.WriteInt64(rd, 16, (long)atlasBytes);
+                Marshal.WriteInt32(rd, 24, 1);
+                Marshal.WriteInt16(rd, 28, (short)1);
+                Marshal.WriteInt16(rd, 30, (short)1);
+                Marshal.WriteInt32(rd, 36, 1);
+                Marshal.WriteInt32(rd, 44, 1); // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCr, this.d3dDevice, hp, 0, rd, 0x00000001 | 0x00000002 | 0x00000040 | 0x00000080 | 0x00000200 | 0x00000800, (nint)0, iid, outPtr) == 0) {
+                    this.atlasUploadRes = Marshal.ReadIntPtr(outPtr, 0);
+                    nint fnMap = D3D12GpuDevice.VtableFn(this.atlasUploadRes, 8);
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    if (fnMap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnMap, this.atlasUploadRes, 0, (nint)0, outPtr) == 0) {
+                        this.atlasUploadMapped = Marshal.ReadIntPtr(outPtr, 0);
+                    }
+                }
+            }
+            if (this.atlasTex != (nint)0) {
+                NativeMemory.Fill(srvDesc, 0, 40);
+                Marshal.WriteInt32(srvDesc, 0, 87);     // DXGI_FORMAT_B8G8R8A8_UNORM
+                Marshal.WriteInt32(srvDesc, 4, 4);      // D3D12_SRV_DIMENSION_TEXTURE2D
+                Marshal.WriteInt32(srvDesc, 8, 0x1688); // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                Marshal.WriteInt32(srvDesc, 16, 1);     // Texture2D.MipLevels = 1
+                nint fnHeapStart = D3D12GpuDevice.VtableFn(this.srvHeap, 9);
+                nint fnCreateSrv = D3D12GpuDevice.VtableFn(this.d3dDevice, 18);
+                if (fnHeapStart != (nint)0 && fnCreateSrv != (nint)0) {
+                    nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.srvHeap);
+                    NativeMemory.InvokeWithCC<int>("c", fnCreateSrv, this.d3dDevice, this.atlasTex, srvDesc, cpuStart);
+                }
+            }
+        }
+        if (hp != (nint)0) { NativeMemory.Free(hp); }
+        if (rd != (nint)0) { NativeMemory.Free(rd); }
+        if (srvDesc != (nint)0) { NativeMemory.Free(srvDesc); }
+    }
+
+    private void CreateRootSigAndPso(nint iid, nint outPtr) {
+        if (this.d3dDevice == (nint)0 || this.fnSerializeRootSig == (nint)0) { return; }
+        // RootParameter[0]: Root SRV t0 (quads StructuredBuffer)
+        // RootParameter[1]: DescriptorTable SRV t1 (atlasTex Texture2D)
+        // StaticSampler[0]: linear clamp s0
+        nint range = NativeMemory.Alloc(20);
+        nint param = NativeMemory.Alloc(64);
+        nint smp = NativeMemory.Alloc(56);
+        nint rsDesc = NativeMemory.Alloc(40);
+        nint sigBlob = NativeMemory.Alloc(8);
+        nint errBlob = NativeMemory.Alloc(8);
+        if (range != (nint)0 && param != (nint)0 && smp != (nint)0 && rsDesc != (nint)0 && sigBlob != (nint)0 && errBlob != (nint)0) {
+            NativeMemory.Fill(range, 0, 20);
+            Marshal.WriteInt32(range, 0, 0); // D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            Marshal.WriteInt32(range, 4, 1); // NumDescriptors = 1
+            Marshal.WriteInt32(range, 8, 1); // BaseShaderRegister = t1
+            Marshal.WriteInt32(range, 12, 0);
+            Marshal.WriteInt32(range, 16, 0);
+
+            NativeMemory.Fill(param, 0, 64);
+            // Param 0 (32 bytes on x64): Root SRV at t0
+            Marshal.WriteInt32(param, 0, 3);  // D3D12_ROOT_PARAMETER_TYPE_SRV
+            Marshal.WriteInt32(param, 8, 0);  // ShaderRegister t0
+            Marshal.WriteInt32(param, 12, 0); // RegisterSpace 0
+            Marshal.WriteInt32(param, 24, 0); // D3D12_SHADER_VISIBILITY_ALL
+            // Param 1 (offset 32): DescriptorTable for t1
+            Marshal.WriteInt32(param, 32, 0); // D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+            Marshal.WriteInt32(param, 40, 1); // NumDescriptorRanges = 1
+            Marshal.WriteIntPtr(param, 48, range);
+            Marshal.WriteInt32(param, 56, 5); // D3D12_SHADER_VISIBILITY_PIXEL
+
+            NativeMemory.Fill(smp, 0, 56);
+            Marshal.WriteInt32(smp, 0, 0x15); // D3D12_FILTER_MIN_MAG_MIP_LINEAR
+            Marshal.WriteInt32(smp, 4, 3);    // AddressU CLAMP
+            Marshal.WriteInt32(smp, 8, 3);    // AddressV CLAMP
+            Marshal.WriteInt32(smp, 12, 3);   // AddressW CLAMP
+            Marshal.WriteInt32(smp, 24, 1);   // MaxAnisotropy
+            Marshal.WriteInt32(smp, 28, 1);   // ComparisonFunc NEVER
+            Marshal.WriteInt32(smp, 48, 0);   // ShaderRegister s0
+            Marshal.WriteInt32(smp, 52, 5);   // SHADER_VISIBILITY_PIXEL
+
+            NativeMemory.Fill(rsDesc, 0, 40);
+            Marshal.WriteInt32(rsDesc, 0, 2);
+            Marshal.WriteIntPtr(rsDesc, 8, param);
+            Marshal.WriteInt32(rsDesc, 16, 1);
+            Marshal.WriteIntPtr(rsDesc, 24, smp);
+            Marshal.WriteInt32(rsDesc, 32, 0);
+
+            Marshal.WriteIntPtr(sigBlob, 0, (nint)0);
+            Marshal.WriteIntPtr(errBlob, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnSerializeRootSig, rsDesc, 1, sigBlob, errBlob) == 0) {
+                nint sb = Marshal.ReadIntPtr(sigBlob, 0);
+                if (sb != (nint)0) {
+                    D3D12GpuDevice.WriteGuid(iid, unchecked((int)0xC54A6B66), 0x72DF, 0x4EE8, 0x8B, 0xE5, 0xA9, 0x46, 0xA1, 0x42, 0x92, 0x14);
+                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    nint fnCreateRs = D3D12GpuDevice.VtableFn(this.d3dDevice, 16);
+                    if (fnCreateRs != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCreateRs, this.d3dDevice, 0, D3D12GpuDevice.BlobPtr(sb), D3D12GpuDevice.BlobSize(sb), iid, outPtr) == 0) {
+                        this.rootSig = Marshal.ReadIntPtr(outPtr, 0);
+                    }
+                    D3D12GpuDevice.ComRelease(sb);
+                }
+            }
+            D3D12GpuDevice.ComRelease(Marshal.ReadIntPtr(errBlob, 0));
+        }
+        if (range != (nint)0) { NativeMemory.Free(range); }
+        if (param != (nint)0) { NativeMemory.Free(param); }
+        if (smp != (nint)0) { NativeMemory.Free(smp); }
+        if (rsDesc != (nint)0) { NativeMemory.Free(rsDesc); }
+        if (sigBlob != (nint)0) { NativeMemory.Free(sigBlob); }
+        if (errBlob != (nint)0) { NativeMemory.Free(errBlob); }
+
+        if (this.rootSig == (nint)0 || this.vsBlob == (nint)0 || this.psBlob == (nint)0) { return; }
+        nint psoDesc = NativeMemory.Alloc(640);
+        if (psoDesc != (nint)0) {
+            NativeMemory.Fill(psoDesc, 0, 640);
+            Marshal.WriteIntPtr(psoDesc, 0, this.rootSig);
+            Marshal.WriteIntPtr(psoDesc, 8, D3D12GpuDevice.BlobPtr(this.vsBlob));
+            Marshal.WriteInt64(psoDesc, 16, D3D12GpuDevice.BlobSize(this.vsBlob));
+            Marshal.WriteIntPtr(psoDesc, 24, D3D12GpuDevice.BlobPtr(this.psBlob));
+            Marshal.WriteInt64(psoDesc, 32, D3D12GpuDevice.BlobSize(this.psBlob));
+            Marshal.WriteInt32(psoDesc, 128, 1);  // BlendEnable = TRUE
+            Marshal.WriteInt32(psoDesc, 136, 5);  // SrcBlend = SRC_ALPHA
+            Marshal.WriteInt32(psoDesc, 140, 6);  // DestBlend = INV_SRC_ALPHA
+            Marshal.WriteInt32(psoDesc, 144, 1);  // BlendOp = ADD
+            Marshal.WriteInt32(psoDesc, 148, 2);  // SrcBlendAlpha = ONE
+            Marshal.WriteInt32(psoDesc, 152, 6);  // DestBlendAlpha = INV_SRC_ALPHA
+            Marshal.WriteInt32(psoDesc, 156, 1);  // BlendOpAlpha = ADD
+            Marshal.WriteByte(psoDesc, 164, (byte)0x0F);
+            Marshal.WriteInt32(psoDesc, 448, unchecked((int)0xFFFFFFFF));
+            Marshal.WriteInt32(psoDesc, 452, 3);
+            Marshal.WriteInt32(psoDesc, 456, 1);
+            Marshal.WriteInt32(psoDesc, 476, 1);
+            Marshal.WriteInt32(psoDesc, 568, 3);
+            Marshal.WriteInt32(psoDesc, 572, 1);
+            Marshal.WriteInt32(psoDesc, 576, 87);
+            Marshal.WriteInt32(psoDesc, 612, 1);
+
+            D3D12GpuDevice.WriteGuid(iid, 0x765A30F3, 0xF624, 0x4C6F, 0xA8, 0x28, 0xAC, 0xE9, 0x48, 0x62, 0x24, 0x45);
+            Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+            nint fnPso = D3D12GpuDevice.VtableFn(this.d3dDevice, 10);
+            if (fnPso != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnPso, this.d3dDevice, psoDesc, iid, outPtr) == 0) {
+                this.pso = Marshal.ReadIntPtr(outPtr, 0);
+            }
+            NativeMemory.Free(psoDesc);
+        }
+    }
+
+    private void CompileHlslShaders() {
+        nint comp = Interop.Load("d3dcompiler_47.dll");
+        if (comp == (nint)0) { return; }
+        nint fnCompile = Interop.Symbol(comp, "D3DCompile");
+        if (fnCompile == (nint)0) { return; }
+        string src = D3D12GpuDevice.HlslShaderSource();
+        nint pSrc = Marshal.StringToHGlobalUtf8(src);
+        nint pVsEntry = Marshal.StringToHGlobalUtf8("vs_quad");
+        nint pVsTarget = Marshal.StringToHGlobalUtf8("vs_5_0");
+        nint pPsEntry = Marshal.StringToHGlobalUtf8("fs_quad");
+        nint pPsTarget = Marshal.StringToHGlobalUtf8("ps_5_0");
+        nint outBlob = NativeMemory.Alloc(8);
+        nint errBlob = NativeMemory.Alloc(8);
+        try {
+            if (outBlob != (nint)0 && errBlob != (nint)0) {
+                Marshal.WriteIntPtr(outBlob, 0, (nint)0);
+                Marshal.WriteIntPtr(errBlob, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCompile, pSrc, (long)src.Length, (nint)0, (nint)0, (nint)0, pVsEntry, pVsTarget, 0, 0, outBlob, errBlob) == 0) {
+                    this.vsBlob = Marshal.ReadIntPtr(outBlob, 0);
+                }
+                D3D12GpuDevice.ComRelease(Marshal.ReadIntPtr(errBlob, 0));
+                Marshal.WriteIntPtr(outBlob, 0, (nint)0);
+                Marshal.WriteIntPtr(errBlob, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCompile, pSrc, (long)src.Length, (nint)0, (nint)0, (nint)0, pPsEntry, pPsTarget, 0, 0, outBlob, errBlob) == 0) {
+                    this.psBlob = Marshal.ReadIntPtr(outBlob, 0);
+                }
+                D3D12GpuDevice.ComRelease(Marshal.ReadIntPtr(errBlob, 0));
+            }
+        } finally {
+            Marshal.FreeHGlobal(pSrc);
+            Marshal.FreeHGlobal(pVsEntry);
+            Marshal.FreeHGlobal(pVsTarget);
+            Marshal.FreeHGlobal(pPsEntry);
+            Marshal.FreeHGlobal(pPsTarget);
+            if (outBlob != (nint)0) { NativeMemory.Free(outBlob); }
+            if (errBlob != (nint)0) { NativeMemory.Free(errBlob); }
+        }
+    }
+
+    private void EnsureQuadUploadBuffer(int needBytes) {
+        if (this.d3dDevice == (nint)0) { return; }
+        if (this.quadUploadRes != (nint)0 && this.quadCapBytes >= needBytes) { return; }
+        D3D12GpuDevice.ComRelease(this.quadUploadRes);
+        this.quadUploadRes = (nint)0;
+        this.quadMappedPtr = (nint)0;
+        this.quadGpuVa = 0L;
+        int cap = needBytes < 65536 ? 65536 : needBytes * 2;
+        nint hp = NativeMemory.Alloc(20);
+        nint rd = NativeMemory.Alloc(56);
+        nint iid = NativeMemory.Alloc(16);
+        nint outRes = NativeMemory.Alloc(8);
+        if (hp != (nint)0 && rd != (nint)0 && iid != (nint)0 && outRes != (nint)0) {
+            NativeMemory.Fill(hp, 0, 20);
+            Marshal.WriteInt32(hp, 0, 2); // D3D12_HEAP_TYPE_UPLOAD
+            NativeMemory.Fill(rd, 0, 56);
+            Marshal.WriteInt32(rd, 0, 1); // D3D12_RESOURCE_DIMENSION_BUFFER
+            Marshal.WriteInt64(rd, 16, (long)cap);
+            Marshal.WriteInt32(rd, 24, 1);
+            Marshal.WriteInt16(rd, 28, (short)1);
+            Marshal.WriteInt16(rd, 30, (short)1);
+            Marshal.WriteInt32(rd, 36, 1);
+            Marshal.WriteInt32(rd, 44, 1); // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+            D3D12GpuDevice.WriteGuid(iid, 0x696442BE, 0xA72E, 0x4059, 0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD);
+            Marshal.WriteIntPtr(outRes, 0, (nint)0);
+            nint fnCr = D3D12GpuDevice.VtableFn(this.d3dDevice, 27);
+            if (fnCr != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCr, this.d3dDevice, hp, 0, rd, 0x00000001 | 0x00000002 | 0x00000040 | 0x00000080 | 0x00000200 | 0x00000800, (nint)0, iid, outRes) == 0) {
+                this.quadUploadRes = Marshal.ReadIntPtr(outRes, 0);
+                this.quadCapBytes = cap;
+                nint fnMap = D3D12GpuDevice.VtableFn(this.quadUploadRes, 8);
+                Marshal.WriteIntPtr(outRes, 0, (nint)0);
+                if (fnMap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnMap, this.quadUploadRes, 0, (nint)0, outRes) == 0) {
+                    this.quadMappedPtr = Marshal.ReadIntPtr(outRes, 0);
+                }
+                nint fnVa = D3D12GpuDevice.VtableFn(this.quadUploadRes, 11);
+                if (fnVa != (nint)0) { this.quadGpuVa = NativeMemory.InvokeWithCC<long>("c", fnVa, this.quadUploadRes); }
+            }
+        }
+        if (hp != (nint)0) { NativeMemory.Free(hp); }
+        if (rd != (nint)0) { NativeMemory.Free(rd); }
+        if (iid != (nint)0) { NativeMemory.Free(iid); }
+        if (outRes != (nint)0) { NativeMemory.Free(outRes); }
+    }
+
+    private void RebindSwapChainRtvs(nint iid, nint outSc) {
+        if (this.swapChain == (nint)0 || this.rtvHeap == (nint)0 || this.d3dDevice == (nint)0) { return; }
+        D3D12GpuDevice.WriteGuid(iid, 0x696442BE, 0xA72E, 0x4059, 0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD);
+        nint fnGetBuf = D3D12GpuDevice.VtableFn(this.swapChain, 9);
+        nint fnRtv = D3D12GpuDevice.VtableFn(this.d3dDevice, 20);
+        nint fnHeapStart = D3D12GpuDevice.VtableFn(this.rtvHeap, 9);
+        if (fnGetBuf == (nint)0 || fnRtv == (nint)0 || fnHeapStart == (nint)0) { return; }
+        nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.rtvHeap);
+        Marshal.WriteIntPtr(outSc, 0, (nint)0);
+        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, this.swapChain, 0, iid, outSc) == 0) {
+            this.backBuf0 = Marshal.ReadIntPtr(outSc, 0);
+            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, this.backBuf0, (nint)0, cpuStart);
+        }
+        Marshal.WriteIntPtr(outSc, 0, (nint)0);
+        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, this.swapChain, 1, iid, outSc) == 0) {
+            this.backBuf1 = Marshal.ReadIntPtr(outSc, 0);
+            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, this.backBuf1, (nint)0, (nint)((long)cpuStart + (long)this.rtvDescSize));
+        }
+    }
+
+    private void EnsureSwapChain(nint hwnd, int widthPx, int heightPx) {
+        if ((long)hwnd < 4096L || this.dxgiFactory == (nint)0 || this.cmdQueue == (nint)0) { return; }
+        int tw = widthPx > 0 ? widthPx : 800;
+        int th = heightPx > 0 ? heightPx : 600;
+        if (this.attachedHwnd == hwnd && this.swapChain != (nint)0) {
+            if (tw != this.swapW || th != this.swapH) {
+                this.WaitGpuIdle();
+                D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
+                D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
+                nint fnResize = D3D12GpuDevice.VtableFn(this.swapChain, 13);
+                if (fnResize != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnResize, this.swapChain, 2, (uint)tw, (uint)th, 87, 0) == 0) {
+                    this.swapW = tw;
+                    this.swapH = th;
+                    this.curBackIdx = 0;
+                    nint iid = NativeMemory.Alloc(16);
+                    nint outSc = NativeMemory.Alloc(8);
+                    if (iid != (nint)0 && outSc != (nint)0) { this.RebindSwapChainRtvs(iid, outSc); }
+                    if (iid != (nint)0) { NativeMemory.Free(iid); }
+                    if (outSc != (nint)0) { NativeMemory.Free(outSc); }
+                }
+            }
+            return;
+        }
+        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
+        nint desc = NativeMemory.Alloc(48);
+        nint outSc2 = NativeMemory.Alloc(8);
+        nint iid2 = NativeMemory.Alloc(16);
+        if (desc != (nint)0 && outSc2 != (nint)0 && iid2 != (nint)0) {
+            NativeMemory.Fill(desc, 0, 48);
+            Marshal.WriteInt32(desc, 0, tw);
+            Marshal.WriteInt32(desc, 4, th);
+            Marshal.WriteInt32(desc, 8, 87);   // DXGI_FORMAT_B8G8R8A8_UNORM
+            Marshal.WriteInt32(desc, 16, 1);   // SampleDesc.Count = 1
+            Marshal.WriteInt32(desc, 24, 32);  // DXGI_USAGE_RENDER_TARGET_OUTPUT
+            Marshal.WriteInt32(desc, 28, 2);   // BufferCount = 2
+            Marshal.WriteInt32(desc, 36, 4);   // DXGI_SWAP_EFFECT_FLIP_DISCARD
+            Marshal.WriteIntPtr(outSc2, 0, (nint)0);
+            nint fnCreateSc = D3D12GpuDevice.VtableFn(this.dxgiFactory, 15);
+            if (fnCreateSc != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCreateSc, this.dxgiFactory, this.cmdQueue, hwnd, desc, (nint)0, (nint)0, outSc2) == 0) {
+                this.swapChain = Marshal.ReadIntPtr(outSc2, 0);
+                this.attachedHwnd = hwnd;
+                this.swapW = tw;
+                this.swapH = th;
+                this.curBackIdx = 0;
+                this.RebindSwapChainRtvs(iid2, outSc2);
+            }
+        }
+        if (desc != (nint)0) { NativeMemory.Free(desc); }
+        if (outSc2 != (nint)0) { NativeMemory.Free(outSc2); }
+        if (iid2 != (nint)0) { NativeMemory.Free(iid2); }
+    }
+
+    public string BackendName() {
+        if (this.PipelineReady()) {
+            return "Windows Direct3D 12 (HLSL SDF Hardware Pipeline)";
+        }
+        return this.d3dDevice != (nint)0 ? "Windows Direct3D 12 (Hardware)" : "Windows Direct3D 12 (Fallback)";
+    }
+
+    public bool IsHardwareReady() { return this.d3dDevice != (nint)0 && this.cmdQueue != (nint)0; }
+    public bool PipelineReady() { return this.IsHardwareReady() && this.rootSig != (nint)0 && this.pso != (nint)0 && this.cmdList != (nint)0; }
+
+    public void BeginFrame(nint hwnd, int widthPx, int heightPx) {
+        if (!this.initialized) { this.Init(); }
+        if (this.IsHardwareReady() && (long)hwnd >= 4096L) {
+            this.EnsureSwapChain(hwnd, widthPx, heightPx);
+        }
+    }
+
+    public void SyncAtlas(GpuTextureAtlas atlas) {
+        if (atlas == null || atlas.Version == this.syncedAtlasVer) { return; }
+        nint px = atlas.PixelsPtr();
+        if (px == (nint)0) { return; }
+        int totalBytes = GpuTextureAtlas.AtlasSize * GpuTextureAtlas.AtlasSize * 4;
+        if (this.atlasStagingBuf == (nint)0) { this.atlasStagingBuf = NativeMemory.Alloc(totalBytes); }
+        if (this.atlasStagingBuf != (nint)0) {
+            NativeMemory.Copy(this.atlasStagingBuf, px, totalBytes);
+        }
+        if (this.atlasUploadMapped != (nint)0) {
+            NativeMemory.Copy(this.atlasUploadMapped, px, totalBytes);
+            this.atlasNeedsUpload = true;
+        }
+        this.syncedAtlasVer = atlas.Version;
+    }
+
+    public void SubmitBatch(List<GpuQuad> quads, int widthPx, int heightPx) {
+        int count = quads != null ? quads.Count : 0;
+        this.LastQuadCount = count;
+        if (count <= 0) { return; }
+        int needBytes = count * 64;
+        if (this.stagingBuf == (nint)0 || this.stagingBytes < needBytes) {
+            if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); }
+            this.stagingBytes = needBytes * 2;
+            this.stagingBuf = NativeMemory.Alloc(this.stagingBytes);
+        }
+        if (this.stagingBuf != (nint)0 && quads != null) {
+            Span<int> dst = new Span<int>(this.stagingBuf, count * 16);
+            for (int i = 0; i < count; i = i + 1) {
+                GpuQuad q = quads[i];
+                int o = i * 16;
+                dst[o] = q.Kind; dst[o + 1] = q.X; dst[o + 2] = q.Y; dst[o + 3] = q.W;
+                dst[o + 4] = q.H; dst[o + 5] = q.Radius; dst[o + 6] = q.ColorA; dst[o + 7] = q.ColorB;
+                dst[o + 8] = q.Param0; dst[o + 9] = q.Param1; dst[o + 10] = q.ClipX; dst[o + 11] = q.ClipY;
+                dst[o + 12] = q.ClipW; dst[o + 13] = q.ClipH; dst[o + 14] = widthPx; dst[o + 15] = heightPx;
+            }
+        }
+        if (this.PipelineReady() && this.swapChain != (nint)0 && this.rtvHeap != (nint)0) {
+            this.EnsureQuadUploadBuffer(needBytes);
+            if (this.quadMappedPtr != (nint)0 && this.stagingBuf != (nint)0) {
+                NativeMemory.Copy(this.quadMappedPtr, this.stagingBuf, needBytes);
+            }
+            nint backRes = this.curBackIdx == 0 ? this.backBuf0 : this.backBuf1;
+            nint fnAllocReset = D3D12GpuDevice.VtableFn(this.cmdAlloc, 8);
+            nint fnListReset = D3D12GpuDevice.VtableFn(this.cmdList, 10);
+            nint fnCopyTex = D3D12GpuDevice.VtableFn(this.cmdList, 16);
+            nint fnBarrier = D3D12GpuDevice.VtableFn(this.cmdList, 26);
+            nint fnSetHeaps = D3D12GpuDevice.VtableFn(this.cmdList, 28);
+            nint fnSetRs = D3D12GpuDevice.VtableFn(this.cmdList, 30);
+            nint fnSetTable = D3D12GpuDevice.VtableFn(this.cmdList, 32);
+            nint fnSetPso = D3D12GpuDevice.VtableFn(this.cmdList, 25);
+            nint fnSetSrv = D3D12GpuDevice.VtableFn(this.cmdList, 40);
+            nint fnSetTopo = D3D12GpuDevice.VtableFn(this.cmdList, 20);
+            nint fnSetVp = D3D12GpuDevice.VtableFn(this.cmdList, 21);
+            nint fnSetSc = D3D12GpuDevice.VtableFn(this.cmdList, 22);
+            nint fnSetRt = D3D12GpuDevice.VtableFn(this.cmdList, 46);
+            nint fnDraw = D3D12GpuDevice.VtableFn(this.cmdList, 12);
+            nint fnClose = D3D12GpuDevice.VtableFn(this.cmdList, 9);
+            nint fnExec = D3D12GpuDevice.VtableFn(this.cmdQueue, 10);
+            nint fnHeapStart = D3D12GpuDevice.VtableFn(this.rtvHeap, 9);
+            if (backRes != (nint)0 && fnAllocReset != (nint)0 && fnListReset != (nint)0 && fnDraw != (nint)0 && fnExec != (nint)0 && fnHeapStart != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnAllocReset, this.cmdAlloc);
+                NativeMemory.InvokeWithCC<int>("c", fnListReset, this.cmdList, this.cmdAlloc, this.pso);
+                nint bar = NativeMemory.Alloc(72);
+                nint vp = NativeMemory.Alloc(24);
+                nint sc = NativeMemory.Alloc(16);
+                nint rtHandle = NativeMemory.Alloc(8);
+                nint listArr = NativeMemory.Alloc(8);
+                if (bar != (nint)0 && vp != (nint)0 && sc != (nint)0 && rtHandle != (nint)0 && listArr != (nint)0) {
+                    // 若纹理图集已更新，先执行 Upload Heap -> Texture2D CopyTextureRegion
+                    if (this.atlasNeedsUpload && this.atlasTex != (nint)0 && this.atlasUploadRes != (nint)0 && fnCopyTex != (nint)0) {
+                        NativeMemory.Fill(bar, 0, 72);
+                        Marshal.WriteIntPtr(bar, 8, this.atlasTex);
+                        Marshal.WriteInt32(bar, 16, unchecked((int)0xFFFFFFFF));
+                        Marshal.WriteInt32(bar, 20, 0x80);  // PIXEL_SHADER_RESOURCE
+                        Marshal.WriteInt32(bar, 24, 0x400); // COPY_DEST
+                        if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
+
+                        nint dstLoc = NativeMemory.Alloc(48);
+                        nint srcLoc = NativeMemory.Alloc(48);
+                        if (dstLoc != (nint)0 && srcLoc != (nint)0) {
+                            NativeMemory.Fill(dstLoc, 0, 48);
+                            Marshal.WriteIntPtr(dstLoc, 0, this.atlasTex);
+                            Marshal.WriteInt32(dstLoc, 8, 0); // SUBRESOURCE_INDEX
+
+                            NativeMemory.Fill(srcLoc, 0, 48);
+                            Marshal.WriteIntPtr(srcLoc, 0, this.atlasUploadRes);
+                            Marshal.WriteInt32(srcLoc, 8, 1); // PLACED_FOOTPRINT
+                            Marshal.WriteInt64(srcLoc, 16, 0L);
+                            Marshal.WriteInt32(srcLoc, 24, 87); // BGRA8_UNORM
+                            Marshal.WriteInt32(srcLoc, 28, GpuTextureAtlas.AtlasSize);
+                            Marshal.WriteInt32(srcLoc, 32, GpuTextureAtlas.AtlasSize);
+                            Marshal.WriteInt32(srcLoc, 36, 1);
+                            Marshal.WriteInt32(srcLoc, 40, GpuTextureAtlas.AtlasSize * 4);
+                            NativeMemory.InvokeWithCC<int>("c", fnCopyTex, this.cmdList, dstLoc, 0, 0, 0, srcLoc, (nint)0);
+                        }
+                        if (dstLoc != (nint)0) { NativeMemory.Free(dstLoc); }
+                        if (srcLoc != (nint)0) { NativeMemory.Free(srcLoc); }
+
+                        Marshal.WriteInt32(bar, 20, 0x400);
+                        Marshal.WriteInt32(bar, 24, 0x80);
+                        if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
+                        this.atlasNeedsUpload = false;
+                    }
+
+                    // Barrier: PRESENT (0) -> RENDER_TARGET (4)
+                    NativeMemory.Fill(bar, 0, 72);
+                    Marshal.WriteIntPtr(bar, 8, backRes);
+                    Marshal.WriteInt32(bar, 16, unchecked((int)0xFFFFFFFF));
+                    Marshal.WriteInt32(bar, 20, 0);
+                    Marshal.WriteInt32(bar, 24, 4);
+                    if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
+
+                    nint cpuStart = NativeMemory.InvokeWithCC<nint>("c", fnHeapStart, this.rtvHeap);
+                    Marshal.WriteIntPtr(rtHandle, 0, (nint)((long)cpuStart + (long)(this.curBackIdx * this.rtvDescSize)));
+                    if (fnSetRt != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetRt, this.cmdList, 1, rtHandle, 0, (nint)0); }
+
+                    NativeMemory.Fill(vp, 0, 24);
+                    Span<float> vpf = new Span<float>(vp, 6);
+                    vpf[0] = 0.0f; vpf[1] = 0.0f; vpf[2] = (float)widthPx; vpf[3] = (float)heightPx; vpf[4] = 0.0f; vpf[5] = 1.0f;
+                    if (fnSetVp != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetVp, this.cmdList, 1, vp); }
+                    Marshal.WriteInt32(sc, 0, 0); Marshal.WriteInt32(sc, 4, 0);
+                    Marshal.WriteInt32(sc, 8, widthPx); Marshal.WriteInt32(sc, 12, heightPx);
+                    if (fnSetSc != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetSc, this.cmdList, 1, sc); }
+
+                    if (fnSetRs != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetRs, this.cmdList, this.rootSig); }
+                    if (fnSetPso != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetPso, this.cmdList, this.pso); }
+                    if (fnSetSrv != (nint)0 && this.quadGpuVa != 0L) { NativeMemory.InvokeWithCC<int>("c", fnSetSrv, this.cmdList, 0, this.quadGpuVa); }
+                    if (this.srvHeap != (nint)0 && fnSetHeaps != (nint)0 && fnSetTable != (nint)0) {
+                        Marshal.WriteIntPtr(listArr, 0, this.srvHeap);
+                        NativeMemory.InvokeWithCC<int>("c", fnSetHeaps, this.cmdList, 1, listArr);
+                        nint fnGpuStart = D3D12GpuDevice.VtableFn(this.srvHeap, 10);
+                        if (fnGpuStart != (nint)0) {
+                            long gpuStart = NativeMemory.InvokeWithCC<long>("c", fnGpuStart, this.srvHeap);
+                            NativeMemory.InvokeWithCC<int>("c", fnSetTable, this.cmdList, 1, gpuStart);
+                        }
+                    }
+                    if (fnSetTopo != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetTopo, this.cmdList, 4); }
+                    NativeMemory.InvokeWithCC<int>("c", fnDraw, this.cmdList, 6, count, 0, 0);
+
+                    // Barrier: RENDER_TARGET (4) -> PRESENT (0)
+                    Marshal.WriteInt32(bar, 20, 4);
+                    Marshal.WriteInt32(bar, 24, 0);
+                    if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
+                    if (fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnClose, this.cmdList); }
+
+                    Marshal.WriteIntPtr(listArr, 0, this.cmdList);
+                    NativeMemory.InvokeWithCC<int>("c", fnExec, this.cmdQueue, 1, listArr);
+                }
+                if (bar != (nint)0) { NativeMemory.Free(bar); }
+                if (vp != (nint)0) { NativeMemory.Free(vp); }
+                if (sc != (nint)0) { NativeMemory.Free(sc); }
+                if (rtHandle != (nint)0) { NativeMemory.Free(rtHandle); }
+                if (listArr != (nint)0) { NativeMemory.Free(listArr); }
+            }
+        }
+        if (this.swapChain != (nint)0) {
+            nint fnPresent = D3D12GpuDevice.VtableFn(this.swapChain, 8);
+            if (fnPresent != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnPresent, this.swapChain, 1, 0); }
+            this.curBackIdx = 1 - this.curBackIdx;
+            this.WaitGpuIdle();
+        }
+    }
+
+    public void EndFrame(nint hwnd) {
+        this.SubmittedFrames = this.SubmittedFrames + 1;
+    }
+
+    public void Dispose() {
+        D3D12GpuDevice.ComRelease(this.quadUploadRes); this.quadUploadRes = (nint)0; this.quadMappedPtr = (nint)0; this.quadGpuVa = 0L; this.quadCapBytes = 0;
+        D3D12GpuDevice.ComRelease(this.atlasUploadRes); this.atlasUploadRes = (nint)0; this.atlasUploadMapped = (nint)0; this.atlasNeedsUpload = false;
+        D3D12GpuDevice.ComRelease(this.atlasTex); this.atlasTex = (nint)0;
+        D3D12GpuDevice.ComRelease(this.srvHeap); this.srvHeap = (nint)0;
+        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
+        D3D12GpuDevice.ComRelease(this.cmdList); this.cmdList = (nint)0;
+        D3D12GpuDevice.ComRelease(this.pso); this.pso = (nint)0;
+        D3D12GpuDevice.ComRelease(this.rootSig); this.rootSig = (nint)0;
+        D3D12GpuDevice.ComRelease(this.rtvHeap); this.rtvHeap = (nint)0;
+        D3D12GpuDevice.ComRelease(this.psBlob); this.psBlob = (nint)0;
+        D3D12GpuDevice.ComRelease(this.vsBlob); this.vsBlob = (nint)0;
+        D3D12GpuDevice.ComRelease(this.fence); this.fence = (nint)0;
+        D3D12GpuDevice.ComRelease(this.cmdAlloc); this.cmdAlloc = (nint)0;
+        D3D12GpuDevice.ComRelease(this.cmdQueue); this.cmdQueue = (nint)0;
+        D3D12GpuDevice.ComRelease(this.dxgiFactory); this.dxgiFactory = (nint)0;
+        D3D12GpuDevice.ComRelease(this.d3dDevice); this.d3dDevice = (nint)0;
+        if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); this.stagingBuf = (nint)0; this.stagingBytes = 0; }
+        if (this.atlasStagingBuf != (nint)0) { NativeMemory.Free(this.atlasStagingBuf); this.atlasStagingBuf = (nint)0; }
+        this.attachedHwnd = (nint)0;
+        this.swapW = 0;
+        this.swapH = 0;
+        this.initialized = false;
+    }
+}

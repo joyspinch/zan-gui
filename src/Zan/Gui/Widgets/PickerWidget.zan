@@ -1,0 +1,280 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Widgets;
+
+// 颜色、日期与时间选择器原子组件（ColorPicker / DatePicker / TimePicker）。
+internal static class PickerWidget {
+    private static Theme defaultSwatchTheme = new Theme();
+
+    public static string PaletteHex(int idx, Theme th) {
+        string[] arr = th.SwatchHexes;
+        if (arr.Length == 0) { return "#3B82F6"; }
+        int k = idx >= 0 && idx < arr.Length ? idx : 0;
+        return arr[k];
+    }
+
+    public static string PaletteHex(int idx) {
+        return PickerWidget.PaletteHex(idx, PickerWidget.defaultSwatchTheme);
+    }
+
+    public static int PaletteColor(int idx, Theme th) {
+        return PickerWidget.ParseHexColor(PickerWidget.PaletteHex(idx, th), th.Accent);
+    }
+
+    public static int PaletteColor(int idx) {
+        return PickerWidget.PaletteColor(idx, PickerWidget.defaultSwatchTheme);
+    }
+
+    private static int ParseHexColor(string hex, int fallback) {
+        if (hex == null || hex.Length < 7 || hex[0] != '#') { return fallback; }
+        int val = 0;
+        for (int i = 1; i <= 6; i = i + 1) {
+            char c = hex[i];
+            int d = 0;
+            if (c >= '0' && c <= '9') { d = (int)c - (int)'0'; }
+            else if (c >= 'a' && c <= 'f') { d = 10 + ((int)c - (int)'a'); }
+            else if (c >= 'A' && c <= 'F') { d = 10 + ((int)c - (int)'A'); }
+            else { return fallback; }
+            val = (val << 4) | d;
+        }
+        return unchecked((int)0xFF000000U) | val;
+    }
+
+    // 公历一月一日按前一年三月起算，周日为第 0 列。
+    internal static int FirstWeekday(int year, int month) {
+        if (month < 3) { month = month + 12; year = year - 1; }
+        return (1 + 13 * (month + 1) / 5 + year + year / 4 - year / 100 + year / 400 + 6) % 7;
+    }
+
+    public static int DaysInMonth(int year, int month) {
+        if (month == 2) {
+            bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            return leap ? 29 : 28;
+        }
+        if (month == 4 || month == 6 || month == 9 || month == 11) { return 30; }
+        return 31;
+    }
+
+    public static void DecodeDateValue(Node node, out int year, out int month, out int day) {
+        int v = node.Value;
+        if (v < 19000101) {
+            year = 2026;
+            month = 12;
+            day = 27;
+            return;
+        }
+        year = v / 10000;
+        month = (v / 100) % 100;
+        day = v % 100;
+        if (month < 1) { month = 1; }
+        if (month > 12) { month = 12; }
+        int maxD = PickerWidget.DaysInMonth(year, month);
+        if (day < 1) { day = 1; }
+        if (day > maxD) { day = maxD; }
+    }
+
+    public static string FormatDate(int year, int month, int day) {
+        string ms = month < 10 ? ("0" + month.ToString()) : month.ToString();
+        string ds = day < 10 ? ("0" + day.ToString()) : day.ToString();
+        return year.ToString() + "-" + ms + "-" + ds;
+    }
+
+
+    public static bool TryEmit(
+        Node node,
+        PaintContext ctx,
+        List<HitRegion> hits,
+        PaintContext overlayCtx,
+        List<HitRegion> overlayHits,
+        FramePacket pkt,
+        Theme th,
+        int s,
+        int rad,
+        int focusedSlot
+    ) {
+        if (node.Kind == NodeKind.ColorPicker) {
+            string hex = (node.Text != null && node.Text != "") ? node.Text : PickerWidget.PaletteHex(0, th);
+            int curCol = PickerWidget.ParseHexColor(hex, th.Accent);
+            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, node.Expanded ? th.Accent : th.SurfaceBorder);
+            int swSz = 18 * s / 100;
+            int swX = node.X + 8 * s / 100;
+            int swY = node.Y + (node.H - swSz) / 2;
+            ctx.FillRoundRect(swX, swY, swSz, swSz, 4 * s / 100, curCol);
+            ctx.BorderRoundRect(swX, swY, swSz, swSz, 4 * s / 100, th.SurfaceBorder);
+            ctx.DrawText(swX + swSz + 8 * s / 100, node.Y, node.W - swSz - 36 * s / 100, node.H, hex, th.Text, 12 * s / 100, true, false);
+            int chevSz = 13 * s / 100;
+            ctx.DrawPath(node.X + node.W - 20 * s / 100, node.Y + (node.H - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+            }
+            if (node.Expanded) {
+                int cols = 4;
+                int cell = 28 * s / 100;
+                int gap = 6 * s / 100;
+                int pad = 10 * s / 100;
+                int pw = pad * 2 + cols * cell + (cols - 1) * gap;
+                int samples = th.SwatchHexes.Length;
+                int rows = (samples + cols - 1) / cols;
+                if (rows == 0) { return true; }
+                int ph = pad * 2 + rows * cell + (rows - 1) * gap;
+                int px = node.X;
+                if (px + pw > pkt.WidthPx - 8) { px = pkt.WidthPx - pw - 8; }
+                int py = node.Y + node.H + 4 * s / 100;
+                if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
+                int minPy = pkt.TopInsetPx + 4 * s / 100;
+                if (py < minPy) { py = minPy; }
+                int rise = th.PanelOffset * s / 200;
+                int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? rise : -rise, false);
+                overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
+                overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
+                for (int i = 0; i < samples; i = i + 1) {
+                    int r = i / cols;
+                    int c = i % cols;
+                    int sx = px + pad + c * (cell + gap);
+                    int sy = py + pad + r * (cell + gap);
+                    int pCol = PickerWidget.PaletteColor(i, th);
+                    overlayCtx.FillRoundRect(sx, sy, cell, cell, 6 * s / 100, pCol);
+                    if (pCol == curCol) {
+                        overlayCtx.BorderRoundRect(sx - 2, sy - 2, cell + 4, cell + 4, 7 * s / 100, th.Text);
+                    }
+                    if (node.SlotId >= 0) {
+                        FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, sx, sy, cell, cell, node.SlotId, i, false);
+                    }
+                }
+                overlayCtx.EndPanel(panel);
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.DatePicker) {
+            int year; int month; int day;
+            PickerWidget.DecodeDateValue(node, out year, out month, out day);
+            string dateStr = (node.Text != null && node.Text != "") ? node.Text : PickerWidget.FormatDate(year, month, day);
+            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, node.Expanded ? th.Accent : th.SurfaceBorder);
+            int icoSz = 14 * s / 100;
+            ctx.DrawPath(node.X + 10 * s / 100, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, "calendar", node.Expanded ? th.Accent : th.Muted, false, 1 * s / 100);
+            ctx.DrawText(node.X + 30 * s / 100, node.Y, node.W - 50 * s / 100, node.H, dateStr, th.Text, 12 * s / 100, false, false);
+            int chevSz = 13 * s / 100;
+            ctx.DrawPath(node.X + node.W - 20 * s / 100, node.Y + (node.H - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+            }
+            if (node.Expanded) {
+                int cell = 28 * s / 100;
+                int pad = 10 * s / 100;
+                int hdrH = 28 * s / 100;
+                int wkH = 20 * s / 100;
+                int days = PickerWidget.DaysInMonth(year, month);
+                int first = PickerWidget.FirstWeekday(year, month);
+                int rows = (first + days + 6) / 7;
+                int pw = pad * 2 + 7 * cell;
+                int ph = pad * 2 + hdrH + wkH + rows * cell + 4 * s / 100;
+                int px = node.X;
+                if (px + pw > pkt.WidthPx - 8) { px = pkt.WidthPx - pw - 8; }
+                int py = node.Y + node.H + 4 * s / 100;
+                if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
+                int minPy = pkt.TopInsetPx + 4 * s / 100;
+                if (py < minPy) { py = minPy; }
+                int rise = th.PanelOffset * s / 200;
+                int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? rise : -rise, false);
+                overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
+                overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
+
+                int navSz = 22 * s / 100;
+                int navIco = 12 * s / 100;
+                overlayCtx.FillInteractiveRoundRect(px + pad, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavPrev, -1));
+                overlayCtx.DrawPath(px + pad + (navSz - navIco) / 2, py + pad + (navSz - navIco) / 2, navIco, navIco, "chevron-left", th.Text, false, 2 * s / 100);
+                overlayCtx.FillInteractiveRoundRect(px + pw - pad - navSz, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavNext, 1));
+                overlayCtx.DrawPath(px + pw - pad - navSz + (navSz - navIco) / 2, py + pad + (navSz - navIco) / 2, navIco, navIco, "chevron-right", th.Text, false, 2 * s / 100);
+                overlayCtx.DrawText(px + pad + navSz, py + pad, pw - pad * 2 - navSz * 2, navSz, year.ToString() + "年" + month.ToString() + "月", th.Text, 12 * s / 100, true, true);
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavPrev, px + pad, py + pad, navSz, navSz, node.SlotId, -1, false);
+                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavNext, px + pw - pad - navSz, py + pad, navSz, navSz, node.SlotId, 1, false);
+                }
+                string[] wks = new string[] { "日", "一", "二", "三", "四", "五", "六" };
+                int wkY = py + pad + hdrH;
+                for (int w = 0; w < 7; w = w + 1) {
+                    overlayCtx.DrawText(px + pad + w * cell, wkY, cell, wkH, wks[w], th.Muted, 10 * s / 100, false, true);
+                }
+                int gridY = wkY + wkH + 2 * s / 100;
+                for (int d = 1; d <= days; d = d + 1) {
+                    int idx0 = first + d - 1;
+                    int r = idx0 / 7;
+                    int c = idx0 % 7;
+                    int dx = px + pad + c * cell;
+                    int dy = gridY + r * cell;
+                    bool sel = d == day;
+                    overlayCtx.FillInteractiveRoundRect(dx + 2, dy + 2, cell - 4, cell - 4, 6 * s / 100, sel ? th.Accent : 0, sel ? th.AccentHover : th.RowHover, sel ? th.AccentActive : th.RowSelected, th.TransitionMs, node.SlotId, d, sel ? 11 : 10);
+                    overlayCtx.DrawText(dx, dy, cell, cell, d.ToString(), sel ? th.AccentText : th.Text, 11 * s / 100, sel, true);
+                    if (node.SlotId >= 0) {
+                        FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, dx, dy, cell, cell, node.SlotId, d, false);
+                    }
+                }
+                overlayCtx.EndPanel(panel);
+            }
+            return true;
+        }
+        if (node.Kind == NodeKind.TimePicker) {
+            int hh = (node.Value / 60) % 24;
+            int mm = node.Value % 60;
+            if (hh < 0) { hh = 9; }
+            if (mm < 0) { mm = 0; }
+            string hStr = hh < 10 ? ("0" + hh.ToString()) : hh.ToString();
+            string mStr = mm < 10 ? ("0" + mm.ToString()) : mm.ToString();
+            string timeStr = (node.Text != null && node.Text != "") ? node.Text : (hStr + ":" + mStr);
+            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, node.Expanded ? th.Accent : th.SurfaceBorder);
+            int icoSz = 14 * s / 100;
+            ctx.DrawPath(node.X + 10 * s / 100, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, "clock", node.Expanded ? th.Accent : th.Muted, false, 1 * s / 100);
+            ctx.DrawText(node.X + 30 * s / 100, node.Y, node.W - 50 * s / 100, node.H, timeStr, th.Text, 12 * s / 100, true, false);
+            int chevSz = 13 * s / 100;
+            ctx.DrawPath(node.X + node.W - 20 * s / 100, node.Y + (node.H - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            if (node.SlotId >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+            }
+            if (node.Expanded) {
+                int pw = 164 * s / 100;
+                int rowH = 26 * s / 100;
+                int pad = 8 * s / 100;
+                int ph = pad * 2 + 6 * rowH;
+                int px = node.X;
+                if (px + pw > pkt.WidthPx - 8) { px = pkt.WidthPx - pw - 8; }
+                int py = node.Y + node.H + 4 * s / 100;
+                if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
+                int minPy = pkt.TopInsetPx + 4 * s / 100;
+                if (py < minPy) { py = minPy; }
+                int rise = th.PanelOffset * s / 200;
+                int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? rise : -rise, false);
+                overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
+                overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
+                string[] presets = new string[] { "09:00", "10:30", "14:00", "16:30", "18:00", "20:00" };
+                int[] mins = new int[] { 540, 630, 840, 990, 1080, 1200 };
+                for (int i = 0; i < presets.Length; i = i + 1) {
+                    int iy = py + pad + i * rowH;
+                    bool sel = presets[i] == timeStr;
+                    overlayCtx.FillInteractiveRoundRect(px + pad, iy, pw - pad * 2, rowH - 2, 5 * s / 100, sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, mins[i]);
+                    overlayCtx.DrawText(px + pad + 10 * s / 100, iy, pw - pad * 2 - 16 * s / 100, rowH - 2, presets[i], sel ? th.Accent : th.Text, 12 * s / 100, sel, false);
+                    if (node.SlotId >= 0) {
+                        FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, px + pad, iy, pw - pad * 2, rowH - 2, node.SlotId, mins[i], false);
+                    }
+                }
+                overlayCtx.EndPanel(panel);
+            }
+            return true;
+        }
+        return false;
+    }
+}

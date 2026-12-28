@@ -1,0 +1,1164 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Win;
+
+// Windows Win32 + DWM + GDI 完整桌面级原生窗口宿主（目录内零 #if）：
+// 自定义 WNDCLASSEXW + WndProc：原生 DWM 阴影与 Win11 圆角、零顶白条 (WM_NCCALCSIZE)、
+// 原生八方向缩放 (WM_NCHITTEST)、零灰底实时重绘 (WM_ERASEBKGND + WM_PAINT 缓存直刷 + WM_ENTERSIZEMOVE 60Hz 定时刷新)、
+// 系统级零丢帧拖拽与贴边、Per-Monitor V2 高 DPI、中文 IME、剪贴板与文件框。
+public class WindowHost : IWindowHost {
+    private static WindowHost? activeInstance;
+
+    private bool ready;
+    private nint hInstance;
+    private nint classNamePtr;
+    private nint fnRegisterClassExW;
+    private nint fnDefWindowProcW;
+    private nint fnCreateWindowExW;
+    private nint fnShowWindow;
+    private nint fnDestroyWindow;
+    private nint fnGetClientRect;
+    private nint fnGetWindowRect;
+    private nint fnIsZoomed;
+    private nint fnIsIconic;
+    private nint fnPeekMessageW;
+    private nint fnMsgWaitForMultipleObjects;
+    private nint fnTranslateMessage;
+    private nint fnDispatchMessageW;
+    private nint fnPostMessageW;
+    private nint fnSendMessageW;
+    private nint fnSetCapture;
+    private nint fnReleaseCapture;
+    private nint fnSystemParametersInfoW;
+    private nint fnGetSystemMetrics;
+    private nint fnSetWindowPos;
+    private nint fnBeginPaint;
+    private nint fnEndPaint;
+    private nint fnSetTimer;
+    private nint fnKillTimer;
+    private nint fnGetDC;
+    private nint fnReleaseDC;
+    private nint fnStretchDIBits;
+    private nint fnCreateCompatibleDC;
+    private nint fnDeleteDC;
+    private nint fnCreateDIBSection;
+    private nint fnSelectObject;
+    private nint fnDeleteObject;
+    private nint fnBitBlt;
+    private nint fnGdiFlush;
+    private nint fnSetParent;
+    private nint fnMoveWindow;
+    private nint fnGetDpiForWindow;
+    private nint fnGetDpiForSystem;
+    private nint fnSetProcessDpiAwarenessContext;
+    private nint fnSetProcessDpiAwareness;
+    private nint fnSetProcessDPIAware;
+    private nint fnDwmSetWindowAttribute;
+    private nint fnDwmExtendFrameIntoClientArea;
+    private nint fnDwmFlush;
+    private nint fnGetModuleHandleW;
+    private nint fnGetKeyState;
+    private nint fnGetAsyncKeyState;
+    private nint fnLoadCursorW;
+    private nint fnSetCursor;
+    private nint fnOpenClipboard;
+    private nint fnCloseClipboard;
+    private nint fnEmptyClipboard;
+    private nint fnGetClipboardData;
+    private nint fnSetClipboardData;
+    private nint fnGlobalAlloc;
+    private nint fnGlobalLock;
+    private nint fnGlobalUnlock;
+    private nint fnDragAcceptFiles;
+    private nint fnDragQueryFileW;
+    private nint fnDragFinish;
+    private nint fnGetOpenFileNameW;
+    private nint fnGetSaveFileNameW;
+    private nint fnSetFocus;
+    private nint fnImmGetContext;
+    private nint fnImmGetCompositionStringW;
+    private nint fnImmReleaseContext;
+
+    private nint msgBuf;
+    private nint rectBuf;
+    private nint dibHeader;
+    private nint bitsOutBuf;
+    private nint charBuf;
+    private nint paintBuf;
+    private nint dwmBuf;
+    private List<nint> hwnds = new List<nint>();
+    private List<Surface?> lastSurfaces = new List<Surface?>();
+    private List<nint> backDcs = new List<nint>();
+    private List<nint> backBmps = new List<nint>();
+    private List<nint> backOldBmps = new List<nint>();
+    private List<nint> backBits = new List<nint>();
+    private List<int> backW = new List<int>();
+    private List<int> backH = new List<int>();
+    private List<int> lastW = new List<int>();
+    private List<int> lastH = new List<int>();
+    private List<int> lastScale = new List<int>();
+    private List<NativeEvent> events = new List<NativeEvent>();
+    private List<NativeEvent> pendingEvents = new List<NativeEvent>();
+    private nint primaryHwnd;
+    private string clipFallback = "";
+    private bool inSizeMove;
+    private bool dwmVsyncBroken;
+    private int dwmFastCount;
+    private long desiredCursorIdc = 32512L;
+    private int pendingHighSurrogate;
+
+    public bool Init() {
+        if (this.ready) { return this.fnCreateWindowExW != (nint)0; }
+        this.ready = true;
+        WindowHost.activeInstance = this;
+        nint user32 = Interop.Load("user32.dll");
+        nint gdi32 = Interop.Load("gdi32.dll");
+        nint kernel32 = Interop.Load("kernel32.dll");
+        nint dwmapi = Interop.Load("dwmapi.dll");
+        nint shcore = Interop.Load("shcore.dll");
+        nint shell32 = Interop.Load("shell32.dll");
+        nint comdlg32 = Interop.Load("comdlg32.dll");
+        nint imm32 = Interop.Load("imm32.dll");
+        if (user32 == (nint)0 || gdi32 == (nint)0 || kernel32 == (nint)0) { return false; }
+
+        this.fnRegisterClassExW = Interop.Symbol(user32, "RegisterClassExW");
+        this.fnDefWindowProcW = Interop.Symbol(user32, "DefWindowProcW");
+        this.fnCreateWindowExW = Interop.Symbol(user32, "CreateWindowExW");
+        this.fnShowWindow = Interop.Symbol(user32, "ShowWindow");
+        this.fnDestroyWindow = Interop.Symbol(user32, "DestroyWindow");
+        this.fnGetClientRect = Interop.Symbol(user32, "GetClientRect");
+        this.fnGetWindowRect = Interop.Symbol(user32, "GetWindowRect");
+        this.fnIsZoomed = Interop.Symbol(user32, "IsZoomed");
+        this.fnIsIconic = Interop.Symbol(user32, "IsIconic");
+        this.fnPeekMessageW = Interop.Symbol(user32, "PeekMessageW");
+        this.fnMsgWaitForMultipleObjects = Interop.Symbol(user32, "MsgWaitForMultipleObjects");
+        this.fnTranslateMessage = Interop.Symbol(user32, "TranslateMessage");
+        this.fnDispatchMessageW = Interop.Symbol(user32, "DispatchMessageW");
+        this.fnPostMessageW = Interop.Symbol(user32, "PostMessageW");
+        this.fnSendMessageW = Interop.Symbol(user32, "SendMessageW");
+        this.fnSetCapture = Interop.Symbol(user32, "SetCapture");
+        this.fnReleaseCapture = Interop.Symbol(user32, "ReleaseCapture");
+        this.fnSystemParametersInfoW = Interop.Symbol(user32, "SystemParametersInfoW");
+        this.fnGetSystemMetrics = Interop.Symbol(user32, "GetSystemMetrics");
+        this.fnSetWindowPos = Interop.Symbol(user32, "SetWindowPos");
+        this.fnBeginPaint = Interop.Symbol(user32, "BeginPaint");
+        this.fnEndPaint = Interop.Symbol(user32, "EndPaint");
+        this.fnSetTimer = Interop.Symbol(user32, "SetTimer");
+        this.fnKillTimer = Interop.Symbol(user32, "KillTimer");
+        this.fnGetDC = Interop.Symbol(user32, "GetDC");
+        this.fnReleaseDC = Interop.Symbol(user32, "ReleaseDC");
+        this.fnSetParent = Interop.Symbol(user32, "SetParent");
+        this.fnMoveWindow = Interop.Symbol(user32, "MoveWindow");
+        this.fnGetDpiForWindow = Interop.Symbol(user32, "GetDpiForWindow");
+        this.fnGetDpiForSystem = Interop.Symbol(user32, "GetDpiForSystem");
+        this.fnSetProcessDpiAwarenessContext = Interop.Symbol(user32, "SetProcessDpiAwarenessContext");
+        this.fnSetProcessDPIAware = Interop.Symbol(user32, "SetProcessDPIAware");
+        if (shcore != (nint)0) {
+            this.fnSetProcessDpiAwareness = Interop.Symbol(shcore, "SetProcessDpiAwareness");
+        }
+        if (dwmapi != (nint)0) {
+            this.fnDwmSetWindowAttribute = Interop.Symbol(dwmapi, "DwmSetWindowAttribute");
+            this.fnDwmExtendFrameIntoClientArea = Interop.Symbol(dwmapi, "DwmExtendFrameIntoClientArea");
+            this.fnDwmFlush = Interop.Symbol(dwmapi, "DwmFlush");
+        }
+        this.fnSetFocus = Interop.Symbol(user32, "SetFocus");
+
+        // 三级高 DPI 感知链：Per-Monitor V2 -> Per-Monitor V1 (shcore) -> System DPI Aware
+        int dpiOk = 0;
+        if (this.fnSetProcessDpiAwarenessContext != (nint)0) {
+            dpiOk = NativeMemory.InvokeWithCC<int>("c", this.fnSetProcessDpiAwarenessContext, (nint)(-4));
+        }
+        if (dpiOk == 0 && this.fnSetProcessDpiAwareness != (nint)0) {
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnSetProcessDpiAwareness, 2) == 0) { dpiOk = 1; }
+        }
+        if (dpiOk == 0 && this.fnSetProcessDPIAware != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnSetProcessDPIAware);
+        }
+
+        this.fnGetKeyState = Interop.Symbol(user32, "GetKeyState");
+        this.fnGetAsyncKeyState = Interop.Symbol(user32, "GetAsyncKeyState");
+        this.fnLoadCursorW = Interop.Symbol(user32, "LoadCursorW");
+        this.fnSetCursor = Interop.Symbol(user32, "SetCursor");
+        this.fnOpenClipboard = Interop.Symbol(user32, "OpenClipboard");
+        this.fnCloseClipboard = Interop.Symbol(user32, "CloseClipboard");
+        this.fnEmptyClipboard = Interop.Symbol(user32, "EmptyClipboard");
+        this.fnGetClipboardData = Interop.Symbol(user32, "GetClipboardData");
+        this.fnSetClipboardData = Interop.Symbol(user32, "SetClipboardData");
+
+        this.fnStretchDIBits = Interop.Symbol(gdi32, "StretchDIBits");
+        this.fnCreateCompatibleDC = Interop.Symbol(gdi32, "CreateCompatibleDC");
+        this.fnDeleteDC = Interop.Symbol(gdi32, "DeleteDC");
+        this.fnCreateDIBSection = Interop.Symbol(gdi32, "CreateDIBSection");
+        this.fnSelectObject = Interop.Symbol(gdi32, "SelectObject");
+        this.fnDeleteObject = Interop.Symbol(gdi32, "DeleteObject");
+        this.fnBitBlt = Interop.Symbol(gdi32, "BitBlt");
+        this.fnGdiFlush = Interop.Symbol(gdi32, "GdiFlush");
+
+        this.fnGetModuleHandleW = Interop.Symbol(kernel32, "GetModuleHandleW");
+        this.fnGlobalAlloc = Interop.Symbol(kernel32, "GlobalAlloc");
+        this.fnGlobalLock = Interop.Symbol(kernel32, "GlobalLock");
+        this.fnGlobalUnlock = Interop.Symbol(kernel32, "GlobalUnlock");
+
+        if (shell32 != (nint)0) {
+            this.fnDragAcceptFiles = Interop.Symbol(shell32, "DragAcceptFiles");
+            this.fnDragQueryFileW = Interop.Symbol(shell32, "DragQueryFileW");
+            this.fnDragFinish = Interop.Symbol(shell32, "DragFinish");
+        }
+        if (comdlg32 != (nint)0) {
+            this.fnGetOpenFileNameW = Interop.Symbol(comdlg32, "GetOpenFileNameW");
+            this.fnGetSaveFileNameW = Interop.Symbol(comdlg32, "GetSaveFileNameW");
+        }
+        if (imm32 != (nint)0) {
+            this.fnImmGetContext = Interop.Symbol(imm32, "ImmGetContext");
+            this.fnImmGetCompositionStringW = Interop.Symbol(imm32, "ImmGetCompositionStringW");
+            this.fnImmReleaseContext = Interop.Symbol(imm32, "ImmReleaseContext");
+        }
+
+        if (this.fnGetModuleHandleW != (nint)0) {
+            this.hInstance = NativeMemory.InvokeWithCC<nint>("c", this.fnGetModuleHandleW, (nint)0);
+        }
+        this.msgBuf = NativeMemory.Alloc(48);
+        this.rectBuf = NativeMemory.Alloc(16);
+        this.dibHeader = NativeMemory.Alloc(40);
+        this.bitsOutBuf = NativeMemory.Alloc(8);
+        this.charBuf = NativeMemory.Alloc(8);
+        this.paintBuf = NativeMemory.Alloc(72);
+        this.dwmBuf = NativeMemory.Alloc(16);
+
+        // 注册自定义无背景刷窗口类（hbrBackground = 0），彻底杜绝缩放与拖出屏回拉时的白底/灰底闪烁
+        this.classNamePtr = WindowHost.ToUtf16("ZanGuiV2Wnd");
+        if (this.fnRegisterClassExW != (nint)0 && this.classNamePtr != (nint)0) {
+            nint wc = NativeMemory.Alloc(80);
+            if (wc != (nint)0) {
+                NativeMemory.Fill(wc, 0, 80);
+                Marshal.WriteInt32(wc, 0, 80);
+                // CS_OWNDC (0x0020) | CS_DBLCLKS (0x0008)
+                Marshal.WriteInt32(wc, 4, 0x0028);
+                Marshal.WriteIntPtr(wc, 8, (nint)WindowHost.WndProc);
+                Marshal.WriteIntPtr(wc, 24, this.hInstance);
+                if (this.fnLoadCursorW != (nint)0) {
+                    nint hArrow = NativeMemory.InvokeWithCC<nint>("c", this.fnLoadCursorW, (nint)0, (nint)32512L);
+                    Marshal.WriteIntPtr(wc, 40, hArrow);
+                }
+                Marshal.WriteIntPtr(wc, 48, (nint)0);
+                Marshal.WriteIntPtr(wc, 64, this.classNamePtr);
+                NativeMemory.InvokeWithCC<int>("c", this.fnRegisterClassExW, wc);
+                NativeMemory.Free(wc);
+            }
+        }
+        return this.fnCreateWindowExW != (nint)0;
+    }
+
+    public void Shutdown() {
+        for (int i = this.hwnds.Count - 1; i >= 0; i = i - 1) {
+            this.CloseWindow(this.hwnds[i]);
+        }
+        if (this.msgBuf != (nint)0) { NativeMemory.Free(this.msgBuf); this.msgBuf = (nint)0; }
+        if (this.rectBuf != (nint)0) { NativeMemory.Free(this.rectBuf); this.rectBuf = (nint)0; }
+        if (this.dibHeader != (nint)0) { NativeMemory.Free(this.dibHeader); this.dibHeader = (nint)0; }
+        if (this.bitsOutBuf != (nint)0) { NativeMemory.Free(this.bitsOutBuf); this.bitsOutBuf = (nint)0; }
+        if (this.charBuf != (nint)0) { NativeMemory.Free(this.charBuf); this.charBuf = (nint)0; }
+        if (this.paintBuf != (nint)0) { NativeMemory.Free(this.paintBuf); this.paintBuf = (nint)0; }
+        if (this.dwmBuf != (nint)0) { NativeMemory.Free(this.dwmBuf); this.dwmBuf = (nint)0; }
+        if (this.classNamePtr != (nint)0) { NativeMemory.Free(this.classNamePtr); this.classNamePtr = (nint)0; }
+        if (WindowHost.activeInstance == this) { WindowHost.activeInstance = null; }
+    }
+
+    private static nint ToUtf16(string s) {
+        int wLen;
+        return TextRasterizer.Utf8ToUtf16(s, out wLen);
+    }
+
+    private static string FromUtf16(nint ptr, int maxChars) {
+        return TextRasterizer.Utf16ToUtf8(ptr, maxChars);
+    }
+
+    private int FindWindowIndex(nint hwnd) {
+        for (int i = 0; i < this.hwnds.Count; i = i + 1) {
+            if (this.hwnds[i] == hwnd) { return i; }
+        }
+        return -1;
+    }
+
+    private void ApplyDwmChrome(nint hwnd, bool rounded) {
+        if (hwnd == (nint)0 || this.dwmBuf == (nint)0) { return; }
+        if (this.fnDwmSetWindowAttribute != (nint)0) {
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+            Marshal.WriteInt32(this.dwmBuf, 0, 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnDwmSetWindowAttribute, hwnd, 20, this.dwmBuf, 4);
+            // DWMWA_WINDOW_CORNER_PREFERENCE = 33 (2 = DWMWCP_ROUND, 1 = DWMWCP_DONOTROUND)
+            Marshal.WriteInt32(this.dwmBuf, 0, rounded ? 2 : 1);
+            NativeMemory.InvokeWithCC<int>("c", this.fnDwmSetWindowAttribute, hwnd, 33, this.dwmBuf, 4);
+        }
+        if (this.fnDwmExtendFrameIntoClientArea != (nint)0) {
+            // 底部 1px DWM 玻璃帧延伸：启用完整 Win10/11 原生窗口投影，且顶部零白条
+            Marshal.WriteInt32(this.dwmBuf, 0, 0);
+            Marshal.WriteInt32(this.dwmBuf, 4, 0);
+            Marshal.WriteInt32(this.dwmBuf, 8, 0);
+            Marshal.WriteInt32(this.dwmBuf, 12, rounded ? 1 : 0);
+            NativeMemory.InvokeWithCC<int>("c", this.fnDwmExtendFrameIntoClientArea, hwnd, this.dwmBuf);
+        }
+    }
+
+    private void ReleaseBackbufferAt(int idx) {
+        if (idx < 0 || idx >= this.backDcs.Count) { return; }
+        nint dc = this.backDcs[idx];
+        nint bmp = this.backBmps[idx];
+        nint oldBmp = this.backOldBmps[idx];
+        if (dc != (nint)0 && oldBmp != (nint)0 && this.fnSelectObject != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", this.fnSelectObject, dc, oldBmp);
+        }
+        if (bmp != (nint)0 && this.fnDeleteObject != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDeleteObject, bmp);
+        }
+        if (dc != (nint)0 && this.fnDeleteDC != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDeleteDC, dc);
+        }
+        this.backDcs[idx] = (nint)0;
+        this.backBmps[idx] = (nint)0;
+        this.backOldBmps[idx] = (nint)0;
+        this.backBits[idx] = (nint)0;
+        this.backW[idx] = 0;
+        this.backH[idx] = 0;
+    }
+
+    // 持久 CreateDIBSection + CreateCompatibleDC 后备缓冲同步：尺寸不变零 GDI 对象重建，BitBlt 极速呈帧
+    private bool SyncBackbuffer(int idx, Surface surface) {
+        if (idx < 0 || idx >= this.backDcs.Count || surface == null) { return false; }
+        if (this.fnCreateCompatibleDC == (nint)0 || this.fnCreateDIBSection == (nint)0 || this.fnSelectObject == (nint)0 || this.fnBitBlt == (nint)0 || this.dibHeader == (nint)0 || this.bitsOutBuf == (nint)0) {
+            return false;
+        }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint px = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || px == (nint)0) { return false; }
+        if (this.backDcs[idx] == (nint)0 || this.backBits[idx] == (nint)0 || this.backW[idx] != sw || this.backH[idx] != sh) {
+            this.ReleaseBackbufferAt(idx);
+            nint dc = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateCompatibleDC, (nint)0);
+            if (dc == (nint)0) { return false; }
+            NativeMemory.Fill(this.dibHeader, 0, 40);
+            Marshal.WriteInt32(this.dibHeader, 0, 40);
+            Marshal.WriteInt32(this.dibHeader, 4, sw);
+            Marshal.WriteInt32(this.dibHeader, 8, -sh);
+            Marshal.WriteInt16(this.dibHeader, 12, (short)1);
+            Marshal.WriteInt16(this.dibHeader, 14, (short)32);
+            Marshal.WriteIntPtr(this.bitsOutBuf, 0, (nint)0);
+            nint bmp = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateDIBSection, dc, this.dibHeader, 0, this.bitsOutBuf, (nint)0, 0);
+            nint bits = Marshal.ReadIntPtr(this.bitsOutBuf, 0);
+            if (bmp == (nint)0 || bits == (nint)0) {
+                if (bmp != (nint)0 && this.fnDeleteObject != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteObject, bmp); }
+                if (this.fnDeleteDC != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDeleteDC, dc); }
+                return false;
+            }
+            nint oldBmp = NativeMemory.InvokeWithCC<nint>("c", this.fnSelectObject, dc, bmp);
+            this.backDcs[idx] = dc;
+            this.backBmps[idx] = bmp;
+            this.backOldBmps[idx] = oldBmp;
+            this.backBits[idx] = bits;
+            this.backW[idx] = sw;
+            this.backH[idx] = sh;
+        }
+        NativeMemory.Copy(this.backBits[idx], px, sw * sh * 4);
+        return true;
+    }
+
+    private void BlitSurfaceToDC(nint hwnd, nint hdc, Surface surface, bool fitClient) {
+        if (hdc == (nint)0 || surface == null || this.fnStretchDIBits == (nint)0 || this.dibHeader == (nint)0) { return; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint px = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || px == (nint)0) { return; }
+        int dw = sw;
+        int dh = sh;
+        if (fitClient) {
+            int cw = this.ClientWidthPx(hwnd);
+            int ch = this.ClientHeightPx(hwnd);
+            if (cw > 0 && ch > 0) { dw = cw; dh = ch; }
+        }
+        NativeMemory.Fill(this.dibHeader, 0, 40);
+        Marshal.WriteInt32(this.dibHeader, 0, 40);
+        Marshal.WriteInt32(this.dibHeader, 4, sw);
+        Marshal.WriteInt32(this.dibHeader, 8, -sh);
+        Marshal.WriteInt16(this.dibHeader, 12, (short)1);
+        Marshal.WriteInt16(this.dibHeader, 14, (short)32);
+        NativeMemory.InvokeWithCC<int>("c", this.fnStretchDIBits,
+            hdc, 0, 0, dw, dh, 0, 0, sw, sh, px, this.dibHeader, 0, 0x00CC0020);
+        if (this.fnGdiFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGdiFlush); }
+    }
+
+    private nint HandleWndProc(nint hwnd, int msg, nint wp, nint lp) {
+        if (msg == 0x0014) {
+            // WM_ERASEBKGND：禁止系统擦除白/灰底
+            return (nint)1;
+        }
+        if (msg == 0x000F) {
+            // WM_PAINT：优先走持久 DIB Backbuffer 极速 BitBlt，拖出屏回拉瞬间有画面、零白/灰底
+            if (this.fnBeginPaint != (nint)0 && this.fnEndPaint != (nint)0 && this.paintBuf != (nint)0) {
+                nint hdc = NativeMemory.InvokeWithCC<nint>("c", this.fnBeginPaint, hwnd, this.paintBuf);
+                int idx = this.FindWindowIndex(hwnd);
+                bool iconic = this.fnIsIconic != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsIconic, hwnd) != 0;
+                if (!iconic && idx >= 0 && idx < this.lastSurfaces.Count) {
+                    int cw = this.ClientWidthPx(hwnd);
+                    int ch = this.ClientHeightPx(hwnd);
+                    if (this.fnBitBlt != (nint)0 && idx < this.backDcs.Count && this.backDcs[idx] != (nint)0 && cw == this.backW[idx] && ch == this.backH[idx]) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnBitBlt, hdc, 0, 0, cw, ch, this.backDcs[idx], 0, 0, 0x00CC0020);
+                    } else {
+                        Surface? surf = this.lastSurfaces[idx];
+                        if (surf != null) { this.BlitSurfaceToDC(hwnd, hdc, surf, true); }
+                    }
+                }
+                NativeMemory.InvokeWithCC<int>("c", this.fnEndPaint, hwnd, this.paintBuf);
+                return (nint)0;
+            }
+        }
+        if (msg == 0x0083) {
+            // WM_NCCALCSIZE：移除非客户区标题栏与顶部 6px 白条，同时保留原生 DWM 阴影与 Aero Snap
+            if (wp != (nint)0) {
+                if (this.fnIsZoomed != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsZoomed, hwnd) != 0 && this.fnGetSystemMetrics != (nint)0) {
+                    int pad = NativeMemory.InvokeWithCC<int>("c", this.fnGetSystemMetrics, 92);
+                    int fx = NativeMemory.InvokeWithCC<int>("c", this.fnGetSystemMetrics, 32) + pad;
+                    int fy = NativeMemory.InvokeWithCC<int>("c", this.fnGetSystemMetrics, 33) + pad;
+                    Marshal.WriteInt32(lp, 0, Marshal.ReadInt32(lp, 0) + fx);
+                    Marshal.WriteInt32(lp, 4, Marshal.ReadInt32(lp, 4) + fy);
+                    Marshal.WriteInt32(lp, 8, Marshal.ReadInt32(lp, 8) - fx);
+                    Marshal.WriteInt32(lp, 12, Marshal.ReadInt32(lp, 12) - fy);
+                }
+                return (nint)0;
+            }
+        }
+        if (msg == 0x0084) {
+            // WM_NCHITTEST：原生八方向边角缩放命中，系统自动切换所有双向箭头光标
+            bool zoomed = this.fnIsZoomed != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsZoomed, hwnd) != 0;
+            if (!zoomed && this.fnGetWindowRect != (nint)0 && this.rectBuf != (nint)0 &&
+                NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowRect, hwnd, this.rectBuf) != 0) {
+                int left = Marshal.ReadInt32(this.rectBuf, 0);
+                int top = Marshal.ReadInt32(this.rectBuf, 4);
+                int w = Marshal.ReadInt32(this.rectBuf, 8) - left;
+                int h = Marshal.ReadInt32(this.rectBuf, 12) - top;
+                long lpv = (long)lp;
+                int sx = (int)(short)(lpv & 0xFFFFL);
+                int sy = (int)(short)((lpv >> 16) & 0xFFFFL);
+                int rx = sx - left;
+                int ry = sy - top;
+                int sc = this.ScaleOf(hwnd);
+                int b = 6 * sc / 100;
+                if (b < 5) { b = 5; }
+                int cb = 14 * sc / 100;
+                if (cb < 12) { cb = 12; }
+                bool cL = rx < cb; bool cR = rx >= w - cb;
+                bool cT = ry < cb; bool cB = ry >= h - cb;
+                if (cT && cL) { return (nint)13; }
+                if (cT && cR) { return (nint)14; }
+                if (cB && cL) { return (nint)16; }
+                if (cB && cR) { return (nint)17; }
+                if (rx < b) { return (nint)10; }
+                if (rx >= w - b) { return (nint)11; }
+                if (ry < b) { return (nint)12; }
+                if (ry >= h - b) { return (nint)15; }
+            }
+            return (nint)1;
+        }
+        if (msg == 0x0024) {
+            // WM_GETMINMAXINFO：优先应用窗口自定义 Min/Max 尺寸约束，默认最小 480x360
+            int sc = this.ScaleOf(hwnd);
+            int minW = 480;
+            int minH = 360;
+            int maxW = 0;
+            int maxH = 0;
+            ShellHost? sh = ShellHost.activeInstance;
+            if (sh != null && sh.TryGetMinMax(hwnd, out minW, out minH, out maxW, out maxH)) {
+                if (minW <= 0) { minW = 160; }
+                if (minH <= 0) { minH = 120; }
+            }
+            Marshal.WriteInt32(lp, 24, minW * sc / 100);
+            Marshal.WriteInt32(lp, 28, minH * sc / 100);
+            if (maxW > 0) { Marshal.WriteInt32(lp, 32, maxW * sc / 100); }
+            if (maxH > 0) { Marshal.WriteInt32(lp, 36, maxH * sc / 100); }
+            return (nint)0;
+        }
+        if (msg == ShellHost.TrayCallbackMsg) {
+            ShellHost? sh = ShellHost.activeInstance;
+            if (sh != null) {
+                int evKind;
+                int evVal;
+                if (sh.HandleTrayMessage(hwnd, (int)wp, (int)lp, out evKind, out evVal) != 0) {
+                    this.pendingEvents.Add(NativeEvent.Of(evKind, (int)wp, evVal, hwnd));
+                }
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0312) {
+            // WM_HOTKEY：全局快捷键触发
+            NativeEvent hk = NativeEvent.Of(NativeEvent.KindGlobalHotkey, (int)wp, 0, hwnd);
+            hk.KeyCode = (int)wp;
+            this.pendingEvents.Add(hk);
+            return (nint)0;
+        }
+        if (msg == 0x001A) {
+            // WM_SETTINGCHANGE：监听系统深浅色切换 (ImmersiveColorSet)
+            ShellHost? sh = ShellHost.activeInstance;
+            if (sh != null) {
+                this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, sh.IsSystemDarkMode() ? 1 : 0, 0, hwnd));
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0231) {
+            // WM_ENTERSIZEMOVE：进入模态拖拽/缩放循环时启动 60Hz 定时器实时刷新
+            this.inSizeMove = true;
+            if (this.fnSetTimer != (nint)0) {
+                NativeMemory.InvokeWithCC<nint>("c", this.fnSetTimer, hwnd, (nint)0x5A4E, 16, (nint)0);
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0232) {
+            // WM_EXITSIZEMOVE：退出模态循环时关闭定时器
+            this.inSizeMove = false;
+            if (this.fnKillTimer != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnKillTimer, hwnd, (nint)0x5A4E);
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0113 && wp == (nint)0x5A4E) {
+            // WM_TIMER：模态缩放/拖拽期间驱动逻辑帧应用与渲染，杜绝“松手才显示”
+            Action? tick = PlatformHost.OnModalTick;
+            if (this.inSizeMove && tick != null) { tick(); }
+            return (nint)0;
+        }
+        if (msg == 0x0005) {
+            // WM_SIZE：实时重排与重绘，缩放过程零灰底、随拖随排
+            int sizeType = (int)wp;
+            if (sizeType == 2) { this.ApplyDwmChrome(hwnd, false); }
+            else if (sizeType == 0) { this.ApplyDwmChrome(hwnd, true); }
+            if (sizeType != 1) {
+                long lpv = (long)lp;
+                int nw = (int)(lpv & 0xFFFFL);
+                int nh = (int)((lpv >> 16) & 0xFFFFL);
+                int idx = this.FindWindowIndex(hwnd);
+                if (nw > 0 && nh > 0 && idx >= 0) {
+                    this.lastW[idx] = nw;
+                    this.lastH[idx] = nh;
+                    this.lastScale[idx] = this.ScaleOf(hwnd);
+                    Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
+                    if (liveResize != null) {
+                        liveResize(hwnd, nw, nh);
+                    } else {
+                        this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, hwnd));
+                    }
+                }
+            }
+            return (nint)0;
+        }
+        if (msg == 0x02E0 && lp != (nint)0) {
+            // WM_DPICHANGED：跨屏切换不同缩放比显示器时按建议 RECT 实时重排
+            int rl = Marshal.ReadInt32(lp, 0);
+            int rt = Marshal.ReadInt32(lp, 4);
+            int rr = Marshal.ReadInt32(lp, 8);
+            int rb = Marshal.ReadInt32(lp, 12);
+            int nw = rr - rl;
+            int nh = rb - rt;
+            if (nw > 0 && nh > 0 && this.fnSetWindowPos != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, rl, rt, nw, nh, 0x0214);
+                Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
+                if (liveResize != null) { liveResize(hwnd, this.ClientWidthPx(hwnd), this.ClientHeightPx(hwnd)); }
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0020) {
+            // WM_SETCURSOR：客户区内应用当前悬停光标，边框由系统原生处理
+            int hit = (int)((long)lp & 0xFFFFL);
+            if (hit == 1) {
+                this.ApplyNativeCursor(this.desiredCursorIdc);
+                return (nint)1;
+            }
+        }
+        if (msg == 0x003D) {
+            // WM_GETOBJECT：交给 DefWindowProcW 提供标准 Win32/UIA 窗口框架无障碍对象，避免自定义无边框窗口阻塞读屏器
+            if (this.fnDefWindowProcW != (nint)0) {
+                return NativeMemory.InvokeWithCC<nint>("c", this.fnDefWindowProcW, hwnd, msg, wp, lp);
+            }
+            return (nint)0;
+        }
+        if (msg == 0x0010) {
+            // WM_CLOSE：交由 WindowRuntime 走干净关闭流程
+            this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, hwnd));
+            return (nint)0;
+        }
+        if (this.fnDefWindowProcW != (nint)0) {
+            return NativeMemory.InvokeWithCC<nint>("c", this.fnDefWindowProcW, hwnd, msg, wp, lp);
+        }
+        return (nint)0;
+    }
+
+    private static nint WndProc(nint hwnd, int msg, nint wp, nint lp) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst != null) {
+            return inst.HandleWndProc(hwnd, msg, wp, lp);
+        }
+        return (nint)0;
+    }
+
+    private int ReadModifiers() {
+        if (this.fnGetKeyState == (nint)0) { return 0; }
+        int mods = 0;
+        if ((NativeMemory.InvokeWithCC<int>("c", this.fnGetKeyState, 0x11) & 0x8000) != 0) { mods = mods | NativeEvent.ModCmdCtrl; }
+        if ((NativeMemory.InvokeWithCC<int>("c", this.fnGetKeyState, 0x10) & 0x8000) != 0) { mods = mods | NativeEvent.ModShift; }
+        if ((NativeMemory.InvokeWithCC<int>("c", this.fnGetKeyState, 0x12) & 0x8000) != 0) { mods = mods | NativeEvent.ModAlt; }
+        return mods;
+    }
+
+    private void ApplyNativeCursor(long idc) {
+        if (this.fnLoadCursorW == (nint)0 || this.fnSetCursor == (nint)0) { return; }
+        nint hCur = NativeMemory.InvokeWithCC<nint>("c", this.fnLoadCursorW, (nint)0, (nint)idc);
+        if (hCur != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", this.fnSetCursor, hCur);
+        }
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        if (!this.Init() || this.fnCreateWindowExW == (nint)0) { return (nint)0; }
+        nint ttl = WindowHost.ToUtf16(title);
+        nint hwnd = (nint)0;
+        int sysScale = 100;
+        try {
+            if (this.fnGetDpiForSystem != (nint)0) {
+                int sdpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForSystem);
+                if (sdpi >= 96 && sdpi <= 384) { sysScale = sdpi * 100 / 96; }
+            }
+            int wPx = widthPt * sysScale / 100;
+            int hPx = heightPt * sysScale / 100;
+            // WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
+            // 配合自定义 WndProc 的 WM_NCCALCSIZE 零白条 + DWM 原生阴影、Win11 圆角与 Aero Snap
+            int style = 0x02CF0000;
+            nint cls = this.classNamePtr != (nint)0 ? this.classNamePtr : WindowHost.ToUtf16("STATIC");
+            hwnd = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateWindowExW,
+                0, cls, ttl, style,
+                120 + offsetX, 80 + offsetY, wPx, hPx,
+                (nint)0, (nint)0, this.hInstance, (nint)0);
+            if (this.classNamePtr == (nint)0 && cls != (nint)0) { NativeMemory.Free(cls); }
+        } finally {
+            if (ttl != (nint)0) { NativeMemory.Free(ttl); }
+        }
+        if (hwnd != (nint)0) {
+            int winScale = this.ScaleOf(hwnd);
+            int targetW = widthPt * winScale / 100;
+            int targetH = heightPt * winScale / 100;
+            int posX = 120 + offsetX;
+            int posY = 80 + offsetY;
+            if (this.fnSystemParametersInfoW != (nint)0 && this.rectBuf != (nint)0) {
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnSystemParametersInfoW, 0x0030, 0, this.rectBuf, 0) != 0) {
+                    int workL = Marshal.ReadInt32(this.rectBuf, 0);
+                    int workT = Marshal.ReadInt32(this.rectBuf, 4);
+                    int workR = Marshal.ReadInt32(this.rectBuf, 8);
+                    int workB = Marshal.ReadInt32(this.rectBuf, 12);
+                    int workW = workR - workL;
+                    int workH = workB - workT;
+                    if (workW > 400 && targetW > workW - 24) { targetW = workW - 24; }
+                    if (workH > 320 && targetH > workH - 24) { targetH = workH - 24; }
+                    posX = workL + (workW - targetW) / 2 + offsetX;
+                    posY = workT + (workH - targetH) / 2 + offsetY;
+                    if (posX < workL + 8) { posX = workL + 8; }
+                    if (posY < workT + 8) { posY = workT + 8; }
+                    if (posX + targetW > workR - 8) { posX = workR - targetW - 8; }
+                    if (posY + targetH > workB - 8) { posY = workB - targetH - 8; }
+                }
+            }
+            this.hwnds.Add(hwnd);
+            this.lastSurfaces.Add(null);
+            this.backDcs.Add((nint)0);
+            this.backBmps.Add((nint)0);
+            this.backOldBmps.Add((nint)0);
+            this.backBits.Add((nint)0);
+            this.backW.Add(0);
+            this.backH.Add(0);
+            this.lastW.Add(targetW);
+            this.lastH.Add(targetH);
+            this.lastScale.Add(winScale);
+            if (this.primaryHwnd == (nint)0) { this.primaryHwnd = hwnd; }
+
+            this.ApplyDwmChrome(hwnd, true);
+            if (this.fnSetWindowPos != (nint)0) {
+                // SWP_FRAMECHANGED (0x0020) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, posX, posY, targetW, targetH, 0x0034);
+            } else if (this.fnMoveWindow != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMoveWindow, hwnd, posX, posY, targetW, targetH, 0);
+            }
+            if (this.fnDragAcceptFiles != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnDragAcceptFiles, hwnd, 1);
+            }
+            int idx = this.FindWindowIndex(hwnd);
+            if (idx >= 0) {
+                this.lastW[idx] = this.ClientWidthPx(hwnd);
+                this.lastH[idx] = this.ClientHeightPx(hwnd);
+            }
+            if (showNow) { this.ShowWindow(hwnd); }
+        }
+        return hwnd;
+    }
+
+    public void ShowWindow(nint hwnd) {
+        if (hwnd != (nint)0 && this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, hwnd, 5);
+        }
+    }
+
+    public void HideWindow(nint hwnd) {
+        if (hwnd != (nint)0 && this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, hwnd, 0);
+        }
+    }
+
+    public void CloseWindow(nint hwnd) {
+        if (hwnd == (nint)0) { return; }
+        for (int i = this.hwnds.Count - 1; i >= 0; i = i - 1) {
+            if (this.hwnds[i] == hwnd) {
+                this.ReleaseBackbufferAt(i);
+                this.hwnds.RemoveAt(i);
+                if (i < this.lastSurfaces.Count) { this.lastSurfaces.RemoveAt(i); }
+                if (i < this.backDcs.Count) { this.backDcs.RemoveAt(i); }
+                if (i < this.backBmps.Count) { this.backBmps.RemoveAt(i); }
+                if (i < this.backOldBmps.Count) { this.backOldBmps.RemoveAt(i); }
+                if (i < this.backBits.Count) { this.backBits.RemoveAt(i); }
+                if (i < this.backW.Count) { this.backW.RemoveAt(i); }
+                if (i < this.backH.Count) { this.backH.RemoveAt(i); }
+                if (i < this.lastW.Count) { this.lastW.RemoveAt(i); }
+                if (i < this.lastH.Count) { this.lastH.RemoveAt(i); }
+                if (i < this.lastScale.Count) { this.lastScale.RemoveAt(i); }
+                break;
+            }
+        }
+        if (this.fnDestroyWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDestroyWindow, hwnd);
+        }
+        if (this.primaryHwnd == hwnd) {
+            this.primaryHwnd = this.hwnds.Count > 0 ? this.hwnds[0] : (nint)0;
+        }
+    }
+
+    public int ClientWidthPx(nint hwnd) {
+        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.rectBuf == (nint)0) { return 0; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.rectBuf) == 0) { return 0; }
+        return Marshal.ReadInt32(this.rectBuf, 8) - Marshal.ReadInt32(this.rectBuf, 0);
+    }
+
+    public int ClientHeightPx(nint hwnd) {
+        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.rectBuf == (nint)0) { return 0; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.rectBuf) == 0) { return 0; }
+        return Marshal.ReadInt32(this.rectBuf, 12) - Marshal.ReadInt32(this.rectBuf, 4);
+    }
+
+    public int ScaleOf(nint hwnd) {
+        if (hwnd != (nint)0 && this.fnGetDpiForWindow != (nint)0) {
+            int dpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForWindow, hwnd);
+            if (dpi >= 96 && dpi <= 384) { return dpi * 100 / 96; }
+        }
+        if (this.fnGetDpiForSystem != (nint)0) {
+            int sdpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForSystem);
+            if (sdpi >= 96 && sdpi <= 384) { return sdpi * 100 / 96; }
+        }
+        return 100;
+    }
+
+    public void Present(nint hwnd, Surface surface) {
+        if (hwnd == (nint)0 || surface == null || this.fnGetDC == (nint)0) { return; }
+        int idx = this.FindWindowIndex(hwnd);
+        if (idx >= 0 && idx < this.lastSurfaces.Count) {
+            this.lastSurfaces[idx] = surface;
+        }
+        nint hdc = NativeMemory.InvokeWithCC<nint>("c", this.fnGetDC, hwnd);
+        if (hdc == (nint)0) { return; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        if (idx >= 0 && surface.HasDirtyRect() && this.fnBitBlt != (nint)0
+            && idx < this.backDcs.Count && this.backDcs[idx] != (nint)0 && this.backBits[idx] != (nint)0
+            && this.backW[idx] == sw && this.backH[idx] == sh) {
+            int dx0 = surface.DirtyX0();
+            int dy0 = surface.DirtyY0();
+            int dw = surface.DirtyX1() - dx0;
+            int dh = surface.DirtyY1() - dy0;
+            nint px = surface.PixelsPtr();
+            if (dw > 0 && dh > 0 && px != (nint)0) {
+                int rowBytes = dw * 4;
+                int strideBytes = sw * 4;
+                nint dstBase = this.backBits[idx];
+                for (int py = dy0; py < dy0 + dh; py = py + 1) {
+                    long off = (long)(py * strideBytes + dx0 * 4);
+                    NativeMemory.Copy((nint)((long)dstBase + off), (nint)((long)px + off), rowBytes);
+                }
+                NativeMemory.InvokeWithCC<int>("c", this.fnBitBlt, hdc, dx0, dy0, dw, dh, this.backDcs[idx], dx0, dy0, 0x00CC0020);
+            }
+        } else if (idx >= 0 && this.SyncBackbuffer(idx, surface)) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnBitBlt, hdc, 0, 0, sw, sh, this.backDcs[idx], 0, 0, 0x00CC0020);
+        } else {
+            this.BlitSurfaceToDC(hwnd, hdc, surface, false);
+        }
+        if (this.fnReleaseDC != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnReleaseDC, hwnd, hdc); }
+    }
+
+    public void Wake() {
+        if (this.primaryHwnd != (nint)0 && this.fnPostMessageW != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPostMessageW, this.primaryHwnd, 0x0401, (nint)0, (nint)0);
+        }
+    }
+
+    private static int MapWinVk(int vk) {
+        if (vk == 8) { return NativeEvent.KeyBackspace; }
+        if (vk == 9) { return NativeEvent.KeyTab; }
+        if (vk == 13) { return NativeEvent.KeyEnter; }
+        if (vk == 27) { return NativeEvent.KeyEsc; }
+        if (vk == 35) { return NativeEvent.KeyEnd; }
+        if (vk == 36) { return NativeEvent.KeyHome; }
+        if (vk == 37) { return NativeEvent.KeyLeft; }
+        if (vk == 38) { return NativeEvent.KeyUp; }
+        if (vk == 39) { return NativeEvent.KeyRight; }
+        if (vk == 40) { return NativeEvent.KeyDown; }
+        if (vk == 46) { return NativeEvent.KeyDelete; }
+        if (vk >= 65 && vk <= 90) { return vk; }
+        if (vk >= 48 && vk <= 57) { return vk; }
+        if (vk == 0xBB || vk == 0x6B) { return 61; }
+        if (vk == 0xBD || vk == 0x6D) { return 45; }
+        return 0;
+    }
+
+    private bool PumpWinMessages() {
+        bool gotAny = false;
+        while (NativeMemory.InvokeWithCC<int>("c", this.fnPeekMessageW, this.msgBuf, (nint)0, 0, 0, 1) != 0) {
+            gotAny = true;
+            nint h = Marshal.ReadIntPtr(this.msgBuf, 0);
+            int msg = Marshal.ReadInt32(this.msgBuf, 8);
+            long wp = (long)Marshal.ReadIntPtr(this.msgBuf, 16);
+            long lp = (long)Marshal.ReadIntPtr(this.msgBuf, 24);
+            int x = (int)(short)(lp & 0xFFFFL);
+            int y = (int)(short)((lp >> 16) & 0xFFFFL);
+            if (msg == 0x0012) {
+                this.events.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, h != (nint)0 ? h : this.primaryHwnd));
+            } else if (msg == 0x0200) {
+                int cnt = this.events.Count;
+                if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == h) {
+                    this.events[cnt - 1] = NativeEvent.Of(NativeEvent.KindMove, x, y, h);
+                } else {
+                    this.events.Add(NativeEvent.Of(NativeEvent.KindMove, x, y, h));
+                }
+            } else if (msg == 0x0201 || msg == 0x0203) {
+                if (this.fnSetFocus != (nint)0 && h != (nint)0) {
+                    NativeMemory.InvokeWithCC<nint>("c", this.fnSetFocus, h);
+                }
+                if (this.fnSetCapture != (nint)0 && h != (nint)0) {
+                    NativeMemory.InvokeWithCC<nint>("c", this.fnSetCapture, h);
+                }
+                this.events.Add(NativeEvent.Of(NativeEvent.KindDown, x, y, h));
+                if (msg == 0x0203) {
+                    NativeEvent dc = NativeEvent.Of(NativeEvent.KindDoubleClick, x, y, h);
+                    dc.KeyCode = 2;
+                    this.events.Add(dc);
+                }
+            } else if (msg == 0x0202) {
+                if (this.fnReleaseCapture != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnReleaseCapture);
+                }
+                NativeEvent upEv = NativeEvent.Of(NativeEvent.KindUp, x, y, h);
+                upEv.Modifiers = this.ReadModifiers();
+                this.events.Add(upEv);
+            } else if (msg == 0x0204) {
+                this.events.Add(NativeEvent.Of(NativeEvent.KindRightDown, x, y, h));
+            } else if (msg == 0x020A) {
+                int delta = (int)(short)((wp >> 16) & 0xFFFFL) / 4;
+                if (delta != 0) {
+                    int mods = this.ReadModifiers();
+                    if ((mods & NativeEvent.ModShift) != 0) {
+                        this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, h));
+                    } else {
+                        int cnt = this.events.Count;
+                        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindWheel && this.events[cnt - 1].Hwnd == h) {
+                            this.events[cnt - 1] = NativeEvent.Of(NativeEvent.KindWheel, 0, this.events[cnt - 1].Y + delta, h);
+                        } else {
+                            this.events.Add(NativeEvent.Of(NativeEvent.KindWheel, 0, delta, h));
+                        }
+                    }
+                }
+            } else if (msg == 0x020E) {
+                int hdelta = -(int)(short)((wp >> 16) & 0xFFFFL) / 4;
+                if (hdelta != 0) {
+                    this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, hdelta, 0, h));
+                }
+            } else if (msg == 0x0100) {
+                int mapped = WindowHost.MapWinVk((int)(wp & 0xFFFFL));
+                int mods = this.ReadModifiers();
+                if (mapped != 0 && (mapped < 48 || (mods & (NativeEvent.ModCmdCtrl | NativeEvent.ModAlt)) != 0)) {
+                    this.events.Add(NativeEvent.KeyMod(mapped, mods, h));
+                }
+            } else if (msg == 0x0102) {
+                int ch = (int)(wp & 0xFFFFL);
+                if (ch >= 0xD800 && ch <= 0xDBFF) {
+                    this.pendingHighSurrogate = ch;
+                } else if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                    if (this.pendingHighSurrogate != 0 && this.charBuf != (nint)0) {
+                        Marshal.WriteInt16(this.charBuf, 0, (short)this.pendingHighSurrogate);
+                        Marshal.WriteInt16(this.charBuf, 2, (short)ch);
+                        Marshal.WriteInt16(this.charBuf, 4, (short)0);
+                        string utf8 = TextRasterizer.Utf16ToUtf8(this.charBuf, 2);
+                        if (utf8 != "") { this.events.Add(NativeEvent.TextOf(utf8, h)); }
+                    }
+                    this.pendingHighSurrogate = 0;
+                } else {
+                    this.pendingHighSurrogate = 0;
+                    if (ch >= 32 && this.charBuf != (nint)0) {
+                        Marshal.WriteInt16(this.charBuf, 0, (short)ch);
+                        Marshal.WriteInt16(this.charBuf, 2, (short)0);
+                        string utf8 = TextRasterizer.Utf16ToUtf8(this.charBuf, 1);
+                        if (utf8 != "") { this.events.Add(NativeEvent.TextOf(utf8, h)); }
+                    }
+                }
+            } else if (msg == 0x010F && this.fnImmGetContext != (nint)0 && this.fnImmGetCompositionStringW != (nint)0) {
+                nint himc = NativeMemory.InvokeWithCC<nint>("c", this.fnImmGetContext, h);
+                if (himc != (nint)0) {
+                    int bytes = NativeMemory.InvokeWithCC<int>("c", this.fnImmGetCompositionStringW, himc, 0x0008, (nint)0, 0);
+                    if (bytes > 0 && bytes < 2048) {
+                        nint buf = NativeMemory.Alloc(bytes + 2);
+                        if (buf != (nint)0) {
+                            NativeMemory.Fill(buf, 0, bytes + 2);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnImmGetCompositionStringW, himc, 0x0008, buf, bytes);
+                            string pre = WindowHost.FromUtf16(buf, bytes / 2);
+                            NativeMemory.Free(buf);
+                            this.events.Add(NativeEvent.ImePreeditOf(pre, h));
+                        }
+                    } else {
+                        this.events.Add(NativeEvent.ImePreeditOf("", h));
+                    }
+                    if (this.fnImmReleaseContext != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnImmReleaseContext, h, himc); }
+                }
+            } else if (msg == 0x010E) {
+                this.events.Add(NativeEvent.ImePreeditOf("", h));
+            } else if (msg == 0x0233 && this.fnDragQueryFileW != (nint)0) {
+                nint hDrop = (nint)wp;
+                nint pathBuf = NativeMemory.Alloc(2048);
+                if (pathBuf != (nint)0) {
+                    int len = NativeMemory.InvokeWithCC<int>("c", this.fnDragQueryFileW, hDrop, 0, pathBuf, 1020);
+                    if (len > 0) {
+                        string dropped = WindowHost.FromUtf16(pathBuf, len);
+                        if (dropped != "") { this.events.Add(NativeEvent.FileDropOf(dropped, h)); }
+                    }
+                    NativeMemory.Free(pathBuf);
+                }
+                if (this.fnDragFinish != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDragFinish, hDrop); }
+            }
+            if (this.fnTranslateMessage != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnTranslateMessage, this.msgBuf); }
+            if (this.fnDispatchMessageW != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnDispatchMessageW, this.msgBuf); }
+        }
+        if (this.pendingEvents.Count > 0) {
+            for (int i = 0; i < this.pendingEvents.Count; i = i + 1) {
+                this.events.Add(this.pendingEvents[i]);
+            }
+            this.pendingEvents.Clear();
+        }
+        return gotAny;
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.events.Clear();
+        if (this.pendingEvents.Count > 0) {
+            for (int i = 0; i < this.pendingEvents.Count; i = i + 1) {
+                this.events.Add(this.pendingEvents[i]);
+            }
+            this.pendingEvents.Clear();
+        }
+        if (this.fnPeekMessageW == (nint)0 || this.msgBuf == (nint)0) {
+            if (timeoutMs > 0 && this.events.Count == 0) { Thread.Sleep(timeoutMs); }
+            return this.events;
+        }
+        bool gotAny = this.PumpWinMessages();
+        if (!gotAny && this.events.Count == 0 && timeoutMs > 0) {
+            // MsgWaitForMultipleObjects(QS_ALLINPUT=0x04FF)：静止 0% CPU，有鼠标/键盘/滚轮/Wake 消息 <0.2ms 瞬时唤醒
+            if (this.fnMsgWaitForMultipleObjects != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgWaitForMultipleObjects, 0, (nint)0, 0, timeoutMs, 0x04FF);
+                this.PumpWinMessages();
+            } else {
+                Thread.Sleep(timeoutMs);
+            }
+        }
+        return this.events;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return TextRasterizer.MeasureWidth(text, fontSize, bold);
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        TextRasterizer.DrawText(surface, x, y, maxW, maxH, text, argb, fontSize, bold, centered);
+    }
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
+        if (parentHwnd == (nint)0 || childHandle == (nint)0) { return; }
+        if (this.fnSetParent != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", this.fnSetParent, childHandle, parentHwnd);
+        }
+        if (this.fnMoveWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMoveWindow, childHandle, xPx, yPx, wPx, hPx, 1);
+        }
+        if (this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, childHandle, visible ? 5 : 0);
+        }
+    }
+
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) {
+        if (childHandle == (nint)0) { return; }
+        if (this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, childHandle, 0);
+        }
+        if (this.fnSetParent != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", this.fnSetParent, childHandle, (nint)0);
+        }
+    }
+
+    public string GetClipboardText() {
+        if (this.fnOpenClipboard == (nint)0 || this.fnGetClipboardData == (nint)0 || this.fnGlobalLock == (nint)0) {
+            return this.clipFallback;
+        }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, this.primaryHwnd) == 0) {
+            return this.clipFallback;
+        }
+        string result = this.clipFallback;
+        try {
+            nint hMem = NativeMemory.InvokeWithCC<nint>("c", this.fnGetClipboardData, 13);
+            if (hMem != (nint)0) {
+                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalLock, hMem);
+                if (ptr != (nint)0) {
+                    result = WindowHost.FromUtf16(ptr, 32768);
+                    if (this.fnGlobalUnlock != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGlobalUnlock, hMem); }
+                }
+            }
+        } finally {
+            if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+        }
+        return result;
+    }
+
+    public void SetClipboardText(string text) {
+        string val = text != null ? text : "";
+        this.clipFallback = val;
+        if (this.fnOpenClipboard == (nint)0 || this.fnEmptyClipboard == (nint)0 || this.fnSetClipboardData == (nint)0 || this.fnGlobalAlloc == (nint)0 || this.fnGlobalLock == (nint)0) {
+            return;
+        }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnOpenClipboard, this.primaryHwnd) == 0) { return; }
+        int wLen;
+        nint u16 = TextRasterizer.Utf8ToUtf16(val, out wLen);
+        try {
+            NativeMemory.InvokeWithCC<int>("c", this.fnEmptyClipboard);
+            int bytes = (wLen + 1) * 2;
+            nint hMem = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalAlloc, 0x0002, (long)bytes);
+            if (hMem != (nint)0 && u16 != (nint)0) {
+                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnGlobalLock, hMem);
+                if (ptr != (nint)0) {
+                    NativeMemory.Copy(ptr, u16, bytes);
+                    if (this.fnGlobalUnlock != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnGlobalUnlock, hMem); }
+                    NativeMemory.InvokeWithCC<nint>("c", this.fnSetClipboardData, 13, hMem);
+                }
+            }
+        } finally {
+            if (u16 != (nint)0) { NativeMemory.Free(u16); }
+            if (this.fnCloseClipboard != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCloseClipboard); }
+        }
+    }
+
+    private string RunCommonFileDialog(bool saveMode, string title, string defaultName, string filter) {
+        nint fn = saveMode ? this.fnGetSaveFileNameW : this.fnGetOpenFileNameW;
+        if (fn == (nint)0) { return ""; }
+        nint ofn = NativeMemory.Alloc(152);
+        nint fileBuf = NativeMemory.Alloc(2048);
+        nint titlePtr = WindowHost.ToUtf16(title);
+        nint filterPtr = ShellHost.BuildWinFilterUtf16(filter);
+        if (ofn == (nint)0 || fileBuf == (nint)0) {
+            if (ofn != (nint)0) { NativeMemory.Free(ofn); }
+            if (fileBuf != (nint)0) { NativeMemory.Free(fileBuf); }
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+            if (filterPtr != (nint)0) { NativeMemory.Free(filterPtr); }
+            return "";
+        }
+        try {
+            NativeMemory.Fill(ofn, 0, 152);
+            NativeMemory.Fill(fileBuf, 0, 2048);
+            if (saveMode && defaultName != "") {
+                int dLen;
+                nint dPtr = TextRasterizer.Utf8ToUtf16(defaultName, out dLen);
+                if (dPtr != (nint)0) {
+                    int copyLen = dLen < 1000 ? dLen : 1000;
+                    if (copyLen > 0) { NativeMemory.Copy(fileBuf, dPtr, copyLen * 2); }
+                    NativeMemory.Free(dPtr);
+                }
+            }
+            Marshal.WriteInt32(ofn, 0, 152);
+            Marshal.WriteIntPtr(ofn, 8, this.primaryHwnd);
+            if (filterPtr != (nint)0) {
+                Marshal.WriteIntPtr(ofn, 24, filterPtr);
+                Marshal.WriteInt32(ofn, 44, 1);
+            }
+            Marshal.WriteIntPtr(ofn, 48, fileBuf);
+            Marshal.WriteInt32(ofn, 56, 1020);
+            Marshal.WriteIntPtr(ofn, 88, titlePtr);
+            Marshal.WriteInt32(ofn, 96, saveMode ? 0x0008000A : 0x00081808);
+            int ok = NativeMemory.InvokeWithCC<int>("c", fn, ofn);
+            return ok != 0 ? WindowHost.FromUtf16(fileBuf, 1020) : "";
+        } finally {
+            NativeMemory.Free(ofn);
+            NativeMemory.Free(fileBuf);
+            if (titlePtr != (nint)0) { NativeMemory.Free(titlePtr); }
+            if (filterPtr != (nint)0) { NativeMemory.Free(filterPtr); }
+        }
+    }
+
+    public string OpenFileDialog(string title, string filter) {
+        return this.RunCommonFileDialog(false, title, "", filter);
+    }
+
+    public string SaveFileDialog(string title, string defaultName) {
+        return this.RunCommonFileDialog(true, title, defaultName, "");
+    }
+
+    public void SetCursor(int cursorKind) {
+        long idc = 32512L;
+        if (cursorKind == NativeEvent.CursorPointer) { idc = 32649L; }
+        else if (cursorKind == NativeEvent.CursorIBeam) { idc = 32513L; }
+        else if (cursorKind == NativeEvent.CursorResizeH) { idc = 32644L; }
+        else if (cursorKind == NativeEvent.CursorResizeV) { idc = 32645L; }
+        else if (cursorKind == NativeEvent.CursorCrosshair) { idc = 32515L; }
+        else if (cursorKind == NativeEvent.CursorGrab) { idc = 32646L; }
+        this.desiredCursorIdc = idc;
+        this.ApplyNativeCursor(idc);
+    }
+
+    public void MinimizeWindow(nint hwnd) {
+        if (hwnd != (nint)0 && this.fnShowWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, hwnd, 6);
+        }
+    }
+
+    public void ToggleMaximizeWindow(nint hwnd) {
+        if (hwnd == (nint)0 || this.fnShowWindow == (nint)0) { return; }
+        bool zoomed = this.fnIsZoomed != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsZoomed, hwnd) != 0;
+        NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, hwnd, zoomed ? 9 : 3);
+    }
+
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) {
+        if (hwnd == (nint)0) { return; }
+        if (this.fnSendMessageW != (nint)0) {
+            if (this.fnGetAsyncKeyState != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", this.fnGetAsyncKeyState, 0x01) & 0x8000) == 0) {
+                return;
+            }
+            if (this.fnReleaseCapture != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnReleaseCapture);
+            }
+            NativeMemory.InvokeWithCC<nint>("c", this.fnSendMessageW, hwnd, 0x0112, (nint)0xF012, (nint)0);
+            this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindUp, -1, -1, hwnd));
+            return;
+        }
+        if (this.fnGetWindowRect == (nint)0 || this.fnMoveWindow == (nint)0 || this.rectBuf == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowRect, hwnd, this.rectBuf) == 0) { return; }
+        int left = Marshal.ReadInt32(this.rectBuf, 0);
+        int top = Marshal.ReadInt32(this.rectBuf, 4);
+        int right = Marshal.ReadInt32(this.rectBuf, 8);
+        int bottom = Marshal.ReadInt32(this.rectBuf, 12);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMoveWindow, hwnd, left + dxPx, top + dyPx, right - left, bottom - top, 1);
+    }
+}
