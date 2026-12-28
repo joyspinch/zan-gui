@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Gui.Core;
+
+// 类型化响应式数据单元格（V1 Bindable<T> 能力补齐）：
+// 支持值变更通知、精准退订与确定性 Dispose（避免闭包环导致 ARC 泄漏）。
+public class Bindable<T> {
+    private T _value;
+    private List<int> _subIds = new List<int>();
+    private List<Action<T>> _subs = new List<Action<T>>();
+    private int _nextId = 1;
+    private bool _notifying = false;
+
+    public Bindable(T initial) {
+        this._value = initial;
+    }
+
+    public T Get() {
+        return this._value;
+    }
+
+    public void Set(T next) {
+        this._value = next;
+        if (this._notifying) { return; }
+        this._notifying = true;
+        int n = this._subs.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            if (i < this._subs.Count) {
+                Action<T> cb = this._subs[i];
+                cb(next);
+            }
+        }
+        this._notifying = false;
+    }
+
+    public int Subscribe(Action<T> listener) {
+        int id = this._nextId;
+        this._nextId = this._nextId + 1;
+        this._subIds.Add(id);
+        this._subs.Add(listener);
+        return id;
+    }
+
+    public void Unsubscribe(int id) {
+        for (int i = 0; i < this._subIds.Count; i = i + 1) {
+            if (this._subIds[i] == id) {
+                this._subIds.RemoveAt(i);
+                this._subs.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    public int SubscriberCount() {
+        return this._subs.Count;
+    }
+
+    public void Dispose() {
+        this._subIds.Clear();
+        this._subs.Clear();
+    }
+}
+
+// 双向绑定句柄：退出作用域或销毁视图时调用 Dispose() 自动解绑节点回调与模型订阅，确保 0 ARC 泄漏。
+public class BindingHandle {
+    private Action? _detach;
+
+    public BindingHandle(Action detach) {
+        this._detach = detach;
+    }
+
+    public void Dispose() {
+        Action? d = this._detach;
+        this._detach = null;
+        if (d != null) { d(); }
+    }
+}
+
+// 强类型模型绑定器（支持 Text / Bool / Int / Selection / Visible / Items 双向与单向同步）。
+public static class ModelBinder {
+    public static BindingHandle BindText(Node node, Bindable<string> model, Window? host = null) {
+        node.Text = model.Get();
+        bool syncing = false;
+        int subId = model.Subscribe((string v) => {
+            if (syncing) { return; }
+            syncing = true;
+            node.Text = v;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+            syncing = false;
+        });
+        Action<string>? prevOnChange = node.OnChange;
+        node.OnChange = (string v) => {
+            if (!syncing) {
+                syncing = true;
+                model.Set(v);
+                syncing = false;
+            }
+            if (prevOnChange != null) { prevOnChange(v); }
+        };
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+            node.OnChange = prevOnChange;
+        });
+    }
+
+    public static BindingHandle BindBool(Node node, Bindable<bool> model, Window? host = null) {
+        node.Checked = model.Get();
+        bool syncing = false;
+        int subId = model.Subscribe((bool v) => {
+            if (syncing) { return; }
+            syncing = true;
+            node.Checked = v;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+            syncing = false;
+        });
+        Action<bool>? prevOnToggle = node.OnToggle;
+        node.OnToggle = (bool v) => {
+            if (!syncing) {
+                syncing = true;
+                model.Set(v);
+                syncing = false;
+            }
+            if (prevOnToggle != null) { prevOnToggle(v); }
+        };
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+            node.OnToggle = prevOnToggle;
+        });
+    }
+
+    public static BindingHandle BindInt(Node node, Bindable<int> model, Window? host = null) {
+        node.Value = model.Get();
+        bool syncing = false;
+        int subId = model.Subscribe((int v) => {
+            if (syncing) { return; }
+            syncing = true;
+            node.Value = v;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+            syncing = false;
+        });
+        Action<int>? prevOnSelect = node.OnSelect;
+        node.OnSelect = (int v) => {
+            if (!syncing) {
+                syncing = true;
+                model.Set(v);
+                syncing = false;
+            }
+            if (prevOnSelect != null) { prevOnSelect(v); }
+        };
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+            node.OnSelect = prevOnSelect;
+        });
+    }
+
+    public static BindingHandle BindSelection(Node node, Bindable<int> model, Window? host = null) {
+        node.SelectedIndex = model.Get();
+        bool syncing = false;
+        int subId = model.Subscribe((int v) => {
+            if (syncing) { return; }
+            syncing = true;
+            node.SelectedIndex = v;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+            syncing = false;
+        });
+        Action<int>? prevOnSelect = node.OnSelect;
+        node.OnSelect = (int v) => {
+            if (!syncing) {
+                syncing = true;
+                model.Set(v);
+                syncing = false;
+            }
+            if (prevOnSelect != null) { prevOnSelect(v); }
+        };
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+            node.OnSelect = prevOnSelect;
+        });
+    }
+
+    public static BindingHandle BindVisible(Node node, Bindable<bool> model, Window? host = null) {
+        node.Visible = model.Get();
+        int subId = model.Subscribe((bool v) => {
+            node.Visible = v;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+        });
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+        });
+    }
+
+    public static BindingHandle BindItems(Node node, Bindable<List<string>> model, Window? host = null) {
+        node.Items = model.Get();
+        int subId = model.Subscribe((List<string> items) => {
+            node.Items = items;
+            if (host != null && !host.Closed) { host.SyncAndPublish(); }
+        });
+        return new BindingHandle(() => {
+            model.Unsubscribe(subId);
+        });
+    }
+}

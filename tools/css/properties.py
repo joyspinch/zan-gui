@@ -149,6 +149,45 @@ def parse_theme_block(body: str, css_vars: dict[str, str]) -> dict[str, object]:
                     c = parse_css_color(cm.group(0))
                     if c is not None:
                         props["SpotlightColor"] = c
+        elif key == "--motion-profile":
+            if re.fullmatch(r"\d+", val):
+                props["MotionProfile"] = int(val)
+        elif key in ("--interactive-feedback", "--card-material", "--field-material"):
+            mat_map = {
+                "standard": 0, "flat": 0, "none": 0, "default": 0,
+                "liquid": 1, "glass": 1, "frosted": 1,
+                "lacquer": 2,
+                "ceramic": 3, "crisp": 3, "porcelain": 3,
+                "paper": 4, "ink": 4, "matte": 4,
+            }
+            code = mat_map.get(val.lower(), int(val) if val.isdigit() else None)
+            if code is not None:
+                field = {
+                    "--interactive-feedback": "InteractiveFeedback",
+                    "--card-material": "CardMaterial",
+                    "--field-material": "FieldMaterial",
+                }[key]
+                props[field] = code
+        elif key in ("--anim-btn", "--anim-tab", "--anim-switch"):
+            ms_field, curve_field = {
+                "--anim-btn": ("AnimBtnMs", "AnimBtnCurve"),
+                "--anim-tab": ("AnimTabMs", "AnimTabCurve"),
+                "--anim-switch": ("AnimSwitchMs", "AnimSwitchCurve"),
+            }[key]
+            tm = re.search(r"(\d+)\s*ms", val)
+            if tm:
+                props[ms_field] = int(tm.group(1))
+            vl = val.lower()
+            if "spring-snappy" in vl:
+                props[curve_field] = 2
+            elif "spring" in vl:
+                props[curve_field] = 1
+            elif "linear" in vl:
+                props[curve_field] = 3
+            elif "ease-in-out" in vl:
+                props[curve_field] = 4
+            elif "ease" in vl:
+                props[curve_field] = 0
     return props
 
 

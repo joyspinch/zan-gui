@@ -111,7 +111,7 @@ internal static class TextEditor {
     }
 
     internal static bool IsKeyboardFocusable(Node n) {
-        if (n.Disabled) { return false; }
+        if (n.Disabled || !n.Visible) { return false; }
         NodeKind k = n.Kind;
         if (k == NodeKind.Custom) {
             CustomWidget? cw = n.Widget;
@@ -122,7 +122,11 @@ internal static class TextEditor {
             || k == NodeKind.Checkbox || k == NodeKind.Switch || k == NodeKind.Select
             || k == NodeKind.Slider || k == NodeKind.Stepper
             || k == NodeKind.Tabs || k == NodeKind.Segmented || k == NodeKind.RadioGroup
-            || k == NodeKind.List || k == NodeKind.Table || k == NodeKind.Tree;
+            || k == NodeKind.Steps || k == NodeKind.ButtonGroup || k == NodeKind.Carousel
+            || k == NodeKind.List || k == NodeKind.Table || k == NodeKind.Tree
+            || k == NodeKind.Collapse || k == NodeKind.Rating || k == NodeKind.Pagination
+            || k == NodeKind.Wizard || k == NodeKind.DatePicker || k == NodeKind.TimePicker
+            || k == NodeKind.ColorPicker || k == NodeKind.Cascader;
     }
 
     internal static void FocusNextInput(Window w, bool reverse) {
@@ -163,16 +167,77 @@ internal static class TextEditor {
     }
 
     private static void HandleNonTextKey(Window w, Node node, int keyCode) {
+        NodeKind k = node.Kind;
         if (keyCode == NativeEvent.KeyEsc) {
+            if (node.Expanded && (k == NodeKind.Select || k == NodeKind.Cascader || k == NodeKind.DatePicker || k == NodeKind.TimePicker || k == NodeKind.ColorPicker || k == NodeKind.Popover)) {
+                node.Expanded = false;
+                if (k == NodeKind.Select) { node.FilterText = ""; }
+                w.SyncAndPublish();
+                return;
+            }
             w.FocusedSlot = -1;
             w.SyncAndPublish();
             return;
         }
-        NodeKind k = node.Kind;
+        if (k == NodeKind.Select) {
+            int cnt = node.Items.Count;
+            if (keyCode == NativeEvent.KeySpace || keyCode == NativeEvent.KeyEnter) {
+                if (node.Expanded && cnt > 0) {
+                    int idx = node.SelectedIndex >= 0 && node.SelectedIndex < cnt ? node.SelectedIndex : 0;
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, idx);
+                } else {
+                    InteractionRouter.HandleClickSlot(w, w.FocusedSlot);
+                }
+                return;
+            }
+            if (cnt > 0) {
+                int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
+                int next = cur;
+                if (keyCode == NativeEvent.KeyUp || keyCode == NativeEvent.KeyLeft) { next = cur > 0 ? cur - 1 : 0; }
+                else if (keyCode == NativeEvent.KeyDown || keyCode == NativeEvent.KeyRight) { next = cur + 1 < cnt ? cur + 1 : cnt - 1; }
+                else if (keyCode == NativeEvent.KeyHome) { next = 0; }
+                else if (keyCode == NativeEvent.KeyEnd) { next = cnt - 1; }
+                else { return; }
+                if (node.Expanded) {
+                    node.SelectedIndex = next;
+                    node.Value = next;
+                    w.SyncAndPublish();
+                } else {
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, next);
+                }
+            }
+            return;
+        }
         if (keyCode == NativeEvent.KeySpace || keyCode == NativeEvent.KeyEnter) {
             if (k == NodeKind.Button || k == NodeKind.PrimaryButton || k == NodeKind.Link
-                || k == NodeKind.Checkbox || k == NodeKind.Switch || k == NodeKind.Select) {
+                || k == NodeKind.Checkbox || k == NodeKind.Switch || k == NodeKind.Collapse
+                || k == NodeKind.DatePicker || k == NodeKind.TimePicker || k == NodeKind.ColorPicker
+                || k == NodeKind.Cascader || k == NodeKind.Popover) {
                 InteractionRouter.HandleClickSlot(w, w.FocusedSlot);
+                return;
+            }
+            if (k == NodeKind.Wizard) {
+                int steps = node.Items.Count > 0 ? node.Items.Count : node.Children.Count;
+                if (steps > 0) {
+                    int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
+                    if (cur + 1 < steps) {
+                        node.SelectedIndex = cur + 1;
+                        node.Value = cur + 1;
+                        Action<int>? onSelW = node.OnSelect;
+                        if (onSelW != null) {
+                            try { onSelW(node.SelectedIndex); }
+                            catch (Exception ex) { w.NotifyError(ex); }
+                        }
+                    } else {
+                        Action? onFin = node.OnFinish;
+                        if (onFin != null) {
+                            try { onFin(); }
+                            catch (Exception ex) { w.NotifyError(ex); }
+                        }
+                    }
+                    if (!w.Closed) { w.SyncAndPublish(); }
+                }
+                return;
             }
             return;
         }
@@ -181,10 +246,65 @@ internal static class TextEditor {
                 InteractionRouter.HandleStepDelta(w, w.FocusedSlot, -1);
             } else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyUp) {
                 InteractionRouter.HandleStepDelta(w, w.FocusedSlot, 1);
+            } else if (keyCode == NativeEvent.KeyPageUp) {
+                InteractionRouter.HandleStepDelta(w, w.FocusedSlot, 10);
+            } else if (keyCode == NativeEvent.KeyPageDown) {
+                InteractionRouter.HandleStepDelta(w, w.FocusedSlot, -10);
+            } else if (keyCode == NativeEvent.KeyHome) {
+                InteractionRouter.HandleStepDelta(w, w.FocusedSlot, node.MinValue - node.Value);
+            } else if (keyCode == NativeEvent.KeyEnd) {
+                InteractionRouter.HandleStepDelta(w, w.FocusedSlot, node.MaxValue - node.Value);
             }
             return;
         }
-        if (k == NodeKind.Tabs || k == NodeKind.Segmented || k == NodeKind.RadioGroup) {
+        if (k == NodeKind.Rating) {
+            int maxStars = node.MaxValue > 0 && node.MaxValue <= 10 ? node.MaxValue : 5;
+            int cur = node.Value < 0 ? 0 : (node.Value > maxStars ? maxStars : node.Value);
+            int next = cur;
+            if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyDown) { next = cur > 0 ? cur - 1 : 0; }
+            else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyUp) { next = cur < maxStars ? cur + 1 : maxStars; }
+            else if (keyCode == NativeEvent.KeyHome) { next = 0; }
+            else if (keyCode == NativeEvent.KeyEnd) { next = maxStars; }
+            else { return; }
+            InteractionRouter.HandleSelectList(w, w.FocusedSlot, next);
+            return;
+        }
+        if (k == NodeKind.Pagination) {
+            int maxPages = node.MaxValue > 0 ? node.MaxValue : 10;
+            int cur = node.Value < 1 ? 1 : (node.Value > maxPages ? maxPages : node.Value);
+            int next = cur;
+            if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyDown || keyCode == NativeEvent.KeyPageUp) { next = cur > 1 ? cur - 1 : 1; }
+            else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyUp || keyCode == NativeEvent.KeyPageDown) { next = cur < maxPages ? cur + 1 : maxPages; }
+            else if (keyCode == NativeEvent.KeyHome) { next = 1; }
+            else if (keyCode == NativeEvent.KeyEnd) { next = maxPages; }
+            else { return; }
+            InteractionRouter.HandleSelectList(w, w.FocusedSlot, next);
+            return;
+        }
+        if (k == NodeKind.Wizard) {
+            int steps = node.Items.Count > 0 ? node.Items.Count : node.Children.Count;
+            if (steps > 0) {
+                int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
+                int next = cur;
+                if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyUp) { next = cur > 0 ? cur - 1 : 0; }
+                else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyDown) { next = cur + 1 < steps ? cur + 1 : steps - 1; }
+                else if (keyCode == NativeEvent.KeyHome) { next = 0; }
+                else if (keyCode == NativeEvent.KeyEnd) { next = steps - 1; }
+                else { return; }
+                if (next != cur) {
+                    node.SelectedIndex = next;
+                    node.Value = next;
+                    Action<int>? onSelW = node.OnSelect;
+                    if (onSelW != null) {
+                        try { onSelW(next); }
+                        catch (Exception ex) { w.NotifyError(ex); }
+                    }
+                    if (!w.Closed) { w.SyncAndPublish(); }
+                }
+            }
+            return;
+        }
+        if (k == NodeKind.Tabs || k == NodeKind.Segmented || k == NodeKind.RadioGroup || k == NodeKind.Steps || k == NodeKind.ButtonGroup || k == NodeKind.Carousel) {
             int cnt = node.Items.Count;
             if (cnt > 0) {
                 int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
@@ -192,6 +312,10 @@ internal static class TextEditor {
                     InteractionRouter.HandleSelectList(w, w.FocusedSlot, (cur - 1 + cnt) % cnt);
                 } else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyDown) {
                     InteractionRouter.HandleSelectList(w, w.FocusedSlot, (cur + 1) % cnt);
+                } else if (keyCode == NativeEvent.KeyHome) {
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, 0);
+                } else if (keyCode == NativeEvent.KeyEnd) {
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, cnt - 1);
                 }
             }
             return;
@@ -200,10 +324,38 @@ internal static class TextEditor {
             int cnt = node.Items.Count;
             if (cnt > 0) {
                 int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
+                if (k == NodeKind.Tree && (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyRight) && cur >= 0 && cur < 31 && cur + 1 < cnt) {
+                    string curT = node.Items[cur];
+                    string nxtT = node.Items[cur + 1];
+                    int curLvl = (curT.Length >= 2 && curT[1] == ':' && curT[0] >= '0' && curT[0] <= '6') ? ((int)curT[0] - (int)'0') : 0;
+                    int nxtLvl = (nxtT.Length >= 2 && nxtT[1] == ':' && nxtT[0] >= '0' && nxtT[0] <= '6') ? ((int)nxtT[0] - (int)'0') : 0;
+                    if (nxtLvl > curLvl) {
+                        int bit = 1 << cur;
+                        if (keyCode == NativeEvent.KeyLeft) {
+                            node.Value = node.Value | bit;
+                        } else {
+                            node.Value = node.Value & (~bit);
+                        }
+                        w.SyncAndPublish();
+                    }
+                    return;
+                }
                 if (keyCode == NativeEvent.KeyUp && cur > 0) {
                     InteractionRouter.HandleSelectList(w, w.FocusedSlot, cur - 1);
                 } else if (keyCode == NativeEvent.KeyDown && cur + 1 < cnt) {
                     InteractionRouter.HandleSelectList(w, w.FocusedSlot, cur + 1);
+                } else if (keyCode == NativeEvent.KeyPageUp) {
+                    int next = cur - 5;
+                    if (next < 0) { next = 0; }
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, next);
+                } else if (keyCode == NativeEvent.KeyPageDown) {
+                    int next = cur + 5;
+                    if (next >= cnt) { next = cnt - 1; }
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, next);
+                } else if (keyCode == NativeEvent.KeyHome) {
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, 0);
+                } else if (keyCode == NativeEvent.KeyEnd) {
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, cnt - 1);
                 }
             }
         }

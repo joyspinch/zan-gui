@@ -316,7 +316,13 @@ def zan_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
 
 
-INT_FIELDS = {"PanelEnterMs", "PanelExitMs", "PanelOffset", "Spring", "PressDurationMs", "ShadowBlur", "ShadowOffsetY", "FlowBorderMs", "TransitionMs", "Radius", "BackdropBlur", "SpotlightRadius"}
+INT_FIELDS = {
+    "PanelEnterMs", "PanelExitMs", "PanelOffset", "Spring", "PressDurationMs",
+    "ShadowBlur", "ShadowOffsetY", "FlowBorderMs", "TransitionMs", "Radius",
+    "BackdropBlur", "SpotlightRadius",
+    "MotionProfile", "InteractiveFeedback", "CardMaterial", "FieldMaterial",
+    "AnimBtnMs", "AnimBtnCurve", "AnimTabMs", "AnimTabCurve", "AnimSwitchMs", "AnimSwitchCurve",
+}
 BOOL_FIELDS = {"SurfaceHorizontal"}
 
 
@@ -578,29 +584,41 @@ def generate_view(html_path: Path, base_bundle: CssBundle, ns: str) -> str:
                 bind_lines.append(f"        Node? sl{sid} = this.Slots[{sid}]; if (sl{sid} != null) {{ sl{sid}.OnSelect = (int idx) => {{ this.{select_method}(idx); }}; }}")
             if bind_prop or disabled_prop or loading_prop:
                 sync_lines.append(f"        Node? s{sid} = this.Slots[{sid}];")
+
+                def _emit_path_assign(target_expr: str, raw_path: str) -> str:
+                    parts = [p.strip() for p in raw_path.split(".") if p.strip()]
+                    if len(parts) <= 1:
+                        return f"        if (s{sid} != null) {{ {target_expr} = this.{raw_path}; }}"
+                    guards = [f"s{sid} != null"]
+                    prefix = "this"
+                    for seg in parts[:-1]:
+                        prefix = f"{prefix}.{seg}"
+                        guards.append(f"{prefix} != null")
+                    return f"        if ({' && '.join(guards)}) {{ {target_expr} = this.{'.'.join(parts)}; }}"
+
                 if bind_prop:
                     if node.tag in ("list", "table", "tree", "timeline", "descriptions", "statusbar", "status-bar") or (node.tag in ("ribbon", "transfer") and not items_attr):
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Items = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Items", bind_prop))
                     elif node.tag in ("checkbox", "switch", "collapse"):
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Checked = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Checked", bind_prop))
                     elif node.tag in ("modal", "drawer", "context-menu"):
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Visible = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Visible", bind_prop))
                     elif node.tag in ("progress", "progress-circle", "slider", "stepper", "pagination", "rating", "checkbox-group", "transfer", "calendar", "ribbon", "countdown", "number-animation"):
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Value = this.{bind_prop}; }}")
-                    elif node.tag in ("tabs", "select", "radio", "menubar", "breadcrumb", "steps", "segmented", "button-group", "buttongroup", "carousel", "cascader"):
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.SelectedIndex = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Value", bind_prop))
+                    elif node.tag in ("tabs", "select", "radio", "menubar", "breadcrumb", "steps", "segmented", "button-group", "buttongroup", "carousel", "cascader", "wizard"):
+                        sync_lines.append(_emit_path_assign(f"s{sid}.SelectedIndex", bind_prop))
                     elif node.tag == "image":
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Image = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Image", bind_prop))
                     elif node.tag == "widget":
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Widget = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Widget", bind_prop))
                     elif node.tag == "native-view":
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Embed = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Embed", bind_prop))
                     else:
-                        sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Text = this.{bind_prop}; }}")
+                        sync_lines.append(_emit_path_assign(f"s{sid}.Text", bind_prop))
                 if disabled_prop:
-                    sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Disabled = this.{disabled_prop}; }}")
+                    sync_lines.append(_emit_path_assign(f"s{sid}.Disabled", disabled_prop))
                 if loading_prop:
-                    sync_lines.append(f"        if (s{sid} != null) {{ s{sid}.Loading = this.{loading_prop}; }}")
+                    sync_lines.append(_emit_path_assign(f"s{sid}.Loading", loading_prop))
 
         pad = int(node.attrs["pad"]) if "pad" in node.attrs and node.attrs["pad"] else int(merged_style.get("_NodePadding", 0))
         gap = int(node.attrs["gap"]) if "gap" in node.attrs and node.attrs["gap"] else int(merged_style.get("_NodeGap", 12))
