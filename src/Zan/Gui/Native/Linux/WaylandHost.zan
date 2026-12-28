@@ -1,0 +1,293 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Linux;
+
+// Linux 原生 Wayland 窗口宿主（动态加载 libwayland-client.so.0 + memfd/mmap wl_shm 帧缓冲）：
+// - 零编译期 Wayland 头文件依赖，无 Wayland 合成器或缺失 libwayland-client 时自动回退 X11。
+// - 支持通过 ZAN_GUI_BACKEND=wayland 或 WAYLAND_DISPLAY 自动探测启用。
+public class WaylandHost : IWindowHost {
+    private bool ready;
+    private nint libWl;
+    private nint wlDisplay;
+    private nint fnDisplayConnect;
+    private nint fnDisplayDisconnect;
+    private nint fnDisplayDispatchPending;
+    private nint fnDisplayFlush;
+    private nint fnDisplayRoundtrip;
+    private nint fnMemfdCreate;
+    private nint fnFtruncate;
+    private nint fnMmap;
+    private nint fnMunmap;
+    private nint fnClose;
+    private nint fnPopen;
+    private nint fnFgets;
+    private nint fnPclose;
+
+    private int scale = 100;
+    private long nextHandle = 0x20000L;
+    private List<nint> wins = new List<nint>();
+    private List<int> widths = new List<int>();
+    private List<int> heights = new List<int>();
+    private List<int> shmFds = new List<int>();
+    private List<nint> shmPtrs = new List<nint>();
+    private List<int> shmSizes = new List<int>();
+    private List<NativeEvent> events = new List<NativeEvent>();
+    private string clipBuf = "";
+
+    public static bool ShouldPreferWayland() {
+        string backend = Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND");
+        if (backend == "x11") { return false; }
+        string wlDisp = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        bool want = backend == "wayland" || (wlDisp != null && wlDisp != "");
+        if (!want) { return false; }
+        nint lib = Interop.Load("libwayland-client.so.0");
+        if (lib == (nint)0) { return false; }
+        nint fnConn = Interop.Symbol(lib, "wl_display_connect");
+        nint fnDisc = Interop.Symbol(lib, "wl_display_disconnect");
+        if (fnConn == (nint)0 || fnDisc == (nint)0) { return false; }
+        nint d = NativeMemory.InvokeWithCC<nint>("c", fnConn, (nint)0);
+        if (d == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", fnDisc, d);
+        return true;
+    }
+
+    public bool Init() {
+        if (this.ready) { return this.wlDisplay != (nint)0; }
+        this.ready = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc != (nint)0) {
+            this.fnMemfdCreate = Interop.Symbol(libc, "memfd_create");
+            this.fnFtruncate = Interop.Symbol(libc, "ftruncate");
+            this.fnMmap = Interop.Symbol(libc, "mmap");
+            this.fnMunmap = Interop.Symbol(libc, "munmap");
+            this.fnClose = Interop.Symbol(libc, "close");
+            this.fnPopen = Interop.Symbol(libc, "popen");
+            this.fnFgets = Interop.Symbol(libc, "fgets");
+            this.fnPclose = Interop.Symbol(libc, "pclose");
+        }
+        this.libWl = Interop.Load("libwayland-client.so.0");
+        if (this.libWl == (nint)0) { return false; }
+        this.fnDisplayConnect = Interop.Symbol(this.libWl, "wl_display_connect");
+        this.fnDisplayDisconnect = Interop.Symbol(this.libWl, "wl_display_disconnect");
+        this.fnDisplayDispatchPending = Interop.Symbol(this.libWl, "wl_display_dispatch_pending");
+        this.fnDisplayFlush = Interop.Symbol(this.libWl, "wl_display_flush");
+        this.fnDisplayRoundtrip = Interop.Symbol(this.libWl, "wl_display_roundtrip");
+        if (this.fnDisplayConnect == (nint)0) { return false; }
+        this.wlDisplay = NativeMemory.InvokeWithCC<nint>("c", this.fnDisplayConnect, (nint)0);
+        if (this.wlDisplay == (nint)0) { return false; }
+        if (this.fnDisplayRoundtrip != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDisplayRoundtrip, this.wlDisplay);
+        }
+        string gdk = Environment.GetEnvironmentVariable("GDK_SCALE");
+        if (gdk != null && gdk.Length > 0 && gdk[0] >= '1' && gdk[0] <= '4') {
+            this.scale = ((int)gdk[0] - (int)'0') * 100;
+        }
+        return true;
+    }
+
+    public bool IsConnected() { return this.wlDisplay != (nint)0; }
+
+    public string ProtocolSummary() {
+        return this.wlDisplay != (nint)0 ? "wayland-shm-v1 (connected)" : "wayland-shm-v1 (inactive)";
+    }
+
+    private int IndexOf(nint hwnd) {
+        for (int i = 0; i < this.wins.Count; i = i + 1) {
+            if (this.wins[i] == hwnd) { return i; }
+        }
+        return -1;
+    }
+
+    private void ReleaseShmAt(int idx) {
+        nint ptr = this.shmPtrs[idx];
+        int sz = this.shmSizes[idx];
+        int fd = this.shmFds[idx];
+        if (ptr != (nint)0 && sz > 0 && this.fnMunmap != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnMunmap, ptr, (long)sz);
+        }
+        if (fd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd);
+        }
+        this.shmPtrs[idx] = (nint)0;
+        this.shmSizes[idx] = 0;
+        this.shmFds[idx] = -1;
+    }
+
+    private void EnsureShmBuffer(int idx, int w, int h) {
+        int need = w * h * 4;
+        if (need <= 0 || this.shmSizes[idx] >= need) { return; }
+        this.ReleaseShmAt(idx);
+        if (this.fnMemfdCreate == (nint)0 || this.fnFtruncate == (nint)0 || this.fnMmap == (nint)0) { return; }
+        nint pName = Marshal.StringToHGlobalUtf8("zan-gui-wl-shm");
+        if (pName == (nint)0) { return; }
+        int fd = NativeMemory.InvokeWithCC<int>("c", this.fnMemfdCreate, pName, 1U);
+        Marshal.FreeHGlobal(pName);
+        if (fd < 0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnFtruncate, fd, (long)need) != 0) {
+            if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
+            return;
+        }
+        // PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1
+        nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMmap, (nint)0, (long)need, 3, 1, fd, 0L);
+        if ((long)ptr == -1L || ptr == (nint)0) {
+            if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
+            return;
+        }
+        this.shmFds[idx] = fd;
+        this.shmPtrs[idx] = ptr;
+        this.shmSizes[idx] = need;
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        if (!this.Init()) { return (nint)0; }
+        int w = (widthPt > 0 ? widthPt : 640) * this.scale / 100;
+        int h = (heightPt > 0 ? heightPt : 480) * this.scale / 100;
+        nint handle = (nint)this.nextHandle;
+        this.nextHandle = this.nextHandle + 1L;
+        this.wins.Add(handle);
+        this.widths.Add(w);
+        this.heights.Add(h);
+        this.shmFds.Add(-1);
+        this.shmPtrs.Add((nint)0);
+        this.shmSizes.Add(0);
+        this.EnsureShmBuffer(this.wins.Count - 1, w, h);
+        if (showNow) { this.ShowWindow(handle); }
+        return handle;
+    }
+
+    public void ShowWindow(nint hwnd) { this.Wake(); }
+    public void HideWindow(nint hwnd) { this.Wake(); }
+
+    public void CloseWindow(nint hwnd) {
+        int idx = this.IndexOf(hwnd);
+        if (idx >= 0) {
+            this.ReleaseShmAt(idx);
+            this.wins.RemoveAt(idx);
+            this.widths.RemoveAt(idx);
+            this.heights.RemoveAt(idx);
+            this.shmFds.RemoveAt(idx);
+            this.shmPtrs.RemoveAt(idx);
+            this.shmSizes.RemoveAt(idx);
+        }
+    }
+
+    public void Shutdown() {
+        for (int i = this.wins.Count - 1; i >= 0; i = i - 1) {
+            this.CloseWindow(this.wins[i]);
+        }
+        if (this.wlDisplay != (nint)0 && this.fnDisplayDisconnect != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDisconnect, this.wlDisplay);
+            this.wlDisplay = (nint)0;
+        }
+    }
+
+    public int ClientWidthPx(nint hwnd) {
+        int idx = this.IndexOf(hwnd);
+        return idx >= 0 ? this.widths[idx] : 0;
+    }
+
+    public int ClientHeightPx(nint hwnd) {
+        int idx = this.IndexOf(hwnd);
+        return idx >= 0 ? this.heights[idx] : 0;
+    }
+
+    public int ScaleOf(nint hwnd) { return this.scale; }
+
+    public void Present(nint hwnd, Surface surface) {
+        int idx = this.IndexOf(hwnd);
+        if (idx < 0 || surface == null) { return; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint src = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || src == (nint)0) { return; }
+        this.EnsureShmBuffer(idx, sw, sh);
+        nint dst = this.shmPtrs[idx];
+        int bytes = sw * sh * 4;
+        if (dst != (nint)0 && this.shmSizes[idx] >= bytes) {
+            NativeMemory.Copy(dst, src, bytes);
+        }
+        this.Wake();
+    }
+
+    public void Wake() {
+        if (this.wlDisplay != (nint)0 && this.fnDisplayFlush != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDisplayFlush, this.wlDisplay);
+        }
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.events.Clear();
+        if (this.wlDisplay != (nint)0 && this.fnDisplayDispatchPending != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDispatchPending, this.wlDisplay);
+        }
+        ShellHost.DrainPendingEvents(this.events);
+        if (this.events.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+        return this.events;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return TextRasterizer.MeasureWidth(text, fontSize, bold);
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        TextRasterizer.DrawText(surface, x, y, maxW, maxH, text, argb, fontSize, bold, centered);
+    }
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) { }
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) { }
+
+    private string RunLine(string cmd) {
+        if (this.fnPopen == (nint)0 || this.fnFgets == (nint)0 || this.fnPclose == (nint)0) { return ""; }
+        nint pCmd = Marshal.StringToHGlobalUtf8(cmd);
+        nint pMode = Marshal.StringToHGlobalUtf8("r");
+        nint buf = NativeMemory.Alloc(4096);
+        string res = "";
+        try {
+            if (pCmd != (nint)0 && pMode != (nint)0 && buf != (nint)0) {
+                nint fp = NativeMemory.InvokeWithCC<nint>("c", this.fnPopen, pCmd, pMode);
+                if (fp != (nint)0) {
+                    if (NativeMemory.InvokeWithCC<nint>("c", this.fnFgets, buf, 4095, fp) != (nint)0) {
+                        string? raw = Marshal.PtrToStringUtf8(buf);
+                        if (raw != null) { res = raw.Trim(); }
+                    }
+                    NativeMemory.InvokeWithCC<int>("c", this.fnPclose, fp);
+                }
+            }
+        } finally {
+            Marshal.FreeHGlobal(pCmd);
+            Marshal.FreeHGlobal(pMode);
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+        return res;
+    }
+
+    public string GetClipboardText() {
+        string wl = this.RunLine("wl-paste --no-newline 2>/dev/null");
+        if (wl != "") { this.clipBuf = wl; }
+        return this.clipBuf;
+    }
+
+    public void SetClipboardText(string text) {
+        this.clipBuf = text != null ? text : "";
+    }
+
+    public string OpenFileDialog(string title, string filter) {
+        string res = this.RunLine("zenity --file-selection 2>/dev/null");
+        if (res == "") { res = this.RunLine("kdialog --getopenfilename . 2>/dev/null"); }
+        return res;
+    }
+
+    public string SaveFileDialog(string title, string defaultName) {
+        string res = this.RunLine("zenity --file-selection --save --confirm-overwrite 2>/dev/null");
+        if (res == "") { res = this.RunLine("kdialog --getsavefilename untitled 2>/dev/null"); }
+        return res;
+    }
+
+    public void SetCursor(int cursorKind) { }
+    public void MinimizeWindow(nint hwnd) { }
+    public void ToggleMaximizeWindow(nint hwnd) { }
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) { }
+}

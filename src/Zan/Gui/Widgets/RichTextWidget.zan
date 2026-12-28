@@ -5,7 +5,7 @@ using Zan.Gui.Native;
 
 namespace Zan.Gui.Widgets;
 
-// 轻量富文本原子组件（RichText）。
+// 多样式富文本原子组件（支持颜色/字号/粗斜体/下划线/删除线/高亮/代码/超链接、UAX#9 RTL 视觉重排与连字整形）。
 internal static class RichTextWidget {
     public static bool TryEmit(
         Node node,
@@ -19,83 +19,67 @@ internal static class RichTextWidget {
         int rad,
         int focusedSlot
     ) {
-        if (node.Kind == NodeKind.RichText) {
-            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, th.SurfaceBorder);
-            int padX = 12 * s / 100;
-            int padY = 8 * s / 100;
-            int lineH = 22 * s / 100;
-            int fs = 13 * s / 100;
-            int curX = node.X + padX;
-            int curY = node.Y + padY;
-            int maxX = node.X + node.W - padX;
-            string src = node.Text != null ? node.Text : "";
-            int idx = 0;
-            while (idx < src.Length && curY + lineH <= node.Y + node.H + 4) {
-                int spanKind = 0;
-                string seg = "";
-                if (idx + 1 < src.Length && src[idx] == '*' && src[idx + 1] == '*') {
-                    int end = src.IndexOf("**", idx + 2);
-                    if (end > idx + 2) {
-                        spanKind = 1;
-                        seg = src.Substring(idx + 2, end - (idx + 2));
-                        idx = end + 2;
-                    }
-                } else if (src[idx] == '`') {
-                    int end = src.IndexOf("`", idx + 1);
-                    if (end > idx + 1) {
-                        spanKind = 2;
-                        seg = src.Substring(idx + 1, end - (idx + 1));
-                        idx = end + 1;
-                    }
-                } else if (src[idx] == '[') {
-                    int end = src.IndexOf("]", idx + 1);
-                    if (end > idx + 1) {
-                        spanKind = 3;
-                        seg = src.Substring(idx + 1, end - (idx + 1));
-                        idx = end + 1;
-                    }
-                } else if (src[idx] == '#') {
-                    int end = src.IndexOf("#", idx + 1);
-                    if (end > idx + 1) {
-                        spanKind = 4;
-                        seg = src.Substring(idx + 1, end - (idx + 1));
-                        idx = end + 1;
-                    }
-                }
-                if (spanKind == 0) {
-                    int next = idx + 1;
-                    while (next < src.Length) {
-                        char ch = src[next];
-                        if (ch == '`' || ch == '[' || ch == '#' || (ch == '*' && next + 1 < src.Length && src[next + 1] == '*')) { break; }
-                        next = next + 1;
-                    }
-                    seg = src.Substring(idx, next - idx);
-                    idx = next;
-                }
-                bool isBold = spanKind == 1 || spanKind == 4;
-                int segW = PlatformHost.MeasureTextWidth(seg, fs, isBold) + (spanKind == 2 || spanKind == 4 ? (10 * s / 100) : (2 * s / 100));
-                if (curX > node.X + padX && curX + segW > maxX) {
-                    curX = node.X + padX;
-                    curY = curY + lineH;
-                    if (curY + lineH > node.Y + node.H + 4) { break; }
-                }
-                if (spanKind == 2) {
-                    ctx.FillRoundRect(curX, curY + 2, segW, lineH - 4, 4 * s / 100, th.TrackBg);
-                    ctx.DrawText(curX + 5 * s / 100, curY, segW - 6 * s / 100, lineH, seg, th.AccentHover, fs, false, false);
-                } else if (spanKind == 3) {
-                    ctx.DrawText(curX, curY, segW, lineH, seg, th.AccentHover, fs, false, false);
-                    ctx.FillRect(curX, curY + lineH - 3, segW - 2, 1, th.Accent);
-                } else if (spanKind == 4) {
-                    ctx.FillRoundRect(curX, curY + 2, segW, lineH - 4, 4 * s / 100, NodeStyle.ApplyOpacity(th.Warning, 56));
-                    ctx.DrawText(curX + 5 * s / 100, curY, segW - 6 * s / 100, lineH, seg, TypographyWidget.VariantInk("warning", th), fs, true, false);
-                } else {
-                    ctx.DrawText(curX, curY, segW + 2, lineH, seg, th.Text, fs, isBold, false);
-                }
-                curX = curX + segW + 2 * s / 100;
+        if (node.Kind != NodeKind.RichText) { return false; }
+        ctx.FillRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg);
+        ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, th.SurfaceBorder);
+        int padX = 12 * s / 100;
+        int padY = 8 * s / 100;
+        int lineH = 22 * s / 100;
+        int baseFs = 13 * s / 100;
+        int maxX = node.X + node.W - padX;
+        string src = node.Text != null ? node.Text : "";
+        RichDocument doc = RichTextEngine.ParseMarkup(src);
+        bool paraRtl = RichTextEngine.DetectParagraphRtl(doc.PlainText());
+        List<RichSpan> runs = RichTextEngine.ReorderVisualRuns(doc.Spans, paraRtl);
+
+        int totalLineW = 0;
+        if (paraRtl) {
+            for (int i = 0; i < runs.Count; i = i + 1) {
+                RichSpan sp = runs[i];
+                string shaped = RichTextEngine.ShapeLigatures(sp.Text, sp.Code);
+                int fs = baseFs * (sp.FontScale > 0 ? sp.FontScale : 100) / 100;
+                int extra = (sp.Code || sp.BgColor != 0) ? (10 * s / 100) : (2 * s / 100);
+                totalLineW = totalLineW + PlatformHost.MeasureTextWidth(shaped, fs, sp.Bold) + extra + 2 * s / 100;
             }
-            return true;
         }
-        return false;
+
+        int curX = paraRtl && totalLineW < (node.W - padX * 2) ? (maxX - totalLineW) : (node.X + padX);
+        int curY = node.Y + padY;
+
+        for (int i = 0; i < runs.Count && curY + lineH <= node.Y + node.H + 4; i = i + 1) {
+            RichSpan sp = runs[i];
+            string shaped = RichTextEngine.ShapeLigatures(sp.Text, sp.Code);
+            int fs = baseFs * (sp.FontScale > 0 ? sp.FontScale : 100) / 100;
+            if (fs < 8) { fs = 8; }
+            int segW = PlatformHost.MeasureTextWidth(shaped, fs, sp.Bold)
+                + ((sp.Code || sp.BgColor != 0) ? (10 * s / 100) : (2 * s / 100));
+            if (curX > node.X + padX && curX + segW > maxX) {
+                curX = node.X + padX;
+                curY = curY + lineH;
+                if (curY + lineH > node.Y + node.H + 4) { break; }
+            }
+            int ink = sp.Color != 0 ? sp.Color : th.Text;
+            if (sp.Code) {
+                ctx.FillRoundRect(curX, curY + 2, segW, lineH - 4, 4 * s / 100, th.TrackBg);
+                ctx.DrawText(curX + 5 * s / 100, curY, segW - 6 * s / 100, lineH, shaped, sp.Color != 0 ? sp.Color : th.AccentHover, fs, sp.Bold, false);
+            } else if (sp.BgColor == 1) {
+                ctx.FillRoundRect(curX, curY + 2, segW, lineH - 4, 4 * s / 100, NodeStyle.ApplyOpacity(th.Warning, 56));
+                ctx.DrawText(curX + 5 * s / 100, curY, segW - 6 * s / 100, lineH, shaped, TypographyWidget.VariantInk("warning", th), fs, true, false);
+            } else {
+                if (sp.BgColor != 0) {
+                    ctx.FillRoundRect(curX, curY + 2, segW, lineH - 4, 4 * s / 100, sp.BgColor);
+                }
+                if (sp.LinkUrl != "") { ink = sp.Color != 0 ? sp.Color : th.AccentHover; }
+                ctx.DrawText(curX, curY, segW + 2, lineH, shaped, ink, fs, sp.Bold, false);
+                if (sp.Underline || sp.LinkUrl != "") {
+                    ctx.FillRect(curX, curY + lineH - 3, segW - 2, 1, sp.LinkUrl != "" ? th.Accent : ink);
+                }
+                if (sp.Strike) {
+                    ctx.FillRect(curX, curY + lineH / 2, segW - 2, 1, ink);
+                }
+            }
+            curX = curX + segW + 2 * s / 100;
+        }
+        return true;
     }
 }

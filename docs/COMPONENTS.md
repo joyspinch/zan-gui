@@ -138,9 +138,10 @@
 ## 四、底层原生能力与架构约束
 
 - **高刷自适应调度（`Native/DisplayMetrics.zan`）**：自动探测当前显示器刷新率（macOS `NSScreen.maximumFramesPerSecond` / Windows `EnumDisplaySettingsW` / Linux XRandR，支持 `ZAN_GUI_REFRESH_HZ` 覆盖，默认兜底 60Hz），动态计算帧间隔驱动 `WindowRuntime`。
-- **三端输入法闭环**：macOS 原生 `NSTextInputClient`、Windows `ImmSetCompositionWindow` / `ImmSetCandidateWindow`（`Native/Win/ImeBridge.zan`）、Linux XIM/XIC `Xutf8LookupString`（`Native/Linux/XimBridge.zan`）。
+- **三端输入法与 Linux Wayland 原生支持**：macOS 原生 `NSTextInputClient`、Windows `ImmSetCompositionWindow` / `ImmSetCandidateWindow`（`Native/Win/ImeBridge.zan`）、Linux XIM/XIC `Xutf8LookupString`（`Native/Linux/XimBridge.zan`），以及 Linux 原生 Wayland SHM 窗口宿主（`Native/Linux/WaylandHost.zan`，按 `WAYLAND_DISPLAY` / `ZAN_GUI_BACKEND=wayland` 自动启用并在缺失合成器时无缝回退 X11）。
 - **Vulkan 自适应呈现（`Gpu/VulkanPresentMode.zan`）**：自动探测表面支持的呈现模式，按 `MAILBOX > FIFO_RELAXED > FIFO` 择优。
-- **键盘导航与无障碍**：全组件支持 `Tab`/`Shift+Tab`/方向键/`Home`/`End`/`PageUp`/`PageDown`/`Space`/`Enter`，并提供 `Window.BuildAccessibilityTree()` 与 `AccessibilityNodeAt(x, y)`。
+- **键盘导航与原生无障碍协议桥接（`Native/AccessibilityBridge.zan`）**：全组件支持 `Tab`/`Shift+Tab`/方向键/`Home`/`End`/`PageUp`/`PageDown`/`Space`/`Enter`，提供 `Window.BuildAccessibilityTree()`、`AccessibilityNodeAt(x, y)`、`ExportAccessibilityJson()`，并桥接 macOS `NSAccessibility`、Windows `NotifyWinEvent`/UIA 与 Linux AT-SPI2。
+- **多样式富文本、BiDi/RTL 与连字引擎（`Core/RichTextEngine.zan`）**：支持 `RichDocument` 内联编辑（插入/删除/范围套用样式与自动合并）、多色/字号/粗斜体/下划线/删除线/代码/超链接标记解析与往返序列化、UTF-8 码点级 UAX#9 双向 RTL 段落与镜像重排，以及常见拉丁与代码连字整形。
 
 ---
 

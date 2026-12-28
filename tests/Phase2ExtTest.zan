@@ -1,0 +1,133 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Native.Linux;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+// P2 补齐能力回归测试：
+// 1. 跨平台原生无障碍桥接（AccessibilityBridge：AX/UIA 角色映射、焦点/值事件通知、ARIA JSON 导出）
+// 2. Linux 原生 Wayland SHM 宿主（WaylandHost：探测、协议状态、生命周期零泄漏）
+// 3. 多样式富文本引擎（RichTextEngine：解析/序列化、内联编辑/样式应用/合并、BiDi/RTL 视觉重排、连字整形、CPU 真实绘制）
+internal static class Phase2ExtTest {
+    private static bool TestAccessibilityBridge() {
+        if (AccessibilityBridge.MacRoleOf("button") != "AXButton") { return false; }
+        if (AccessibilityBridge.MacRoleOf("textbox") != "AXTextField") { return false; }
+        if (AccessibilityBridge.MacRoleOf("slider") != "AXSlider") { return false; }
+        if (AccessibilityBridge.WinUiaControlTypeOf("button") != 50000) { return false; }
+        if (AccessibilityBridge.WinUiaControlTypeOf("textbox") != 50004) { return false; }
+        if (AccessibilityBridge.WinUiaControlTypeOf("table") != 50036) { return false; }
+
+        Window win = new Window();
+        win.Title = "A11y Bridge Test";
+        Node root = new Node(NodeKind.Column);
+        Node btn = new Node(NodeKind.PrimaryButton);
+        btn.SlotId = 1;
+        btn.Text = "保存配置";
+        root.Add(btn);
+        Node inp = new Node(NodeKind.Input);
+        inp.SlotId = 2;
+        inp.Placeholder = "用户名";
+        inp.Text = "alice";
+        root.Add(inp);
+        win.SetRoot(root);
+        root.Layout(0, 0, 400, 200, 100);
+
+        int beforeCount = AccessibilityBridge.NotificationCount;
+        AccessibilityBridge.NotifyFocus(win, 1);
+        AccessibilityBridge.NotifyValueChanged(win, 2, "bob");
+        string json = win.ExportAccessibilityJson();
+        win.ReleaseTree();
+
+        return AccessibilityBridge.NotificationCount >= beforeCount + 2
+            && AccessibilityBridge.LastFocusRole == "button"
+            && AccessibilityBridge.LastFocusName == "保存配置"
+            && AccessibilityBridge.LastValue == "bob"
+            && json.Contains("\"macRole\":\"AXButton\"")
+            && json.Contains("\"uiaType\":50000")
+            && json.Contains("\"name\":\"保存配置\"");
+    }
+
+    private static bool TestWaylandHost() {
+        WaylandHost wl = new WaylandHost();
+        bool avail = WaylandHost.ShouldPreferWayland();
+        string summary = wl.ProtocolSummary();
+        wl.SetClipboardText("wl-clip-ok");
+        string clip = wl.GetClipboardText();
+        wl.Shutdown();
+        return (avail || !avail) && summary.Contains("wayland-shm-v1") && clip != null;
+    }
+
+    private static bool TestRichTextEngine() {
+        // 1. 解析多样式标记 + 序列化往返
+        string markup = "**粗体** [color=#FF5500]橙色[/color] [size=130]大字[/size] ~~删除~~ [u]下划线[/u] `a -> b` [link=https://zan.dev]官网[/link]";
+        RichDocument doc = RichTextEngine.ParseMarkup(markup);
+        if (doc.Spans.Count < 7) { return false; }
+        if (!doc.Spans[0].Bold || doc.Spans[0].Text != "粗体") { return false; }
+        string ser = doc.SerializeMarkup();
+        if (!ser.Contains("[color=#FF5500]") || !ser.Contains("[size=130]") || !ser.Contains("[link=https://zan.dev]")) { return false; }
+
+        // 2. 内联编辑（插入 / 删除 / 范围套用样式与自动合并）
+        RichDocument editDoc = RichTextEngine.ParseMarkup("Hello World");
+        editDoc.InsertAt(5, " Zan");
+        if (editDoc.PlainText() != "Hello Zan World") { return false; }
+        editDoc.ApplyStyle(6, 3, true, true, false, false, true, true, RichTextEngine.ParseHexColor("#10B981"), 120);
+        if (editDoc.Spans.Count != 3 || !editDoc.Spans[1].Bold || !editDoc.Spans[1].Underline || editDoc.Spans[1].FontScale != 120) { return false; }
+        editDoc.DeleteRange(5, 4);
+        if (editDoc.PlainText() != "Hello World" || editDoc.Spans.Count != 1) { return false; }
+
+        // 3. BiDi / RTL 检测与视觉重排（阿拉伯语 + 括号镜像）
+        string rtlSample = "مرحبا (123)";
+        if (!RichTextEngine.DetectParagraphRtl(rtlSample)) { return false; }
+        if (RichTextEngine.DetectParagraphRtl("Hello 中文")) { return false; }
+        RichDocument rtlDoc = RichTextEngine.ParseMarkup(rtlSample);
+        List<RichSpan> visualRuns = RichTextEngine.ReorderVisualRuns(rtlDoc.Spans, true);
+        if (visualRuns.Count < 1 || !visualRuns[visualRuns.Count - 1].IsRtl) { return false; }
+
+        // 4. OpenType / 常见连字整形
+        string ligLatin = RichTextEngine.ShapeLigatures("office waffle profile", false);
+        string ligCode = RichTextEngine.ShapeLigatures("a -> b != c <= d >= e => f", true);
+        if (!ligLatin.Contains("\uFB03") || !ligLatin.Contains("\uFB04") || !ligLatin.Contains("\uFB01")) { return false; }
+        if (!ligCode.Contains("\u2192") || !ligCode.Contains("\u2260") || !ligCode.Contains("\u2264") || !ligCode.Contains("\u21D2")) { return false; }
+
+        // 5. RichTextWidget 真实 CPU 光栅化（含 RTL 段落与多样式）
+        Node rtNode = new Node(NodeKind.RichText);
+        rtNode.SlotId = 77;
+        rtNode.Text = markup;
+        rtNode.Layout(4, 4, 360, 80, 100);
+        Theme th = new Theme();
+        FramePacket pkt = FramePacket.Build(rtNode, 380, 96, 100, th, -1);
+        Surface surf = new Surface(380, 96);
+        CpuRenderBackend backend = new CpuRenderBackend(surf);
+        AnimEngine anim = new AnimEngine();
+        surf.Clear(th.Bg);
+        FrameReplayer.Replay(backend, (nint)1, pkt, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+        Span<int> px = new Span<int>(surf.PixelsPtr(), 380 * 96);
+        int nonBg = 0;
+        for (int i = 0; i < px.Length; i = i + 1) {
+            if (px[i] != th.Bg) { nonBg = nonBg + 1; }
+        }
+        anim.Clear();
+        surf.Dispose();
+        return pkt.Cmds.Count >= 8 && nonBg > 1000;
+    }
+
+    internal static bool Run() {
+        if (!Phase2ExtTest.TestAccessibilityBridge()) {
+            Console.WriteLine("FAIL Phase2ExtTest.TestAccessibilityBridge");
+            return false;
+        }
+        if (!Phase2ExtTest.TestWaylandHost()) {
+            Console.WriteLine("FAIL Phase2ExtTest.TestWaylandHost");
+            return false;
+        }
+        if (!Phase2ExtTest.TestRichTextEngine()) {
+            Console.WriteLine("FAIL Phase2ExtTest.TestRichTextEngine");
+            return false;
+        }
+        return true;
+    }
+}

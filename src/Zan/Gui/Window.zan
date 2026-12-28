@@ -285,7 +285,10 @@ public partial class Window {
     internal void HandleHScrollbarDrag(int slotId, int mouseX, bool isPress) { InteractionRouter.HandleHScrollbarDrag(this, slotId, mouseX, isPress); }
     internal void HandleListDragReorder(int slotId, int fromIdx, int mouseY, bool drop) { InteractionRouter.HandleListDragReorder(this, slotId, fromIdx, mouseY, drop); }
     internal void HandleTableColResize(int slotId, int colIdx, int dxPx) { InteractionRouter.HandleTableColResize(this, slotId, colIdx, dxPx); }
-    internal void HandleFocusSlot(int slotId) { TextEditor.HandleFocusSlot(this, slotId); }
+    internal void HandleFocusSlot(int slotId) {
+        TextEditor.HandleFocusSlot(this, slotId);
+        AccessibilityBridge.NotifyFocus(this, slotId);
+    }
     internal void HandleInputClick(int slotId, int mouseX, int mouseY) { TextEditor.HandleInputClick(this, slotId, mouseX, mouseY); }
     internal void HandleInputMultiClick(int slotId, int mouseX, int clickCount) { TextEditor.HandleInputMultiClick(this, slotId, mouseX, clickCount); }
     internal void HandleInputDrag(int slotId, int mouseX, int mouseY) { TextEditor.HandleInputDrag(this, slotId, mouseX, mouseY); }
@@ -744,6 +747,7 @@ public partial class Window {
     public static bool SetAutoStart(string appName, string execPath, bool enabled) { return PlatformHost.SetAutoStart(appName, execPath, enabled); }
     public AccessibilityNode BuildAccessibilityTree() { return AccessibilityTree.Build(this); }
     public AccessibilityNode? AccessibilityNodeAt(int x, int y) { return AccessibilityTree.Build(this).HitTest(x, y); }
+    public string ExportAccessibilityJson() { return AccessibilityBridge.ExportAriaJson(AccessibilityTree.Build(this)); }
 
     public void Close() {
         if (this.Closed) { return; }
@@ -758,16 +762,32 @@ public partial class Window {
 
     public void RunAsync(Action work, Action? onDone = null) {
         if (work == null || this.Closed) { return; }
-        int winId = this.WindowId;
-        Thread.Start(() => {
-            try {
-                work();
-                if (onDone != null) {
-                    WindowRuntime.PostWindowAction(winId, onDone);
-                }
-            } catch (Exception ex) {
-                WindowRuntime.PostWindowError(winId, ex);
+        AsyncWindowWork item = new AsyncWindowWork(this.WindowId, work, onDone);
+        Thread.Start(() => { item.Execute(); });
+    }
+}
+
+[ThreadSafe]
+internal class AsyncWindowWork {
+    private int winId;
+    private Action work;
+    private Action? onDone;
+
+    public AsyncWindowWork(int winId, Action work, Action? onDone) {
+        this.winId = winId;
+        this.work = work;
+        this.onDone = onDone;
+    }
+
+    public void Execute() {
+        try {
+            this.work();
+            Action? done = this.onDone;
+            if (done != null) {
+                WindowRuntime.PostWindowAction(this.winId, done);
             }
-        });
+        } catch (Exception ex) {
+            WindowRuntime.PostWindowError(this.winId, ex);
+        }
     }
 }
