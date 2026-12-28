@@ -1,0 +1,59 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Gpu;
+
+// Vulkan 交换链自适应呈现模式选择（优先 MAILBOX 低延迟无撕裂高刷，不可用时回退 FIFO 规范必选模式）。
+public static class VulkanPresentMode {
+    public const int ModeImmediate = 0;
+    public const int ModeMailbox = 1;
+    public const int ModeFifo = 2;
+    public const int ModeFifoRelaxed = 3;
+
+    // 纯逻辑优选：支持 MAILBOX 选 MAILBOX，其次 FIFO_RELAXED，否则规范必选 FIFO。
+    public static int ChoosePreferred(int[]? modes) {
+        if (modes == null || modes.Length == 0) { return VulkanPresentMode.ModeFifo; }
+        bool hasRelaxed = false;
+        for (int i = 0; i < modes.Length; i = i + 1) {
+            if (modes[i] == VulkanPresentMode.ModeMailbox) { return VulkanPresentMode.ModeMailbox; }
+            if (modes[i] == VulkanPresentMode.ModeFifoRelaxed) { hasRelaxed = true; }
+        }
+        return hasRelaxed ? VulkanPresentMode.ModeFifoRelaxed : VulkanPresentMode.ModeFifo;
+    }
+
+    public static int Select(nint vkInstance, nint fnGetInstProc, nint physDevice, nint vkSurface) {
+        if (vkInstance == (nint)0 || fnGetInstProc == (nint)0 || physDevice == (nint)0 || vkSurface == (nint)0) {
+            return VulkanPresentMode.ModeFifo;
+        }
+        nint pName = Marshal.StringToHGlobalUtf8("vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (pName == (nint)0) { return VulkanPresentMode.ModeFifo; }
+        nint fnGetModes = NativeMemory.InvokeWithCC<nint>("c", fnGetInstProc, vkInstance, pName);
+        Marshal.FreeHGlobal(pName);
+        if (fnGetModes == (nint)0) { return VulkanPresentMode.ModeFifo; }
+
+        nint cntBuf = NativeMemory.Alloc(4);
+        if (cntBuf == (nint)0) { return VulkanPresentMode.ModeFifo; }
+        int chosen = VulkanPresentMode.ModeFifo;
+        try {
+            Marshal.WriteInt32(cntBuf, 0, 0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnGetModes, physDevice, vkSurface, cntBuf, (nint)0);
+            int count = Marshal.ReadInt32(cntBuf, 0);
+            if (rc == 0 && count > 0 && count <= 32) {
+                nint modeBuf = NativeMemory.Alloc(count * 4);
+                if (modeBuf != (nint)0) {
+                    if (NativeMemory.InvokeWithCC<int>("c", fnGetModes, physDevice, vkSurface, cntBuf, modeBuf) == 0) {
+                        int[] arr = new int[count];
+                        for (int i = 0; i < count; i = i + 1) {
+                            arr[i] = Marshal.ReadInt32(modeBuf, i * 4);
+                        }
+                        chosen = VulkanPresentMode.ChoosePreferred(arr);
+                    }
+                    NativeMemory.Free(modeBuf);
+                }
+            }
+        } finally {
+            NativeMemory.Free(cntBuf);
+        }
+        return chosen;
+    }
+}

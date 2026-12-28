@@ -1,0 +1,236 @@
+using System;
+
+namespace Zan.Gui.Native;
+
+// 跨平台高刷显示器刷新率探测与自适应帧步进（支持 60Hz / 120Hz ProMotion / 144Hz / 240Hz，零 #if）：
+// 探测链：ZAN_GUI_REFRESH_HZ 环境变量覆盖 -> macOS NSScreen.maximumFramesPerSecond -> Windows EnumDisplaySettingsW -> Linux XRandR -> 60Hz 兜底。
+public static class DisplayMetrics {
+    private static int cachedHz = 60;
+    private static nint cachedHwnd;
+    private static long lastProbeMs;
+
+    private static bool macProbed;
+    private static nint macGetClass;
+    private static nint macSelReg;
+    private static nint macMsgSend;
+    private static nint macPoolPush;
+    private static nint macPoolPop;
+
+    private static bool winProbed;
+    private static nint winEnumDisplaySettingsW;
+
+    private static bool x11Probed;
+    private static nint x11OpenDisplay;
+    private static nint x11CloseDisplay;
+    private static nint x11DefaultScreen;
+    private static nint x11RootWindow;
+    private static nint xrrGetScreenInfo;
+    private static nint xrrConfigCurrentRate;
+    private static nint xrrFreeScreenConfigInfo;
+
+    public static int ClampHz(int hz) {
+        if (hz <= 0) { return 60; }
+        if (hz < 30) { return 30; }
+        if (hz > 480) { return 480; }
+        return hz;
+    }
+
+    // 满帧动效间隔（ms）：60Hz->16, 120Hz->8, 144Hz->6, 240Hz->4
+    public static int FrameIntervalMs(int hz) {
+        int c = DisplayMetrics.ClampHz(hz);
+        int ms = 1000 / c;
+        return ms < 2 ? 2 : ms;
+    }
+
+    // 渲染最小步进防抖阈值（ms）：脏帧为半帧，连续动效为帧间隔减 2ms 留出调度余量
+    public static int MinStepMs(int hz, bool hasDirty) {
+        int frame = DisplayMetrics.FrameIntervalMs(hz);
+        if (hasDirty) {
+            int d = frame / 2;
+            return d < 2 ? 2 : d;
+        }
+        int s = frame - 2;
+        return s < 2 ? 2 : s;
+    }
+
+    private static int TryParsePositiveInt(string? s) {
+        if (s == null || s == "") { return 0; }
+        int val = 0;
+        bool any = false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char ch = s[i];
+            if (ch >= '0' && ch <= '9') {
+                val = val * 10 + ((int)ch - (int)'0');
+                any = true;
+                if (val > 1000) { return 1000; }
+            } else if (any) {
+                break;
+            }
+        }
+        return any ? val : 0;
+    }
+
+    private static int ProbeMacHz(nint hwnd) {
+        if (!DisplayMetrics.macProbed) {
+            DisplayMetrics.macProbed = true;
+            nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+            if (objc != (nint)0) {
+                DisplayMetrics.macGetClass = Interop.Symbol(objc, "objc_getClass");
+                DisplayMetrics.macSelReg = Interop.Symbol(objc, "sel_registerName");
+                DisplayMetrics.macMsgSend = Interop.Symbol(objc, "objc_msgSend");
+                DisplayMetrics.macPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+                DisplayMetrics.macPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+            }
+        }
+        if (DisplayMetrics.macGetClass == (nint)0 || DisplayMetrics.macSelReg == (nint)0 || DisplayMetrics.macMsgSend == (nint)0) {
+            return 0;
+        }
+        nint pool = DisplayMetrics.macPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macPoolPush) : (nint)0;
+        int hz = 0;
+        try {
+            nint scr = (nint)0;
+            if ((long)hwnd >= 0x10000L) {
+                nint pSelScr = Marshal.StringToHGlobalUtf8("screen");
+                if (pSelScr != (nint)0) {
+                    nint selScr = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macSelReg, pSelScr);
+                    Marshal.FreeHGlobal(pSelScr);
+                    if (selScr != (nint)0) {
+                        scr = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macMsgSend, hwnd, selScr);
+                    }
+                }
+            }
+            if (scr == (nint)0) {
+                nint pCls = Marshal.StringToHGlobalUtf8("NSScreen");
+                nint pMain = Marshal.StringToHGlobalUtf8("mainScreen");
+                if (pCls != (nint)0 && pMain != (nint)0) {
+                    nint cls = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macGetClass, pCls);
+                    nint selMain = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macSelReg, pMain);
+                    if (cls != (nint)0 && selMain != (nint)0) {
+                        scr = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macMsgSend, cls, selMain);
+                    }
+                }
+                if (pCls != (nint)0) { Marshal.FreeHGlobal(pCls); }
+                if (pMain != (nint)0) { Marshal.FreeHGlobal(pMain); }
+            }
+            if (scr != (nint)0) {
+                nint pResp = Marshal.StringToHGlobalUtf8("respondsToSelector:");
+                nint pMaxFps = Marshal.StringToHGlobalUtf8("maximumFramesPerSecond");
+                if (pResp != (nint)0 && pMaxFps != (nint)0) {
+                    nint selResp = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macSelReg, pResp);
+                    nint selMaxFps = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.macSelReg, pMaxFps);
+                    if (selResp != (nint)0 && selMaxFps != (nint)0) {
+                        int ok = NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.macMsgSend, scr, selResp, selMaxFps) & 255;
+                        if (ok != 0) {
+                            long fps = NativeMemory.InvokeWithCC<long>("c", DisplayMetrics.macMsgSend, scr, selMaxFps);
+                            if (fps >= 30L && fps <= 480L) { hz = (int)fps; }
+                        }
+                    }
+                }
+                if (pResp != (nint)0) { Marshal.FreeHGlobal(pResp); }
+                if (pMaxFps != (nint)0) { Marshal.FreeHGlobal(pMaxFps); }
+            }
+        } finally {
+            if (pool != (nint)0 && DisplayMetrics.macPoolPop != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.macPoolPop, pool);
+            }
+        }
+        return hz;
+    }
+
+    private static int ProbeWinHz() {
+        if (!DisplayMetrics.winProbed) {
+            DisplayMetrics.winProbed = true;
+            nint user32 = Interop.Load("user32.dll");
+            if (user32 != (nint)0) {
+                DisplayMetrics.winEnumDisplaySettingsW = Interop.Symbol(user32, "EnumDisplaySettingsW");
+            }
+        }
+        if (DisplayMetrics.winEnumDisplaySettingsW == (nint)0) { return 0; }
+        // DEVMODEW (220 bytes): dmSize@68 = 220, dmDisplayFrequency@184 (DWORD)
+        nint dm = NativeMemory.Alloc(224);
+        if (dm == (nint)0) { return 0; }
+        int hz = 0;
+        try {
+            NativeMemory.Fill(dm, 0, 224);
+            Marshal.WriteInt16(dm, 68, (short)220);
+            int ok = NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.winEnumDisplaySettingsW, (nint)0, -1, dm);
+            if (ok != 0) {
+                int freq = Marshal.ReadInt32(dm, 184);
+                if (freq >= 30 && freq <= 480) { hz = freq; }
+            }
+        } finally {
+            NativeMemory.Free(dm);
+        }
+        return hz;
+    }
+
+    private static int ProbeLinuxXrandrHz() {
+        if (!DisplayMetrics.x11Probed) {
+            DisplayMetrics.x11Probed = true;
+            nint x11 = Interop.Load("libX11.so.6");
+            nint xrr = Interop.Load("libXrandr.so.2");
+            if (x11 != (nint)0 && xrr != (nint)0) {
+                DisplayMetrics.x11OpenDisplay = Interop.Symbol(x11, "XOpenDisplay");
+                DisplayMetrics.x11CloseDisplay = Interop.Symbol(x11, "XCloseDisplay");
+                DisplayMetrics.x11DefaultScreen = Interop.Symbol(x11, "XDefaultScreen");
+                DisplayMetrics.x11RootWindow = Interop.Symbol(x11, "XRootWindow");
+                DisplayMetrics.xrrGetScreenInfo = Interop.Symbol(xrr, "XRRGetScreenInfo");
+                DisplayMetrics.xrrConfigCurrentRate = Interop.Symbol(xrr, "XRRConfigCurrentRate");
+                DisplayMetrics.xrrFreeScreenConfigInfo = Interop.Symbol(xrr, "XRRFreeScreenConfigInfo");
+            }
+        }
+        if (DisplayMetrics.x11OpenDisplay == (nint)0 || DisplayMetrics.xrrGetScreenInfo == (nint)0 || DisplayMetrics.xrrConfigCurrentRate == (nint)0) {
+            return 0;
+        }
+        nint dpy = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.x11OpenDisplay, (nint)0);
+        if (dpy == (nint)0) { return 0; }
+        int hz = 0;
+        try {
+            int scr = DisplayMetrics.x11DefaultScreen != (nint)0 ? NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.x11DefaultScreen, dpy) : 0;
+            nint root = DisplayMetrics.x11RootWindow != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.x11RootWindow, dpy, scr) : (nint)0;
+            if (root != (nint)0) {
+                nint cfg = NativeMemory.InvokeWithCC<nint>("c", DisplayMetrics.xrrGetScreenInfo, dpy, root);
+                if (cfg != (nint)0) {
+                    int rate = (int)NativeMemory.InvokeWithCC<short>("c", DisplayMetrics.xrrConfigCurrentRate, cfg);
+                    if (rate >= 30 && rate <= 480) { hz = rate; }
+                    if (DisplayMetrics.xrrFreeScreenConfigInfo != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.xrrFreeScreenConfigInfo, cfg);
+                    }
+                }
+            }
+        } finally {
+            if (DisplayMetrics.x11CloseDisplay != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", DisplayMetrics.x11CloseDisplay, dpy);
+            }
+        }
+        return hz;
+    }
+
+    public static int ActiveRefreshRateHz(nint hwnd) {
+        string env = Environment.GetEnvironmentVariable("ZAN_GUI_REFRESH_HZ");
+        int envHz = DisplayMetrics.TryParsePositiveInt(env);
+        if (envHz >= 30 && envHz <= 480) {
+            DisplayMetrics.cachedHz = envHz;
+            return envHz;
+        }
+        long nowMs = Stopwatch.GetMilliseconds();
+        if (DisplayMetrics.lastProbeMs > 0L && hwnd == DisplayMetrics.cachedHwnd && (nowMs - DisplayMetrics.lastProbeMs) < 2000L) {
+            return DisplayMetrics.cachedHz;
+        }
+        DisplayMetrics.lastProbeMs = nowMs;
+        DisplayMetrics.cachedHwnd = hwnd;
+        int hz = DisplayMetrics.ProbeMacHz(hwnd);
+        if (hz <= 0) { hz = DisplayMetrics.ProbeWinHz(); }
+        if (hz <= 0) { hz = DisplayMetrics.ProbeLinuxXrandrHz(); }
+        DisplayMetrics.cachedHz = DisplayMetrics.ClampHz(hz);
+        return DisplayMetrics.cachedHz;
+    }
+
+    public static int ActiveFrameIntervalMs(nint hwnd) {
+        return DisplayMetrics.FrameIntervalMs(DisplayMetrics.ActiveRefreshRateHz(hwnd));
+    }
+
+    public static int ActiveMinStepMs(nint hwnd, bool hasDirty) {
+        return DisplayMetrics.MinStepMs(DisplayMetrics.ActiveRefreshRateHz(hwnd), hasDirty);
+    }
+}

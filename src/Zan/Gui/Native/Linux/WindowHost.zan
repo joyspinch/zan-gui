@@ -90,6 +90,7 @@ public class WindowHost : IWindowHost {
     private List<int> heights = new List<int>();
     private List<NativeEvent> events = new List<NativeEvent>();
     private string clipBuf = "";
+    private XimBridge xim = new XimBridge();
 
     private long Intern(string name) {
         if (this.dpy == (nint)0 || this.fnXInternAtom == (nint)0) { return 0L; }
@@ -195,6 +196,7 @@ public class WindowHost : IWindowHost {
         if (this.evBuf != (nint)0) { NativeMemory.Free(this.evBuf); this.evBuf = (nint)0; }
         if (this.keyTextBuf != (nint)0) { NativeMemory.Free(this.keyTextBuf); this.keyTextBuf = (nint)0; }
         if (this.keysymBuf != (nint)0) { NativeMemory.Free(this.keysymBuf); this.keysymBuf = (nint)0; }
+        this.xim.Dispose();
         if (this.dpy != (nint)0 && this.fnXCloseDisplay != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnXCloseDisplay, this.dpy);
             this.dpy = (nint)0;
@@ -268,6 +270,7 @@ public class WindowHost : IWindowHost {
         this.gcs.Add(gc);
         this.widths.Add(w);
         this.heights.Add(h);
+        if (!this.xim.IsReady()) { this.xim.Init(this.dpy, xid); }
         if (showNow) { this.ShowWindow(xid); }
         return xid;
     }
@@ -398,6 +401,8 @@ public class WindowHost : IWindowHost {
         if (ks == 0xFF52L) { return NativeEvent.KeyUp; }
         if (ks == 0xFF53L) { return NativeEvent.KeyRight; }
         if (ks == 0xFF54L) { return NativeEvent.KeyDown; }
+        if (ks == 0xFF55L) { return NativeEvent.KeyPageUp; }
+        if (ks == 0xFF56L) { return NativeEvent.KeyPageDown; }
         if (ks == 0xFF57L) { return NativeEvent.KeyEnd; }
         if (ks == 0xFFFFL) { return NativeEvent.KeyDelete; }
         if (ks >= 97L && ks <= 122L) { return (int)(ks - 32L); }
@@ -427,7 +432,8 @@ public class WindowHost : IWindowHost {
                 if ((state & 1) != 0) { mods = mods | NativeEvent.ModShift; }
                 if ((state & 8) != 0) { mods = mods | NativeEvent.ModAlt; }
                 Marshal.WriteInt64(this.keysymBuf, 0, 0L);
-                int nChars = NativeMemory.InvokeWithCC<int>("c", this.fnXLookupString, this.evBuf, this.keyTextBuf, 31, this.keysymBuf, (nint)0);
+                string ximTxt = this.xim.IsReady() ? this.xim.LookupUtf8(this.evBuf, this.keysymBuf) : "";
+                int nChars = ximTxt == "" ? NativeMemory.InvokeWithCC<int>("c", this.fnXLookupString, this.evBuf, this.keyTextBuf, 31, this.keysymBuf, (nint)0) : 0;
                 long ks = Marshal.ReadInt64(this.keysymBuf, 0);
                 int mapped = WindowHost.MapX11Keysym(ks);
                 nint hkOwner = (nint)0;
@@ -438,10 +444,13 @@ public class WindowHost : IWindowHost {
                     this.events.Add(hke);
                 } else if (mapped != 0 && (mapped < 48 || (mods & (NativeEvent.ModCmdCtrl | NativeEvent.ModAlt)) != 0)) {
                     this.events.Add(NativeEvent.KeyMod(mapped, mods, win));
-                } else if (nChars > 0 && (mods & (NativeEvent.ModCmdCtrl | NativeEvent.ModAlt)) == 0) {
-                    Marshal.WriteByte(this.keyTextBuf, nChars, (byte)0);
-                    string? rawTxt = Marshal.PtrToStringUtf8(this.keyTextBuf);
-                    string txt = rawTxt != null ? rawTxt : "";
+                } else if ((mods & (NativeEvent.ModCmdCtrl | NativeEvent.ModAlt)) == 0) {
+                    string txt = ximTxt;
+                    if (txt == "" && nChars > 0) {
+                        Marshal.WriteByte(this.keyTextBuf, nChars, (byte)0);
+                        string? rawTxt = Marshal.PtrToStringUtf8(this.keyTextBuf);
+                        if (rawTxt != null) { txt = rawTxt; }
+                    }
                     if (txt != "" && (int)txt[0] >= 32) {
                         this.events.Add(NativeEvent.TextOf(txt, win));
                     }

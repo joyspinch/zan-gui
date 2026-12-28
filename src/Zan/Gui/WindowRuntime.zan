@@ -97,22 +97,27 @@ public static class WindowRuntime {
             WindowRuntime.ApplyPendingFrames();
             WindowRuntime.RenderAllWindows();
         };
-        // 四级动态帧率：0 = 静止休眠(0% CPU), 1 = 仅光标闪烁(2fps/500ms), 2 = 氛围背景慢频(20fps/50ms), 3 = 交互动效满帧(60fps/16ms)
+        // 四级动态帧率：0 = 静止休眠(0% CPU), 1 = 仅光标闪烁(2fps/500ms), 2 = 氛围背景慢频(20fps/50ms), 3 = 自适应高刷满帧(60/120/144/240Hz)
         int animLevel = 3;
         long lastRenderMs = 0;
         while (WindowRuntime.running && WindowRuntime.renderSlots.Count > 0) {
             NativeChildHost.ProcessRenderCommands();
+            if (WindowRuntime.renderSlots.Count == 0) { break; }
             WindowRuntime.ApplyPendingFrames();
             bool preDirty = WindowRuntime.HasDirtyWindow();
+            nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
+            int activeFrameMs = DisplayMetrics.ActiveFrameIntervalMs(activeHwnd);
+            long dirtyStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, true);
+            long smoothStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, false);
             long nowLoop = Stopwatch.GetMilliseconds();
             int waitMs = 0;
             if (preDirty) {
                 if (lastRenderMs > 0) {
                     long elapsed = nowLoop - lastRenderMs;
-                    if (elapsed < 8L) { waitMs = (int)(8L - elapsed); }
+                    if (elapsed < dirtyStepMs) { waitMs = (int)(dirtyStepMs - elapsed); }
                 }
             } else {
-                int targetInterval = animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+                int targetInterval = animLevel == 3 ? activeFrameMs : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
                 if (animLevel > 0 && lastRenderMs > 0) {
                     long elapsed = nowLoop - lastRenderMs;
                     waitMs = elapsed < (long)targetInterval ? (targetInterval - (int)elapsed) : 0;
@@ -127,7 +132,7 @@ public static class WindowRuntime {
             WindowRuntime.ApplyPendingFrames();
             long nowRender = Stopwatch.GetMilliseconds();
             bool hasDirty = WindowRuntime.HasDirtyWindow();
-            long minStep = hasDirty ? 8L : (animLevel == 3 ? 14L : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
+            long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
             if (hasDirty || animLevel > 0) {
                 if (lastRenderMs > 0 && (nowRender - lastRenderMs) < minStep) {
                     continue;

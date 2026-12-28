@@ -1,0 +1,67 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Win;
+
+// Windows IMM32 输入法候选框与组合框跟随光标定位桥接（独立模块，避免膨胀 Win/WindowHost.zan）。
+public static class ImeBridge {
+    private static bool probed;
+    private static nint fnImmGetContext;
+    private static nint fnImmSetCompositionWindow;
+    private static nint fnImmSetCandidateWindow;
+    private static nint fnImmReleaseContext;
+
+    private static void EnsureLoaded() {
+        if (ImeBridge.probed) { return; }
+        ImeBridge.probed = true;
+        nint imm32 = Interop.Load("imm32.dll");
+        if (imm32 == (nint)0) { return; }
+        ImeBridge.fnImmGetContext = Interop.Symbol(imm32, "ImmGetContext");
+        ImeBridge.fnImmSetCompositionWindow = Interop.Symbol(imm32, "ImmSetCompositionWindow");
+        ImeBridge.fnImmSetCandidateWindow = Interop.Symbol(imm32, "ImmSetCandidateWindow");
+        ImeBridge.fnImmReleaseContext = Interop.Symbol(imm32, "ImmReleaseContext");
+    }
+
+    // 同步当前文本输入光标像素位置到 IMM32 组合框与候选词列表窗口（CFS_POINT / CFS_CANDIDATEPOS）。
+    public static void UpdateCandidatePos(nint hwnd) {
+        if (hwnd == (nint)0 || PlatformHost.ImeCaretH <= 0) { return; }
+        ImeBridge.EnsureLoaded();
+        if (ImeBridge.fnImmGetContext == (nint)0) { return; }
+        nint himc = NativeMemory.InvokeWithCC<nint>("c", ImeBridge.fnImmGetContext, hwnd);
+        if (himc == (nint)0) { return; }
+        int cx = PlatformHost.ImeCaretX;
+        int cy = PlatformHost.ImeCaretY;
+        int ch = PlatformHost.ImeCaretH;
+        if (cx < 0) { cx = 0; }
+        if (cy < 0) { cy = 0; }
+
+        if (ImeBridge.fnImmSetCompositionWindow != (nint)0) {
+            // COMPOSITIONFORM (28 bytes): dwStyle@0 = CFS_POINT (0x0002), ptCurrentPos@4 (x, y)
+            nint cf = NativeMemory.Alloc(32);
+            if (cf != (nint)0) {
+                NativeMemory.Fill(cf, 0, 32);
+                Marshal.WriteInt32(cf, 0, 0x0002);
+                Marshal.WriteInt32(cf, 4, cx);
+                Marshal.WriteInt32(cf, 8, cy);
+                NativeMemory.InvokeWithCC<int>("c", ImeBridge.fnImmSetCompositionWindow, himc, cf);
+                NativeMemory.Free(cf);
+            }
+        }
+        if (ImeBridge.fnImmSetCandidateWindow != (nint)0) {
+            // CANDIDATEFORM (32 bytes): dwIndex@0 = 0, dwStyle@4 = CFS_CANDIDATEPOS (0x0040), ptCurrentPos@8 (x, y + h)
+            nint cand = NativeMemory.Alloc(32);
+            if (cand != (nint)0) {
+                NativeMemory.Fill(cand, 0, 32);
+                Marshal.WriteInt32(cand, 0, 0);
+                Marshal.WriteInt32(cand, 4, 0x0040);
+                Marshal.WriteInt32(cand, 8, cx);
+                Marshal.WriteInt32(cand, 12, cy + ch);
+                NativeMemory.InvokeWithCC<int>("c", ImeBridge.fnImmSetCandidateWindow, himc, cand);
+                NativeMemory.Free(cand);
+            }
+        }
+        if (ImeBridge.fnImmReleaseContext != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", ImeBridge.fnImmReleaseContext, hwnd, himc);
+        }
+    }
+}

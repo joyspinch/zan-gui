@@ -1,0 +1,125 @@
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Linux;
+
+// Linux X11 XIM/XIC 输入法桥接与 XRandR 刷新率辅助（独立模块，避免膨胀 Linux/WindowHost.zan）。
+public class XimBridge {
+    private nint dpy;
+    private nint xim;
+    private nint xic;
+    private nint fnXOpenIM;
+    private nint fnXCloseIM;
+    private nint fnXCreateIC;
+    private nint fnXDestroyIC;
+    private nint fnXSetICFocus;
+    private nint fnXUnsetICFocus;
+    private nint fnXutf8LookupString;
+    private nint utf8Buf;
+    private nint statusBuf;
+    private bool initialized;
+
+    public bool Init(nint display, nint window) {
+        if (this.initialized) { return this.xic != (nint)0; }
+        this.initialized = true;
+        this.dpy = display;
+        if (display == (nint)0 || window == (nint)0) { return false; }
+        nint x11 = Interop.Load("libX11.so.6");
+        if (x11 == (nint)0) { x11 = Interop.Load("libX11.so"); }
+        if (x11 == (nint)0) { return false; }
+
+        this.fnXOpenIM = Interop.Symbol(x11, "XOpenIM");
+        this.fnXCloseIM = Interop.Symbol(x11, "XCloseIM");
+        this.fnXCreateIC = Interop.Symbol(x11, "XCreateIC");
+        this.fnXDestroyIC = Interop.Symbol(x11, "XDestroyIC");
+        this.fnXSetICFocus = Interop.Symbol(x11, "XSetICFocus");
+        this.fnXUnsetICFocus = Interop.Symbol(x11, "XUnsetICFocus");
+        this.fnXutf8LookupString = Interop.Symbol(x11, "Xutf8LookupString");
+        if (this.fnXOpenIM == (nint)0 || this.fnXCreateIC == (nint)0 || this.fnXutf8LookupString == (nint)0) {
+            return false;
+        }
+        this.xim = NativeMemory.InvokeWithCC<nint>("c", this.fnXOpenIM, display, (nint)0, (nint)0, (nint)0);
+        if (this.xim == (nint)0) { return false; }
+
+        nint pInputStyle = Marshal.StringToHGlobalUtf8("inputStyle");
+        nint pClientWin = Marshal.StringToHGlobalUtf8("clientWindow");
+        nint pFocusWin = Marshal.StringToHGlobalUtf8("focusWindow");
+        try {
+            if (pInputStyle != (nint)0 && pClientWin != (nint)0 && pFocusWin != (nint)0) {
+                // XIMPreeditNothing (0x0008) | XIMStatusNothing (0x0400) = 0x0408
+                this.xic = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateIC, this.xim,
+                    pInputStyle, (nint)0x0408,
+                    pClientWin, window,
+                    pFocusWin, window,
+                    (nint)0);
+            }
+        } finally {
+            if (pInputStyle != (nint)0) { Marshal.FreeHGlobal(pInputStyle); }
+            if (pClientWin != (nint)0) { Marshal.FreeHGlobal(pClientWin); }
+            if (pFocusWin != (nint)0) { Marshal.FreeHGlobal(pFocusWin); }
+        }
+        if (this.xic != (nint)0) {
+            this.utf8Buf = NativeMemory.Alloc(128);
+            this.statusBuf = NativeMemory.Alloc(4);
+            if (this.fnXSetICFocus != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnXSetICFocus, this.xic);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public bool IsReady() {
+        return this.xic != (nint)0 && this.fnXutf8LookupString != (nint)0 && this.utf8Buf != (nint)0 && this.statusBuf != (nint)0;
+    }
+
+    public void Focus(bool focused) {
+        if (this.xic == (nint)0) { return; }
+        if (focused && this.fnXSetICFocus != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXSetICFocus, this.xic);
+        } else if (!focused && this.fnXUnsetICFocus != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXUnsetICFocus, this.xic);
+        }
+    }
+
+    // 通过 Xutf8LookupString 解码 UTF-8 输入（含中文/日文/韩文 IME 上屏文本）与 KeySym。
+    public string LookupUtf8(nint keyEv, nint keysymOut) {
+        if (!this.IsReady() || keyEv == (nint)0) { return ""; }
+        Marshal.WriteInt32(this.statusBuf, 0, 0);
+        int len = NativeMemory.InvokeWithCC<int>("c", this.fnXutf8LookupString, this.xic, keyEv, this.utf8Buf, 127, keysymOut, this.statusBuf);
+        if (len <= 0 || len >= 128) { return ""; }
+        Marshal.WriteByte(this.utf8Buf, len, (byte)0);
+        string? raw = Marshal.PtrToStringUtf8(this.utf8Buf);
+        return raw != null ? raw : "";
+    }
+
+    public static int QueryRefreshRateHz(nint display, nint rootWin) {
+        if (display == (nint)0 || rootWin == (nint)0) { return 60; }
+        nint xrr = Interop.Load("libXrandr.so.2");
+        if (xrr == (nint)0) { return 60; }
+        nint fnInfo = Interop.Symbol(xrr, "XRRGetScreenInfo");
+        nint fnRate = Interop.Symbol(xrr, "XRRConfigCurrentRate");
+        nint fnFree = Interop.Symbol(xrr, "XRRFreeScreenConfigInfo");
+        if (fnInfo == (nint)0 || fnRate == (nint)0) { return 60; }
+        nint cfg = NativeMemory.InvokeWithCC<nint>("c", fnInfo, display, rootWin);
+        if (cfg == (nint)0) { return 60; }
+        int rate = (int)NativeMemory.InvokeWithCC<short>("c", fnRate, cfg);
+        if (fnFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnFree, cfg); }
+        return DisplayMetrics.ClampHz(rate);
+    }
+
+    public void Dispose() {
+        if (this.xic != (nint)0 && this.fnXDestroyIC != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXDestroyIC, this.xic);
+            this.xic = (nint)0;
+        }
+        if (this.xim != (nint)0 && this.fnXCloseIM != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXCloseIM, this.xim);
+            this.xim = (nint)0;
+        }
+        if (this.utf8Buf != (nint)0) { NativeMemory.Free(this.utf8Buf); this.utf8Buf = (nint)0; }
+        if (this.statusBuf != (nint)0) { NativeMemory.Free(this.statusBuf); this.statusBuf = (nint)0; }
+        this.dpy = (nint)0;
+        this.initialized = false;
+    }
+}
