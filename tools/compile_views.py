@@ -108,6 +108,16 @@ KIND_MAP = {
     ("number-animation", ""): (75, "NodeKind.NumberAnimation"),
     ("wizard", ""): (79, "NodeKind.Wizard"),
     ("dropdown", ""): (80, "NodeKind.Dropdown"),
+    ("autocomplete", ""): (81, "NodeKind.AutoComplete"),
+    ("auto-complete", ""): (81, "NodeKind.AutoComplete"),
+    ("daterangepicker", ""): (82, "NodeKind.DateRangePicker"),
+    ("date-range-picker", ""): (82, "NodeKind.DateRangePicker"),
+    ("treeselect", ""): (83, "NodeKind.TreeSelect"),
+    ("tree-select", ""): (83, "NodeKind.TreeSelect"),
+    ("taginput", ""): (84, "NodeKind.TagInput"),
+    ("tag-input", ""): (84, "NodeKind.TagInput"),
+    ("commandpalette", ""): (85, "NodeKind.CommandPalette"),
+    ("command-palette", ""): (85, "NodeKind.CommandPalette"),
     ("page-header", ""): (76, "NodeKind.PageHeader"),
     ("cascader", ""): (77, "NodeKind.Cascader"),
     ("rich-text", ""): (78, "NodeKind.RichText"),
@@ -125,6 +135,7 @@ VOID_TAGS = (
     "ribbon", "statusbar", "status-bar", "transfer", "upload", "timepicker", "time-picker", "calendar",
     "button-group", "buttongroup",
     "float-button", "watermark", "input-otp", "carousel", "countdown", "number-animation", "page-header", "cascader", "rich-text", "wizard",
+    "dropdown", "autocomplete", "auto-complete", "daterangepicker", "date-range-picker", "treeselect", "tree-select", "taginput", "tag-input", "commandpalette", "command-palette",
 )
 
 

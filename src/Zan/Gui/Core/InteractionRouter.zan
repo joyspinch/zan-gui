@@ -87,17 +87,18 @@ internal static class InteractionRouter {
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        bool isPopup = node.Kind == NodeKind.Select || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover || node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.MenuBar;
+        bool isPopup = node.Kind == NodeKind.Select || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.DateRangePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover || node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.MenuBar || node.Kind == NodeKind.TreeSelect || node.Kind == NodeKind.CommandPalette;
         if (isPopup || node.Kind == NodeKind.Collapse || node.Kind == NodeKind.Ribbon) {
             node.Expanded = !node.Expanded;
             if (isPopup) {
                 if (node.Expanded) {
                     InteractionRouter.CollapseAllSelects(w, slotId);
-                    if (node.Kind == NodeKind.Select && node.Filterable) {
+                    if ((node.Kind == NodeKind.Select && node.Filterable) || node.Kind == NodeKind.CommandPalette) {
                         w.FocusedSlot = slotId;
+                        if (node.Kind == NodeKind.CommandPalette) { node.SelectedIndex = 0; }
                     }
                 } else {
-                    if (node.Kind == NodeKind.Select) { node.FilterText = ""; }
+                    if (node.Kind == NodeKind.Select || node.Kind == NodeKind.CommandPalette) { node.FilterText = ""; }
                     node.OpenSubmenuIndex = -1;
                 }
             }
@@ -160,7 +161,24 @@ internal static class InteractionRouter {
             int val = node.MinValue + ratio;
             if (val < node.MinValue) { val = node.MinValue; }
             if (val > node.MaxValue) { val = node.MaxValue; }
-            node.Value = val;
+            if (node.MultiSelect) {
+                int d1 = val - node.Value; if (d1 < 0) { d1 = -d1; }
+                int d2 = val - node.Value2; if (d2 < 0) { d2 = -d2; }
+                if (d1 <= d2) {
+                    node.Value = val;
+                    if (node.Value > node.Value2) { node.Value2 = node.Value; }
+                } else {
+                    node.Value2 = val;
+                    if (node.Value2 < node.Value) { node.Value = node.Value2; }
+                }
+                Action<string>? onChgR = node.OnChange;
+                if (onChgR != null) {
+                    try { onChgR(node.Value.ToString() + "," + node.Value2.ToString()); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            } else {
+                node.Value = val;
+            }
             Action<int>? onSel = node.OnSelect;
             if (onSel != null) {
                 try { onSel(val); }
@@ -270,23 +288,30 @@ internal static class InteractionRouter {
         if (!w.Closed) { w.SyncAndPublish(); }
     }
 
+    internal static bool IsCollapsiblePopup(NodeKind k) {
+        return k == NodeKind.Select || k == NodeKind.Cascader || k == NodeKind.ColorPicker
+            || k == NodeKind.DatePicker || k == NodeKind.DateRangePicker || k == NodeKind.TimePicker
+            || k == NodeKind.Popover || k == NodeKind.Dropdown || k == NodeKind.MenuBar
+            || k == NodeKind.AutoComplete || k == NodeKind.TreeSelect || k == NodeKind.CommandPalette;
+    }
+
     internal static void CollapseAllSelects(Window w, int exceptSlot) {
         for (int i = 0; i < w.Slots.Length; i = i + 1) {
             if (i == exceptSlot) { continue; }
             Node? n = w.Slots[i];
-            if (n != null && n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover || n.Kind == NodeKind.Dropdown || n.Kind == NodeKind.MenuBar)) {
+            if (n != null && n.Expanded && InteractionRouter.IsCollapsiblePopup(n.Kind)) {
                 n.Expanded = false;
                 n.OpenSubmenuIndex = -1;
-                if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
+                if (n.Kind == NodeKind.Select || n.Kind == NodeKind.CommandPalette) { n.FilterText = ""; }
             }
         }
         for (int i = 0; i < w.DynamicSlots.Count; i = i + 1) {
             Node n = w.DynamicSlots[i];
             if (n.SlotId == exceptSlot) { continue; }
-            if (n.Expanded && (n.Kind == NodeKind.Select || n.Kind == NodeKind.Cascader || n.Kind == NodeKind.ColorPicker || n.Kind == NodeKind.DatePicker || n.Kind == NodeKind.TimePicker || n.Kind == NodeKind.Popover || n.Kind == NodeKind.Dropdown || n.Kind == NodeKind.MenuBar)) {
+            if (n.Expanded && InteractionRouter.IsCollapsiblePopup(n.Kind)) {
                 n.Expanded = false;
                 n.OpenSubmenuIndex = -1;
-                if (n.Kind == NodeKind.Select) { n.FilterText = ""; }
+                if (n.Kind == NodeKind.Select || n.Kind == NodeKind.CommandPalette) { n.FilterText = ""; }
             }
         }
     }
@@ -295,23 +320,49 @@ internal static class InteractionRouter {
         if (w.Closed) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled) { return; }
-        if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea) {
+        if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.AutoComplete) {
             if (node.ReadOnly) { return; }
             node.UndoText = node.Text != null ? node.Text : "";
             node.CaretPos = 0;
             node.ClearSelection();
+            if (node.Kind == NodeKind.AutoComplete) { node.Expanded = false; }
             TextEditor.NotifyTextChanged(w, node, "");
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        if (node.Kind == NodeKind.Select) {
+        if (node.Kind == NodeKind.Select || node.Kind == NodeKind.TreeSelect) {
             node.SelectedIndex = -1;
-            node.Value = -1;
+            node.SelectedIndices.Clear();
+            node.Value = node.Kind == NodeKind.TreeSelect ? 0 : -1;
+            node.Text = "";
             node.FilterText = "";
             node.Expanded = false;
+            Action<string>? onChgS = node.OnChange;
+            if (onChgS != null) {
+                try { onChgS(""); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
             Action<int>? onSel = node.OnSelect;
             if (onSel != null) {
                 try { onSel(-1); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.DateRangePicker) {
+            node.Value = 0;
+            node.Value2 = 0;
+            node.Text = "";
+            node.Expanded = false;
+            Action<string>? onChgR = node.OnChange;
+            if (onChgR != null) {
+                try { onChgR(""); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelR = node.OnSelect;
+            if (onSelR != null) {
+                try { onSelR(0); }
                 catch (Exception ex) { w.NotifyError(ex); }
             }
             if (!w.Closed) { w.SyncAndPublish(); }
@@ -332,6 +383,16 @@ internal static class InteractionRouter {
         if (w.Closed) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled) { return; }
+        if (node.Kind == NodeKind.DateRangePicker) {
+            int y; int m;
+            FormExtraWidget.DecodeRangeView(node, out y, out m);
+            m = m + delta;
+            if (m < 1) { m = 12; y = y - 1; }
+            if (m > 12) { m = 1; y = y + 1; }
+            node.PopupX = y * 100 + m;
+            w.SyncAndPublish();
+            return;
+        }
         if (node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.Calendar) {
             int y; int m; int d;
             PickerWidget.DecodeDateValue(node, out y, out m, out d);
@@ -546,6 +607,188 @@ internal static class InteractionRouter {
             Action<int>? onSelMenu = node.OnSelect;
             if (onSelMenu != null) {
                 try { onSelMenu(actionId); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.Tabs) {
+            if (itemIdx == 40000) {
+                Action? onAdd = node.OnTabAdd;
+                if (onAdd != null) {
+                    try { onAdd(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            if (itemIdx >= 30000 && itemIdx < 40000) {
+                int ci = itemIdx - 30000;
+                if (ci >= 0 && ci < node.Items.Count) {
+                    node.Items.RemoveAt(ci);
+                    if (node.SelectedIndex >= node.Items.Count) { node.SelectedIndex = node.Items.Count - 1; }
+                    else if (node.SelectedIndex > ci) { node.SelectedIndex = node.SelectedIndex - 1; }
+                    Action<int>? onCls = node.OnTabClose;
+                    if (onCls != null) {
+                        try { onCls(ci); }
+                        catch (Exception ex) { w.NotifyError(ex); }
+                    }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+        }
+        if (node.Kind == NodeKind.Select && node.MultiSelect) {
+            if (itemIdx >= 30000) {
+                int rmOrig = itemIdx - 30000;
+                for (int k = 0; k < node.SelectedIndices.Count; k = k + 1) {
+                    if (node.SelectedIndices[k] == rmOrig) { node.SelectedIndices.RemoveAt(k); break; }
+                }
+            } else if (itemIdx >= 0 && itemIdx < node.Items.Count) {
+                int found = -1;
+                for (int k = 0; k < node.SelectedIndices.Count; k = k + 1) {
+                    if (node.SelectedIndices[k] == itemIdx) { found = k; break; }
+                }
+                if (found >= 0) { node.SelectedIndices.RemoveAt(found); }
+                else { node.SelectedIndices.Add(itemIdx); }
+            } else { return; }
+            node.SelectedIndex = node.SelectedIndices.Count > 0 ? node.SelectedIndices[0] : -1;
+            string joined = "";
+            for (int k = 0; k < node.SelectedIndices.Count; k = k + 1) {
+                int oi = node.SelectedIndices[k];
+                if (oi >= 0 && oi < node.Items.Count) {
+                    if (joined != "") { joined = joined + ","; }
+                    joined = joined + node.Items[oi];
+                }
+            }
+            Action<string>? onChgM = node.OnChange;
+            if (onChgM != null) {
+                try { onChgM(joined); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelM = node.OnSelect;
+            if (onSelM != null) {
+                try { onSelM(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.AutoComplete) {
+            if (itemIdx < 0 || itemIdx >= node.Items.Count) { return; }
+            string chosen = node.Items[itemIdx];
+            node.SelectedIndex = itemIdx;
+            node.Text = chosen;
+            node.CaretPos = chosen.Length;
+            node.Expanded = false;
+            Action<string>? onChgA = node.OnChange;
+            if (onChgA != null) {
+                try { onChgA(chosen); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelA = node.OnSelect;
+            if (onSelA != null) {
+                try { onSelA(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.DateRangePicker) {
+            int y; int m;
+            FormExtraWidget.DecodeRangeView(node, out y, out m);
+            int maxD = PickerWidget.DaysInMonth(y, m);
+            int day = itemIdx < 1 ? 1 : (itemIdx > maxD ? maxD : itemIdx);
+            int picked = y * 10000 + m * 100 + day;
+            if (node.Value <= 0 || node.Value2 > 0) {
+                node.Value = picked;
+                node.Value2 = 0;
+                node.PopupX = y * 100 + m;
+                node.Text = PickerWidget.FormatDate(y, m, day) + " ~ ...";
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            int v1 = node.Value;
+            int v2 = picked;
+            if (v2 < v1) { int tmp = v1; v1 = v2; v2 = tmp; }
+            node.Value = v1;
+            node.Value2 = v2;
+            node.Text = PickerWidget.FormatDate(v1 / 10000, (v1 / 100) % 100, v1 % 100) + " ~ " + PickerWidget.FormatDate(v2 / 10000, (v2 / 100) % 100, v2 % 100);
+            node.Expanded = false;
+            Action<string>? onChgDR = node.OnChange;
+            if (onChgDR != null) {
+                try { onChgDR(node.Text); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelDR = node.OnSelect;
+            if (onSelDR != null) {
+                try { onSelDR(v2); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.TreeSelect) {
+            if (itemIdx >= FormExtraWidget.TreeToggleBase) {
+                int ti = itemIdx - FormExtraWidget.TreeToggleBase;
+                if (ti >= 0 && ti < 31) { node.Value = node.Value ^ (1 << ti); }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            if (itemIdx < 0 || itemIdx >= node.Items.Count) { return; }
+            node.SelectedIndex = itemIdx;
+            node.Text = FormExtraWidget.StripTreePrefix(node.Items[itemIdx]);
+            node.Expanded = false;
+            Action<string>? onChgTS = node.OnChange;
+            if (onChgTS != null) {
+                try { onChgTS(node.Text); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelTS = node.OnSelect;
+            if (onSelTS != null) {
+                try { onSelTS(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (node.Kind == NodeKind.TagInput) {
+            if (itemIdx >= FormExtraWidget.TagRemoveBase) {
+                int ti = itemIdx - FormExtraWidget.TagRemoveBase;
+                if (ti >= 0 && ti < node.Items.Count) {
+                    node.Items.RemoveAt(ti);
+                    string joined = "";
+                    for (int k = 0; k < node.Items.Count; k = k + 1) {
+                        if (k > 0) { joined = joined + ","; }
+                        joined = joined + node.Items[k];
+                    }
+                    Action<string>? onChgTI = node.OnChange;
+                    if (onChgTI != null) {
+                        try { onChgTI(joined); }
+                        catch (Exception ex) { w.NotifyError(ex); }
+                    }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+            }
+            return;
+        }
+        if (node.Kind == NodeKind.CommandPalette) {
+            System.Collections.Generic.List<MenuItem> cmdItems = MenuItem.ResolveItems(node);
+            if (itemIdx < 0 || itemIdx >= cmdItems.Count) { return; }
+            MenuItem picked = cmdItems[itemIdx];
+            if (picked.Divider || picked.Disabled) { return; }
+            int actionId = picked.ActionId >= 0 ? picked.ActionId : itemIdx;
+            node.Expanded = false;
+            node.FilterText = "";
+            node.SelectedIndex = 0;
+            Action? cmdCb = picked.OnClick;
+            if (cmdCb != null) {
+                try { cmdCb(); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            Action<int>? onSelCP = node.OnSelect;
+            if (onSelCP != null) {
+                try { onSelCP(actionId); }
                 catch (Exception ex) { w.NotifyError(ex); }
             }
             if (!w.Closed) { w.SyncAndPublish(); }

@@ -44,9 +44,13 @@ internal static class TextEditor {
         Node? node = w.ResolveSlot(slotId);
         if (node != null && !node.Disabled) {
             int s = w.EffectiveScale();
-            if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password) {
+            if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.AutoComplete) {
                 int padX = (node.Borderless ? 6 : 12) * s / 100;
                 node.CaretPos = node.HitTestCaret(mouseX - (node.X + padX), 14 * s / 100, node.Kind == NodeKind.Password);
+                node.ClearSelection();
+                if (node.Kind == NodeKind.AutoComplete) { node.Expanded = true; }
+            } else if (node.Kind == NodeKind.TagInput) {
+                node.CaretPos = node.Text != null ? node.Text.Length : 0;
                 node.ClearSelection();
             } else if (node.Kind == NodeKind.Textarea) {
                 node.CaretPos = TextEditor.HitTestTextareaCaret(node, mouseX, mouseY, s);
@@ -125,8 +129,8 @@ internal static class TextEditor {
             || k == NodeKind.Steps || k == NodeKind.ButtonGroup || k == NodeKind.Carousel
             || k == NodeKind.List || k == NodeKind.Table || k == NodeKind.Tree
             || k == NodeKind.Collapse || k == NodeKind.Rating || k == NodeKind.Pagination
-            || k == NodeKind.Wizard || k == NodeKind.DatePicker || k == NodeKind.TimePicker
-            || k == NodeKind.ColorPicker || k == NodeKind.Cascader;
+            || k == NodeKind.Wizard || k == NodeKind.DatePicker || k == NodeKind.DateRangePicker || k == NodeKind.TimePicker
+            || k == NodeKind.ColorPicker || k == NodeKind.Cascader || k == NodeKind.AutoComplete || k == NodeKind.TreeSelect || k == NodeKind.TagInput || k == NodeKind.CommandPalette;
     }
 
     internal static void FocusNextInput(Window w, bool reverse) {
@@ -616,6 +620,48 @@ internal static class TextEditor {
             }
             return;
         }
+        if (node.Kind == NodeKind.CommandPalette && node.Expanded) {
+            if (keyCode == NativeEvent.KeyEsc) {
+                node.Expanded = false;
+                node.FilterText = "";
+                node.SelectedIndex = 0;
+                w.SyncAndPublish();
+                return;
+            }
+            if (keyCode == NativeEvent.KeyBackspace && node.FilterText.Length > 0) {
+                int cut = TextEditor.PrevCharIndex(node.FilterText, node.FilterText.Length);
+                node.FilterText = node.FilterText.Substring(0, cut);
+                node.SelectedIndex = 0;
+                w.SyncAndPublish();
+                return;
+            }
+            List<MenuItem> allCmds = MenuItem.ResolveItems(node);
+            string qcp = node.FilterText != null ? node.FilterText.ToLower() : "";
+            List<int> mCmds = new List<int>();
+            for (int ci = 0; ci < allCmds.Count; ci = ci + 1) {
+                MenuItem it = allCmds[ci];
+                if (it.Divider) { continue; }
+                if (qcp == "" || it.Label.ToLower().Contains(qcp) || (it.Shortcut != "" && it.Shortcut.ToLower().Contains(qcp))) {
+                    mCmds.Add(ci);
+                }
+            }
+            if (keyCode == NativeEvent.KeyUp && mCmds.Count > 0) {
+                node.SelectedIndex = node.SelectedIndex > 0 ? (node.SelectedIndex - 1) : (mCmds.Count - 1);
+                w.SyncAndPublish();
+                return;
+            }
+            if (keyCode == NativeEvent.KeyDown && mCmds.Count > 0) {
+                node.SelectedIndex = (node.SelectedIndex + 1) % mCmds.Count;
+                w.SyncAndPublish();
+                return;
+            }
+            if (keyCode == NativeEvent.KeyEnter && mCmds.Count > 0) {
+                int pos = node.SelectedIndex >= 0 && node.SelectedIndex < mCmds.Count ? node.SelectedIndex : 0;
+                InteractionRouter.HandleSelectList(w, w.FocusedSlot, mCmds[pos]);
+                return;
+            }
+            return;
+        }
         if (node.Kind == NodeKind.Select && node.Filterable && node.Expanded) {
             if (keyCode == NativeEvent.KeyEsc) {
                 node.Expanded = false;
@@ -668,7 +714,7 @@ internal static class TextEditor {
             }
             return;
         }
-        bool isText = node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea;
+        bool isText = node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.AutoComplete || node.Kind == NodeKind.TagInput;
         if (!isText) {
             TextEditor.HandleNonTextKey(w, node, keyCode);
             return;
@@ -810,11 +856,27 @@ internal static class TextEditor {
         }
         if (keyCode == NativeEvent.KeyEsc) {
             node.ClearSelection();
+            if (node.Kind == NodeKind.AutoComplete) { node.Expanded = false; }
             w.FocusedSlot = -1;
             w.SyncAndPublish();
             return;
         }
         if (keyCode == NativeEvent.KeyBackspace) {
+            if (node.Kind == NodeKind.TagInput && cur == "" && node.Items.Count > 0 && !node.ReadOnly) {
+                node.Items.RemoveAt(node.Items.Count - 1);
+                string joined = "";
+                for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
+                    if (ti > 0) { joined = joined + ","; }
+                    joined = joined + node.Items[ti];
+                }
+                Action<string>? onChgT = node.OnChange;
+                if (onChgT != null) {
+                    try { onChgT(joined); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
             if (node.HasSelection()) {
                 TextEditor.ReplaceNodeRange(w, node, node.SelMin(), node.SelMax(), "");
             } else if (caret > 0) {
@@ -841,6 +903,42 @@ internal static class TextEditor {
                 TextEditor.ReplaceNodeRange(w, node, s0, s1, "\n");
                 if (!w.Closed) { w.SyncAndPublish(); }
                 return;
+            }
+            if (node.Kind == NodeKind.TagInput && !node.ReadOnly) {
+                string tag = cur.Trim();
+                if (tag != "") {
+                    node.Items.Add(tag);
+                    node.Text = "";
+                    node.CaretPos = 0;
+                    node.ClearSelection();
+                    string joined = "";
+                    for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
+                        if (ti > 0) { joined = joined + ","; }
+                        joined = joined + node.Items[ti];
+                    }
+                    Action<string>? onChgT = node.OnChange;
+                    if (onChgT != null) {
+                        try { onChgT(joined); }
+                        catch (Exception ex) { w.NotifyError(ex); }
+                    }
+                }
+                Action? onSubT = node.OnSubmit;
+                if (onSubT != null) {
+                    try { onSubT(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            if (node.Kind == NodeKind.AutoComplete && node.Expanded) {
+                string q = cur.ToLower();
+                for (int ai = 0; ai < node.Items.Count; ai = ai + 1) {
+                    if (q == "" || node.Items[ai].ToLower().Contains(q)) {
+                        InteractionRouter.HandleSelectList(w, w.FocusedSlot, ai);
+                        return;
+                    }
+                }
+                node.Expanded = false;
             }
             Action? onSubmit = node.OnSubmit;
             if (onSubmit != null) {
@@ -873,6 +971,12 @@ internal static class TextEditor {
             }
             return;
         }
+        if (node.Kind == NodeKind.CommandPalette && node.Expanded) {
+            node.FilterText = node.FilterText + text;
+            node.SelectedIndex = 0;
+            w.SyncAndPublish();
+            return;
+        }
         if (node.Kind == NodeKind.Select && node.Filterable && node.Expanded) {
             node.FilterText = node.FilterText + text;
             w.SyncAndPublish();
@@ -894,13 +998,14 @@ internal static class TextEditor {
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        bool isText = node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea;
+        bool isText = node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.AutoComplete || node.Kind == NodeKind.TagInput;
         if (!isText) {
             if (text == " ") { TextEditor.HandleNonTextKey(w, node, NativeEvent.KeySpace); }
             return;
         }
         if (node.ReadOnly) { return; }
         node.ImePreedit = "";
+        if (node.Kind == NodeKind.AutoComplete) { node.Expanded = true; }
         int caret = node.GetCaretPos();
         int s0 = node.HasSelection() ? node.SelMin() : caret;
         int s1 = node.HasSelection() ? node.SelMax() : caret;

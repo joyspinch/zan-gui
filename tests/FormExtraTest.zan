@@ -1,0 +1,281 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+// 端到端无头行为验证：Select MultiSelect、AutoComplete、DateRangePicker、TreeSelect、TagInput、
+// CommandPalette、Tabs Closable/Addable、Slider Range 双滑块与全表单行内 ErrorText。
+public static class FormExtraTest {
+    public static bool Run() {
+        Window w = new Window();
+        w.Show = false;
+        Node root = new Node(NodeKind.Column);
+
+        // 1. Select MultiSelect
+        Node multiSel = new Node(NodeKind.Select);
+        multiSel.MultiSelect = true;
+        multiSel.Clearable = true;
+        multiSel.Items.Add("Zan");
+        multiSel.Items.Add("Rust");
+        multiSel.Items.Add("Go");
+        string multiChanged = "";
+        multiSel.OnChange = (string s) => { multiChanged = s; };
+        root.Add(multiSel);
+
+        // 2. AutoComplete
+        Node ac = new Node(NodeKind.AutoComplete);
+        ac.Clearable = true;
+        ac.Items.Add("Apple");
+        ac.Items.Add("Apricot");
+        ac.Items.Add("Banana");
+        string acVal = "";
+        ac.OnChange = (string s) => { acVal = s; };
+        root.Add(ac);
+
+        // 3. DateRangePicker
+        Node drp = new Node(NodeKind.DateRangePicker);
+        drp.Clearable = true;
+        drp.PopupX = 202612; // 2026年12月
+        string drpVal = "";
+        drp.OnChange = (string s) => { drpVal = s; };
+        root.Add(drp);
+
+        // 4. TreeSelect
+        Node ts = new Node(NodeKind.TreeSelect);
+        ts.Clearable = true;
+        ts.Items.Add("0:研发部");
+        ts.Items.Add("1:前端组");
+        ts.Items.Add("1:后端组");
+        string tsVal = "";
+        ts.OnChange = (string s) => { tsVal = s; };
+        root.Add(ts);
+
+        // 5. TagInput
+        Node ti = new Node(NodeKind.TagInput);
+        string tiVal = "";
+        ti.OnChange = (string s) => { tiVal = s; };
+        root.Add(ti);
+
+        // 6. CommandPalette
+        Node cp = new Node(NodeKind.CommandPalette);
+        bool cpBuildFired = false;
+        int cpAction = -1;
+        cp.AddMenuItem(MenuItem.Item("新建文件", "file", "Cmd+N", null, false, 11));
+        cp.AddMenuItem(MenuItem.Item("构建项目", "hammer", "Cmd+B", () => { cpBuildFired = true; }, false, 12));
+        cp.AddMenuItem(MenuItem.Item("打开设置", "settings", "Cmd+,", null, false, 13));
+        cp.OnSelect = (int id) => { cpAction = id; };
+        root.Add(cp);
+
+        // 7. Tabs Closable + Addable
+        Node tabs = new Node(NodeKind.Tabs);
+        tabs.Closable = true;
+        tabs.Addable = true;
+        tabs.Items.Add("首页");
+        tabs.Items.Add("设置");
+        tabs.Items.Add("日志");
+        tabs.SelectedIndex = 2;
+        int closedTabIdx = -1;
+        int tabAddCount = 0;
+        tabs.OnTabClose = (int idx) => { closedTabIdx = idx; };
+        tabs.OnTabAdd = () => { tabAddCount = tabAddCount + 1; };
+        root.Add(tabs);
+
+        // 8. Slider Range 双滑块模式
+        Node slider = new Node(NodeKind.Slider);
+        slider.MultiSelect = true;
+        slider.MinValue = 0;
+        slider.MaxValue = 100;
+        slider.Value = 20;
+        slider.Value2 = 80;
+        string sliderRange = "";
+        slider.OnChange = (string s) => { sliderRange = s; };
+        root.Add(slider);
+
+        // 9. Textarea 行内 ErrorText 高度验证
+        Node ta = new Node(NodeKind.Textarea);
+        root.Add(ta);
+
+        w.SetRoot(root);
+        w.SyncAndPublish();
+
+        // --- Test 1: Select MultiSelect ---
+        w.HandleClickSlot(multiSel.SlotId);
+        if (!multiSel.Expanded) { Console.WriteLine("FAIL: MultiSelect did not expand"); return false; }
+        w.HandleSelectList(multiSel.SlotId, 0);
+        w.HandleSelectList(multiSel.SlotId, 2);
+        if (!multiSel.Expanded || !multiSel.IsItemSelected(0) || !multiSel.IsItemSelected(2) || multiChanged != "Zan,Go") {
+            Console.WriteLine("FAIL: MultiSelect toggle mismatch: " + multiChanged);
+            return false;
+        }
+        // 通过胶囊 × (30000 + 0) 移除 "Zan"
+        w.HandleSelectList(multiSel.SlotId, 30000 + 0);
+        if (multiSel.IsItemSelected(0) || !multiSel.IsItemSelected(2) || multiChanged != "Go") {
+            Console.WriteLine("FAIL: MultiSelect pill remove mismatch: " + multiChanged);
+            return false;
+        }
+        FramePacket pktMulti = FramePacket.Build(root, 960, 720, 100, w.Theme, -1, 0);
+        if (pktMulti.Cmds.Count < 10) { Console.WriteLine("FAIL: MultiSelect render failed"); return false; }
+        w.HandleClearSlot(multiSel.SlotId);
+        if (multiSel.SelectedIndices.Count != 0 || multiChanged != "") {
+            Console.WriteLine("FAIL: MultiSelect clear failed");
+            return false;
+        }
+
+        // --- Test 2: AutoComplete ---
+        w.HandleInputClick(ac.SlotId, ac.X + 8, ac.Y + 8);
+        if (!ac.Expanded) { Console.WriteLine("FAIL: AutoComplete did not expand on click"); return false; }
+        w.HandleTextInput("ban");
+        if (ac.Text != "ban" || !ac.Expanded) { Console.WriteLine("FAIL: AutoComplete typing mismatch"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (ac.Text != "Banana" || acVal != "Banana" || ac.Expanded) {
+            Console.WriteLine("FAIL: AutoComplete Enter pick mismatch: " + ac.Text);
+            return false;
+        }
+        w.HandleClearSlot(ac.SlotId);
+        if (ac.Text != "" || acVal != "") { Console.WriteLine("FAIL: AutoComplete clear mismatch"); return false; }
+
+        // --- Test 3: DateRangePicker ---
+        w.HandleClickSlot(drp.SlotId);
+        if (!drp.Expanded) { Console.WriteLine("FAIL: DateRangePicker did not expand"); return false; }
+        // 反序点击 20 日与 10 日 -> 自动交换为 10 ~ 20
+        w.HandleSelectList(drp.SlotId, 20);
+        if (drp.Value != 20261220 || drp.Value2 != 0 || !drp.Expanded) {
+            Console.WriteLine("FAIL: DateRangePicker first click mismatch");
+            return false;
+        }
+        w.HandleSelectList(drp.SlotId, 10);
+        if (drp.Value != 20261210 || drp.Value2 != 20261220 || drp.Expanded || drpVal != "2026-12-10 ~ 2026-12-20") {
+            Console.WriteLine("FAIL: DateRangePicker range swap mismatch: " + drpVal);
+            return false;
+        }
+        // 翻月测试：202612 + 1 -> 202701
+        w.HandlePopupNav(drp.SlotId, 1);
+        if (drp.PopupX != 202701) { Console.WriteLine("FAIL: DateRangePicker month nav mismatch: " + drp.PopupX.ToString()); return false; }
+        w.HandleClearSlot(drp.SlotId);
+        if (drp.Value != 0 || drp.Value2 != 0 || drpVal != "") { Console.WriteLine("FAIL: DateRangePicker clear mismatch"); return false; }
+
+        // --- Test 4: TreeSelect ---
+        w.HandleClickSlot(ts.SlotId);
+        if (!ts.Expanded) { Console.WriteLine("FAIL: TreeSelect did not expand"); return false; }
+        // 折叠根节点 (TreeToggleBase + 0)
+        w.HandleSelectList(ts.SlotId, FormExtraWidget.TreeToggleBase + 0);
+        if ((ts.Value & 1) == 0 || !ts.Expanded) { Console.WriteLine("FAIL: TreeSelect toggle collapse mismatch"); return false; }
+        // 再次展开
+        w.HandleSelectList(ts.SlotId, FormExtraWidget.TreeToggleBase + 0);
+        if ((ts.Value & 1) != 0) { Console.WriteLine("FAIL: TreeSelect toggle expand mismatch"); return false; }
+        // 选中子节点 1 ("1:前端组" -> 去除层级前缀得 "前端组")
+        w.HandleSelectList(ts.SlotId, 1);
+        if (ts.SelectedIndex != 1 || ts.Text != "前端组" || tsVal != "前端组" || ts.Expanded) {
+            Console.WriteLine("FAIL: TreeSelect select mismatch: " + ts.Text);
+            return false;
+        }
+        w.HandleClearSlot(ts.SlotId);
+        if (ts.SelectedIndex != -1 || tsVal != "") { Console.WriteLine("FAIL: TreeSelect clear mismatch"); return false; }
+
+        // --- Test 5: TagInput ---
+        w.HandleInputClick(ti.SlotId, ti.X + 8, ti.Y + 8);
+        w.HandleTextInput("GUI");
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        w.HandleTextInput("Native");
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (ti.Items.Count != 2 || ti.Items[0] != "GUI" || ti.Items[1] != "Native" || ti.Text != "" || tiVal != "GUI,Native") {
+            Console.WriteLine("FAIL: TagInput Enter add mismatch: " + tiVal);
+            return false;
+        }
+        // 点击第 0 枚标签的 × (TagRemoveBase + 0)
+        w.HandleSelectList(ti.SlotId, FormExtraWidget.TagRemoveBase + 0);
+        if (ti.Items.Count != 1 || ti.Items[0] != "Native" || tiVal != "Native") {
+            Console.WriteLine("FAIL: TagInput remove button mismatch: " + tiVal);
+            return false;
+        }
+        // 空输入按 Backspace 删除最后一枚标签
+        w.HandleKeyDown(NativeEvent.KeyBackspace, 0);
+        if (ti.Items.Count != 0 || tiVal != "") {
+            Console.WriteLine("FAIL: TagInput Backspace remove mismatch");
+            return false;
+        }
+
+        // --- Test 6: CommandPalette ---
+        w.HandleClickSlot(cp.SlotId);
+        if (!cp.Expanded || w.FocusedSlot != cp.SlotId) {
+            Console.WriteLine("FAIL: CommandPalette did not open/focus");
+            return false;
+        }
+        FramePacket pktCp = FramePacket.Build(root, 960, 720, 100, w.Theme, cp.SlotId, 0);
+        if (pktCp.Cmds.Count < 8) { Console.WriteLine("FAIL: CommandPalette render failed"); return false; }
+        // 按 Down 选中第 1 项 ("构建项目") 并回车执行
+        w.HandleKeyDown(NativeEvent.KeyDown, 0);
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (!cpBuildFired || cpAction != 12 || cp.Expanded) {
+            Console.WriteLine("FAIL: CommandPalette Down+Enter execution mismatch");
+            return false;
+        }
+        // 再次打开并按 Esc 关闭
+        w.HandleClickSlot(cp.SlotId);
+        w.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (cp.Expanded) { Console.WriteLine("FAIL: CommandPalette Esc close failed"); return false; }
+
+        // --- Test 7: Tabs Closable + Addable ---
+        w.HandleSelectList(tabs.SlotId, 40000);
+        if (tabAddCount != 1) { Console.WriteLine("FAIL: Tabs OnTabAdd did not fire"); return false; }
+        w.HandleSelectList(tabs.SlotId, 30000 + 2);
+        if (closedTabIdx != 2 || tabs.Items.Count != 2 || tabs.SelectedIndex != 1) {
+            Console.WriteLine("FAIL: Tabs Closable mismatch: count=" + tabs.Items.Count.ToString() + ", sel=" + tabs.SelectedIndex.ToString());
+            return false;
+        }
+
+        // --- Test 8: Slider Range 双滑块 ---
+        // 拖拽靠近左滑块 (20) 的位置 -> 更新 Value 为 30，保留 Value2=80
+        w.HandleCustomClick(slider.SlotId, slider.X + slider.W * 30 / 100, slider.Y + 10);
+        if (slider.Value < 28 || slider.Value > 32 || slider.Value2 != 80) {
+            Console.WriteLine("FAIL: Slider Range low thumb mismatch: " + sliderRange);
+            return false;
+        }
+        int lowAfter = slider.Value;
+        // 拖拽靠近右滑块 (80) 的位置 -> 更新 Value2 为 90
+        w.HandleCustomClick(slider.SlotId, slider.X + slider.W * 90 / 100, slider.Y + 10);
+        if (slider.Value != lowAfter || slider.Value2 < 88 || slider.Value2 > 92) {
+            Console.WriteLine("FAIL: Slider Range high thumb mismatch: " + sliderRange);
+            return false;
+        }
+
+        // --- Test 9: 全表单 ErrorText 行内高度扩张与渲染 ---
+        int taH0 = ta.MeasureHeight(300, 100);
+        int acH0 = ac.MeasureHeight(300, 100);
+        int drpH0 = drp.MeasureHeight(300, 100);
+        int tsH0 = ts.MeasureHeight(300, 100);
+        int tiH0 = ti.MeasureHeight(300, 100);
+        ta.ErrorText = "必填";
+        ac.ErrorText = "必填";
+        drp.ErrorText = "必填";
+        ts.ErrorText = "必填";
+        ti.ErrorText = "必填";
+        if (ta.MeasureHeight(300, 100) <= taH0 || ac.MeasureHeight(300, 100) <= acH0
+            || drp.MeasureHeight(300, 100) <= drpH0 || ts.MeasureHeight(300, 100) <= tsH0
+            || ti.MeasureHeight(300, 100) <= tiH0) {
+            Console.WriteLine("FAIL: Universal ErrorText height expansion mismatch");
+            return false;
+        }
+        FramePacket pktErr = FramePacket.Build(root, 960, 720, 100, w.Theme, -1, 0);
+        if (pktErr.Cmds.Count < 10) { Console.WriteLine("FAIL: ErrorText frame build failed"); return false; }
+
+        // 清理全部闭包引用确保 0 ARC 泄漏
+        multiSel.OnChange = null;
+        ac.OnChange = null;
+        drp.OnChange = null;
+        ts.OnChange = null;
+        ti.OnChange = null;
+        cp.OnSelect = null;
+        cp.ClearMenuItems();
+        tabs.OnTabClose = null;
+        tabs.OnTabAdd = null;
+        slider.OnChange = null;
+        w.ReleaseTree();
+        Console.WriteLine("PASS: FormExtraTest (MultiSelect+AutoComplete+DateRangePicker+TreeSelect+TagInput+CommandPalette+TabsCloseAdd+SliderRange+ErrorText=OK)");
+        return true;
+    }
+}

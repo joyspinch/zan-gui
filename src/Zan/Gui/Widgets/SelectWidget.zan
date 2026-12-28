@@ -20,10 +20,14 @@ internal static class SelectWidget {
         int focusedSlot
     ) {
         if (node.Kind == NodeKind.Select) {
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, node.Expanded ? th.Accent : th.SurfaceBorder);
-            bool hasSel = node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count;
-            string label = hasSel ? node.Items[node.SelectedIndex] : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择..."));
+            bool hasErr = node.ErrorText != null && node.ErrorText != "";
+            int errH = hasErr ? (18 * s / 100) : 0;
+            int boxH = node.H - errH;
+            if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
+            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
+            bool hasSel = node.MultiSelect ? (node.SelectedIndices.Count > 0) : (node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count);
+            string label = (!node.MultiSelect && hasSel) ? node.Items[node.SelectedIndex] : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择..."));
             int padX = 12 * s / 100;
             int rightReserve = 24 * s / 100;
             int clearX = -1;
@@ -32,17 +36,57 @@ internal static class SelectWidget {
                 int clSz = 10 * s / 100;
                 clearW = 18 * s / 100;
                 clearX = node.X + node.W - 22 * s / 100 - clearW - 4 * s / 100;
-                TextInputWidget.EmitClearButton(ctx, clearX + clearW / 2, node.Y + node.H / 2, 16 * s / 100, clSz, node.SlotId, s, th);
+                TextInputWidget.EmitClearButton(ctx, clearX + clearW / 2, node.Y + boxH / 2, 16 * s / 100, clSz, node.SlotId, s, th);
                 rightReserve = rightReserve + clearW + 6 * s / 100;
             }
-            ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, node.H, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
-            int chevSz = 14 * s / 100;
-            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (node.H - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
             if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
-                if (clearX >= 0) {
-                    FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 2, node.H, node.SlotId, -1, false);
+                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
+            }
+            if (node.MultiSelect && hasSel) {
+                int curX = node.X + 8 * s / 100;
+                int maxX = node.X + node.W - rightReserve;
+                int pillH = boxH - 10 * s / 100;
+                if (pillH < 18 * s / 100) { pillH = 18 * s / 100; }
+                int pillY = node.Y + (boxH - pillH) / 2;
+                int tagFs = 11 * s / 100;
+                int clIco = 8 * s / 100;
+                int shownCnt = 0;
+                ctx.SetClip(node.X + 2, node.Y + 2, node.W - rightReserve - 2, boxH - 4);
+                for (int si = 0; si < node.SelectedIndices.Count; si = si + 1) {
+                    int orig = node.SelectedIndices[si];
+                    if (orig < 0 || orig >= node.Items.Count) { continue; }
+                    string txt = node.Items[orig];
+                    int tw = PlatformHost.MeasureTextWidth(txt, tagFs, false);
+                    int pw = tw + 22 * s / 100;
+                    if (curX + pw > maxX - 28 * s / 100 && shownCnt > 0) {
+                        int rem = node.SelectedIndices.Count - shownCnt;
+                        string more = "+" + rem.ToString();
+                        int mw = PlatformHost.MeasureTextWidth(more, tagFs, true) + 10 * s / 100;
+                        ctx.FillRoundRect(curX, pillY, mw, pillH, 5 * s / 100, th.TrackBg);
+                        ctx.DrawText(curX, pillY, mw, pillH, more, th.Muted, tagFs, true, true);
+                        break;
+                    }
+                    ctx.FillRoundRect(curX, pillY, pw, pillH, 5 * s / 100, th.RowSelected);
+                    ctx.DrawText(curX + 6 * s / 100, pillY, tw + 2, pillH, txt, th.Accent, tagFs, false, false);
+                    int xBtnX = curX + pw - 13 * s / 100;
+                    ctx.DrawPath(xBtnX, pillY + (pillH - clIco) / 2, clIco, clIco, "close", th.Accent, false, 2 * s / 100);
+                    if (node.SlotId >= 0 && !node.Disabled) {
+                        FramePacket.AddHitTo(hits, HitKind.SelectOption, xBtnX - 2, pillY, 13 * s / 100, pillH, node.SlotId, 30000 + orig, false);
+                    }
+                    curX = curX + pw + 4 * s / 100;
+                    shownCnt = shownCnt + 1;
                 }
+                ctx.ResetClip();
+            } else {
+                ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, boxH, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
+            }
+            int chevSz = 14 * s / 100;
+            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            if (hasErr && errH > 0) {
+                TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
+            }
+            if (node.SlotId >= 0 && clearX >= 0) {
+                FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 2, boxH, node.SlotId, -1, false);
             }
             if (node.Expanded && node.Items.Count > 0) {
                 int rowH = 30 * s / 100;
@@ -60,7 +104,7 @@ internal static class SelectWidget {
                 int maxMenuH = pkt.HeightPx - pkt.TopInsetPx - 16 * s / 100;
                 if (maxMenuH < 40) { maxMenuH = 40; }
                 if (menuH > maxMenuH) { menuH = maxMenuH; }
-                int my = node.Y + node.H + 4 * s / 100;
+                int my = node.Y + boxH + 4 * s / 100;
                 if (my + menuH > pkt.HeightPx - 8) { my = node.Y - menuH - 4 * s / 100; }
                 if (my < minTop) { my = minTop; }
                 int rise = th.PanelOffset * s / 200;
@@ -95,7 +139,7 @@ internal static class SelectWidget {
                         int origIdx = matched[m];
                         int iy = listTop + m * rowH;
                         if (iy + rowH > my + menuH + rowH / 2) { break; }
-                        bool sel = origIdx == node.SelectedIndex;
+                        bool sel = node.IsItemSelected(origIdx);
                         overlayCtx.FillInteractiveRoundRect(node.X + 4 * s / 100, iy, node.W - 8 * s / 100, rowH - 2, 6 * s / 100,
                             sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
                         overlayCtx.DrawText(node.X + padX, iy, node.W - padX * 2 - 18 * s / 100, rowH - 2, node.Items[origIdx], sel ? th.Accent : th.Text, 13 * s / 100, sel, false);
@@ -113,16 +157,23 @@ internal static class SelectWidget {
             return true;
         }
         if (node.Kind == NodeKind.Cascader) {
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, node.Expanded ? th.Accent : th.SurfaceBorder);
+            bool hasErr = node.ErrorText != null && node.ErrorText != "";
+            int errH = hasErr ? (18 * s / 100) : 0;
+            int boxH = node.H - errH;
+            if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
+            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
             bool hasSel = node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count;
             string label = hasSel ? node.Items[node.SelectedIndex] : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择级联项..."));
             int padX = 12 * s / 100;
-            ctx.DrawText(node.X + padX, node.Y, node.W - padX - 24 * s / 100, node.H, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
+            ctx.DrawText(node.X + padX, node.Y, node.W - padX - 24 * s / 100, boxH, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
             int chevSz = 14 * s / 100;
-            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (node.H - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            if (hasErr && errH > 0) {
+                TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
+            }
             if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
+                FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
             }
             if (node.Expanded && node.Items.Count > 0) {
                 List<string> parents = new List<string>();
