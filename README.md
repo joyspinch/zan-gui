@@ -5,7 +5,7 @@
 ## 核心特性
 - **单一 `Window` 基类**：主窗口与子窗口完全同构，默认 `Show = true`，零 `Main()` / 零 `static` / 零 `Form`。
 - **Vue 式纯实例视图 + 模型绑定**：`theme.css` + `*.html` + 纯实例 `*.zan`（字段即状态，方法即异步安全事件处理器），并支持 `Bindable<T>` 与嵌套路径 `ModelBinder`。
-- **零膨胀编译期降维**：`tools/compile_views.py` 将静态 HTML/CSS 预编译为紧凑二进制模板表 + 按需裁剪 SVG 图标（官方完整 Demo `-Oz` 仅 **588 KB**）。
+- **零膨胀编译期降维**：纯 Zan 原生包级生成器 `zan-gui-gen`（`tools/gui_gen/`，由 `zanc` 自动触发，零 Python/脚本依赖）将静态 HTML/CSS 预编译为紧凑二进制模板表 + 按需裁剪 SVG 图标。
 - **组件级材质与运行时动态皮肤**：内置 9 套 CSS 皮肤与组件级材质/动效曲线配置，同时支持 `LoadThemeCss` / `LoadThemeCssFile` 运行时热加载第三方 CSS 主题。
 - **渲染/逻辑物理隔离与高刷自适应**：渲染线程（OS 主线程）基于 `DisplayMetrics` 自动适配高刷显示器，仅负责事件、动画与不可变 `FramePacket` 绘制（CPU / Metal / D3D12 / Vulkan 自适应呈现）；逻辑 Actor 线程独占 `Window` 与 `Node` 树。
 - **跨平台完整原生体验**：三端统一 `IWindowHost` 契约，覆盖 macOS / Windows（含 IMM32 候选框跟随）/ Linux（含 XIM/XIC 输入法）、全组件键盘导航与无障碍树，支持 `PlatformHost.Use(mock)` 无头自动化测试。

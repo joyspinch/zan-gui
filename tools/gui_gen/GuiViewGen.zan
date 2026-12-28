@@ -1,0 +1,1030 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Gui.Gen;
+
+public class DeclClassInfo {
+    public string Name = "";
+    public string Ns = "";
+    public string FilePath = "";
+    public bool FromPackage;
+    public bool FromStdlib;
+    public bool HasMain;
+}
+
+public static class GuiViewGen {
+    private static string ZanEscape(string s) {
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+    }
+
+    private static string EmitThemeAssignments(string targetVar, PropMap tokens, string indent) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tokens.Keys.Count; i = i + 1) {
+            string prop = tokens.Keys[i];
+            if (prop.StartsWith("_")) { continue; }
+            PropVal? v = tokens.Get(prop);
+            if (v == null) { continue; }
+            if (sb.Length > 0) { sb.Append("\n"); }
+            if (v.Kind == 3) {
+                sb.Append(indent + targetVar + "." + prop + " = \"" + GuiViewGen.ZanEscape(v.StrVal) + "\";");
+            } else if (v.Kind == 4) {
+                List<int>? av = v.ArrVal;
+                if (av != null) {
+                    StringBuilder arr = new StringBuilder();
+                    for (int j = 0; j < av.Count; j = j + 1) {
+                        if (j > 0) { arr.Append(", "); }
+                        arr.Append("unchecked((int)0x" + CssValues.ToHex8(av[j]) + "U)");
+                    }
+                    sb.Append(indent + targetVar + "." + prop + " = new int[] { " + arr.ToString() + " };");
+                }
+            } else if (v.Kind == 2) {
+                sb.Append(indent + targetVar + "." + prop + " = " + (v.BoolVal ? "true" : "false") + ";");
+            } else if (v.Kind == 0) {
+                sb.Append(indent + targetVar + "." + prop + " = " + Convert.ToString(v.IntVal) + ";");
+            } else {
+                sb.Append(indent + targetVar + "." + prop + " = unchecked((int)0x" + CssValues.ToHex8(v.IntVal) + "U);");
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string EmitResolveCssTheme(CssBundle bundle) {
+        if (bundle.ThemeOrder.Count == 0 && bundle.RootTokens.Count() == 0) { return ""; }
+        List<string> blocks = new List<string>();
+        List<string> keysList = new List<string>();
+        List<string> namesList = new List<string>();
+
+        PropVal? rootNamePv = bundle.RootTokens.Get("Name");
+        string rootName = rootNamePv != null ? rootNamePv.StrVal : "default";
+        if (bundle.RootTokens.Count() > 0) {
+            keysList.Add("obsidian");
+            namesList.Add(rootName);
+            string assigns = GuiViewGen.EmitThemeAssignments("t", bundle.RootTokens, "            ");
+            blocks.Add(
+                "        if (k == \"default\" || k == \"obsidian\" || k == \"" + GuiViewGen.ZanEscape(rootName.ToLower()) + "\") {\n" +
+                "            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }"
+            );
+        }
+
+        for (int i = 0; i < bundle.ThemeOrder.Count; i = i + 1) {
+            string key = bundle.ThemeOrder[i];
+            if (!bundle.NamedThemes.ContainsKey(key)) { continue; }
+            PropMap tokens = bundle.NamedThemes[key].Clone();
+            PropVal? namePv = tokens.Get("Name");
+            string displayName = namePv != null ? namePv.StrVal : key;
+            PropVal? listedPv = tokens.Get("_listed");
+            bool listed = listedPv == null || listedPv.BoolVal;
+            tokens.Remove("_listed");
+            if (listed) {
+                keysList.Add(key);
+                namesList.Add(displayName);
+            }
+            string cond = "k == \"" + GuiViewGen.ZanEscape(key.ToLower()) + "\"";
+            if (displayName.ToLower() != key.ToLower()) {
+                cond = cond + " || k == \"" + GuiViewGen.ZanEscape(displayName.ToLower()) + "\"";
+            }
+            string assigns = GuiViewGen.EmitThemeAssignments("t", tokens, "            ");
+            blocks.Add("        if (" + cond + ") {\n            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }");
+        }
+
+        StringBuilder keysLit = new StringBuilder();
+        for (int i = 0; i < keysList.Count; i = i + 1) {
+            if (i > 0) { keysLit.Append(", "); }
+            keysLit.Append("\"" + GuiViewGen.ZanEscape(keysList[i]) + "\"");
+        }
+        StringBuilder namesLit = new StringBuilder();
+        for (int i = 0; i < namesList.Count; i = i + 1) {
+            if (i > 0) { namesLit.Append(", "); }
+            namesLit.Append("\"" + GuiViewGen.ZanEscape(namesList[i]) + "\"");
+        }
+        StringBuilder blocksStr = new StringBuilder();
+        for (int i = 0; i < blocks.Count; i = i + 1) {
+            if (i > 0) { blocksStr.Append("\n"); }
+            blocksStr.Append(blocks[i]);
+        }
+
+        return "\n    public override string[] GetCssThemeKeys() {\n" +
+               "        return new string[] { " + keysLit.ToString() + " };\n    }\n" +
+               "\n    public override string[] GetCssThemeNames() {\n" +
+               "        return new string[] { " + namesLit.ToString() + " };\n    }\n" +
+               "\n    protected override Theme? ResolveCssTheme(string name) {\n" +
+               "        if (name == null) { return null; }\n        string k = name.ToLower();\n" +
+               blocksStr.ToString() +
+               "\n        return null;\n    }\n";
+    }
+
+    private static void EmitNodeStyleLines(int sid, PropMap merged, List<string> bindLines) {
+        int realProps = 0;
+        for (int i = 0; i < merged.Keys.Count; i = i + 1) {
+            if (!merged.Keys[i].StartsWith("_")) { realProps = realProps + 1; }
+        }
+        if (realProps == 0) { return; }
+        string sStr = Convert.ToString(sid);
+        bindLines.Add("        Node? stn" + sStr + " = this.Slots[" + sStr + "]; if (stn" + sStr + " != null) { NodeStyle ns" + sStr + " = new NodeStyle();");
+        for (int i = 0; i < merged.Keys.Count; i = i + 1) {
+            string prop = merged.Keys[i];
+            if (prop.StartsWith("_")) { continue; }
+            PropVal? v = merged.Get(prop);
+            if (v == null) { continue; }
+            if (v.Kind == 2) {
+                bindLines.Add("            ns" + sStr + "." + prop + " = " + (v.BoolVal ? "true" : "false") + ";");
+            } else if (v.Kind == 0) {
+                bindLines.Add("            ns" + sStr + "." + prop + " = " + Convert.ToString(v.IntVal) + ";");
+            } else {
+                bindLines.Add("            ns" + sStr + "." + prop + " = unchecked((int)0x" + CssValues.ToHex8(v.IntVal) + "U);");
+            }
+        }
+        bindLines.Add("            stn" + sStr + ".Style = ns" + sStr + "; }");
+    }
+
+    private static string EmitPathAssign(int sid, string targetExpr, string rawPath) {
+        List<string> rawParts = rawPath.Split('.');
+        List<string> parts = new List<string>();
+        for (int i = 0; i < rawParts.Count; i = i + 1) {
+            string t = rawParts[i].Trim();
+            if (t.Length > 0) { parts.Add(t); }
+        }
+        string sStr = Convert.ToString(sid);
+        if (parts.Count <= 1) {
+            return "        if (s" + sStr + " != null) { " + targetExpr + " = this." + rawPath + "; }";
+        }
+        StringBuilder guards = new StringBuilder();
+        guards.Append("s" + sStr + " != null");
+        string prefix = "this";
+        for (int i = 0; i < parts.Count - 1; i = i + 1) {
+            prefix = prefix + "." + parts[i];
+            guards.Append(" && " + prefix + " != null");
+        }
+        StringBuilder fullPath = new StringBuilder();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            if (i > 0) { fullPath.Append("."); }
+            fullPath.Append(parts[i]);
+        }
+        return "        if (" + guards.ToString() + ") { " + targetExpr + " = this." + fullPath.ToString() + "; }";
+    }
+
+    private static bool IsScrollableContainer(ViewNode node, List<string> clsTokens) {
+        string t = node.Tag;
+        if (t == "scroll" || t == "wrap" || t == "grid" || t == "drawer" || t == "collapse" ||
+            t == "timeline" || t == "context-menu" || t == "colorpicker" || t == "color-picker" ||
+            t == "datepicker" || t == "date-picker" || t == "popover" || t == "timepicker" ||
+            t == "time-picker" || t == "calendar" || t == "ribbon" || t == "transfer" ||
+            t == "upload" || t == "split" || t == "cascader" || t == "carousel" ||
+            t == "input-otp" || t == "float-button") {
+            return true;
+        }
+        if (t == "div") {
+            for (int i = 0; i < clsTokens.Count; i = i + 1) {
+                string c = clsTokens[i];
+                if (c == "column" || c == "card" || c == "wrap" || c == "grid") { return true; }
+            }
+        }
+        return false;
+    }
+
+    public static string GenerateView(string htmlPath, CssBundle baseBundle, string ns, string classNameOverride) {
+        string className = classNameOverride.Length > 0 ? classNameOverride : Path.GetFileNameWithoutExtension(htmlPath);
+        string htmlText = File.ReadAllText(htmlPath);
+        ViewHtmlParser parser = new ViewHtmlParser();
+        parser.Parse(htmlText);
+
+        // Reorder <titlebar> if placed at index 0 before main content root
+        if (parser.TitleBarNodeIdx == 0 && parser.TitleBarEndIdx > 0 && parser.TitleBarEndIdx < parser.Nodes.Count) {
+            int tbEnd = parser.TitleBarEndIdx;
+            int total = parser.Nodes.Count;
+            List<int> order = new List<int>();
+            for (int i = tbEnd; i < total; i = i + 1) { order.Add(i); }
+            for (int i = 0; i < tbEnd; i = i + 1) { order.Add(i); }
+            int[] oldToNew = new int[total];
+            for (int newI = 0; newI < total; newI = newI + 1) {
+                oldToNew[order[newI]] = newI;
+            }
+            List<ViewNode> newNodes = new List<ViewNode>();
+            for (int newI = 0; newI < total; newI = newI + 1) {
+                int oldI = order[newI];
+                ViewNode nd = parser.Nodes[oldI];
+                if (oldI == tbEnd || oldI == 0) { nd.ParentIdx = 0; }
+                else { nd.ParentIdx = oldToNew[nd.ParentIdx]; }
+                newNodes.Add(nd);
+            }
+            parser.Nodes = newNodes;
+            parser.TitleBarNodeIdx = oldToNew[0];
+        }
+
+        // View-level CSS cascade (<link rel="stylesheet"> + <style>)
+        CssBundle viewBundle = (parser.LinkedCss.Count > 0 || parser.InlineStyles.Count > 0) ? baseBundle.Clone() : baseBundle;
+        if (parser.LinkedCss.Count > 0 || parser.InlineStyles.Count > 0) {
+            string htmlDir = Path.GetDirectoryName(htmlPath) ?? ".";
+            for (int i = 0; i < parser.LinkedCss.Count; i = i + 1) {
+                viewBundle.LoadFile(Path.Combine(htmlDir, parser.LinkedCss[i]));
+            }
+            for (int i = 0; i < parser.InlineStyles.Count; i = i + 1) {
+                viewBundle.LoadText(parser.InlineStyles[i], htmlDir);
+            }
+        }
+
+        List<string> strings = new List<string>();
+        Dictionary<string, int> stringMap = new Dictionary<string, int>();
+        int slotCount = 0;
+        Dictionary<int, string> usedKinds = new Dictionary<int, string>();
+        List<int> usedKindIds = new List<int>();
+        List<string> bindLines = new List<string>();
+        List<string> syncLines = new List<string>();
+        List<int> tableBytes = new List<int>();
+
+        for (int nodeIdx = 0; nodeIdx < parser.Nodes.Count; nodeIdx = nodeIdx + 1) {
+            ViewNode node = parser.Nodes[nodeIdx];
+            if (!usedKinds.ContainsKey(node.KindId)) {
+                usedKinds[node.KindId] = node.KindConst;
+                usedKindIds.Add(node.KindId);
+            }
+
+            string bindProp = node.GetAttr("bind").Trim();
+            string disabledProp = node.GetAttr(":disabled").Trim();
+            string loadingProp = node.GetAttr(":loading").Trim();
+            string clickMethod = node.GetAttr("@click").Trim();
+            string changeMethod = node.GetAttr("@change").Trim();
+            string toggleMethod = node.GetAttr("@toggle").Trim();
+            string submitMethod = node.GetAttr("@submit").Trim();
+            string selectMethod = node.GetAttr("@select").Trim();
+            string itemsAttr = node.GetAttr("items").Trim();
+            string colsAttr = node.GetAttr("cols").Trim();
+            if (colsAttr.Length == 0) { colsAttr = node.GetAttr("label").Trim(); }
+            if (colsAttr.Length == 0) { colsAttr = node.GetAttr("tabs").Trim(); }
+            if (colsAttr.Length == 0 && node.Tag == "popover") { colsAttr = node.GetAttr("title").Trim(); }
+            string minAttr = node.GetAttr("min").Trim();
+            string maxAttr = node.GetAttr("max").Trim();
+            string tooltipAttr = node.GetAttr("tooltip").Trim();
+            string iconAttr = node.GetAttr("icon").Trim();
+            string iconPosAttr = node.GetAttr("icon-pos").Trim();
+            string prefixIconAttr = node.GetAttr("prefix-icon").Trim();
+            string suffixIconAttr = node.GetAttr("suffix-icon").Trim();
+            string variantAttr = node.GetAttr("variant").Trim();
+            string sizeAttr = node.GetAttr("size").Trim();
+            bool roundAttr = node.HasAttr("round") && node.GetAttr("round").ToLower() != "false";
+            bool verticalAttr = node.HasAttr("vertical") && node.GetAttr("vertical").ToLower() != "false";
+            bool loadingAttr = node.HasAttr("loading") && node.GetAttr("loading").ToLower() != "false";
+            bool clearableAttr = node.HasAttr("clearable") && node.GetAttr("clearable").ToLower() != "false";
+            bool filterableAttr = node.HasAttr("filterable") && node.GetAttr("filterable").ToLower() != "false";
+            bool readonlyAttr = node.HasAttr("readonly") && node.GetAttr("readonly").ToLower() != "false";
+            bool closableAttr = node.HasAttr("closable") && node.GetAttr("closable").ToLower() != "false";
+            bool showCountAttr = node.HasAttr("show-count") && node.GetAttr("show-count").ToLower() != "false";
+            string maxlengthAttr = node.GetAttr("maxlength").Trim();
+            string descAttr = node.GetAttr("desc").Trim();
+            if (descAttr.Length == 0) { descAttr = node.GetAttr("content").Trim(); }
+            if (descAttr.Length == 0 && (node.Tag == "select" || node.Tag == "upload" || node.Tag == "empty" || node.Tag == "result" || node.Tag == "popover")) {
+                descAttr = node.GetAttr("placeholder").Trim();
+            }
+            string inlineStyle = node.GetAttr("style").Trim();
+            List<string> clsTokens = CssValues.SplitWhitespace(node.GetAttr("class"));
+
+            PropMap mergedStyle = viewBundle.MatchNode(parser.Nodes, nodeIdx);
+            if (inlineStyle.Length > 0) {
+                mergedStyle.UpdateFrom(CssProperties.ParseNodeStyleBlock(inlineStyle, viewBundle.CssVars, ""));
+            }
+
+            int fixedH = 0;
+            CssValues.TryParseInt(node.GetAttr("height"), out fixedH);
+            if (fixedH == 0) {
+                PropVal? fhPv = mergedStyle.Get("_NodeFixedHeight");
+                if (fhPv != null) { fixedH = fhPv.IntVal; }
+            }
+            if (colsAttr.Length == 0) {
+                PropVal? ncPv = mergedStyle.Get("_NodeColumns");
+                if (ncPv != null) { colsAttr = ncPv.StrVal; }
+            }
+
+            bool hasNodeStyle = false;
+            for (int k = 0; k < mergedStyle.Keys.Count; k = k + 1) {
+                if (!mergedStyle.Keys[k].StartsWith("_")) { hasNodeStyle = true; break; }
+            }
+            bool isScrollable = GuiViewGen.IsScrollableContainer(node, clsTokens);
+            bool hasDeclarative = iconAttr.Length > 0 || iconPosAttr.Length > 0 || prefixIconAttr.Length > 0 ||
+                suffixIconAttr.Length > 0 || variantAttr.Length > 0 || sizeAttr.Length > 0 ||
+                roundAttr || verticalAttr || loadingAttr || loadingProp.Length > 0 || clearableAttr ||
+                filterableAttr || readonlyAttr || closableAttr || showCountAttr ||
+                maxlengthAttr.Length > 0 || descAttr.Length > 0;
+            bool isDynamic = bindProp.Length > 0 || disabledProp.Length > 0 || clickMethod.Length > 0 ||
+                changeMethod.Length > 0 || toggleMethod.Length > 0 || submitMethod.Length > 0 ||
+                selectMethod.Length > 0 || itemsAttr.Length > 0 || colsAttr.Length > 0 ||
+                minAttr.Length > 0 || maxAttr.Length > 0 || tooltipAttr.Length > 0 ||
+                hasNodeStyle || fixedH > 0 || isScrollable || hasDeclarative || node.Tag == "titlebar";
+
+            if (isDynamic) {
+                node.SlotId = slotCount;
+                slotCount = slotCount + 1;
+                int sid = node.SlotId;
+                string sStr = Convert.ToString(sid);
+
+                if (fixedH > 0) {
+                    bindLines.Add("        Node? fh" + sStr + " = this.Slots[" + sStr + "]; if (fh" + sStr + " != null) { fh" + sStr + ".FixedHeight = " + Convert.ToString(fixedH) + "; }");
+                }
+                if (tooltipAttr.Length > 0) {
+                    bindLines.Add("        Node? tt" + sStr + " = this.Slots[" + sStr + "]; if (tt" + sStr + " != null) { tt" + sStr + ".Tooltip = \"" + GuiViewGen.ZanEscape(tooltipAttr) + "\"; }");
+                }
+                if (hasDeclarative) {
+                    StringBuilder dp = new StringBuilder();
+                    if (iconAttr.Length > 0) { dp.Append("dc" + sStr + ".Icon = \"" + GuiViewGen.ZanEscape(iconAttr) + "\"; "); }
+                    if (iconPosAttr.Length > 0) { dp.Append("dc" + sStr + ".IconPos = \"" + GuiViewGen.ZanEscape(iconPosAttr) + "\"; "); }
+                    if (prefixIconAttr.Length > 0) { dp.Append("dc" + sStr + ".PrefixIcon = \"" + GuiViewGen.ZanEscape(prefixIconAttr) + "\"; "); }
+                    if (suffixIconAttr.Length > 0) { dp.Append("dc" + sStr + ".SuffixIcon = \"" + GuiViewGen.ZanEscape(suffixIconAttr) + "\"; "); }
+                    if (variantAttr.Length > 0) { dp.Append("dc" + sStr + ".Variant = \"" + GuiViewGen.ZanEscape(variantAttr) + "\"; "); }
+                    if (sizeAttr.Length > 0) { dp.Append("dc" + sStr + ".Size = \"" + GuiViewGen.ZanEscape(sizeAttr) + "\"; "); }
+                    if (roundAttr) { dp.Append("dc" + sStr + ".Round = true; "); }
+                    if (verticalAttr) { dp.Append("dc" + sStr + ".Vertical = true; "); }
+                    if (loadingAttr) { dp.Append("dc" + sStr + ".Loading = true; "); }
+                    if (clearableAttr) { dp.Append("dc" + sStr + ".Clearable = true; "); }
+                    if (filterableAttr) { dp.Append("dc" + sStr + ".Filterable = true; "); }
+                    if (readonlyAttr) { dp.Append("dc" + sStr + ".ReadOnly = true; "); }
+                    if (closableAttr) { dp.Append("dc" + sStr + ".Closable = true; "); }
+                    if (showCountAttr) { dp.Append("dc" + sStr + ".ShowCount = true; "); }
+                    if (maxlengthAttr.Length > 0) {
+                        int ml = 0; CssValues.TryParseInt(maxlengthAttr, out ml);
+                        dp.Append("dc" + sStr + ".MaxLength = " + Convert.ToString(ml) + "; ");
+                    }
+                    if (descAttr.Length > 0) { dp.Append("dc" + sStr + ".Placeholder = \"" + GuiViewGen.ZanEscape(descAttr) + "\"; "); }
+                    string dpStr = dp.ToString().Trim();
+                    if (dpStr.Length > 0) {
+                        bindLines.Add("        Node? dc" + sStr + " = this.Slots[" + sStr + "]; if (dc" + sStr + " != null) { " + dpStr + " }");
+                    }
+                }
+                if (hasNodeStyle) {
+                    GuiViewGen.EmitNodeStyleLines(sid, mergedStyle, bindLines);
+                }
+                if (colsAttr.Length > 0) {
+                    bindLines.Add("        Node? cl" + sStr + " = this.Slots[" + sStr + "]; if (cl" + sStr + " != null) { cl" + sStr + ".Columns = \"" + GuiViewGen.ZanEscape(colsAttr) + "\"; }");
+                }
+                if (minAttr.Length > 0) {
+                    int mv = 0; CssValues.TryParseInt(minAttr, out mv);
+                    bindLines.Add("        Node? mn" + sStr + " = this.Slots[" + sStr + "]; if (mn" + sStr + " != null) { mn" + sStr + ".MinValue = " + Convert.ToString(mv) + "; }");
+                }
+                if (maxAttr.Length > 0) {
+                    int mv = 0; CssValues.TryParseInt(maxAttr, out mv);
+                    bindLines.Add("        Node? mx" + sStr + " = this.Slots[" + sStr + "]; if (mx" + sStr + " != null) { mx" + sStr + ".MaxValue = " + Convert.ToString(mv) + "; }");
+                }
+                if (itemsAttr == "@themes") {
+                    bindLines.Add("        Node? it" + sStr + " = this.Slots[" + sStr + "]; if (it" + sStr + " != null) { string[] _tn" + sStr + " = this.GetCssThemeNames(); for (int _ti" + sStr + " = 0; _ti" + sStr + " < _tn" + sStr + ".Length; _ti" + sStr + " = _ti" + sStr + " + 1) { it" + sStr + ".Items.Add(_tn" + sStr + "[_ti" + sStr + "]); } }");
+                } else if (itemsAttr.Length > 0) {
+                    List<string> parts = itemsAttr.Split('|');
+                    StringBuilder adds = new StringBuilder();
+                    for (int pi = 0; pi < parts.Count; pi = pi + 1) {
+                        string pt = parts[pi].Trim();
+                        if (pt.Length == 0) { continue; }
+                        if (adds.Length > 0) { adds.Append(" "); }
+                        adds.Append("it" + sStr + ".Items.Add(\"" + GuiViewGen.ZanEscape(pt) + "\");");
+                    }
+                    bindLines.Add("        Node? it" + sStr + " = this.Slots[" + sStr + "]; if (it" + sStr + " != null) { " + adds.ToString() + " }");
+                }
+                if (clickMethod.Length > 0) {
+                    bindLines.Add("        Node? ck" + sStr + " = this.Slots[" + sStr + "]; if (ck" + sStr + " != null) { ck" + sStr + ".OnClick = () => { this." + clickMethod + "(); }; }");
+                }
+                if (changeMethod.Length > 0) {
+                    bindLines.Add("        Node? cg" + sStr + " = this.Slots[" + sStr + "]; if (cg" + sStr + " != null) { cg" + sStr + ".OnChange = (string v) => { this." + changeMethod + "(v); }; }");
+                }
+                if (toggleMethod.Length > 0) {
+                    bindLines.Add("        Node? tg" + sStr + " = this.Slots[" + sStr + "]; if (tg" + sStr + " != null) { tg" + sStr + ".OnToggle = (bool v) => { this." + toggleMethod + "(v); }; }");
+                }
+                if (submitMethod.Length > 0) {
+                    bindLines.Add("        Node? sb" + sStr + " = this.Slots[" + sStr + "]; if (sb" + sStr + " != null) { sb" + sStr + ".OnSubmit = () => { this." + submitMethod + "(); }; }");
+                }
+                if (selectMethod.Length > 0) {
+                    bindLines.Add("        Node? sl" + sStr + " = this.Slots[" + sStr + "]; if (sl" + sStr + " != null) { sl" + sStr + ".OnSelect = (int idx) => { this." + selectMethod + "(idx); }; }");
+                }
+                if (bindProp.Length > 0 || disabledProp.Length > 0 || loadingProp.Length > 0) {
+                    syncLines.Add("        Node? s" + sStr + " = this.Slots[" + sStr + "];");
+                    if (bindProp.Length > 0) {
+                        string t = node.Tag;
+                        string field = "Text";
+                        if (t == "list" || t == "table" || t == "tree" || t == "timeline" || t == "descriptions" ||
+                            t == "statusbar" || t == "status-bar" || ((t == "ribbon" || t == "transfer") && itemsAttr.Length == 0)) {
+                            field = "Items";
+                        } else if (t == "checkbox" || t == "switch" || t == "collapse") {
+                            field = "Checked";
+                        } else if (t == "modal" || t == "drawer" || t == "context-menu") {
+                            field = "Visible";
+                        } else if (t == "progress" || t == "progress-circle" || t == "slider" || t == "stepper" ||
+                                   t == "pagination" || t == "rating" || t == "checkbox-group" || t == "transfer" ||
+                                   t == "calendar" || t == "ribbon" || t == "countdown" || t == "number-animation") {
+                            field = "Value";
+                        } else if (t == "tabs" || t == "select" || t == "radio" || t == "menubar" || t == "breadcrumb" ||
+                                   t == "steps" || t == "segmented" || t == "button-group" || t == "buttongroup" ||
+                                   t == "carousel" || t == "cascader" || t == "wizard") {
+                            field = "SelectedIndex";
+                        } else if (t == "image") { field = "Image"; }
+                        else if (t == "widget") { field = "Widget"; }
+                        else if (t == "native-view") { field = "Embed"; }
+                        syncLines.Add(GuiViewGen.EmitPathAssign(sid, "s" + sStr + "." + field, bindProp));
+                    }
+                    if (disabledProp.Length > 0) {
+                        syncLines.Add(GuiViewGen.EmitPathAssign(sid, "s" + sStr + ".Disabled", disabledProp));
+                    }
+                    if (loadingProp.Length > 0) {
+                        syncLines.Add(GuiViewGen.EmitPathAssign(sid, "s" + sStr + ".Loading", loadingProp));
+                    }
+                }
+            }
+
+            int pad = 0;
+            if (node.HasAttr("pad") && node.GetAttr("pad").Length > 0) {
+                CssValues.TryParseInt(node.GetAttr("pad"), out pad);
+            } else {
+                PropVal? pv = mergedStyle.Get("_NodePadding");
+                if (pv != null) { pad = pv.IntVal; }
+            }
+            int gap = 12;
+            if (node.HasAttr("gap") && node.GetAttr("gap").Length > 0) {
+                CssValues.TryParseInt(node.GetAttr("gap"), out gap);
+            } else {
+                PropVal? pv = mergedStyle.Get("_NodeGap");
+                if (pv != null) { gap = pv.IntVal; }
+            }
+            int flex = 0;
+            if (node.HasAttr("flex") && node.GetAttr("flex").Length > 0) {
+                CssValues.TryParseInt(node.GetAttr("flex"), out flex);
+            } else {
+                PropVal? pv = mergedStyle.Get("_NodeFlex");
+                if (pv != null) { flex = pv.IntVal; }
+            }
+
+            string nodeText = node.GetText();
+            int strIdx = 0;
+            if (nodeText.Length > 0) {
+                int existingIdx = 0;
+                if (stringMap.TryGetValue(nodeText, out existingIdx)) {
+                    strIdx = existingIdx;
+                } else {
+                    strings.Add(nodeText);
+                    strIdx = strings.Count;
+                    stringMap[nodeText] = strIdx;
+                }
+            }
+
+            int slotEnc = node.SlotId >= 0 ? (node.SlotId + 1) : 0;
+            tableBytes.Add(node.KindId & 255);
+            tableBytes.Add((node.ParentIdx >> 8) & 255);
+            tableBytes.Add(node.ParentIdx & 255);
+            tableBytes.Add((slotEnc >> 8) & 255);
+            tableBytes.Add(slotEnc & 255);
+            tableBytes.Add(pad & 255);
+            tableBytes.Add(gap & 255);
+            tableBytes.Add((strIdx >> 8) & 255);
+            tableBytes.Add(strIdx & 255);
+            tableBytes.Add(flex & 255);
+        }
+
+        // Sort usedKindIds
+        for (int i = 1; i < usedKindIds.Count; i = i + 1) {
+            int cur = usedKindIds[i];
+            int j = i - 1;
+            while (j >= 0 && usedKindIds[j] > cur) {
+                usedKindIds[j + 1] = usedKindIds[j];
+                j = j - 1;
+            }
+            usedKindIds[j + 1] = cur;
+        }
+
+        StringBuilder bytesLit = new StringBuilder();
+        for (int i = 0; i < tableBytes.Count; i = i + 1) {
+            if (i > 0) { bytesLit.Append(", "); }
+            bytesLit.Append("(byte)" + Convert.ToString(tableBytes[i]));
+        }
+        StringBuilder stringsLit = new StringBuilder();
+        for (int i = 0; i < strings.Count; i = i + 1) {
+            if (i > 0) { stringsLit.Append(", "); }
+            stringsLit.Append("\"" + GuiViewGen.ZanEscape(strings[i]) + "\"");
+        }
+        StringBuilder switchCases = new StringBuilder();
+        for (int i = 0; i < usedKindIds.Count; i = i + 1) {
+            int kid = usedKindIds[i];
+            if (!usedKinds.ContainsKey(kid)) { continue; }
+            string kconst = usedKinds[kid];
+            if (switchCases.Length > 0) { switchCases.Append("\n"); }
+            switchCases.Append("            if (kind == " + Convert.ToString(kid) + ") { return new Node(" + kconst + "); }");
+        }
+
+        if (parser.TitleBarNodeIdx >= 0) {
+            int tbSid = parser.Nodes[parser.TitleBarNodeIdx].SlotId;
+            if (tbSid >= 0) {
+                string tbStr = Convert.ToString(tbSid);
+                bindLines.Add(
+                    "        Node? _tb = this.Slots[" + tbStr + "]; if (_tb != null) { " +
+                    "this.TitleBarNode = _tb; " +
+                    "Node? _rn = this.RootNode; " +
+                    "if (_rn != null) { for (int _tbi = _rn.Children.Count - 1; _tbi >= 0; _tbi = _tbi - 1) { if (_rn.Children[_tbi] == _tb) { _rn.Children.RemoveAt(_tbi); break; } } } " +
+                    "}"
+                );
+            }
+            if (parser.TitleBarHidePills) {
+                bindLines.Add("        this.ShowSystemTitleBarPills = false;");
+            }
+        }
+
+        string themeLines = GuiViewGen.EmitThemeAssignments("this.Theme", viewBundle.RootTokens, "        ");
+        string resolveCssBlock = GuiViewGen.EmitResolveCssTheme(viewBundle);
+        StringBuilder bindBlock = new StringBuilder();
+        for (int i = 0; i < bindLines.Count; i = i + 1) {
+            if (i > 0) { bindBlock.Append("\n"); }
+            bindBlock.Append(bindLines[i]);
+        }
+        StringBuilder syncBlock = new StringBuilder();
+        if (syncLines.Count == 0) {
+            syncBlock.Append("        // 无动态绑定槽位");
+        } else {
+            for (int i = 0; i < syncLines.Count; i = i + 1) {
+                if (i > 0) { syncBlock.Append("\n"); }
+                syncBlock.Append(syncLines[i]);
+            }
+        }
+
+        string fileName = Path.GetFileName(htmlPath);
+        return "// 自动生成文件（由 zan-gui-gen 预编译 " + fileName + "），请勿手动修改。\n" +
+               "using Zan.Gui;\nusing Zan.Gui.Core;\n\nnamespace " + ns + ";\n\n" +
+               "public partial class " + className + " {\n" +
+               "    static byte[] _tplBytes = new byte[] { " + bytesLit.ToString() + " };\n" +
+               "    static string[] _tplStrings = new string[] { " + stringsLit.ToString() + " };\n\n" +
+               "    static Node _createNode(int kind) {\n" +
+               switchCases.ToString() + "\n" +
+               "        return new Node(NodeKind.Column);\n" +
+               "    }\n\n" +
+               "    protected override void BuildGeneratedView() {\n" +
+               "        if (this.Title == \"Zan Window\") { this.Title = \"" + GuiViewGen.ZanEscape(parser.WinTitle) + "\"; }\n" +
+               "        this.Width = " + Convert.ToString(parser.WinWidth) + ";\n" +
+               "        this.Height = " + Convert.ToString(parser.WinHeight) + ";\n" +
+               themeLines + "\n" +
+               "        Node?[] slots;\n" +
+               "        this.RootNode = TemplateTable.Instantiate(" + className + "._tplBytes, " + className + "._tplStrings, " + className + "._createNode, " + Convert.ToString(slotCount) + ", out slots);\n" +
+               "        this.Slots = slots;\n" +
+               bindBlock.ToString() + "\n" +
+               "    }\n\n" +
+               "    protected override void SyncGeneratedState() {\n" +
+               syncBlock.ToString() + "\n" +
+               "    }" + resolveCssBlock + "}\n";
+    }
+
+    private static string ResolveGuiRoot() {
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string? exeDir = Path.GetDirectoryName(Path.GetFullPath(procPath));
+            if (exeDir != null) {
+                string[] cands = new string[] {
+                    Path.Combine(exeDir, ".."),
+                    Path.Combine(exeDir, "../.."),
+                    exeDir,
+                    Path.Combine(exeDir, "../../zan-packages-split/zan-gui"),
+                    "/Users/qq/Desktop/zan-packages-split/zan-gui",
+                };
+                for (int i = 0; i < cands.Length; i = i + 1) {
+                    string check = Path.Combine(cands[i], "src/Zan/Gui/Themes/theme.css");
+                    if (File.Exists(check)) { return Path.GetFullPath(cands[i]).Replace("\\", "/"); }
+                }
+            }
+        }
+        if (File.Exists("src/Zan/Gui/Themes/theme.css")) { return Path.GetFullPath(".").Replace("\\", "/"); }
+        return "";
+    }
+
+    private static Dictionary<string, string> LoadIconCatalog(string guiRoot) {
+        Dictionary<string, string> icons = new Dictionary<string, string>();
+        if (guiRoot.Length == 0) { return icons; }
+        string catPath = Path.Combine(guiRoot, "src/Zan/Gui/Render/IconCatalog.zan");
+        if (!File.Exists(catPath)) { return icons; }
+        string text = File.ReadAllText(catPath);
+        int pos = 0;
+        while (true) {
+            int idx = text.IndexOf("private static string Chunk", pos);
+            if (idx < 0) { break; }
+            int ret = text.IndexOf("return \"", idx);
+            if (ret < 0) { break; }
+            int qStart = ret + 8;
+            int qEnd = text.IndexOf("\";", qStart);
+            if (qEnd < 0) { break; }
+            string chunk = text.Substring(qStart, qEnd - qStart);
+            pos = qEnd + 2;
+            int eStart = 0;
+            while (eStart <= chunk.Length) {
+                int nl = chunk.IndexOf("\\n", eStart);
+                string entry = nl >= 0 ? chunk.Substring(eStart, nl - eStart) : chunk.Substring(eStart, chunk.Length - eStart);
+                int bar = entry.IndexOf('|');
+                if (bar > 0) {
+                    string name = entry.Substring(0, bar);
+                    string path = entry.Substring(bar + 1, entry.Length - bar - 1);
+                    if (name.Length > 0 && path.Length > 0) { icons[name] = path; }
+                }
+                if (nl < 0) { break; }
+                eStart = nl + 2;
+            }
+        }
+        // Parse aliases: if (name == "a") { return "b"; }
+        pos = 0;
+        while (true) {
+            int idx = text.IndexOf("if (name == \"", pos);
+            if (idx < 0) { break; }
+            int aStart = idx + 13;
+            int aEnd = text.IndexOf("\")", aStart);
+            if (aEnd < 0) { break; }
+            int rIdx = text.IndexOf("return \"", aEnd);
+            if (rIdx < 0 || rIdx - aEnd > 20) { pos = aEnd + 2; continue; }
+            int tStart = rIdx + 8;
+            int tEnd = text.IndexOf("\";", tStart);
+            if (tEnd < 0) { break; }
+            string alias = text.Substring(aStart, aEnd - aStart);
+            string target = text.Substring(tStart, tEnd - tStart);
+            if (icons.ContainsKey(target)) {
+                icons[alias] = icons[target];
+            }
+            pos = tEnd + 2;
+        }
+        return icons;
+    }
+
+    private static void ScanQuotedIcons(string txt, Dictionary<string, string> catalog, Dictionary<string, bool> used) {
+        int n = txt.Length;
+        int i = 0;
+        while (i < n) {
+            char c = txt[i];
+            if (c == '"' || c == '\'') {
+                int j = i + 1;
+                while (j < n && txt[j] != c && txt[j] != '\n') { j = j + 1; }
+                if (j < n && txt[j] == c && j > i + 1) {
+                    string raw = txt.Substring(i + 1, j - i - 1);
+                    if (catalog.ContainsKey(raw)) {
+                        used[raw] = true;
+                    } else if (raw.Contains(":") || raw.Contains("|")) {
+                        // Extract kebab-case tokens
+                        int k = 0;
+                        int rn = raw.Length;
+                        while (k < rn) {
+                            char rc = raw[k];
+                            if ((rc >= 'a' && rc <= 'z') || (rc >= '0' && rc <= '9')) {
+                                int ks = k;
+                                while (k < rn && ((raw[k] >= 'a' && raw[k] <= 'z') || (raw[k] >= '0' && raw[k] <= '9') || raw[k] == '-')) {
+                                    k = k + 1;
+                                }
+                                string tok = raw.Substring(ks, k - ks);
+                                if (catalog.ContainsKey(tok)) { used[tok] = true; }
+                            } else {
+                                k = k + 1;
+                            }
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            i = i + 1;
+        }
+    }
+
+    private static List<string> CollectUsedIcons(string guiRoot, List<string> appDirs, Dictionary<string, string> catalog) {
+        Dictionary<string, bool> used = new Dictionary<string, bool>();
+        string[] builtins = new string[] {
+            "check", "close", "x", "plus", "minus", "search", "chevron-down", "chevron-up",
+            "chevron-left", "chevron-right", "arrow-left", "arrow-right", "info", "alert-circle",
+            "alert-triangle", "circle-check", "sparkles", "palette", "star", "calendar", "clock",
+            "folder", "upload", "inbox", "copy", "sun", "moon", "settings", "bell", "layers"
+        };
+        for (int i = 0; i < builtins.Length; i = i + 1) {
+            if (catalog.ContainsKey(builtins[i])) { used[builtins[i]] = true; }
+        }
+        if (guiRoot.Length > 0) {
+            string guiSrc = Path.Combine(guiRoot, "src/Zan/Gui");
+            if (Directory.Exists(guiSrc)) {
+                List<string> srcFiles = Directory.GetFiles(guiSrc, "*.zan", true);
+                for (int i = 0; i < srcFiles.Count; i = i + 1) {
+                    if (Path.GetFileName(srcFiles[i]) == "IconCatalog.zan") { continue; }
+                    GuiViewGen.ScanQuotedIcons(File.ReadAllText(srcFiles[i]), catalog, used);
+                }
+            }
+        }
+        for (int d = 0; d < appDirs.Count; d = d + 1) {
+            if (!Directory.Exists(appDirs[d])) { continue; }
+            List<string> htmls = Directory.GetFiles(appDirs[d], "*.html", true);
+            for (int i = 0; i < htmls.Count; i = i + 1) {
+                GuiViewGen.ScanQuotedIcons(File.ReadAllText(htmls[i]), catalog, used);
+            }
+            List<string> zans = Directory.GetFiles(appDirs[d], "*.zan", true);
+            for (int i = 0; i < zans.Count; i = i + 1) {
+                GuiViewGen.ScanQuotedIcons(File.ReadAllText(zans[i]), catalog, used);
+            }
+        }
+        List<string> sorted = new List<string>();
+        foreach (string k in used) { sorted.Add(k); }
+        sorted.Sort();
+        return sorted;
+    }
+
+    private static string GeneratePrunedIcons(List<string> usedNames, Dictionary<string, string> catalog) {
+        StringBuilder cases = new StringBuilder();
+        for (int i = 0; i < usedNames.Count; i = i + 1) {
+            string name = usedNames[i];
+            if (!catalog.ContainsKey(name)) { continue; }
+            string path = catalog[name];
+            if (cases.Length > 0) { cases.Append("\n"); }
+            cases.Append("        if (name == \"" + GuiViewGen.ZanEscape(name) + "\") { return \"" + GuiViewGen.ZanEscape(path) + "\"; }");
+        }
+        return "// 自动生成的按需 SVG 图标表（编译期裁剪：仅保留当前应用与框架实际引用的 " + Convert.ToString(usedNames.Count) + " 枚图标，其余死代码剥离）。\n" +
+               "namespace Zan.Gui.Generated;\n\n" +
+               "public static class PrunedIcons {\n" +
+               "    public static string TryGetPath(string name) {\n" +
+               cases.ToString() + "\n" +
+               "        return \"\";\n" +
+               "    }\n" +
+               "}\n";
+    }
+
+    private static string GenerateEntry(string entryView, string ns, bool fullIcons) {
+        string regLine = fullIcons ? "IconCatalog.RegisterAll();" : "VectorPath.SetIconResolver(PrunedIcons.TryGetPath);";
+        return "// 自动合成程序入口（零手写 Main / 零 new Xxx().Show()）。\n" +
+               "using Zan.Gui;\nusing Zan.Gui.Render;\nusing " + ns + ";\n\n" +
+               "namespace Zan.Gui.Generated;\n\n" +
+               "public static class Entry {\n" +
+               "    public static void Main() {\n" +
+               "        " + regLine + "\n" +
+               "        WindowRuntime.Run(new " + entryView + "());\n" +
+               "    }\n" +
+               "}\n";
+    }
+
+    private static CssBundle BuildDirBundle(string guiRoot, string viewsDir, List<string> extraCss) {
+        CssBundle bundle = new CssBundle();
+        if (guiRoot.Length > 0) {
+            bundle.LoadFile(Path.Combine(guiRoot, "src/Zan/Gui/Themes/theme.css"));
+        }
+        string appTheme = Path.Combine(viewsDir, "theme.css");
+        if (File.Exists(appTheme)) { bundle.LoadFile(appTheme); }
+        if (Directory.Exists(viewsDir)) {
+            List<string> cssFiles = Directory.GetFiles(viewsDir, "*.css", false);
+            cssFiles.Sort();
+            for (int i = 0; i < cssFiles.Count; i = i + 1) {
+                if (Path.GetFileName(cssFiles[i]) != "theme.css") {
+                    bundle.LoadFile(cssFiles[i]);
+                }
+            }
+        }
+        for (int i = 0; i < extraCss.Count; i = i + 1) {
+            bundle.LoadFile(extraCss[i]);
+        }
+        return bundle;
+    }
+
+    // Minimal JSON helpers for PackageGeneratorRunner declarations.json
+    private static int JsonReadStr(string s, int qPos, out string val) {
+        StringBuilder sb = new StringBuilder();
+        int n = s.Length;
+        int i = qPos + 1;
+        int runStart = i;
+        while (i < n) {
+            char c = s[i];
+            if (c == '"') {
+                if (i > runStart) { sb.Append(s.Substring(runStart, i - runStart)); }
+                val = sb.ToString();
+                return i + 1;
+            }
+            if (c == '\\' && i + 1 < n) {
+                if (i > runStart) { sb.Append(s.Substring(runStart, i - runStart)); }
+                char e = s[i + 1];
+                if (e == '"') { sb.Append("\""); }
+                else if (e == '\\') { sb.Append("\\"); }
+                else if (e == '/') { sb.Append("/"); }
+                else if (e == 'n') { sb.Append("\n"); }
+                else if (e == 'r') { sb.Append("\r"); }
+                else if (e == 't') { sb.Append("\t"); }
+                else { sb.Append(s.Substring(i + 1, 1)); }
+                i = i + 2;
+                runStart = i;
+                continue;
+            }
+            i = i + 1;
+        }
+        if (i > runStart) { sb.Append(s.Substring(runStart, i - runStart)); }
+        val = sb.ToString();
+        return n;
+    }
+
+    private static int JsonSkipValue(string s, int pos) {
+        int n = s.Length;
+        while (pos < n && CssValues.IsSpace(s[pos])) { pos = pos + 1; }
+        if (pos >= n) { return n; }
+        char c = s[pos];
+        if (c == '"') { string dummy = ""; return GuiViewGen.JsonReadStr(s, pos, out dummy); }
+        if (c == '{' || c == '[') {
+            char open = c;
+            char close = c == '{' ? '}' : ']';
+            int depth = 1;
+            pos = pos + 1;
+            while (pos < n && depth > 0) {
+                if (s[pos] == '"') { string dummy = ""; pos = GuiViewGen.JsonReadStr(s, pos, out dummy); continue; }
+                if (s[pos] == open) { depth = depth + 1; }
+                else if (s[pos] == close) { depth = depth - 1; }
+                pos = pos + 1;
+            }
+            return pos;
+        }
+        while (pos < n && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && !CssValues.IsSpace(s[pos])) { pos = pos + 1; }
+        return pos;
+    }
+
+    private static int RunAutoGenerator(string metaPath, string genOutPath) {
+        if (!File.Exists(metaPath)) { return 0; }
+        string json = File.ReadAllText(metaPath);
+        List<string> files = new List<string>();
+        List<DeclClassInfo> classes = new List<DeclClassInfo>();
+        bool anyUserMain = false;
+
+        // Parse top-level "files" array
+        int filesKey = json.IndexOf("\"files\":[");
+        if (filesKey >= 0) {
+            int p = filesKey + 9;
+            int n = json.Length;
+            while (p < n && json[p] != ']') {
+                while (p < n && (CssValues.IsSpace(json[p]) || json[p] == ',')) { p = p + 1; }
+                if (p < n && json[p] == '"') {
+                    string fp = "";
+                    p = GuiViewGen.JsonReadStr(json, p, out fp);
+                    files.Add(fp);
+                } else { break; }
+            }
+        }
+
+        // Parse top-level "classes" array
+        int clsKey = json.IndexOf("\"classes\":[");
+        if (clsKey >= 0) {
+            int p = clsKey + 11;
+            int n = json.Length;
+            while (p < n && json[p] != ']') {
+                while (p < n && (CssValues.IsSpace(json[p]) || json[p] == ',')) { p = p + 1; }
+                if (p >= n || json[p] != '{') { break; }
+                int objEnd = GuiViewGen.JsonSkipValue(json, p);
+                string obj = json.Substring(p, objEnd - p);
+                p = objEnd;
+
+                DeclClassInfo info = new DeclClassInfo();
+                int op = 1;
+                int on = obj.Length - 1;
+                while (op < on) {
+                    while (op < on && (CssValues.IsSpace(obj[op]) || obj[op] == ',')) { op = op + 1; }
+                    if (op >= on || obj[op] != '"') { break; }
+                    string k = "";
+                    op = GuiViewGen.JsonReadStr(obj, op, out k);
+                    while (op < on && (CssValues.IsSpace(obj[op]) || obj[op] == ':')) { op = op + 1; }
+                    int vStart = op;
+                    int vEnd = GuiViewGen.JsonSkipValue(obj, op);
+                    string vRaw = obj.Substring(vStart, vEnd - vStart).Trim();
+                    op = vEnd;
+
+                    if (k == "name" && vRaw.StartsWith("\"")) { GuiViewGen.JsonReadStr(vRaw, 0, out info.Name); }
+                    else if (k == "ns" && vRaw.StartsWith("\"")) { GuiViewGen.JsonReadStr(vRaw, 0, out info.Ns); }
+                    else if (k == "from_package") { info.FromPackage = vRaw == "true"; }
+                    else if (k == "from_stdlib") { info.FromStdlib = vRaw == "true"; }
+                    else if (k == "file") {
+                        int fIdx = -1;
+                        if (CssValues.TryParseInt(vRaw, out fIdx) && fIdx >= 0 && fIdx < files.Count) {
+                            info.FilePath = files[fIdx];
+                        }
+                    } else if (k == "methods") {
+                        if (vRaw.Contains("\"name\":\"Main\"")) { info.HasMain = true; }
+                    }
+                }
+                if (info.HasMain && !info.FromStdlib && !info.FilePath.Replace("\\", "/").Contains("/src/Zan/Gui/")) { anyUserMain = true; }
+                classes.Add(info);
+            }
+        }
+
+        string guiRoot = GuiViewGen.ResolveGuiRoot();
+        Dictionary<string, CssBundle> dirBundles = new Dictionary<string, CssBundle>();
+        List<string> appDirs = new List<string>();
+        StringBuilder outSb = new StringBuilder();
+        string entryViewName = "";
+        string entryViewNs = "";
+        int generatedViews = 0;
+
+        // Note: In a single generated .zan file, wrap each namespace block with braces
+        // so multiple namespaces (e.g. Zan.Gui.Demo + Zan.Gui.Tests + Zan.Gui.Generated) coexist cleanly!
+        outSb.Append("// 由 zan-gui-gen 自动生成（zanc 原生包级生成器），零 Python 脚本依赖。\n");
+        outSb.Append("using Zan.Gui;\nusing Zan.Gui.Core;\nusing Zan.Gui.Render;\n\n");
+
+        for (int i = 0; i < classes.Count; i = i + 1) {
+            DeclClassInfo ci = classes[i];
+            if (ci.FromStdlib || ci.FilePath.Length == 0 || ci.Name.Length == 0) { continue; }
+            string dir = Path.GetDirectoryName(Path.GetFullPath(ci.FilePath)) ?? ".";
+            string htmlPath = Path.Combine(dir, ci.Name + ".html");
+            if (!File.Exists(htmlPath)) { continue; }
+
+            if (!dirBundles.ContainsKey(dir)) {
+                dirBundles[dir] = GuiViewGen.BuildDirBundle(guiRoot, dir, new List<string>());
+                appDirs.Add(dir);
+            }
+            CssBundle bundle = dirBundles[dir];
+
+            string ns = ci.Ns.Length > 0 ? ci.Ns : "Zan.Gui.App";
+            string viewCode = GuiViewGen.GenerateView(htmlPath, bundle, ns, ci.Name);
+            // Convert file-scoped namespace to block-scoped namespace for multi-view single-file output
+            int clsStart = viewCode.IndexOf("public partial class ");
+            if (clsStart >= 0) {
+                outSb.Append("namespace " + ns + " {\n");
+                outSb.Append(viewCode.Substring(clsStart, viewCode.Length - clsStart));
+                outSb.Append("}\n\n");
+                generatedViews = generatedViews + 1;
+                if (entryViewName.Length == 0 || ci.Name == "MainWindow") {
+                    entryViewName = ci.Name;
+                    entryViewNs = ns;
+                }
+            }
+        }
+
+        if (generatedViews == 0) {
+            File.WriteAllText(genOutPath, "");
+            return 0;
+        }
+
+        if (!anyUserMain && entryViewName.Length > 0) {
+            Dictionary<string, string> catalog = GuiViewGen.LoadIconCatalog(guiRoot);
+            List<string> usedIcons = GuiViewGen.CollectUsedIcons(guiRoot, appDirs, catalog);
+            string iconsCode = GuiViewGen.GeneratePrunedIcons(usedIcons, catalog);
+            int icStart = iconsCode.IndexOf("public static class PrunedIcons");
+            if (icStart >= 0) {
+                outSb.Append("namespace Zan.Gui.Generated {\n");
+                outSb.Append(iconsCode.Substring(icStart, iconsCode.Length - icStart));
+                outSb.Append("}\n\n");
+            }
+            outSb.Append("namespace Zan.Gui.Generated {\n");
+            outSb.Append("    public static class Entry {\n");
+            outSb.Append("        public static void Main() {\n");
+            outSb.Append("            VectorPath.SetIconResolver(PrunedIcons.TryGetPath);\n");
+            outSb.Append("            WindowRuntime.Run(new " + entryViewNs + "." + entryViewName + "());\n");
+            outSb.Append("        }\n");
+            outSb.Append("    }\n");
+            outSb.Append("}\n");
+        }
+
+        File.WriteAllText(genOutPath, outSb.ToString());
+        return 0;
+    }
+
+    public static int Main(string[] args) {
+        // zanc PackageGeneratorRunner protocol: --generate auto <metaPath> <genOutPath>
+        if (args.Length >= 4 && args[0] == "--generate") {
+            return GuiViewGen.RunAutoGenerator(args[2], args[3]);
+        }
+
+        List<string> posArgs = new List<string>();
+        List<string> extraCss = new List<string>();
+        bool emitEntry = true;
+        bool fullIcons = false;
+        for (int i = 0; i < args.Length; i = i + 1) {
+            string arg = args[i];
+            if (arg == "--no-entry") { emitEntry = false; }
+            else if (arg == "--full-icons") { fullIcons = true; }
+            else if (arg == "--css" && i + 1 < args.Length) {
+                i = i + 1;
+                extraCss.Add(Path.GetFullPath(args[i]));
+            } else if (!arg.StartsWith("-")) {
+                posArgs.Add(arg);
+            }
+        }
+
+        string guiRoot = GuiViewGen.ResolveGuiRoot();
+        string viewsDir = posArgs.Count > 0 ? Path.GetFullPath(posArgs[0]) : Path.Combine(guiRoot, "examples/demo");
+        string genDir = posArgs.Count > 1 ? Path.GetFullPath(posArgs[1]) : Path.Combine(guiRoot, "build/generated/demo");
+        string ns = posArgs.Count > 2 ? posArgs[2] : "Zan.Gui.Demo";
+
+        if (!Directory.Exists(genDir)) { Directory.CreateDirectory(genDir); }
+        CssBundle bundle = GuiViewGen.BuildDirBundle(guiRoot, viewsDir, extraCss);
+
+        List<string> htmlFiles = Directory.GetFiles(viewsDir, "*.html", false);
+        htmlFiles.Sort();
+        if (htmlFiles.Count == 0) {
+            Console.WriteLine("No .html views found in " + viewsDir);
+            return 1;
+        }
+
+        for (int i = 0; i < htmlFiles.Count; i = i + 1) {
+            string hp = htmlFiles[i];
+            string stem = Path.GetFileNameWithoutExtension(hp);
+            string outPath = Path.Combine(genDir, stem + ".g.zan");
+            File.WriteAllText(outPath, GuiViewGen.GenerateView(hp, bundle, ns, ""));
+            Console.WriteLine("Generated " + outPath);
+        }
+
+        if (emitEntry) {
+            if (!fullIcons) {
+                Dictionary<string, string> catalog = GuiViewGen.LoadIconCatalog(guiRoot);
+                List<string> appDirs = new List<string>();
+                appDirs.Add(viewsDir);
+                List<string> usedIcons = GuiViewGen.CollectUsedIcons(guiRoot, appDirs, catalog);
+                string iconsPath = Path.Combine(genDir, "PrunedIcons.g.zan");
+                File.WriteAllText(iconsPath, GuiViewGen.GeneratePrunedIcons(usedIcons, catalog));
+                Console.WriteLine("Generated " + iconsPath + " (" + Convert.ToString(usedIcons.Count) + "/" + Convert.ToString(catalog.Count) + " icons)");
+            }
+            string entryView = File.Exists(Path.Combine(viewsDir, "MainWindow.html"))
+                ? "MainWindow"
+                : Path.GetFileNameWithoutExtension(htmlFiles[0]);
+            string entryPath = Path.Combine(genDir, "Entry.g.zan");
+            File.WriteAllText(entryPath, GuiViewGen.GenerateEntry(entryView, ns, fullIcons));
+            Console.WriteLine("Generated " + entryPath);
+        }
+        return 0;
+    }
+}
