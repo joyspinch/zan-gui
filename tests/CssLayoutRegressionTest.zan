@@ -1,8 +1,30 @@
 using System;
 using Zan.Gui;
 using Zan.Gui.Core;
+using Zan.Gui.Render;
 
 namespace Zan.Gui.Tests;
+
+internal class DoubleScaleWidget : CustomWidget {
+    internal int MeasuredWidth;
+    internal double MeasuredScale;
+    internal int PaintedW;
+    internal int PaintedH;
+    internal double PaintedScale;
+
+    public override int MeasureHeight(int maxWidthPx, double scale) {
+        this.MeasuredWidth = maxWidthPx;
+        this.MeasuredScale = scale;
+        return (int)(64.0 * scale);
+    }
+
+    public override void Paint(PaintContext ctx, Theme theme, int x, int y, int w, int h, double scale) {
+        this.PaintedW = w;
+        this.PaintedH = h;
+        this.PaintedScale = scale;
+        ctx.FillRect(x, y, w, h, theme.Surface);
+    }
+}
 
 // CSS 标准语义布局与主题回归测试：
 // 1. Column Flex 无 80px 硬编码保底 + MinHeightPx/MaxHeightPx + WidthPct/HeightPct 单次计算 + padding:0 不被覆盖
@@ -217,8 +239,108 @@ internal static class CssLayoutRegressionTest {
             Console.WriteLine("FAIL TestThemeDensityTokens theme mismatch");
             return false;
         }
+        if (th.IsDark() || th.Name != "浅色") {
+            Console.WriteLine("FAIL TestThemeDensityTokens default theme should be light");
+            return false;
+        }
         if (NodeMeasure.ThemeControlH("sm") != 26 || NodeMeasure.ThemeControlH("md") != 32 || NodeMeasure.ThemeControlH("lg") != 38) {
             Console.WriteLine("FAIL TestThemeDensityTokens NodeMeasure mismatch");
+            return false;
+        }
+        string[] keys = BuiltinThemes.Keys();
+        if (keys.Length < 2 || keys[0] != "porcelain" || keys[1] != "obsidian") {
+            Console.WriteLine("FAIL TestThemeDensityTokens BuiltinThemes order mismatch");
+            return false;
+        }
+        Window w = new Window();
+        if (w.ActiveThemeKey != "porcelain" || w.Theme.IsDark()) {
+            Console.WriteLine("FAIL TestThemeDensityTokens Window default theme mismatch");
+            return false;
+        }
+        FramePacket pkt = new FramePacket(600, 400, 100, w.Theme);
+        TitleBar.Emit(w, pkt, 600, 100);
+        bool animHitOk = false;
+        bool skinHitOk = false;
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion h = pkt.Hits[i];
+            if (h.Kind == HitKind.Click && h.SlotId == Window.SysSlotAnimToggle) {
+                animHitOk = h.W == 24 && h.H == 24;
+            }
+            if (h.Kind == HitKind.Click && h.SlotId == Window.SysSlotSkinDrawer) {
+                skinHitOk = h.W == 24 && h.H == 24;
+            }
+        }
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd c = pkt.Cmds[i];
+            if (c.Kind == DrawCmdKind.DrawText && (c.Text == "皮肤" || c.Text == "动效" || c.Text == "静态")) {
+                Console.WriteLine("FAIL TestThemeDensityTokens titlebar pills should be icon-only, found text: " + c.Text);
+                return false;
+            }
+        }
+        if (!animHitOk || !skinHitOk) {
+            Console.WriteLine("FAIL TestThemeDensityTokens titlebar icon hits mismatch");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TestIconsCustomWidgetAndTabsCompat() {
+        // 6a. Programmatic apps without zan-gui-gen PrunedIcons still resolve Tabler icons via IconCatalog,
+        //     and unknown icon names return "" rather than raw strings (which used to draw 1px dots).
+        VectorPath.SetIconResolver(null);
+        string fp = VectorPath.ResolveIcon("file-plus");
+        if (fp == null || fp.Length < 4 || (fp[0] != 'M' && fp[0] != 'm')) {
+            Console.WriteLine("FAIL TestIconsCustomWidgetAndTabsCompat 6a icon fallback: " + (fp != null ? fp : "<null>"));
+            return false;
+        }
+        string unk = VectorPath.ResolveIcon("nonexistent-icon-xyz");
+        if (unk != "") {
+            Console.WriteLine("FAIL TestIconsCustomWidgetAndTabsCompat 6a unknown icon should be empty, got: " + unk);
+            return false;
+        }
+
+        // 6b. CustomWidget subclass overriding (..., double scale) dispatches from int-scale MeasureHeight / Paint.
+        DoubleScaleWidget dw = new DoubleScaleWidget();
+        Node customNode = new Node(NodeKind.Custom);
+        customNode.Widget = dw;
+        Node root = new Node(NodeKind.Column);
+        customNode.Flex = 1;
+        root.Add(customNode);
+        int mh = customNode.MeasureHeight(300, 200);
+        if (mh != 128 || dw.MeasuredWidth != 300 || dw.MeasuredScale < 1.99 || dw.MeasuredScale > 2.01) {
+            Console.WriteLine("FAIL TestIconsCustomWidgetAndTabsCompat 6b measure: mh=" + mh.ToString());
+            return false;
+        }
+        LayoutEngine.Layout(root, 0, 0, 400, 300, 200);
+        Theme th = new Theme();
+        FramePacket pkt = FramePacket.Build(root, 400, 300, 200, th, -1, 0);
+        if (dw.PaintedW != 400 || dw.PaintedH != 300 || dw.PaintedScale < 1.99 || dw.PaintedScale > 2.01 || pkt.Cmds.Count == 0) {
+            Console.WriteLine("FAIL TestIconsCustomWidgetAndTabsCompat 6b paint: w=" + dw.PaintedW.ToString() + " h=" + dw.PaintedH.ToString());
+            return false;
+        }
+
+        // 6c. Addable / single-tab Tabs bar uses content width instead of stretching across the whole Flex strip.
+        Node tabRow = new Node(NodeKind.Row);
+        Node tabs = new Node(NodeKind.Tabs);
+        tabs.SlotId = 1;
+        tabs.Flex = 1;
+        tabs.Size = "sm";
+        tabs.Addable = true;
+        tabs.Closable = false;
+        tabs.Items.Add("画布 1");
+        tabRow.Add(tabs);
+        LayoutEngine.Layout(tabRow, 0, 0, 400, 34, 100);
+        FramePacket tabPkt = FramePacket.Build(tabRow, 400, 34, 100, th, -1, 0);
+        int tabHitW = -1;
+        for (int i = 0; i < tabPkt.Hits.Count; i = i + 1) {
+            HitRegion hr = tabPkt.Hits[i];
+            if (hr.Kind == HitKind.TabItem && hr.ItemIndex == 0) {
+                tabHitW = hr.W;
+                break;
+            }
+        }
+        if (tabHitW <= 0 || tabHitW >= 200) {
+            Console.WriteLine("FAIL TestIconsCustomWidgetAndTabsCompat 6c tab stretched: tabHitW=" + tabHitW.ToString());
             return false;
         }
         return true;
@@ -230,7 +352,8 @@ internal static class CssLayoutRegressionTest {
         if (!TestOverflowScrollSemantics()) { return false; }
         if (!TestGridTracksAndSpan()) { return false; }
         if (!TestThemeDensityTokens()) { return false; }
-        Console.WriteLine("PASS: CssLayoutRegressionTest (ColumnFlex+Pct+Pad0+RowShrink+Stretch+Margin+Overflow+GridTracksSpan+ThemeDensity=OK)");
+        if (!TestIconsCustomWidgetAndTabsCompat()) { return false; }
+        Console.WriteLine("PASS: CssLayoutRegressionTest (ColumnFlex+Pct+Pad0+RowShrink+Stretch+Margin+Overflow+GridTracksSpan+ThemeDensity+IconsCustomWidgetTabs=OK)");
         return true;
     }
 }
