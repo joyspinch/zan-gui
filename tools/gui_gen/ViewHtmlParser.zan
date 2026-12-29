@@ -18,6 +18,9 @@ public class ViewHtmlParser {
     public string WinTitle = "Zan Window";
     public int WinWidth = 520;
     public int WinHeight = 340;
+    public bool HasWinTitle = false;
+    public bool HasWinWidth = false;
+    public bool HasWinHeight = false;
     public List<ViewNode> Nodes = new List<ViewNode>();
     public List<int> Stack = new List<int>();
     public List<string> LinkedCss = new List<string>();
@@ -27,18 +30,40 @@ public class ViewHtmlParser {
     public bool TitleBarHidePills = false;
 
     private bool _inStyle = false;
+    private bool _inTitle = false;
+    private string _titleBuf = "";
+    private bool _inOption = false;
+    private string _optionBuf = "";
     private static Dictionary<string, KindEntry>? _kindMap;
 
     private static Dictionary<string, KindEntry> GetKindMap() {
         Dictionary<string, KindEntry>? cached = ViewHtmlParser._kindMap;
         if (cached != null) { return cached; }
         Dictionary<string, KindEntry> m = new Dictionary<string, KindEntry>();
+        m["body|"] = new KindEntry(1, "NodeKind.Column");
+        m["div|"] = new KindEntry(1, "NodeKind.Column");
         m["div|column"] = new KindEntry(1, "NodeKind.Column");
         m["div|row"] = new KindEntry(2, "NodeKind.Row");
         m["div|card"] = new KindEntry(3, "NodeKind.Card");
+        m["row|"] = new KindEntry(2, "NodeKind.Row");
+        m["flex|"] = new KindEntry(1, "NodeKind.Column");
+        m["flex|column"] = new KindEntry(1, "NodeKind.Column");
+        m["flex|row"] = new KindEntry(2, "NodeKind.Row");
+        m["card|"] = new KindEntry(3, "NodeKind.Card");
+        m["zan-panel|"] = new KindEntry(3, "NodeKind.Card");
+        m["form-group|"] = new KindEntry(3, "NodeKind.Card");
+        m["form-item|"] = new KindEntry(2, "NodeKind.Row");
+        m["scrollcolumn|"] = new KindEntry(21, "NodeKind.Scroll");
+        m["pagetools|"] = new KindEntry(2, "NodeKind.Row");
+        m["h1|"] = new KindEntry(4, "NodeKind.Heading");
         m["h2|"] = new KindEntry(4, "NodeKind.Heading");
+        m["h3|"] = new KindEntry(4, "NodeKind.Heading");
         m["p|"] = new KindEntry(5, "NodeKind.Text");
         m["p|muted"] = new KindEntry(6, "NodeKind.Muted");
+        m["label|"] = new KindEntry(5, "NodeKind.Text");
+        m["span|"] = new KindEntry(5, "NodeKind.Text");
+        m["code|"] = new KindEntry(5, "NodeKind.Text");
+        m["pre|"] = new KindEntry(5, "NodeKind.Text");
         m["button|"] = new KindEntry(7, "NodeKind.Button");
         m["button|primary"] = new KindEntry(8, "NodeKind.PrimaryButton");
         m["pulse|"] = new KindEntry(9, "NodeKind.Pulse");
@@ -46,12 +71,16 @@ public class ViewHtmlParser {
         m["list|"] = new KindEntry(11, "NodeKind.List");
         m["checkbox|"] = new KindEntry(12, "NodeKind.Checkbox");
         m["switch|"] = new KindEntry(13, "NodeKind.Switch");
+        m["zan-switch|"] = new KindEntry(13, "NodeKind.Switch");
         m["progress|"] = new KindEntry(14, "NodeKind.Progress");
         m["tabs|"] = new KindEntry(15, "NodeKind.Tabs");
+        m["zan-tabs|"] = new KindEntry(15, "NodeKind.Tabs");
         m["badge|"] = new KindEntry(16, "NodeKind.Badge");
         m["hr|"] = new KindEntry(17, "NodeKind.Divider");
+        m["divider|"] = new KindEntry(17, "NodeKind.Divider");
         m["widget|"] = new KindEntry(18, "NodeKind.Custom");
         m["native-view|"] = new KindEntry(19, "NodeKind.NativeView");
+        m["webviewbox|"] = new KindEntry(19, "NodeKind.NativeView");
         m["input-box|"] = new KindEntry(20, "NodeKind.InputBox");
         m["div|input-box"] = new KindEntry(20, "NodeKind.InputBox");
         m["scroll|"] = new KindEntry(21, "NodeKind.Scroll");
@@ -66,8 +95,13 @@ public class ViewHtmlParser {
         m["password|"] = new KindEntry(30, "NodeKind.Password");
         m["slider|"] = new KindEntry(31, "NodeKind.Slider");
         m["select|"] = new KindEntry(32, "NodeKind.Select");
+        m["selectbox|"] = new KindEntry(32, "NodeKind.Select");
+        m["flowselect|"] = new KindEntry(32, "NodeKind.Select");
         m["radio|"] = new KindEntry(33, "NodeKind.RadioGroup");
+        m["radio-group|"] = new KindEntry(33, "NodeKind.RadioGroup");
+        m["zan-radio-group|"] = new KindEntry(33, "NodeKind.RadioGroup");
         m["stepper|"] = new KindEntry(34, "NodeKind.Stepper");
+        m["spin|"] = new KindEntry(34, "NodeKind.Stepper");
         m["table|"] = new KindEntry(35, "NodeKind.Table");
         m["tree|"] = new KindEntry(36, "NodeKind.Tree");
         m["menubar|"] = new KindEntry(37, "NodeKind.MenuBar");
@@ -98,6 +132,7 @@ public class ViewHtmlParser {
         m["result|"] = new KindEntry(58, "NodeKind.Result");
         m["descriptions|"] = new KindEntry(59, "NodeKind.Descriptions");
         m["link|"] = new KindEntry(60, "NodeKind.Link");
+        m["a|"] = new KindEntry(60, "NodeKind.Link");
         m["popover|"] = new KindEntry(61, "NodeKind.Popover");
         m["progress-circle|"] = new KindEntry(62, "NodeKind.ProgressCircle");
         m["ribbon|"] = new KindEntry(63, "NodeKind.Ribbon");
@@ -137,13 +172,14 @@ public class ViewHtmlParser {
     }
 
     public static bool IsVoidTag(string tag) {
-        return tag == "input" || tag == "hr" || tag == "progress" || tag == "tabs" || tag == "widget" ||
-               tag == "native-view" || tag == "spacer" || tag == "toast" || tag == "image" || tag == "textarea" ||
-               tag == "password" || tag == "slider" || tag == "select" || tag == "radio" || tag == "stepper" ||
-               tag == "table" || tag == "tree" || tag == "menubar" || tag == "breadcrumb" || tag == "pagination" ||
-               tag == "steps" || tag == "timeline" || tag == "spinner" || tag == "skeleton" || tag == "rating" ||
-               tag == "icon" || tag == "context-menu" || tag == "segmented" || tag == "checkbox-group" ||
-               tag == "colorpicker" || tag == "color-picker" || tag == "datepicker" || tag == "date-picker" ||
+        return tag == "input" || tag == "hr" || tag == "meta" || tag == "br" || tag == "img" ||
+               tag == "widget" || tag == "native-view" || tag == "spacer" || tag == "toast" ||
+               tag == "image" || tag == "password" || tag == "slider" || tag == "radio" ||
+               tag == "stepper" || tag == "table" || tag == "tree" || tag == "menubar" ||
+               tag == "breadcrumb" || tag == "pagination" || tag == "steps" || tag == "timeline" ||
+               tag == "spinner" || tag == "skeleton" || tag == "rating" || tag == "icon" ||
+               tag == "context-menu" || tag == "segmented" || tag == "checkbox-group" ||
+               tag == "colorpicker" || tag == "color-picker" || tag == "datepicker" ||
                tag == "empty" || tag == "result" || tag == "descriptions" || tag == "progress-circle" ||
                tag == "ribbon" || tag == "statusbar" || tag == "status-bar" || tag == "transfer" ||
                tag == "upload" || tag == "timepicker" || tag == "time-picker" || tag == "calendar" ||
@@ -188,12 +224,23 @@ public class ViewHtmlParser {
     }
 
     private void HandleStartTag(string tag, Dictionary<string, string> attrs, bool selfClosing) {
+        if (tag == "html" || tag == "head" || tag == "meta") { return; }
+        if (tag == "title") {
+            this._inTitle = !selfClosing;
+            this._titleBuf = "";
+            return;
+        }
+        if (tag == "option") {
+            this._inOption = !selfClosing;
+            this._optionBuf = "";
+            return;
+        }
         if (tag == "window") {
-            if (attrs.ContainsKey("title")) { this.WinTitle = ViewHtmlParser.GetMapVal(attrs, "title"); }
+            if (attrs.ContainsKey("title")) { this.WinTitle = ViewHtmlParser.GetMapVal(attrs, "title"); this.HasWinTitle = true; }
             int w = 0;
-            if (attrs.ContainsKey("width") && CssValues.TryParseInt(ViewHtmlParser.GetMapVal(attrs, "width"), out w)) { this.WinWidth = w; }
+            if (attrs.ContainsKey("width") && CssValues.TryParseInt(ViewHtmlParser.GetMapVal(attrs, "width"), out w)) { this.WinWidth = w; this.HasWinWidth = true; }
             int h = 0;
-            if (attrs.ContainsKey("height") && CssValues.TryParseInt(ViewHtmlParser.GetMapVal(attrs, "height"), out h)) { this.WinHeight = h; }
+            if (attrs.ContainsKey("height") && CssValues.TryParseInt(ViewHtmlParser.GetMapVal(attrs, "height"), out h)) { this.WinHeight = h; this.HasWinHeight = true; }
             return;
         }
         if (tag == "link" && ViewHtmlParser.GetMapVal(attrs, "rel").ToLower() == "stylesheet") {
@@ -335,15 +382,30 @@ public class ViewHtmlParser {
             return;
         }
 
-        Dictionary<string, KindEntry> km = ViewHtmlParser.GetKindMap();
-        List<string> clsTokens = CssValues.SplitWhitespace(ViewHtmlParser.GetMapVal(attrs, "class"));
         KindEntry? matched = null;
-        for (int i = 0; i < clsTokens.Count; i = i + 1) {
-            string k = tag + "|" + clsTokens[i];
-            if (km.ContainsKey(k)) { matched = km[k]; break; }
-        }
-        if (matched == null && km.ContainsKey(tag + "|")) {
-            matched = km[tag + "|"];
+        if (tag == "input") {
+            string itype = ViewHtmlParser.GetMapVal(attrs, "type").ToLower();
+            if (itype == "checkbox" || itype == "radio") {
+                matched = new KindEntry(12, "NodeKind.Checkbox");
+            } else if (itype == "password") {
+                matched = new KindEntry(30, "NodeKind.Password");
+            } else if (itype == "range") {
+                matched = new KindEntry(31, "NodeKind.Slider");
+            } else if (itype == "color") {
+                matched = new KindEntry(55, "NodeKind.ColorPicker");
+            } else {
+                matched = new KindEntry(10, "NodeKind.Input");
+            }
+        } else {
+            Dictionary<string, KindEntry> km = ViewHtmlParser.GetKindMap();
+            List<string> clsTokens = CssValues.SplitWhitespace(ViewHtmlParser.GetMapVal(attrs, "class"));
+            for (int i = 0; i < clsTokens.Count; i = i + 1) {
+                string k = tag + "|" + clsTokens[i];
+                if (km.ContainsKey(k)) { matched = km[k]; break; }
+            }
+            if (matched == null && km.ContainsKey(tag + "|")) {
+                matched = km[tag + "|"];
+            }
         }
         if (matched == null) {
             Console.WriteLine("Unsupported tag/class: <" + tag + " class='" + ViewHtmlParser.GetMapVal(attrs, "class") + "'>");
@@ -368,7 +430,23 @@ public class ViewHtmlParser {
 
     private void HandleEndTag(string tag) {
         if (tag == "style") { this._inStyle = false; return; }
-        if (tag == "window" || ViewHtmlParser.IsVoidTag(tag)) { return; }
+        if (tag == "title") {
+            this._inTitle = false;
+            string t = this._titleBuf.Trim();
+            if (t.Length > 0) { this.WinTitle = t; this.HasWinTitle = true; }
+            return;
+        }
+        if (tag == "option") {
+            this._inOption = false;
+            string opt = this._optionBuf.Trim();
+            if (opt.Length > 0 && this.Stack.Count > 0) {
+                ViewNode parent = this.Nodes[this.Stack[this.Stack.Count - 1]];
+                string cur = parent.GetAttr("items");
+                parent.Attrs["items"] = cur.Length > 0 ? (cur + "|" + opt) : opt;
+            }
+            return;
+        }
+        if (tag == "html" || tag == "head" || tag == "meta" || tag == "window" || ViewHtmlParser.IsVoidTag(tag)) { return; }
         if (tag == "link" && (this.Stack.Count == 0 || this.Nodes[this.Stack[this.Stack.Count - 1]].Tag != "link")) { return; }
         if (tag == "stat") {
             if (this.Stack.Count >= 2) {
@@ -380,14 +458,72 @@ public class ViewHtmlParser {
         if (tag == "titlebar") {
             this.TitleBarEndIdx = this.Nodes.Count;
         }
-        if (this.Stack.Count > 0) {
-            this.Stack.RemoveAt(this.Stack.Count - 1);
+        // Safe pop: only pop if tag matches stack top (or unwind to matching tag if found)
+        for (int si = this.Stack.Count - 1; si >= 0; si = si - 1) {
+            if (this.Nodes[this.Stack[si]].Tag == tag) {
+                while (this.Stack.Count > si) {
+                    this.Stack.RemoveAt(this.Stack.Count - 1);
+                }
+                return;
+            }
+        }
+    }
+
+    private void ExpandTabPanels() {
+        // Wrap <zan-tabs> / <tabs> that contain data-child-tab children into a Column wrapper
+        // with [0]=Tabs header (inheriting id/data-options/items/bind/@select) and [1..]=tab panels.
+        int i = 0;
+        while (i < this.Nodes.Count) {
+            ViewNode nd = this.Nodes[i];
+            if (nd.KindId == 15) {
+                bool hasPanels = false;
+                for (int j = i + 1; j < this.Nodes.Count; j = j + 1) {
+                    if (this.Nodes[j].ParentIdx == i && this.Nodes[j].HasAttr("data-child-tab")) {
+                        hasPanels = true;
+                        break;
+                    }
+                }
+                if (hasPanels) {
+                    Dictionary<string, string> wrapAttrs = new Dictionary<string, string>();
+                    string[] layoutKeys = new string[] { "flex", "height", "style", "class", "gap", "pad" };
+                    for (int k = 0; k < layoutKeys.Length; k = k + 1) {
+                        string lk = layoutKeys[k];
+                        if (nd.HasAttr(lk)) { wrapAttrs[lk] = nd.GetAttr(lk); }
+                    }
+                    if (!wrapAttrs.ContainsKey("gap")) { wrapAttrs["gap"] = "6"; }
+
+                    Dictionary<string, string> tabAttrs = new Dictionary<string, string>();
+                    foreach (string k in nd.Attrs) {
+                        if (k == "flex" || k == "height" || k == "style" || k == "pad" || k == "gap") { continue; }
+                        tabAttrs[k] = nd.Attrs[k];
+                    }
+                    tabAttrs["_tab_host"] = Convert.ToString(i);
+
+                    ViewNode wrapper = new ViewNode("div", 1, "NodeKind.Column", nd.ParentIdx, wrapAttrs);
+                    ViewNode tabBar = new ViewNode(nd.Tag, 15, "NodeKind.Tabs", i, tabAttrs);
+                    this.Nodes[i] = wrapper;
+
+                    // Insert tabBar at i + 1 and shift all ParentIdx > i by +1
+                    List<ViewNode> updated = new List<ViewNode>();
+                    for (int k = 0; k <= i; k = k + 1) { updated.Add(this.Nodes[k]); }
+                    updated.Add(tabBar);
+                    for (int k = i + 1; k < this.Nodes.Count; k = k + 1) {
+                        ViewNode cur = this.Nodes[k];
+                        if (cur.ParentIdx > i) { cur.ParentIdx = cur.ParentIdx + 1; }
+                        updated.Add(cur);
+                    }
+                    this.Nodes = updated;
+                    i = i + 2;
+                    continue;
+                }
+            }
+            i = i + 1;
         }
     }
 
     private static string DecodeHtmlEntities(string s) {
         if (!s.Contains("&")) { return s; }
-        return s.Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&#39;", "'");
+        return s.Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&#39;", "'").Replace("&nbsp;", " ");
     }
 
     public void Parse(string html) {
@@ -412,14 +548,18 @@ public class ViewHtmlParser {
             int lt = html.IndexOf('<', i);
             if (lt < 0) {
                 string txt = ViewHtmlParser.DecodeHtmlEntities(html.Substring(i, n - i));
-                if (this.Stack.Count > 0 && txt.Trim().Length > 0) {
+                if (this._inTitle) { this._titleBuf = this._titleBuf + txt; }
+                else if (this._inOption) { this._optionBuf = this._optionBuf + txt; }
+                else if (this.Stack.Count > 0 && txt.Trim().Length > 0) {
                     this.Nodes[this.Stack[this.Stack.Count - 1]].TextParts.Add(txt);
                 }
                 break;
             }
             if (lt > i) {
                 string txt = ViewHtmlParser.DecodeHtmlEntities(html.Substring(i, lt - i));
-                if (this.Stack.Count > 0 && txt.Trim().Length > 0) {
+                if (this._inTitle) { this._titleBuf = this._titleBuf + txt; }
+                else if (this._inOption) { this._optionBuf = this._optionBuf + txt; }
+                else if (this.Stack.Count > 0 && txt.Trim().Length > 0) {
                     this.Nodes[this.Stack[this.Stack.Count - 1]].TextParts.Add(txt);
                 }
             }
@@ -501,5 +641,6 @@ public class ViewHtmlParser {
             }
             i = p;
         }
+        this.ExpandTabPanels();
     }
 }
