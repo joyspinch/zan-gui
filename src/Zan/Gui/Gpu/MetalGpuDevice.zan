@@ -7,10 +7,13 @@ namespace Zan.Gui.Gpu;
 // macOS Apple Metal 真硬件上屏渲染管线（纯运行时 dlopen 探测，零 #if、零外部依赖）：
 // - 启动即实时编译内联 MSL 2D UI SDF 着色器（圆角矩形/渐变/边框/圆形/阴影/聚光灯/硬件裁剪）
 // - 构建 MTLRenderPipelineState（BGRA8Unorm + Alpha 混合）
-// - 复用零分配 MTLBuffer 上传 GpuQuad 实例流与视口 Uniform
-// - 窗口句柄为真实 NSWindow 时自动挂载 CAMetalLayer 并执行 nextDrawable -> RenderEncoder -> drawPrimitives(instanced) -> presentDrawable -> commit
+// - 三缓冲环形 MTLBuffer（FrameSlots=3）上传 GpuQuad 实例流与视口 Uniform，消除异步 commit 下的 CPU-GPU 覆写竞争
+// - 预缓存全部热路径 ObjC Selector 与 Class 指针（零每帧 malloc/sel_registerName）
+// - 纹理图集按脏行区间增量 replaceRegion 上传，避免每新增字形重传整张 4 MiB 纹理
+// - 窗口句柄为真实 NSWindow 时自动挂载 CAMetalLayer 并仅在尺寸变化时更新 drawableSize
 // - 无头测试环境（Mock 句柄）自动走真实 Metal 管线编译 + Buffer 上传 + CommandBuffer 提交路径并安全零泄漏释放
 public class MetalGpuDevice : IGpuDevice {
+    private const int FrameSlots = 3;
     private bool initialized;
     private nint mtlDevice;
     private nint cmdQueue;
@@ -18,13 +21,15 @@ public class MetalGpuDevice : IGpuDevice {
     private nint fnVert;
     private nint fnFrag;
     private nint pipelineState;
-    private nint quadBuffer;
-    private int quadBufferBytes;
-    private nint viewportBuffer;
+    private nint[] quadBuffers = new nint[3];
+    private int[] quadBufferBytes = new int[3];
+    private nint[] viewportBuffers = new nint[3];
+    private int frameSlot;
     private nint atlasTexture;
     private nint regionScratch;
     private int uploadedAtlasVer = -1;
     private Dictionary<nint, nint> windowLayers = new Dictionary<nint, nint>();
+    private Dictionary<nint, long> windowSizes = new Dictionary<nint, long>();
     private nint activeLayer;
 
     private nint fnCreateDevice;
@@ -33,6 +38,31 @@ public class MetalGpuDevice : IGpuDevice {
     private nint fnMsgSend;
     private nint fnPoolPush;
     private nint fnPoolPop;
+
+    // 预缓存热路径 Selector 与 Class，避免每帧重复 Marshal + sel_registerName / objc_getClass
+    private nint selRelease;
+    private nint selNewBuffer;
+    private nint selContents;
+    private nint selCommandBuffer;
+    private nint selNextDrawable;
+    private nint selTexture;
+    private nint selRenderPassDescriptor;
+    private nint selColorAttachments;
+    private nint selObjectAtIndexedSubscript;
+    private nint selSetTexture;
+    private nint selSetLoadAction;
+    private nint selSetStoreAction;
+    private nint selRenderCommandEncoder;
+    private nint selSetRenderPipelineState;
+    private nint selSetVertexBuffer;
+    private nint selSetFragmentTexture;
+    private nint selDrawPrimitives;
+    private nint selEndEncoding;
+    private nint selPresentDrawable;
+    private nint selCommit;
+    private nint selSetDrawableSize;
+    private nint selReplaceRegion;
+    private nint clsRenderPassDescriptor;
 
     public int SubmittedFrames;
     public int PresentedDrawables;
@@ -192,6 +222,32 @@ public class MetalGpuDevice : IGpuDevice {
         finally { Marshal.FreeHGlobal(p); }
     }
 
+    private void CacheHotSelectors() {
+        this.selRelease = this.Sel("release");
+        this.selNewBuffer = this.Sel("newBufferWithLength:options:");
+        this.selContents = this.Sel("contents");
+        this.selCommandBuffer = this.Sel("commandBuffer");
+        this.selNextDrawable = this.Sel("nextDrawable");
+        this.selTexture = this.Sel("texture");
+        this.selRenderPassDescriptor = this.Sel("renderPassDescriptor");
+        this.selColorAttachments = this.Sel("colorAttachments");
+        this.selObjectAtIndexedSubscript = this.Sel("objectAtIndexedSubscript:");
+        this.selSetTexture = this.Sel("setTexture:");
+        this.selSetLoadAction = this.Sel("setLoadAction:");
+        this.selSetStoreAction = this.Sel("setStoreAction:");
+        this.selRenderCommandEncoder = this.Sel("renderCommandEncoderWithDescriptor:");
+        this.selSetRenderPipelineState = this.Sel("setRenderPipelineState:");
+        this.selSetVertexBuffer = this.Sel("setVertexBuffer:offset:atIndex:");
+        this.selSetFragmentTexture = this.Sel("setFragmentTexture:atIndex:");
+        this.selDrawPrimitives = this.Sel("drawPrimitives:vertexStart:vertexCount:instanceCount:");
+        this.selEndEncoding = this.Sel("endEncoding");
+        this.selPresentDrawable = this.Sel("presentDrawable:");
+        this.selCommit = this.Sel("commit");
+        this.selSetDrawableSize = this.Sel("setDrawableSize:");
+        this.selReplaceRegion = this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
+        this.clsRenderPassDescriptor = this.Cls("MTLRenderPassDescriptor");
+    }
+
     public bool Init() {
         if (this.initialized) { return this.mtlDevice != (nint)0; }
         this.initialized = true;
@@ -209,6 +265,8 @@ public class MetalGpuDevice : IGpuDevice {
         this.fnCreateDevice = Interop.Symbol(metal, "MTLCreateSystemDefaultDevice");
         if (this.fnCreateDevice == (nint)0 || this.fnGetClass == (nint)0 || this.fnSelReg == (nint)0 || this.fnMsgSend == (nint)0) { return false; }
 
+        this.CacheHotSelectors();
+
         nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
         try {
             this.mtlDevice = NativeMemory.InvokeWithCC<nint>("c", this.fnCreateDevice);
@@ -216,8 +274,10 @@ public class MetalGpuDevice : IGpuDevice {
             this.cmdQueue = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newCommandQueue"));
             if (this.cmdQueue == (nint)0) { return false; }
 
-            // 预分配 8 字节视口 Uniform 缓冲（float2 viewport）
-            this.viewportBuffer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newBufferWithLength:options:"), 16L, 0L);
+            // 预分配 3 槽视口 Uniform 环形缓冲（float2 viewport）
+            for (int i = 0; i < MetalGpuDevice.FrameSlots; i = i + 1) {
+                this.viewportBuffers[i] = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.selNewBuffer, 16L, 0L);
+            }
 
             // 实时编译内联 MSL 2D UI SDF 着色器并构建 MTLRenderPipelineState
             this.CompileUiPipeline();
@@ -250,9 +310,9 @@ public class MetalGpuDevice : IGpuDevice {
             try {
                 NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("setVertexFunction:"), this.fnVert);
                 NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("setFragmentFunction:"), this.fnFrag);
-                nint colorAttachments = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, desc, this.Sel("colorAttachments"));
+                nint colorAttachments = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, desc, this.selColorAttachments);
                 if (colorAttachments != (nint)0) {
-                    nint att0 = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAttachments, this.Sel("objectAtIndexedSubscript:"), 0L);
+                    nint att0 = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAttachments, this.selObjectAtIndexedSubscript, 0L);
                     if (att0 != (nint)0) {
                         // MTLPixelFormatBGRA8Unorm = 80
                         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setPixelFormat:"), 80L);
@@ -267,7 +327,7 @@ public class MetalGpuDevice : IGpuDevice {
                 Marshal.WriteIntPtr(errBuf, 0, (nint)0);
                 this.pipelineState = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newRenderPipelineStateWithDescriptor:error:"), desc, errBuf);
             } finally {
-                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.Sel("release"));
+                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, desc, this.selRelease);
             }
         } finally {
             NativeMemory.Free(errBuf);
@@ -278,11 +338,16 @@ public class MetalGpuDevice : IGpuDevice {
     private void EnsureMetalLayer(nint hwnd, int widthPx, int heightPx) {
         this.activeLayer = (nint)0;
         if ((long)hwnd < 4096L || !this.IsHardwareReady()) { return; }
+        long sizeKey = ((long)widthPx << 32) | ((long)heightPx & 0xFFFFFFFFL);
         nint existing;
         if (this.windowLayers.TryGetValue(hwnd, out existing) && existing != (nint)0) {
             this.activeLayer = existing;
             if (widthPx > 0 && heightPx > 0) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.Sel("setDrawableSize:"), (double)widthPx, (double)heightPx);
+                long prevSize;
+                if (!this.windowSizes.TryGetValue(hwnd, out prevSize) || prevSize != sizeKey) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
+                    this.windowSizes[hwnd] = sizeKey;
+                }
             }
             return;
         }
@@ -297,7 +362,8 @@ public class MetalGpuDevice : IGpuDevice {
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setPixelFormat:"), 80L);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setFramebufferOnly:"), 1);
         if (widthPx > 0 && heightPx > 0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDrawableSize:"), (double)widthPx, (double)heightPx);
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
+            this.windowSizes[hwnd] = sizeKey;
         }
         // Layer-hosting NSView: setLayer 必须在 setWantsLayer:YES 之前调用
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setLayer:"), layer);
@@ -338,6 +404,7 @@ public class MetalGpuDevice : IGpuDevice {
         if (px == (nint)0) { return; }
         nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
         try {
+            bool createdNow = false;
             if (this.atlasTexture == (nint)0) {
                 nint tdCls = this.Cls("MTLTextureDescriptor");
                 if (tdCls != (nint)0) {
@@ -346,6 +413,7 @@ public class MetalGpuDevice : IGpuDevice {
                         80L, (long)GpuTextureAtlas.AtlasSize, (long)GpuTextureAtlas.AtlasSize, 0);
                     if (td != (nint)0) {
                         this.atlasTexture = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newTextureWithDescriptor:"), td);
+                        createdNow = this.atlasTexture != (nint)0;
                     }
                 }
             }
@@ -354,16 +422,25 @@ public class MetalGpuDevice : IGpuDevice {
                     this.regionScratch = NativeMemory.Alloc(48);
                 }
                 if (this.regionScratch != (nint)0) {
+                    int minY = 0;
+                    int uploadH = GpuTextureAtlas.AtlasSize;
+                    if (!createdNow && this.uploadedAtlasVer >= 0 && atlas.HasDirtyRows()) {
+                        minY = atlas.DirtyMinY;
+                        uploadH = atlas.DirtyMaxY - atlas.DirtyMinY;
+                    }
+                    int stride = atlas.StrideBytes();
+                    nint srcPtr = px + (nint)((long)minY * (long)stride);
                     // AAPCS64 (Apple Silicon): 48 字节 MTLRegion (>16B 非 HFA) 必须按指针传递
                     Marshal.WriteInt64(this.regionScratch, 0, 0L);
-                    Marshal.WriteInt64(this.regionScratch, 8, 0L);
+                    Marshal.WriteInt64(this.regionScratch, 8, (long)minY);
                     Marshal.WriteInt64(this.regionScratch, 16, 0L);
                     Marshal.WriteInt64(this.regionScratch, 24, (long)GpuTextureAtlas.AtlasSize);
-                    Marshal.WriteInt64(this.regionScratch, 32, (long)GpuTextureAtlas.AtlasSize);
+                    Marshal.WriteInt64(this.regionScratch, 32, (long)uploadH);
                     Marshal.WriteInt64(this.regionScratch, 40, 1L);
                     NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture,
-                        this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
-                        this.regionScratch, 0L, px, (long)atlas.StrideBytes());
+                        this.selReplaceRegion,
+                        this.regionScratch, 0L, srcPtr, (long)stride);
+                    atlas.ResetDirty();
                     this.uploadedAtlasVer = atlas.Version;
                 }
             }
@@ -381,19 +458,24 @@ public class MetalGpuDevice : IGpuDevice {
         if (!this.IsHardwareReady() || count <= 0 || widthPx <= 0 || heightPx <= 0) { return; }
         int needBytes = count * 64;
         if (needBytes < 4096) { needBytes = 4096; }
+        int slot = this.frameSlot;
+        this.frameSlot = (slot + 1) % MetalGpuDevice.FrameSlots;
+
         nint pool = this.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush) : (nint)0;
         try {
-            if (this.quadBuffer == (nint)0 || this.quadBufferBytes < needBytes) {
-                if (this.quadBuffer != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffer, this.Sel("release"));
-                    this.quadBuffer = (nint)0;
+            nint qBuf = this.quadBuffers[slot];
+            if (qBuf == (nint)0 || this.quadBufferBytes[slot] < needBytes) {
+                if (qBuf != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, qBuf, this.selRelease);
+                    this.quadBuffers[slot] = (nint)0;
                 }
                 int allocBytes = needBytes * 2;
-                this.quadBuffer = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.Sel("newBufferWithLength:options:"), (long)allocBytes, 0L);
-                this.quadBufferBytes = this.quadBuffer != (nint)0 ? allocBytes : 0;
+                qBuf = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.mtlDevice, this.selNewBuffer, (long)allocBytes, 0L);
+                this.quadBuffers[slot] = qBuf;
+                this.quadBufferBytes[slot] = qBuf != (nint)0 ? allocBytes : 0;
             }
-            if (this.quadBuffer != (nint)0) {
-                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.quadBuffer, this.Sel("contents"));
+            if (qBuf != (nint)0) {
+                nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, qBuf, this.selContents);
                 if (ptr != (nint)0 && quads != null) {
                     Span<int> dst = new Span<int>(ptr, count * 16);
                     for (int i = 0; i < count; i = i + 1) {
@@ -418,8 +500,9 @@ public class MetalGpuDevice : IGpuDevice {
                     }
                 }
             }
-            if (this.viewportBuffer != (nint)0) {
-                nint vpPtr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.viewportBuffer, this.Sel("contents"));
+            nint vpBuf = this.viewportBuffers[slot];
+            if (vpBuf != (nint)0) {
+                nint vpPtr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, vpBuf, this.selContents);
                 if (vpPtr != (nint)0) {
                     Span<float> vp = new Span<float>(vpPtr, 2);
                     vp[0] = (float)(widthPx > 0 ? widthPx : 1);
@@ -427,42 +510,41 @@ public class MetalGpuDevice : IGpuDevice {
                 }
             }
 
-            nint cmdBuf = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.cmdQueue, this.Sel("commandBuffer"));
+            nint cmdBuf = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.cmdQueue, this.selCommandBuffer);
             if (cmdBuf == (nint)0) { return; }
 
             // 若已绑定真实 CAMetalLayer 且管线就绪，执行完整硬件光栅化 + 上屏
-            if (this.activeLayer != (nint)0 && this.pipelineState != (nint)0 && this.quadBuffer != (nint)0 && this.viewportBuffer != (nint)0) {
-                nint drawable = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.activeLayer, this.Sel("nextDrawable"));
+            if (this.activeLayer != (nint)0 && this.pipelineState != (nint)0 && qBuf != (nint)0 && vpBuf != (nint)0) {
+                nint drawable = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.activeLayer, this.selNextDrawable);
                 if (drawable != (nint)0) {
-                    nint tex = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, drawable, this.Sel("texture"));
-                    nint passCls = this.Cls("MTLRenderPassDescriptor");
-                    nint passDesc = passCls != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, passCls, this.Sel("renderPassDescriptor")) : (nint)0;
+                    nint tex = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, drawable, this.selTexture);
+                    nint passDesc = this.clsRenderPassDescriptor != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.clsRenderPassDescriptor, this.selRenderPassDescriptor) : (nint)0;
                     if (tex != (nint)0 && passDesc != (nint)0) {
-                        nint colorAtts = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, passDesc, this.Sel("colorAttachments"));
-                        nint att0 = colorAtts != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAtts, this.Sel("objectAtIndexedSubscript:"), 0L) : (nint)0;
+                        nint colorAtts = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, passDesc, this.selColorAttachments);
+                        nint att0 = colorAtts != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, colorAtts, this.selObjectAtIndexedSubscript, 0L) : (nint)0;
                         if (att0 != (nint)0) {
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setTexture:"), tex);
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setLoadAction:"), 2L);
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.Sel("setStoreAction:"), 1L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.selSetTexture, tex);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.selSetLoadAction, 2L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, att0, this.selSetStoreAction, 1L);
                         }
-                        nint enc = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, cmdBuf, this.Sel("renderCommandEncoderWithDescriptor:"), passDesc);
+                        nint enc = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, cmdBuf, this.selRenderCommandEncoder, passDesc);
                         if (enc != (nint)0) {
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setRenderPipelineState:"), this.pipelineState);
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setVertexBuffer:offset:atIndex:"), this.quadBuffer, 0L, 0L);
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setVertexBuffer:offset:atIndex:"), this.viewportBuffer, 0L, 1L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selSetRenderPipelineState, this.pipelineState);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selSetVertexBuffer, qBuf, 0L, 0L);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selSetVertexBuffer, vpBuf, 0L, 1L);
                             if (this.atlasTexture != (nint)0) {
-                                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("setFragmentTexture:atIndex:"), this.atlasTexture, 0L);
+                                NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selSetFragmentTexture, this.atlasTexture, 0L);
                             }
                             // MTLPrimitiveTypeTriangle = 3
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 3L, 0L, 6L, (long)count);
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.Sel("endEncoding"));
-                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.Sel("presentDrawable:"), drawable);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selDrawPrimitives, 3L, 0L, 6L, (long)count);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, enc, this.selEndEncoding);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.selPresentDrawable, drawable);
                             this.PresentedDrawables = this.PresentedDrawables + 1;
                         }
                     }
                 }
             }
-            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.Sel("commit"));
+            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, cmdBuf, this.selCommit);
         } finally {
             if (pool != (nint)0 && this.fnPoolPop != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
@@ -477,7 +559,7 @@ public class MetalGpuDevice : IGpuDevice {
 
     public void Dispose() {
         if (this.fnSelReg != (nint)0 && this.fnMsgSend != (nint)0) {
-            nint sel = this.Sel("release");
+            nint sel = this.selRelease != (nint)0 ? this.selRelease : this.Sel("release");
             foreach (nint layer in this.windowLayers.Values) {
                 if (layer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, sel); }
             }
@@ -486,8 +568,17 @@ public class MetalGpuDevice : IGpuDevice {
             if (this.fnVert != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.fnVert, sel); this.fnVert = (nint)0; }
             if (this.mtlLibrary != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.mtlLibrary, sel); this.mtlLibrary = (nint)0; }
             if (this.atlasTexture != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.atlasTexture, sel); this.atlasTexture = (nint)0; }
-            if (this.viewportBuffer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.viewportBuffer, sel); this.viewportBuffer = (nint)0; }
-            if (this.quadBuffer != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffer, sel); this.quadBuffer = (nint)0; this.quadBufferBytes = 0; }
+            for (int i = 0; i < MetalGpuDevice.FrameSlots; i = i + 1) {
+                if (this.viewportBuffers[i] != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.viewportBuffers[i], sel);
+                    this.viewportBuffers[i] = (nint)0;
+                }
+                if (this.quadBuffers[i] != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.quadBuffers[i], sel);
+                    this.quadBuffers[i] = (nint)0;
+                }
+                this.quadBufferBytes[i] = 0;
+            }
             if (this.cmdQueue != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.cmdQueue, sel); this.cmdQueue = (nint)0; }
             if (this.mtlDevice != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.mtlDevice, sel); this.mtlDevice = (nint)0; }
         }
@@ -496,7 +587,10 @@ public class MetalGpuDevice : IGpuDevice {
             this.regionScratch = (nint)0;
         }
         this.windowLayers.Clear();
+        this.windowSizes.Clear();
         this.activeLayer = (nint)0;
+        this.frameSlot = 0;
+        this.uploadedAtlasVer = -1;
         this.initialized = false;
     }
 }
