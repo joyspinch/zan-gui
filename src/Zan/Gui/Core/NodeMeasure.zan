@@ -30,6 +30,7 @@ internal static class NodeMeasure {
 
     public static int MeasureWidth(Node node, int scale) {
         int s = scale > 0 ? scale : 100;
+        if (!node.Visible) { return 0; }
         NodeStyle? st = node.Style;
         if (st != null && st.Hidden) { return 0; }
         int baseW = NodeMeasure.MeasureIntrinsicWidth(node, s);
@@ -59,14 +60,56 @@ internal static class NodeMeasure {
             return w > minW ? w : minW;
         }
         NodeKind ek = node.EffectiveKind();
-        if (node.IsCompositeHost && ek == NodeKind.Row) {
-            int sumW = node.Padding * 2 * s / 100;
+        if (ek == NodeKind.Row) {
+            int padL = (node.Style != null && node.Style.PadLeft >= 0) ? node.Style.PadLeft : node.Padding;
+            int padR = (node.Style != null && node.Style.PadRight >= 0) ? node.Style.PadRight : node.Padding;
+            int sumW = (padL + padR) * s / 100;
             int g = node.Gap * s / 100;
+            int visCount = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
-                sumW = sumW + node.Children[i].MeasureWidth(s);
-                if (i + 1 < node.Children.Count) { sumW = sumW + g; }
+                Node ch = node.Children[i];
+                if (!ch.Visible || (ch.Style != null && ch.Style.Hidden)) { continue; }
+                sumW = sumW + ch.MeasureWidth(s);
+                visCount = visCount + 1;
             }
-            return sumW > (64 * s / 100) ? sumW : (64 * s / 100);
+            if (visCount > 1) { sumW = sumW + g * (visCount - 1); }
+            if (visCount == 0 && node.IsCompositeHost) { return 64 * s / 100; }
+            return sumW;
+        }
+        if (ek == NodeKind.Column || ek == NodeKind.Card) {
+            if (node.Children.Count > 0) {
+                int padL = (node.Style != null && node.Style.PadLeft >= 0) ? node.Style.PadLeft : node.Padding;
+                int padR = (node.Style != null && node.Style.PadRight >= 0) ? node.Style.PadRight : node.Padding;
+                int maxW = 0;
+                for (int i = 0; i < node.Children.Count; i = i + 1) {
+                    Node ch = node.Children[i];
+                    if (!ch.Visible || (ch.Style != null && ch.Style.Hidden)) { continue; }
+                    int cw = ch.MeasureWidth(s);
+                    if (cw > maxW) { maxW = cw; }
+                }
+                if (maxW > 0) { return maxW + (padL + padR) * s / 100; }
+            }
+        }
+        if (ek == NodeKind.Divider && node.Vertical) { return 9 * s / 100; }
+        if (ek == NodeKind.RadioGroup) {
+            if (node.Items.Count > 0) {
+                int sumW = 0;
+                int g = 12 * s / 100;
+                for (int i = 0; i < node.Items.Count; i = i + 1) {
+                    sumW = sumW + PlatformHost.MeasureTextWidth(node.Items[i], 13 * s / 100, false) + 28 * s / 100;
+                    if (i + 1 < node.Items.Count) { sumW = sumW + g; }
+                }
+                return sumW > (64 * s / 100) ? sumW : (64 * s / 100);
+            }
+        }
+        if (ek == NodeKind.Tabs) {
+            if (node.Items.Count > 0) {
+                int sumW = 8 * s / 100;
+                for (int i = 0; i < node.Items.Count; i = i + 1) {
+                    sumW = sumW + PlatformHost.MeasureTextWidth(node.Items[i], 13 * s / 100, false) + 28 * s / 100;
+                }
+                return sumW;
+            }
         }
         if (ek == NodeKind.Avatar) { return 36 * s / 100; }
         if (ek == NodeKind.Icon) { return 24 * s / 100; }
@@ -119,8 +162,10 @@ internal static class NodeMeasure {
             return tw + 52 * s / 100;
         }
         if (node.Kind == NodeKind.Text || node.Kind == NodeKind.Muted || node.Kind == NodeKind.Spinner) {
-            int tw = PlatformHost.MeasureTextWidth(node.Text, 13 * s / 100, false);
-            return tw + 30 * s / 100;
+            int fs = (node.Style != null && node.Style.FontSize > 0) ? (node.Style.FontSize * s / 100) : (13 * s / 100);
+            bool b = node.Style != null && node.Style.Bold > 0;
+            int tw = PlatformHost.MeasureTextWidth(node.Text, fs, b);
+            return tw + 10 * s / 100;
         }
         return 88 * s / 100;
     }
@@ -135,6 +180,7 @@ internal static class NodeMeasure {
         int totalH = p * 2;
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             Node c = node.Children[i];
+            if (!c.Visible || (c.Style != null && c.Style.Hidden)) { continue; }
             int cw = c.MeasureWidth(scale);
             if (cw > innerW) { cw = innerW; }
             int ch = c.MeasureHeight(cw, scale);
@@ -174,6 +220,7 @@ internal static class NodeMeasure {
     }
 
     public static int MeasureHeight(Node node, int maxWidthPx, int scale) {
+        if (!node.Visible) { return 0; }
         NodeStyle? st = node.Style;
         if (st != null && st.Hidden) { return 0; }
         int h = NodeMeasure.MeasureIntrinsicHeight(node, maxWidthPx, scale);
@@ -234,10 +281,14 @@ internal static class NodeMeasure {
             int g = node.Gap * scale / 100;
             int total = hdrH + pad * 2;
             int innerW = maxWidthPx - pad * 2;
+            int visC = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
-                total = total + node.Children[i].MeasureHeight(innerW, scale);
+                Node ch = node.Children[i];
+                if (!ch.Visible || (ch.Style != null && ch.Style.Hidden)) { continue; }
+                total = total + ch.MeasureHeight(innerW, scale);
+                visC = visC + 1;
             }
-            if (node.Children.Count > 1) { total = total + g * (node.Children.Count - 1); }
+            if (visC > 1) { total = total + g * (visC - 1); }
             return total;
         }
         if (ek == NodeKind.Checkbox || ek == NodeKind.Switch || ek == NodeKind.Rating || ek == NodeKind.Slider) { return 28 * scale / 100; }
@@ -258,7 +309,7 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Avatar) { return 36 * scale / 100; }
         if (ek == NodeKind.Image) { return 72 * scale / 100; }
         if (ek == NodeKind.Alert) { return node.Children.Count > 0 ? NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale) : (40 * scale / 100); }
-        if (ek == NodeKind.Divider) { return 10 * scale / 100; }
+        if (ek == NodeKind.Divider) { return node.Vertical ? (20 * scale / 100) : (10 * scale / 100); }
         if (ek == NodeKind.Spacer) { return 8 * scale / 100; }
         if (ek == NodeKind.NativeView) { return 100 * scale / 100; }
         if (ek == NodeKind.Custom) {
@@ -268,23 +319,30 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Row || ek == NodeKind.Split) {
             int maxH = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
-                int ch = node.Children[i].MeasureHeight(maxWidthPx, scale);
+                Node chNode = node.Children[i];
+                if (!chNode.Visible || (chNode.Style != null && chNode.Style.Hidden)) { continue; }
+                int ch = chNode.MeasureHeight(maxWidthPx, scale);
                 if (ch > maxH) { maxH = ch; }
             }
-            int padPx = node.Padding * scale / 100;
-            return maxH + padPx * 2;
+            int padT = (node.Style != null && node.Style.PadTop >= 0) ? node.Style.PadTop : node.Padding;
+            int padB = (node.Style != null && node.Style.PadBottom >= 0) ? node.Style.PadBottom : node.Padding;
+            return maxH + (padT + padB) * scale / 100;
         }
         return NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale);
     }
 
     internal static int MeasureChildrenHeight(Node node, int maxWidthPx, int scale) {
-        int p = node.Padding * scale / 100;
+        int padT = (node.Style != null && node.Style.PadTop >= 0) ? node.Style.PadTop : node.Padding;
+        int padB = (node.Style != null && node.Style.PadBottom >= 0) ? node.Style.PadBottom : node.Padding;
+        int padL = (node.Style != null && node.Style.PadLeft >= 0) ? node.Style.PadLeft : node.Padding;
+        int padR = (node.Style != null && node.Style.PadRight >= 0) ? node.Style.PadRight : node.Padding;
         int g = node.Gap * scale / 100;
-        int total = p * 2;
-        int innerW = maxWidthPx - p * 2;
+        int total = (padT + padB) * scale / 100;
+        int innerW = maxWidthPx - (padL + padR) * scale / 100;
         int visibleCount = 0;
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             Node c = node.Children[i];
+            if (!c.Visible || (c.Style != null && c.Style.Hidden)) { continue; }
             if (c.Kind == NodeKind.Modal || c.Kind == NodeKind.Toast || c.Kind == NodeKind.Drawer || c.Kind == NodeKind.ContextMenu || c.Kind == NodeKind.FloatButton || c.Kind == NodeKind.Watermark || c.Kind == NodeKind.CommandPalette) { continue; }
             total = total + c.MeasureHeight(innerW, scale);
             visibleCount = visibleCount + 1;
@@ -306,16 +364,36 @@ internal static class NodeMeasure {
             int contentH = node.Items.Count * rowH + pad * 2;
             maxScroll = contentH - node.H;
         } else if (node.Kind == NodeKind.Table) {
-            int headerH = 32 * scale / 100;
-            int rowH = 30 * scale / 100;
+            int headerH = 30 * scale / 100;
+            int rowH = 28 * scale / 100;
             int contentH = headerH + node.Items.Count * rowH;
             maxScroll = contentH - node.H;
+        } else if (node.Kind == NodeKind.Select) {
+            maxScroll = node.ScrollMaxY;
         } else if (node.Kind == NodeKind.Drawer) {
             int padPx = (node.Padding > 0 ? node.Padding : 18) * scale / 100;
             int hdrH = 36 * scale / 100;
             int viewH = node.H - (padPx / 2 + hdrH + 6);
             if (viewH < 4) { viewH = 4; }
             maxScroll = node.ContentHeightPx - viewH;
+        } else if (node.Kind == NodeKind.Textarea) {
+            int errH = (node.ErrorText != null && node.ErrorText != "") ? (18 * scale / 100) : 0;
+            int boxH = node.H - errH;
+            if (boxH < 36 * scale / 100) { boxH = node.H; }
+            int padY = 8 * scale / 100;
+            int lineH = 20 * scale / 100;
+            if (lineH < 12) { lineH = 12; }
+            int viewH = boxH - padY * 2;
+            if (viewH < 1) { viewH = 1; }
+            string src = node.Text != null ? node.Text : "";
+            int lineCount = 0;
+            if (src != "") {
+                lineCount = 1;
+                for (int i = 0; i < src.Length; i = i + 1) {
+                    if (src[i] == '\n') { lineCount = lineCount + 1; }
+                }
+            }
+            maxScroll = lineCount * lineH - viewH;
         } else if (node.Kind == NodeKind.Scroll || node.Kind == NodeKind.Wrap || node.Kind == NodeKind.Grid
             || node.Kind == NodeKind.Column || node.Kind == NodeKind.Card) {
             maxScroll = node.ContentHeightPx - node.H;
