@@ -378,7 +378,7 @@ public static class GuiViewGen {
     }
 
     public static string GenerateView(string htmlPath, CssBundle baseBundle, string ns, string classNameOverride) {
-        return GuiViewGen.GenerateViewEx(htmlPath, baseBundle, ns, classNameOverride, null, new Dictionary<string, DeclClassInfo>(), true, true);
+        return GuiViewGen.GenerateViewEx(htmlPath, baseBundle, ns, classNameOverride, null, new Dictionary<string, DeclClassInfo>(), true, true, false);
     }
 
     public static string GenerateViewEx(
@@ -389,7 +389,8 @@ public static class GuiViewGen {
         DeclClassInfo? classInfo,
         Dictionary<string, DeclClassInfo> classMap,
         bool isWindow,
-        bool emitThemes
+        bool emitThemes,
+        bool autoRegisterIcons
     ) {
         string className = classNameOverride.Length > 0 ? classNameOverride : Path.GetFileNameWithoutExtension(htmlPath);
         string htmlText = File.ReadAllText(htmlPath);
@@ -1023,6 +1024,7 @@ public static class GuiViewGen {
             }
         }
 
+        string iconRegLine = autoRegisterIcons ? "        Zan.Gui.Generated.PrunedIcons.EnsureRegistered();\n" : "";
         string fileName = Path.GetFileName(htmlPath);
         if (!isWindow) {
             return "// 自动生成文件（由 zan-gui-gen 预编译 " + fileName + "），请勿手动修改。\n" +
@@ -1037,6 +1039,7 @@ public static class GuiViewGen {
                    "        return new Node(NodeKind.Column);\n" +
                    "    }\n\n" +
                    "    public Node BuildGeneratedView() {\n" +
+                   iconRegLine +
                    "        Node?[] slots;\n" +
                    "        Node root = TemplateTable.Instantiate(" + className + "._tplBytes, " + className + "._tplStrings, " + className + "._createNode, " + Convert.ToString(slotCount) + ", out slots);\n" +
                    "        this._genRoot = root;\n" +
@@ -1080,6 +1083,7 @@ public static class GuiViewGen {
                "        return new Node(NodeKind.Column);\n" +
                "    }\n\n" +
                "    protected override void BuildGeneratedView() {\n" +
+               iconRegLine +
                winHeader.ToString() +
                (themeLines.Length > 0 ? (themeLines + "\n") : "") +
                "        Node?[] slots;\n" +
@@ -1252,8 +1256,14 @@ public static class GuiViewGen {
             cases.Append("        if (name == \"" + GuiViewGen.ZanEscape(name) + "\") { return \"" + GuiViewGen.ZanEscape(path) + "\"; }");
         }
         return "// 自动生成的按需 SVG 图标表（编译期裁剪：仅保留当前应用与框架实际引用的 " + Convert.ToString(usedNames.Count) + " 枚图标，其余死代码剥离）。\n" +
+               "using Zan.Gui.Render;\n\n" +
                "namespace Zan.Gui.Generated;\n\n" +
                "public static class PrunedIcons {\n" +
+               "    public static void EnsureRegistered() {\n" +
+               "        if (!VectorPath.HasIconResolver()) {\n" +
+               "            VectorPath.SetIconResolver(PrunedIcons.TryGetPath);\n" +
+               "        }\n" +
+               "    }\n\n" +
                "    public static string TryGetPath(string name) {\n" +
                cases.ToString() + "\n" +
                "        return \"\";\n" +
@@ -1590,7 +1600,7 @@ public static class GuiViewGen {
             bool emitThemes = isWin && dirHasCss[dir];
 
             string ns = ci.Ns.Length > 0 ? ci.Ns : "Zan.Gui.App";
-            string viewCode = GuiViewGen.GenerateViewEx(htmlPath, bundle, ns, ci.Name, ci, classMap, isWin, emitThemes);
+            string viewCode = GuiViewGen.GenerateViewEx(htmlPath, bundle, ns, ci.Name, ci, classMap, isWin, emitThemes, true);
             int clsStart = viewCode.IndexOf("public partial class ");
             if (clsStart >= 0) {
                 outSb.Append("namespace " + ns + " {\n");
@@ -1609,20 +1619,35 @@ public static class GuiViewGen {
             return 0;
         }
 
+        // Collect all user source dirs (including .zan-only dirs like src/ui/) for icon scanning
+        Dictionary<string, bool> iconDirSeen = new Dictionary<string, bool>();
+        List<string> iconScanDirs = new List<string>();
+        for (int i = 0; i < appDirs.Count; i = i + 1) {
+            string d = appDirs[i].Replace("\\", "/");
+            if (!iconDirSeen.ContainsKey(d)) { iconDirSeen[d] = true; iconScanDirs.Add(d); }
+        }
+        for (int i = 0; i < classes.Count; i = i + 1) {
+            DeclClassInfo ci = classes[i];
+            if (ci.FromStdlib || ci.FromPackage || ci.FilePath.Length == 0) { continue; }
+            string d = (Path.GetDirectoryName(Path.GetFullPath(ci.FilePath)) ?? ".").Replace("\\", "/");
+            if (guiRoot.Length > 0 && d.StartsWith(guiRoot)) { continue; }
+            if (!iconDirSeen.ContainsKey(d)) { iconDirSeen[d] = true; iconScanDirs.Add(d); }
+        }
+        Dictionary<string, string> catalog = GuiViewGen.LoadIconCatalog(guiRoot);
+        List<string> usedIcons = GuiViewGen.CollectUsedIcons(guiRoot, iconScanDirs, catalog);
+        string iconsCode = GuiViewGen.GeneratePrunedIcons(usedIcons, catalog);
+        int icStart = iconsCode.IndexOf("public static class PrunedIcons");
+        if (icStart >= 0) {
+            outSb.Append("namespace Zan.Gui.Generated {\n");
+            outSb.Append(iconsCode.Substring(icStart, iconsCode.Length - icStart));
+            outSb.Append("}\n\n");
+        }
+
         if (!anyUserMain && entryViewName.Length > 0) {
-            Dictionary<string, string> catalog = GuiViewGen.LoadIconCatalog(guiRoot);
-            List<string> usedIcons = GuiViewGen.CollectUsedIcons(guiRoot, appDirs, catalog);
-            string iconsCode = GuiViewGen.GeneratePrunedIcons(usedIcons, catalog);
-            int icStart = iconsCode.IndexOf("public static class PrunedIcons");
-            if (icStart >= 0) {
-                outSb.Append("namespace Zan.Gui.Generated {\n");
-                outSb.Append(iconsCode.Substring(icStart, iconsCode.Length - icStart));
-                outSb.Append("}\n\n");
-            }
             outSb.Append("namespace Zan.Gui.Generated {\n");
             outSb.Append("    public static class Entry {\n");
             outSb.Append("        public static void Main() {\n");
-            outSb.Append("            VectorPath.SetIconResolver(PrunedIcons.TryGetPath);\n");
+            outSb.Append("            PrunedIcons.EnsureRegistered();\n");
             outSb.Append("            WindowRuntime.Run(new " + entryViewNs + "." + entryViewName + "());\n");
             outSb.Append("        }\n");
             outSb.Append("    }\n");
