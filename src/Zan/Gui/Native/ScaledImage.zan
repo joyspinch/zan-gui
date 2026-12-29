@@ -1,0 +1,55 @@
+using System;
+
+namespace Zan.Gui.Native;
+
+// 缩小时对源像素覆盖面积积分，放大时用一个源像素宽的采样窗做双线性插值。
+// 颜色按 alpha 加权，避免透明区域的 RGB 渗入边缘。缓存不持有源图。
+internal class ScaledImage {
+    public long Id;
+    public int Width;
+    public int Height;
+    public int[] Pixels;
+
+    public ScaledImage(ImageData img, int w, int h) {
+        this.Id = img.Id;
+        this.Width = w;
+        this.Height = h;
+        this.Pixels = new int[w * h];
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                this.Pixels[y * w + x] = ScaledImage.Sample(img, w, h, x, y);
+            }
+        }
+    }
+
+    public static int Sample(ImageData img, int w, int h, int x, int y) {
+        double sx = (double)img.Width / (double)w;
+        double sy = (double)img.Height / (double)h;
+        double dx = sx < 1.0 ? (1.0 - sx) * 0.5 : 0.0;
+        double dy = sy < 1.0 ? (1.0 - sy) * 0.5 : 0.0;
+        double left = x * sx - dx;
+        double right = (x + 1) * sx + dx;
+        double top = y * sy - dy;
+        double bottom = (y + 1) * sy + dy;
+        if (left < 0.0) { left = 0.0; }
+        if (top < 0.0) { top = 0.0; }
+        if (right > img.Width) { right = (double)img.Width; }
+        if (bottom > img.Height) { bottom = (double)img.Height; }
+        double a = 0.0; double r = 0.0; double g = 0.0; double b = 0.0;
+        for (int j = (int)top; j < bottom; j = j + 1) {
+            double wy = (bottom < j + 1 ? bottom : (double)(j + 1)) - (top > j ? top : (double)j);
+            for (int i = (int)left; i < right; i = i + 1) {
+                double wx = (right < i + 1 ? right : (double)(i + 1)) - (left > i ? left : (double)i);
+                int pixel = img.Pixels[j * img.Width + i];
+                double weight = wx * wy * ((pixel >> 24) & 255);
+                a += weight;
+                r += weight * ((pixel >> 16) & 255);
+                g += weight * ((pixel >> 8) & 255);
+                b += weight * (pixel & 255);
+            }
+        }
+        if (a <= 0.0) { return 0; }
+        int alpha = (int)(a / ((right - left) * (bottom - top)) + 0.5);
+        return (alpha << 24) | ((int)(r / a + 0.5) << 16) | ((int)(g / a + 0.5) << 8) | (int)(b / a + 0.5);
+    }
+}

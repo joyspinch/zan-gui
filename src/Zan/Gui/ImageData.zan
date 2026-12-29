@@ -12,6 +12,8 @@ public class ImageData {
     public int Width;
     public int Height;
     public int[] Pixels;
+    // 解码图片按不可变快照使用。动态像素缓冲区默认不缓存缩放结果。
+    internal bool CacheScale;
 
     public ImageData(int width, int height, int[] pixels) {
         ImageData.nextId = ImageData.nextId + 1L;
@@ -50,17 +52,27 @@ public class ImageData {
         // 1. 纯 Zan 无依赖 24/32-bit BMP 解码（全平台通用）
         if (data.Length >= 54 && data[0] == (byte)'B' && data[1] == (byte)'M') {
             ImageData? bmp = ImageData.DecodeBmp(data);
-            if (bmp != null) { return bmp; }
+            if (bmp != null) { bmp.CacheScale = true; return bmp; }
         }
         // 2. macOS ImageIO（原生解码 PNG/JPEG/WebP/GIF/TIFF）
         if (PlatformHost.IsMacOS()) {
             ImageData? macImg = ImageData.LoadViaMacImageIo(data);
-            if (macImg != null) { return macImg; }
+            if (macImg != null) { macImg.CacheScale = true; return macImg; }
         }
         // 3. Windows GDI+（非 Windows 平台 Load("gdiplus.dll") 返回 0，自动跳过）
         ImageData? winImg = ImageData.LoadViaWinGdiPlus(path);
-        if (winImg != null) { return winImg; }
+        if (winImg != null) { winImg.CacheScale = true; return winImg; }
         return null;
+    }
+
+    // ImageData 和图集使用直通 ARGB，CoreGraphics 返回预乘 BGRA。
+    internal static int StraightArgb(int pixel) {
+        int a = (pixel >> 24) & 255;
+        if (a == 0 || a == 255) { return pixel; }
+        int r = (((pixel >> 16) & 255) * 255 + a / 2) / a;
+        int g = (((pixel >> 8) & 255) * 255 + a / 2) / a;
+        int b = ((pixel & 255) * 255 + a / 2) / a;
+        return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
     private static int ReadLE32(byte[] d, int o) {
@@ -149,7 +161,7 @@ public class ImageData {
                     if (fnCtxRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCtxRel, ctx); }
                     int[] arr = new int[w * h];
                     Span<int> srcPx = new Span<int>(pxBuf, w * h);
-                    for (int i = 0; i < w * h; i = i + 1) { arr[i] = srcPx[i]; }
+                    for (int i = 0; i < w * h; i = i + 1) { arr[i] = ImageData.StraightArgb(srcPx[i]); }
                     result = new ImageData(w, h, arr);
                 }
             }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Zan.Gui.Native;
 
@@ -17,6 +18,8 @@ public class Surface : IDisposable {
     private int[] clipStackX1 = new int[32];
     private int[] clipStackY1 = new int[32];
     private int clipDepth;
+    private List<ScaledImage> scaledImages = new List<ScaledImage>();
+    private int scaledPixels;
     private nint backdropCache;
     private int backdropCacheW;
     private int backdropCacheH;
@@ -198,6 +201,8 @@ public class Surface : IDisposable {
         this.blurTmp = null;
         this.pathCov = null;
         this.shadowLut = null;
+        this.scaledImages.Clear();
+        this.scaledPixels = 0;
     }
 
     public void Clear(int argb) {
@@ -445,6 +450,23 @@ public class Surface : IDisposable {
         }
     }
 
+    // 每张画布最多 16 个缩放快照、16 MiB。超大图只计算可见区域。
+    private int[]? ScaledPixels(ImageData img, int w, int h) {
+        if (!img.CacheScale || (long)w * h > 4194304L) { return null; }
+        for (int i = 0; i < this.scaledImages.Count; i = i + 1) {
+            ScaledImage entry = this.scaledImages[i];
+            if (entry.Id == img.Id && entry.Width == w && entry.Height == h) { return entry.Pixels; }
+        }
+        while (this.scaledImages.Count >= 16 || this.scaledPixels + w * h > 4194304) {
+            this.scaledPixels -= this.scaledImages[0].Pixels.Length;
+            this.scaledImages.RemoveAt(0);
+        }
+        ScaledImage scaled = new ScaledImage(img, w, h);
+        this.scaledImages.Add(scaled);
+        this.scaledPixels += w * h;
+        return scaled.Pixels;
+    }
+
     public void BlitImage(int x, int y, int w, int h, ImageData? img) {
         if (this.pixels == (nint)0 || img == null || img.Pixels == null || w <= 0 || h <= 0) { return; }
         int sw = img.Width;
@@ -456,13 +478,12 @@ public class Surface : IDisposable {
         int y1 = y + h > this.clipY1 ? this.clipY1 : y + h;
         if (x0 >= x1 || y0 >= y1) { return; }
         Span<int> dst = new Span<int>(this.pixels, this.width * this.height);
+        int[]? pixels = sw == w && sh == h ? img.Pixels : this.ScaledPixels(img, w, h);
         for (int py = y0; py < y1; py = py + 1) {
-            int sy = (py - y) * sh / h;
-            int sRow = sy * sw;
+            int sRow = (py - y) * w;
             int dRow = py * this.width;
             for (int px = x0; px < x1; px = px + 1) {
-                int sx = (px - x) * sw / w;
-                int srcPx = img.Pixels[sRow + sx];
+                int srcPx = pixels != null ? pixels[sRow + px - x] : ScaledImage.Sample(img, w, h, px - x, py - y);
                 int a = (srcPx >> 24) & 255;
                 if (a == 255) {
                     dst[dRow + px] = srcPx;
