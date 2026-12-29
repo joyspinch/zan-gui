@@ -1,0 +1,82 @@
+using System.Text;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Runtime;
+
+// 无障碍桥接运行态协调器：衔接 Window / AccessibilityTree 与底层 PlatformAccessibility 原生 FFI。
+public static class AccessibilityBridge {
+    public static int GetNotificationCount() { return PlatformAccessibility.NotificationCount; }
+    public static string GetLastFocusRole() { return PlatformAccessibility.LastFocusRole; }
+    public static string GetLastFocusName() { return PlatformAccessibility.LastFocusName; }
+    public static string GetLastValue() { return PlatformAccessibility.LastValue; }
+
+    public static string MacRoleOf(string ariaRole) { return PlatformAccessibility.MacRoleOf(ariaRole); }
+    public static int WinUiaControlTypeOf(string ariaRole) { return PlatformAccessibility.WinUiaControlTypeOf(ariaRole); }
+    public static bool IsNativeAtSpiReady() { return PlatformAccessibility.IsNativeAtSpiReady(); }
+    public static bool IsWinUiaListening() { return PlatformAccessibility.IsWinUiaListening(); }
+
+    public static void NotifyFocus(Window win, int slotId) {
+        if (win == null || win.Closed) { return; }
+        AccessibilityNode root = AccessibilityTree.Build(win);
+        AccessibilityNode? target = AccessibilityBridge.FindFocused(root, slotId);
+        string role = target != null ? target.Role : "window";
+        string name = target != null ? target.Name : win.Title;
+        string val = target != null ? target.Value : "";
+        PlatformAccessibility.PostFocusNotification(win.NativeHwnd, slotId, role, name, val);
+    }
+
+    public static void NotifyValueChanged(Window win, int slotId, string newValue) {
+        if (win == null || win.Closed) { return; }
+        PlatformAccessibility.PostValueNotification(win.NativeHwnd, slotId, newValue);
+    }
+
+    private static AccessibilityNode? FindFocused(AccessibilityNode node, int slotId) {
+        if (slotId >= 0 && node.SlotId == slotId) { return node; }
+        if (node.Focused) { return node; }
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            AccessibilityNode? hit = AccessibilityBridge.FindFocused(node.Children[i], slotId);
+            if (hit != null) { return hit; }
+        }
+        return null;
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null || s == "") { return ""; }
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+    }
+
+    private static void WriteNodeJson(StringBuilder sb, AccessibilityNode n) {
+        sb.Append("{\"role\":\"");
+        sb.Append(AccessibilityBridge.EscapeJson(n.Role));
+        sb.Append("\",\"macRole\":\"");
+        sb.Append(PlatformAccessibility.MacRoleOf(n.Role));
+        sb.Append("\",\"uiaType\":");
+        sb.Append(PlatformAccessibility.WinUiaControlTypeOf(n.Role).ToString());
+        sb.Append(",\"name\":\"");
+        sb.Append(AccessibilityBridge.EscapeJson(n.Name));
+        sb.Append("\",\"value\":\"");
+        sb.Append(AccessibilityBridge.EscapeJson(n.Value));
+        sb.Append("\",\"focused\":");
+        sb.Append(n.Focused ? "true" : "false");
+        sb.Append(",\"disabled\":");
+        sb.Append(n.Disabled ? "true" : "false");
+        sb.Append(",\"bounds\":[");
+        sb.Append(n.X.ToString()); sb.Append(",");
+        sb.Append(n.Y.ToString()); sb.Append(",");
+        sb.Append(n.W.ToString()); sb.Append(",");
+        sb.Append(n.H.ToString());
+        sb.Append("],\"children\":[");
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            AccessibilityBridge.WriteNodeJson(sb, n.Children[i]);
+        }
+        sb.Append("]}");
+    }
+
+    public static string ExportAriaJson(AccessibilityNode root) {
+        StringBuilder sb = new StringBuilder();
+        AccessibilityBridge.WriteNodeJson(sb, root);
+        return sb.ToString();
+    }
+}

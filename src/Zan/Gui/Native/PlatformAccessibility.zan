@@ -1,0 +1,199 @@
+using System;
+
+namespace Zan.Gui.Native;
+
+// 底层跨平台无障碍原生 FFI 适配器（macOS NSAccessibility / Windows UIA + NotifyWinEvent / Linux AT-SPI2）。
+// 仅依赖 OS 句柄与原始字符串，零 Core/Window 上层依赖。
+public static class PlatformAccessibility {
+    private static bool probed;
+    private static int platformKind; // 1=mac, 2=win, 3=linux
+
+    // macOS NSAccessibility
+    private static nint fnObjcMsgSend;
+    private static nint fnSelRegisterName;
+    private static nint fnNSAccessibilityPostNotification;
+    private static nint fnNSStringWithUtf8;
+    private static nint clsNSString;
+
+    // Windows user32 NotifyWinEvent + uiautomationcore
+    private static nint fnNotifyWinEvent;
+    private static nint fnUiaClientsAreListening;
+
+    // Linux AT-SPI2 / ATK 探测
+    private static bool linuxAtSpiReady;
+
+    // 可观测统计（用于单测与 DevTools 诊断）
+    public static int NotificationCount;
+    public static string LastFocusRole = "";
+    public static string LastFocusName = "";
+    public static string LastValue = "";
+
+    private static void EnsureProbed() {
+        if (PlatformAccessibility.probed) { return; }
+        PlatformAccessibility.probed = true;
+        if (PlatformHost.IsMacOS()) {
+            PlatformAccessibility.platformKind = 1;
+            nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+            nint appkit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+            if (objc != (nint)0) {
+                PlatformAccessibility.fnObjcMsgSend = Interop.Symbol(objc, "objc_msgSend");
+                PlatformAccessibility.fnSelRegisterName = Interop.Symbol(objc, "sel_registerName");
+                nint fnGetClass = Interop.Symbol(objc, "objc_getClass");
+                if (fnGetClass != (nint)0) {
+                    nint pName = Marshal.StringToHGlobalUtf8("NSString");
+                    if (pName != (nint)0) {
+                        PlatformAccessibility.clsNSString = NativeMemory.InvokeWithCC<nint>("c", fnGetClass, pName);
+                        Marshal.FreeHGlobal(pName);
+                    }
+                }
+            }
+            if (appkit != (nint)0) {
+                PlatformAccessibility.fnNSAccessibilityPostNotification = Interop.Symbol(appkit, "NSAccessibilityPostNotification");
+            }
+            if (PlatformAccessibility.fnSelRegisterName != (nint)0) {
+                nint pSel = Marshal.StringToHGlobalUtf8("stringWithUTF8String:");
+                if (pSel != (nint)0) {
+                    PlatformAccessibility.fnNSStringWithUtf8 = NativeMemory.InvokeWithCC<nint>("c", PlatformAccessibility.fnSelRegisterName, pSel);
+                    Marshal.FreeHGlobal(pSel);
+                }
+            }
+        } else if (PlatformHost.IsWindows()) {
+            PlatformAccessibility.platformKind = 2;
+            nint u32 = Interop.Load("user32.dll");
+            if (u32 != (nint)0) {
+                PlatformAccessibility.fnNotifyWinEvent = Interop.Symbol(u32, "NotifyWinEvent");
+            }
+            nint uia = Interop.Load("uiautomationcore.dll");
+            if (uia != (nint)0) {
+                PlatformAccessibility.fnUiaClientsAreListening = Interop.Symbol(uia, "UiaClientsAreListening");
+            }
+        } else {
+            PlatformAccessibility.platformKind = 3;
+            nint atspi = Interop.Load("libatspi.so.0");
+            if (atspi == (nint)0) { atspi = Interop.Load("libatk-1.0.so.0"); }
+            string bus = Environment.GetEnvironmentVariable("AT_SPI_BUS");
+            PlatformAccessibility.linuxAtSpiReady = atspi != (nint)0 || (bus != null && bus != "");
+        }
+    }
+
+    public static string MacRoleOf(string ariaRole) {
+        if (ariaRole == "button") { return "AXButton"; }
+        if (ariaRole == "textbox") { return "AXTextField"; }
+        if (ariaRole == "checkbox") { return "AXCheckBox"; }
+        if (ariaRole == "switch") { return "AXCheckBox"; }
+        if (ariaRole == "slider") { return "AXSlider"; }
+        if (ariaRole == "spinbutton") { return "AXIncrementor"; }
+        if (ariaRole == "combobox") { return "AXPopUpButton"; }
+        if (ariaRole == "tablist") { return "AXTabGroup"; }
+        if (ariaRole == "list") { return "AXList"; }
+        if (ariaRole == "table") { return "AXTable"; }
+        if (ariaRole == "tree") { return "AXOutline"; }
+        if (ariaRole == "radiogroup") { return "AXRadioGroup"; }
+        if (ariaRole == "menubar") { return "AXMenuBar"; }
+        if (ariaRole == "progressbar") { return "AXProgressIndicator"; }
+        if (ariaRole == "link") { return "AXLink"; }
+        if (ariaRole == "heading" || ariaRole == "text") { return "AXStaticText"; }
+        if (ariaRole == "dialog") { return "AXSheet"; }
+        if (ariaRole == "img") { return "AXImage"; }
+        if (ariaRole == "window") { return "AXWindow"; }
+        return "AXGroup";
+    }
+
+    public static int WinUiaControlTypeOf(string ariaRole) {
+        if (ariaRole == "button") { return 50000; }       // UIA_ButtonControlTypeId
+        if (ariaRole == "checkbox") { return 50002; }     // UIA_CheckBoxControlTypeId
+        if (ariaRole == "combobox") { return 50003; }     // UIA_ComboBoxControlTypeId
+        if (ariaRole == "textbox") { return 50004; }      // UIA_EditControlTypeId
+        if (ariaRole == "link") { return 50005; }         // UIA_HyperlinkControlTypeId
+        if (ariaRole == "img") { return 50006; }          // UIA_ImageControlTypeId
+        if (ariaRole == "list") { return 50008; }         // UIA_ListControlTypeId
+        if (ariaRole == "menubar") { return 50010; }      // UIA_MenuBarControlTypeId
+        if (ariaRole == "progressbar") { return 50012; }  // UIA_ProgressBarControlTypeId
+        if (ariaRole == "radiogroup") { return 50013; }   // UIA_RadioButtonControlTypeId
+        if (ariaRole == "slider") { return 50015; }       // UIA_SliderControlTypeId
+        if (ariaRole == "spinbutton") { return 50016; }   // UIA_SpinnerControlTypeId
+        if (ariaRole == "tablist") { return 50018; }      // UIA_TabControlTypeId
+        if (ariaRole == "text" || ariaRole == "heading") { return 50020; } // UIA_TextControlTypeId
+        if (ariaRole == "tree") { return 50023; }         // UIA_TreeControlTypeId
+        if (ariaRole == "table") { return 50036; }        // UIA_TableControlTypeId
+        if (ariaRole == "window" || ariaRole == "dialog") { return 50032; } // UIA_WindowControlTypeId
+        return 50026; // UIA_GroupControlTypeId
+    }
+
+    private static nint MakeNSString(string text) {
+        if (PlatformAccessibility.clsNSString == (nint)0 || PlatformAccessibility.fnNSStringWithUtf8 == (nint)0 || PlatformAccessibility.fnObjcMsgSend == (nint)0) {
+            return (nint)0;
+        }
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", PlatformAccessibility.fnObjcMsgSend, PlatformAccessibility.clsNSString, PlatformAccessibility.fnNSStringWithUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static void PostMacNotification(nint hwnd, string notifName, string label) {
+        if ((long)hwnd < 0x10000L || PlatformAccessibility.fnObjcMsgSend == (nint)0 || PlatformAccessibility.fnSelRegisterName == (nint)0) { return; }
+        if (label != "") {
+            nint pSel = Marshal.StringToHGlobalUtf8("setAccessibilityLabel:");
+            if (pSel != (nint)0) {
+                nint sel = NativeMemory.InvokeWithCC<nint>("c", PlatformAccessibility.fnSelRegisterName, pSel);
+                Marshal.FreeHGlobal(pSel);
+                nint nsLabel = PlatformAccessibility.MakeNSString(label);
+                if (sel != (nint)0 && nsLabel != (nint)0) {
+                    NativeMemory.InvokeWithCC<nint>("c", PlatformAccessibility.fnObjcMsgSend, hwnd, sel, nsLabel);
+                }
+            }
+        }
+        if (PlatformAccessibility.fnNSAccessibilityPostNotification != (nint)0) {
+            nint nsNotif = PlatformAccessibility.MakeNSString(notifName);
+            if (nsNotif != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", PlatformAccessibility.fnNSAccessibilityPostNotification, hwnd, nsNotif);
+            }
+        }
+    }
+
+    private static void PostWinEvent(nint hwnd, uint eventId, int childId) {
+        if ((long)hwnd < 0x10000L || PlatformAccessibility.fnNotifyWinEvent == (nint)0) { return; }
+        int cid = childId > 0 ? childId : 0;
+        NativeMemory.InvokeWithCC<int>("c", PlatformAccessibility.fnNotifyWinEvent, eventId, hwnd, -4, cid);
+    }
+
+    public static void PostFocusNotification(nint hwnd, int slotId, string role, string name, string val) {
+        PlatformAccessibility.EnsureProbed();
+        PlatformAccessibility.LastFocusRole = role;
+        PlatformAccessibility.LastFocusName = name;
+        PlatformAccessibility.LastValue = val;
+        PlatformAccessibility.NotificationCount = PlatformAccessibility.NotificationCount + 1;
+
+        if (PlatformAccessibility.platformKind == 1) {
+            PlatformAccessibility.PostMacNotification(hwnd, "AXFocusedUIElementChanged", name);
+        } else if (PlatformAccessibility.platformKind == 2) {
+            PlatformAccessibility.PostWinEvent(hwnd, 0x8005U, slotId + 1); // EVENT_OBJECT_FOCUS
+        }
+    }
+
+    public static void PostValueNotification(nint hwnd, int slotId, string newValue) {
+        PlatformAccessibility.EnsureProbed();
+        PlatformAccessibility.LastValue = newValue != null ? newValue : "";
+        PlatformAccessibility.NotificationCount = PlatformAccessibility.NotificationCount + 1;
+
+        if (PlatformAccessibility.platformKind == 1) {
+            PlatformAccessibility.PostMacNotification(hwnd, "AXValueChanged", PlatformAccessibility.LastValue);
+        } else if (PlatformAccessibility.platformKind == 2) {
+            PlatformAccessibility.PostWinEvent(hwnd, 0x800EU, slotId + 1); // EVENT_OBJECT_VALUECHANGE
+        }
+    }
+
+    public static bool IsNativeAtSpiReady() {
+        PlatformAccessibility.EnsureProbed();
+        return PlatformAccessibility.linuxAtSpiReady;
+    }
+
+    public static bool IsWinUiaListening() {
+        PlatformAccessibility.EnsureProbed();
+        if (PlatformAccessibility.platformKind != 2 || PlatformAccessibility.fnUiaClientsAreListening == (nint)0) { return false; }
+        return NativeMemory.InvokeWithCC<int>("c", PlatformAccessibility.fnUiaClientsAreListening) != 0;
+    }
+}
