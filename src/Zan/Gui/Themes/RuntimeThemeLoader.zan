@@ -9,17 +9,20 @@ namespace Zan.Gui;
 public static class ThemeRegistry {
     private static List<string> keys = new List<string>();
     private static List<Theme> themes = new List<Theme>();
+    private static List<bool> listedFlags = new List<bool>();
 
-    public static void Register(string key, Theme theme) {
+    public static void Register(string key, Theme theme, bool listed = true) {
         if (key == null || key == "" || theme == null) { return; }
         for (int i = 0; i < ThemeRegistry.keys.Count; i = i + 1) {
             if (ThemeRegistry.keys[i] == key) {
                 ThemeRegistry.themes[i] = theme.Clone();
+                ThemeRegistry.listedFlags[i] = listed;
                 return;
             }
         }
         ThemeRegistry.keys.Add(key);
         ThemeRegistry.themes.Add(theme.Clone());
+        ThemeRegistry.listedFlags.Add(listed);
     }
 
     public static bool Unregister(string key) {
@@ -28,6 +31,7 @@ public static class ThemeRegistry {
             if (ThemeRegistry.keys[i] == key) {
                 ThemeRegistry.keys.RemoveAt(i);
                 ThemeRegistry.themes.RemoveAt(i);
+                ThemeRegistry.listedFlags.RemoveAt(i);
                 return true;
             }
         }
@@ -44,21 +48,34 @@ public static class ThemeRegistry {
         return null;
     }
 
-    public static int Count() { return ThemeRegistry.keys.Count; }
+    public static int Count() {
+        int n = 0;
+        for (int i = 0; i < ThemeRegistry.listedFlags.Count; i = i + 1) {
+            if (ThemeRegistry.listedFlags[i]) { n = n + 1; }
+        }
+        return n;
+    }
 
     public static string[] GetKeys() {
-        string[] res = new string[ThemeRegistry.keys.Count];
+        int n = ThemeRegistry.Count();
+        string[] res = new string[n];
+        int p = 0;
         for (int i = 0; i < ThemeRegistry.keys.Count; i = i + 1) {
-            res[i] = ThemeRegistry.keys[i];
+            if (ThemeRegistry.listedFlags[i]) { res[p] = ThemeRegistry.keys[i]; p = p + 1; }
         }
         return res;
     }
 
     public static string[] GetNames() {
-        string[] res = new string[ThemeRegistry.themes.Count];
+        int n = ThemeRegistry.Count();
+        string[] res = new string[n];
+        int p = 0;
         for (int i = 0; i < ThemeRegistry.themes.Count; i = i + 1) {
-            string n = ThemeRegistry.themes[i].Name;
-            res[i] = (n != null && n != "") ? n : ThemeRegistry.keys[i];
+            if (ThemeRegistry.listedFlags[i]) {
+                string nm = ThemeRegistry.themes[i].Name;
+                res[p] = (nm != null && nm != "") ? nm : ThemeRegistry.keys[i];
+                p = p + 1;
+            }
         }
         return res;
     }
@@ -66,6 +83,7 @@ public static class ThemeRegistry {
     public static void Clear() {
         ThemeRegistry.keys.Clear();
         ThemeRegistry.themes.Clear();
+        ThemeRegistry.listedFlags.Clear();
     }
 
     // 解析 CSS 文本中的 :root 与所有 [data-theme="..."] 规则并注册到运行时皮肤表，返回注册数量。
@@ -161,7 +179,13 @@ public static class RuntimeThemeLoader {
                 RuntimeThemeLoader.ParseDeclBlock(blockBodies[i], merged);
                 Theme t = rootBase.Clone();
                 RuntimeThemeLoader.ApplyDecls(t, merged);
-                ThemeRegistry.Register(blockKeys[i], t);
+                bool isListed = true;
+                string listedRaw;
+                if (merged.TryGetValue("--theme-listed", out listedRaw)) {
+                    string lv = RuntimeThemeLoader.ResolveVars(listedRaw, merged).ToLower();
+                    if (lv == "false" || lv == "0") { isListed = false; }
+                }
+                ThemeRegistry.Register(blockKeys[i], t, isListed);
                 registered = registered + 1;
             }
         } else if (defaultKey != null && defaultKey != "") {
@@ -516,6 +540,28 @@ public static class RuntimeThemeLoader {
             else if (k == "--control-h-md") { t.ControlHMd = RuntimeThemeLoader.ParseIntUnit(v, t.ControlHMd); }
             else if (k == "--control-h-lg") { t.ControlHLg = RuntimeThemeLoader.ParseIntUnit(v, t.ControlHLg); }
             else if (k == "--title-bar-h") { t.TitleBarH = RuntimeThemeLoader.ParseIntUnit(v, t.TitleBarH); }
+            else if (k == "--font-size-xs") { t.FontSizeXs = RuntimeThemeLoader.ParseIntUnit(v, t.FontSizeXs); }
+            else if (k == "--font-size-sm") { t.FontSizeSm = RuntimeThemeLoader.ParseIntUnit(v, t.FontSizeSm); }
+            else if (k == "--font-size-md") { t.FontSizeMd = RuntimeThemeLoader.ParseIntUnit(v, t.FontSizeMd); }
+            else if (k == "--font-size-lg") { t.FontSizeLg = RuntimeThemeLoader.ParseIntUnit(v, t.FontSizeLg); }
+            else if (k == "--flow-border") {
+                if (v == "none") { t.FlowBorderA = 0; t.FlowBorderB = 0; t.FlowBorderMs = 0; }
+                else {
+                    List<int> fCols = RuntimeThemeLoader.ParseColorList(v);
+                    if (fCols.Count >= 1) { t.FlowBorderA = fCols[0]; }
+                    if (fCols.Count >= 2) { t.FlowBorderB = fCols[1]; }
+                    int ms = RuntimeThemeLoader.ParseIntUnit(v, 0);
+                    if (ms >= 100) { t.FlowBorderMs = ms; }
+                }
+            }
+            else if (k == "--preview-colors") {
+                List<int> pCols = RuntimeThemeLoader.ParseColorList(v);
+                if (pCols.Count > 0) {
+                    int[] arr = new int[pCols.Count];
+                    for (int pi = 0; pi < pCols.Count; pi = pi + 1) { arr[pi] = pCols[pi]; }
+                    t.PreviewColors = arr;
+                }
+            }
             else if (k == "--motion-profile") { t.MotionProfile = RuntimeThemeLoader.ParseIntUnit(v, t.MotionProfile); }
             else if (k == "--interactive-feedback") { t.InteractiveFeedback = RuntimeThemeLoader.ParseMaterialId(v); }
             else if (k == "--card-material") { t.CardMaterial = RuntimeThemeLoader.ParseMaterialId(v); }
@@ -524,5 +570,28 @@ public static class RuntimeThemeLoader {
             else if (k == "--anim-tab") { int ms = 0; int cv = 0; RuntimeThemeLoader.ParseAnimPair(v, out ms, out cv); t.AnimTabMs = ms; t.AnimTabCurve = cv; }
             else if (k == "--anim-switch") { int ms = 0; int cv = 0; RuntimeThemeLoader.ParseAnimPair(v, out ms, out cv); t.AnimSwitchMs = ms; t.AnimSwitchCurve = cv; }
         }
+    }
+
+    private static List<int> ParseColorList(string raw) {
+        List<int> res = new List<int>();
+        if (raw == null || raw == "") { return res; }
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i <= raw.Length; i = i + 1) {
+            char ch = i < raw.Length ? raw[i] : ' ';
+            if (ch == '(') { depth = depth + 1; }
+            else if (ch == ')') { if (depth > 0) { depth = depth - 1; } }
+            else if ((ch == ' ' || ch == '\t' || ch == ',') && depth == 0) {
+                if (i > start) {
+                    string tok = raw.Substring(start, i - start).Trim();
+                    int col = 0;
+                    if (tok != "" && tok != "none" && tok != "transparent" && RuntimeThemeLoader.TryParseColor(tok, out col)) {
+                        res.Add(col);
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        return res;
     }
 }

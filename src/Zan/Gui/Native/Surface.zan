@@ -295,11 +295,56 @@ public class Surface : IDisposable {
         return unchecked((int)0xFF000000U) | (r << 16) | (g << 8) | b;
     }
 
+    // 线性光空间（Gamma 2.0）几何抗锯齿混合：零堆分配，消除 1x/2x 屏曲线与圆角边缘的 sRGB 发暗阶梯毛刺。
+    public static int BlendPixelAA(int dst, int srcRgb, int alpha) {
+        if (alpha <= 0) { return dst; }
+        if (alpha >= 255) { return unchecked((int)0xFF000000U) | (srcRgb & 0x00FFFFFF); }
+        int a = alpha + 1;
+        int inv = 256 - a;
+        int sr = (srcRgb >> 16) & 255;
+        int sg = (srcRgb >> 8) & 255;
+        int sb = srcRgb & 255;
+        int dr = (dst >> 16) & 255;
+        int dg = (dst >> 8) & 255;
+        int db = dst & 255;
+        int lr = (sr * sr * a + dr * dr * inv) >> 8;
+        int lg = (sg * sg * a + dg * dg * inv) >> 8;
+        int lb = (sb * sb * a + db * db * inv) >> 8;
+        int r = (int)(Math.Sqrt((double)lr) + 0.5);
+        int g = (int)(Math.Sqrt((double)lg) + 0.5);
+        int b = (int)(Math.Sqrt((double)lb) + 0.5);
+        if (r > 255) { r = 255; }
+        if (g > 255) { g = 255; }
+        if (b > 255) { b = 255; }
+        return unchecked((int)0xFF000000U) | (r << 16) | (g << 8) | b;
+    }
+
+    // 边界像素 8x8（64 采样点）精确几何面积覆盖率（零开方），彻底消除小半径圆/圆角多边形化与毛刺。
+    internal static int CircleCov8x8(int px, int py, double cx, double cy, double fr, double r2, double inR2, double outR2) {
+        double dx = ((double)px + 0.5) - cx;
+        double dy = ((double)py + 0.5) - cy;
+        double d2 = dx * dx + dy * dy;
+        if (d2 >= outR2) { return 0; }
+        if (fr > 0.80 && d2 <= inR2) { return 255; }
+        int hits = 0;
+        double baseX = (double)px - cx + 0.0625;
+        double baseY = (double)py - cy + 0.0625;
+        for (int sy = 0; sy < 8; sy = sy + 1) {
+            double sdy = baseY + (double)sy * 0.125;
+            double sdy2 = sdy * sdy;
+            for (int sx = 0; sx < 8; sx = sx + 1) {
+                double sdx = baseX + (double)sx * 0.125;
+                if (sdx * sdx + sdy2 <= r2) { hits = hits + 1; }
+            }
+        }
+        return (hits * 255 + 32) >> 6;
+    }
+
     public void FillRect(int x, int y, int w, int h, int argb) {
         this.FillRoundRect(x, y, w, h, 0, argb);
     }
 
-    // 中部纯色行走零开方高速扫描填充，四角走像素中心精确 SDF 亚像素抗锯齿（零接缝零毛刺）。
+    // 中部纯色行走零开方高速扫描填充，四角边界走 8x8 精确面积覆盖率 + 线性光抗锯齿（零接缝零毛刺）。
     public void FillRoundRect(int x, int y, int w, int h, int radius, int argb) {
         if (this.pixels == (nint)0 || w <= 0 || h <= 0) { return; }
         int baseA = (argb >> 24) & 255;
@@ -316,56 +361,63 @@ public class Surface : IDisposable {
         int topCornerEnd = y + r;
         int botCornerStart = y + h - r;
         double fr = (double)r;
+        double r2 = fr * fr;
+        double inR = fr > 0.80 ? (fr - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR = fr + 0.80;
+        double outR2 = outR * outR;
         double cxL = (double)x + fr;
         double cxR = (double)(x + w) - fr;
         double cyT = (double)y + fr;
         double cyB = (double)(y + h) - fr;
+        bool opaque = baseA == 255;
         for (int py = y0; py < y1; py = py + 1) {
             int rowOff = py * this.width;
             if (r == 0 || (py >= topCornerEnd && py < botCornerStart)) {
-                if (baseA == 255) {
+                if (opaque) {
                     for (int px = x0; px < x1; px = px + 1) { buf[rowOff + px] = argb; }
                 } else {
                     for (int px = x0; px < x1; px = px + 1) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, baseA); }
                 }
                 continue;
             }
-            double fy = (double)py + 0.5;
-            double dy = fy < cyT ? (cyT - fy) : (fy > cyB ? (fy - cyB) : 0.0);
-            double dy2 = dy * dy;
+            double cyC = py < topCornerEnd ? cyT : cyB;
             int leftEnd = x + r;
             if (leftEnd > x1) { leftEnd = x1; }
             int rightStart = x + w - r;
             if (rightStart < leftEnd) { rightStart = leftEnd; }
             if (rightStart < x0) { rightStart = x0; }
             for (int px = x0; px < leftEnd; px = px + 1) {
-                double dx = cxL - ((double)px + 0.5);
-                double dist = Math.Sqrt(dx * dx + dy2);
-                double cov = fr + 0.5 - dist;
-                if (cov > 0.0) {
-                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                int cov = Surface.CircleCov8x8(px, py, cxL, cyC, fr, r2, inR2, outR2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
             }
             int midStart = leftEnd > x0 ? leftEnd : x0;
             int midEnd = rightStart < x1 ? rightStart : x1;
-            if (baseA == 255) {
+            if (opaque) {
                 for (int px = midStart; px < midEnd; px = px + 1) { buf[rowOff + px] = argb; }
             } else {
                 for (int px = midStart; px < midEnd; px = px + 1) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, baseA); }
             }
             for (int px = midEnd; px < x1; px = px + 1) {
-                double dx = ((double)px + 0.5) - cxR;
-                double dist = Math.Sqrt(dx * dx + dy2);
-                double cov = fr + 0.5 - dist;
-                if (cov > 0.0) {
-                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                int cov = Surface.CircleCov8x8(px, py, cxR, cyC, fr, r2, inR2, outR2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
             }
         }
     }
-
 
     public void FillCircle(int cx, int cy, int radius, int argb) {
         if (this.pixels == (nint)0 || radius <= 0) { return; }
@@ -383,18 +435,24 @@ public class Surface : IDisposable {
         double fcx = (double)cx;
         double fcy = (double)cy;
         double fr = (double)radius;
+        double r2 = fr * fr;
+        double inR = fr > 0.80 ? (fr - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR = fr + 0.80;
+        double outR2 = outR * outR;
+        bool opaque = baseA == 255;
         Span<int> buf = new Span<int>(this.pixels, this.width * this.height);
         for (int py = y0; py < y1; py = py + 1) {
             int rowOff = py * this.width;
-            double dy = ((double)py + 0.5) - fcy;
-            double dy2 = dy * dy;
             for (int px = x0; px < x1; px = px + 1) {
-                double dx = ((double)px + 0.5) - fcx;
-                double dist = Math.Sqrt(dx * dx + dy2);
-                double cov = fr + 0.5 - dist;
-                if (cov > 0.0) {
-                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                int cov = Surface.CircleCov8x8(px, py, fcx, fcy, fr, r2, inR2, outR2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
             }
         }
@@ -431,6 +489,55 @@ public class Surface : IDisposable {
                     int cov = (int)mask[mRow + sx];
                     if (cov > 0) {
                         dst[dRow + sx] = Surface.BlendPixel(dst[dRow + sx], argb, cov);
+                    }
+                }
+            }
+            return;
+        }
+        int baseA1 = baseA + 1;
+        for (int sy = sy0; sy < sy1; sy = sy + 1) {
+            int dRow = (dstY + sy) * this.width + dstX;
+            int mRow = sy * mw;
+            for (int sx = sx0; sx < sx1; sx = sx + 1) {
+                int cov = (int)mask[mRow + sx];
+                if (cov > 0) {
+                    int a = (cov * baseA1) >> 8;
+                    if (a > 0) { dst[dRow + sx] = Surface.BlendPixel(dst[dRow + sx], argb, a); }
+                }
+            }
+        }
+    }
+
+    // 几何矢量掩码混合（不透明前景走线性光抗锯齿 BlendPixelAA，消除图标曲线与斜边毛刺）。
+    public void BlitAlphaMaskAA(int x, int y, int maxW, int maxH, int mw, int mh, byte[] mask, int argb, bool centered) {
+        if (this.pixels == (nint)0 || mask == null || mw <= 0 || mh <= 0) { return; }
+        int baseA = (argb >> 24) & 255;
+        if (baseA <= 0) { return; }
+        int dstX = centered ? (x + (maxW - mw) / 2) : x;
+        int dstY = y + (maxH - mh) / 2;
+        Span<int> dst = new Span<int>(this.pixels, this.width * this.height);
+        int cX0 = x > this.clipX0 ? x : this.clipX0;
+        int cY0 = y > this.clipY0 ? y : this.clipY0;
+        int cX1 = x + maxW < this.clipX1 ? x + maxW : this.clipX1;
+        int cY1 = y + maxH < this.clipY1 ? y + maxH : this.clipY1;
+        if (cX0 >= cX1 || cY0 >= cY1) { return; }
+        int sy0 = cY0 - dstY;
+        if (sy0 < 0) { sy0 = 0; }
+        int sy1 = cY1 - dstY;
+        if (sy1 > mh) { sy1 = mh; }
+        int sx0 = cX0 - dstX;
+        if (sx0 < 0) { sx0 = 0; }
+        int sx1 = cX1 - dstX;
+        if (sx1 > mw) { sx1 = mw; }
+        if (sx0 >= sx1 || sy0 >= sy1) { return; }
+        if (baseA == 255) {
+            for (int sy = sy0; sy < sy1; sy = sy + 1) {
+                int dRow = (dstY + sy) * this.width + dstX;
+                int mRow = sy * mw;
+                for (int sx = sx0; sx < sx1; sx = sx + 1) {
+                    int cov = (int)mask[mRow + sx];
+                    if (cov > 0) {
+                        dst[dRow + sx] = cov >= 255 ? argb : Surface.BlendPixelAA(dst[dRow + sx], argb, cov);
                     }
                 }
             }
@@ -502,6 +609,9 @@ public class Surface : IDisposable {
 
     public void FillLinearGradient(int x, int y, int w, int h, int radius, int colorA, int colorB, bool horizontal) {
         SurfaceEffects.FillLinearGradient(this, x, y, w, h, radius, colorA, colorB, horizontal);
+    }
+    public void FillLinearGradientEx(int x, int y, int w, int h, int radius, int colorA, int colorMid, int colorB, int angleDeg) {
+        SurfaceEffects.FillLinearGradientEx(this, x, y, w, h, radius, colorA, colorMid, colorB, angleDeg);
     }
     public void DrawDropShadow(int x, int y, int w, int h, int radius, int blur, int offsetY, int argb) {
         SurfaceEffects.DrawDropShadow(this, x, y, w, h, radius, blur, offsetY, argb);

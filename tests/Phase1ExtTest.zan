@@ -7,6 +7,7 @@ using Zan.Gui.Gpu;
 using Zan.Gui.Native;
 using Zan.Gui.Overlay;
 using Zan.Gui.Render;
+using Zan.Gui.Widgets;
 
 namespace Zan.Gui.Tests;
 
@@ -88,6 +89,8 @@ internal class ExtProbeWidget : CustomWidget {
 internal class ExtProbeEmbed : NativeEmbed {
     public int AttachCount;
     public int ResizeCount;
+    public int VisChangeCount;
+    public bool LastVisEvent = true;
     public int DetachCount;
 
     public override void OnAttach(nint parentHandle, int x, int y, int w, int h) {
@@ -99,9 +102,23 @@ internal class ExtProbeEmbed : NativeEmbed {
         this.ResizeCount = this.ResizeCount + 1;
     }
 
+    public override void OnVisibilityChanged(bool visible) {
+        this.VisChangeCount = this.VisChangeCount + 1;
+        this.LastVisEvent = visible;
+    }
+
     public override void OnDetach() {
         this.DetachCount = this.DetachCount + 1;
         this.Handle = (nint)0;
+    }
+}
+
+internal class ClosingGuardWindow : Window {
+    public int ClosingCalls;
+    public bool AllowClose;
+    protected override bool OnClosing() {
+        this.ClosingCalls = this.ClosingCalls + 1;
+        return this.AllowClose;
     }
 }
 
@@ -501,8 +518,949 @@ public static class Phase1ExtTest {
         tw.ReleaseTree();
         ThemeRegistry.Clear();
 
-        if (!imeCaretTracked || !gpuVectorOk || !cwOk || !embOk || !p03Ok || !p11Ok || !p12Ok || !p13Ok || !hzOk || !vkModeOk || !p21Ok) {
-            Console.WriteLine("FAIL: Phase1ExtTest ime=" + imeCaretTracked.ToString()
+        // 10. NativeView Airspace 遮挡、滚动裁剪、离屏不误拆、去重同步与 Layer 嵌套层级回归
+        Window aw = new Window();
+        aw.Width = 600;
+        aw.Height = 400;
+        aw.CustomTitleBar = true;
+        ExtProbeEmbed airEmb = new ExtProbeEmbed();
+        Node airRoot = new Node(NodeKind.Column);
+        Node airSel = new Node(NodeKind.Select);
+        airSel.SlotId = 0;
+        airSel.Items.Add("项1"); airSel.Items.Add("项2"); airSel.Items.Add("项3");
+        Node airNv = new Node(NodeKind.NativeView);
+        airNv.SlotId = 1;
+        airNv.Embed = airEmb;
+        airNv.Flex = 1;
+        airRoot.Add(airSel);
+        airRoot.Add(airNv);
+        aw.RootNode = airRoot;
+        int titleH = aw.Theme.TitleBarH;
+        airRoot.Layout(0, titleH, 600, 400 - titleH, 100);
+        FramePacket airPkt0 = FramePacket.Build(airRoot, 600, 400, 100, aw.Theme, -1, titleH);
+        airPkt0.ResolveNativeChildAirspace();
+        RenderWindowSlot airSlot = new RenderWindowSlot(101, aw, (nint)200, 600, 400, false);
+        NativeChildHost.SyncNativeChildren(airSlot, airPkt0.NativeChildren);
+        // 10a: 无遮挡时可见且在标题栏之下；重复帧不重复触发 OnResize/OnVisibilityChanged
+        NativeChildHost.SyncNativeChildren(airSlot, airPkt0.NativeChildren);
+        bool airBaseOk = airPkt0.NativeChildren.Count == 1 && airPkt0.NativeChildren[0].Visible
+            && !airPkt0.NativeChildren[0].Occluded && airPkt0.NativeChildren[0].Y >= titleH
+            && airEmb.AttachCount == 1 && airEmb.VisChangeCount == 0 && airEmb.DetachCount == 0;
+        // 10b: 打开 Layer.Alert 遮挡 NativeView -> 自动隐藏且绝不触发 OnDetach
+        Layer.Alert(aw, "遮挡测试", "弹层应在原生视图之上");
+        FramePacket airPkt1 = FramePacket.Build(airRoot, 600, 400, 100, aw.Theme, -1, titleH);
+        PaintContext lCtx1 = new PaintContext(airPkt1.Cmds);
+        Layer.EmitAll(aw, aw.ActiveLayers, lCtx1, airPkt1.Hits, airPkt1, aw.Theme, 100, -1);
+        airPkt1.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(airSlot, airPkt1.NativeChildren);
+        bool airAlertHideOk = airPkt1.NativeChildren.Count == 1 && !airPkt1.NativeChildren[0].Visible
+            && airPkt1.NativeChildren[0].Occluded && airEmb.Attached && airEmb.DetachCount == 0
+            && airEmb.VisChangeCount == 1 && !airEmb.LastVisEvent;
+        // 10c: 关闭弹层 -> 自动恢复显示
+        Layer.CloseAll(aw);
+        FramePacket airPkt2 = FramePacket.Build(airRoot, 600, 400, 100, aw.Theme, -1, titleH);
+        airPkt2.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(airSlot, airPkt2.NativeChildren);
+        bool airAlertRestOk = airPkt2.NativeChildren.Count == 1 && airPkt2.NativeChildren[0].Visible
+            && !airPkt2.NativeChildren[0].Occluded && airEmb.VisChangeCount == 2 && airEmb.LastVisEvent;
+        // 10d: 展开 Select 下拉框覆盖 NativeView -> 自动隐藏；收起恢复
+        airSel.Expanded = true;
+        FramePacket airPkt3 = FramePacket.Build(airRoot, 600, 400, 100, aw.Theme, -1, titleH);
+        airPkt3.ResolveNativeChildAirspace();
+        bool airSelHideOk = airPkt3.NativeChildren.Count == 1 && !airPkt3.NativeChildren[0].Visible && airPkt3.NativeChildren[0].Occluded;
+        airSel.Expanded = false;
+        // 10e: Scroll 容器半滚裁剪 + 完全滚出视口不误触发 OnDetach
+        ExtProbeEmbed scrEmb = new ExtProbeEmbed();
+        Node scrBox = new Node(NodeKind.Scroll);
+        scrBox.FixedHeight = 160;
+        Node topPad = new Node(NodeKind.Text); topPad.FixedHeight = 60; topPad.Text = "Top";
+        Node scrNv = new Node(NodeKind.NativeView); scrNv.FixedHeight = 120; scrNv.Embed = scrEmb;
+        Node botPad = new Node(NodeKind.Text); botPad.FixedHeight = 300; botPad.Text = "Bot";
+        scrBox.Add(topPad); scrBox.Add(scrNv); scrBox.Add(botPad);
+        scrBox.ScrollY = 100;
+        scrBox.Layout(0, 0, 400, 160, 100);
+        FramePacket scrPktHalf = FramePacket.Build(scrBox, 400, 160, 100, aw.Theme, -1, 0);
+        scrPktHalf.ResolveNativeChildAirspace();
+        RenderWindowSlot scrSlot = new RenderWindowSlot(102, aw, (nint)201, 400, 160, false);
+        NativeChildHost.SyncNativeChildren(scrSlot, scrPktHalf.NativeChildren);
+        bool scrHalfOk = scrPktHalf.NativeChildren.Count == 1 && scrPktHalf.NativeChildren[0].Visible
+            && scrPktHalf.NativeChildren[0].Y >= 0 && scrPktHalf.NativeChildren[0].H > 0 && scrPktHalf.NativeChildren[0].H < 120;
+        scrBox.ScrollY = 260;
+        scrBox.Layout(0, 0, 400, 160, 100);
+        FramePacket scrPktOff = FramePacket.Build(scrBox, 400, 160, 100, aw.Theme, -1, 0);
+        scrPktOff.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(scrSlot, scrPktOff.NativeChildren);
+        bool scrOffOk = scrPktOff.NativeChildren.Count == 1 && !scrPktOff.NativeChildren[0].Visible
+            && scrPktOff.NativeChildren[0].Embed == scrEmb && scrEmb.Attached && scrEmb.DetachCount == 0;
+        // 10f: Layer.Window 内嵌 NativeView 不被自身背景遮挡，但会被更上层 Layer.Alert 遮挡
+        ExtProbeEmbed layEmb = new ExtProbeEmbed();
+        Node layNv = new Node(NodeKind.NativeView); layNv.Flex = 1; layNv.Embed = layEmb;
+        Layer.Window(aw, "内嵌浮窗", layNv, 360, 240);
+        FramePacket layPkt1 = FramePacket.Build(new Node(NodeKind.Column), 600, 400, 100, aw.Theme, -1, titleH);
+        PaintContext lc1 = new PaintContext(layPkt1.Cmds);
+        Layer.EmitAll(aw, aw.ActiveLayers, lc1, layPkt1.Hits, layPkt1, aw.Theme, 100, -1);
+        layPkt1.ResolveNativeChildAirspace();
+        bool laySelfOk = layPkt1.NativeChildren.Count == 1 && layPkt1.NativeChildren[0].Visible && !layPkt1.NativeChildren[0].Occluded;
+        Layer.Alert(aw, "顶层告警", "压在浮窗上方");
+        FramePacket layPkt2 = FramePacket.Build(new Node(NodeKind.Column), 600, 400, 100, aw.Theme, -1, titleH);
+        PaintContext lc2 = new PaintContext(layPkt2.Cmds);
+        Layer.EmitAll(aw, aw.ActiveLayers, lc2, layPkt2.Hits, layPkt2, aw.Theme, 100, -1);
+        layPkt2.ResolveNativeChildAirspace();
+        bool layTopOccludeOk = layPkt2.NativeChildren.Count == 1 && !layPkt2.NativeChildren[0].Visible && layPkt2.NativeChildren[0].Occluded;
+        NativeChildHost.DetachAllNativeChildren(airSlot);
+        NativeChildHost.DetachAllNativeChildren(scrSlot);
+        airSlot.Surface.Dispose();
+        scrSlot.Surface.Dispose();
+        aw.ReleaseTree();
+        bool airspaceOk = airBaseOk && airAlertHideOk && airAlertRestOk && airSelHideOk && scrHalfOk && scrOffOk && laySelfOk && layTopOccludeOk && airEmb.DetachCount == 1 && scrEmb.DetachCount == 1;
+
+        // 11. 历史桌面 GUI 顽疾回归：OnClosing 拦截、模态焦点隔离、Textarea 拖拽/多行双击、Prompt IME、失焦拖拽复位、DynamicSlots 回收与空闲等待
+        ClosingGuardWindow gw = new ClosingGuardWindow();
+        gw.Width = 500; gw.Height = 360; gw.Scale = 100; gw.CustomTitleBar = true;
+        Node gRoot = new Node(NodeKind.Column);
+        Node bgInp = new Node(NodeKind.Input); bgInp.SlotId = 0; bgInp.Text = "bg";
+        Node ta = new Node(NodeKind.Textarea); ta.SlotId = 1; ta.Text = "alpha beta\ngamma delta"; ta.FixedHeight = 120;
+        gRoot.Add(bgInp); gRoot.Add(ta);
+        gw.RootNode = gRoot;
+        gw.Slots = new Node?[2]; gw.Slots[0] = bgInp; gw.Slots[1] = ta;
+        gw.SyncAndPublish();
+        int baseDynCount = gw.DynamicSlots.Count;
+
+        // 11a: 自绘标题栏关闭按钮必须走 OnClosing()
+        gw.AllowClose = false;
+        gw.HandleClickSlot(Window.SysSlotClose);
+        bool closeGuardOk = gw.ClosingCalls == 1 && !gw.Closed;
+
+        // 11b: 模态弹层打开时清除底层焦点、拦截 Tab 与键盘穿透；带 Content 的 Drawer 内部循环 Tab 并在关闭时清焦点
+        gw.FocusedSlot = 0;
+        int alertId = Layer.Alert(gw, "模态", "阻塞底层");
+        bool modalBlurOk = gw.FocusedSlot == -1;
+        gw.HandleKeyDown(NativeEvent.KeyTab, 0);
+        gw.HandleTextInput("X");
+        bool modalTrapOk = gw.FocusedSlot == -1 && bgInp.Text == "bg";
+        Layer.Close(gw, alertId);
+
+        Node drWrap = new Node(NodeKind.Column);
+        Node drIn1 = new Node(NodeKind.Input);
+        Node drIn2 = new Node(NodeKind.Input);
+        drWrap.Add(drIn1); drWrap.Add(drIn2);
+        int drId = Layer.Drawer(gw, "表单抽屉", drWrap, "right", 300);
+        gw.HandleKeyDown(NativeEvent.KeyTab, 0);
+        int f1 = gw.FocusedSlot;
+        gw.HandleKeyDown(NativeEvent.KeyTab, 0);
+        int f2 = gw.FocusedSlot;
+        gw.HandleKeyDown(NativeEvent.KeyTab, 0);
+        int f3 = gw.FocusedSlot;
+        bool drawerTabOk = f1 == drIn1.SlotId && f2 == drIn2.SlotId && f3 == drIn1.SlotId && f1 != 0;
+        Layer.Close(gw, drId);
+        bool drawerCloseClearOk = gw.FocusedSlot == -1 && gw.DynamicSlots.Count == baseDynCount;
+
+        // 11c: Textarea 拖拽选区 + 第二行双击选词 + Layer.Prompt IME 预编辑
+        int taLine2Y = ta.Y + 10 + 22 + 8;
+        gw.HandleInputClick(1, ta.X + 12, ta.Y + 14);
+        gw.HandleInputDrag(1, ta.X + 80, taLine2Y);
+        bool taDragOk = ta.HasSelection() && ta.CaretPos > 10;
+        gw.HandleInputMultiClick(1, ta.X + 20, 2, taLine2Y);
+        string taWord = ta.HasSelection() ? ta.Text.Substring(ta.SelMin(), ta.SelMax() - ta.SelMin()) : "";
+        bool taDblOk = taWord == "gamma";
+        int prId = Layer.Prompt(gw, "重命名", "a", null);
+        gw.HandleImePreedit("ni");
+        LayerEntry? prEntry = gw.FindLayerById(prId);
+        bool prImeSetOk = prEntry != null && prEntry.ImePreedit == "ni";
+        gw.HandleTextInput("你");
+        bool prImeCommitOk = prEntry != null && prEntry.ImePreedit == "" && prEntry.InputText == "a你";
+        Layer.Close(gw, prId);
+
+        // 11d: 失焦拖拽复位
+        RenderWindowSlot dragSlot = new RenderWindowSlot(103, gw, (nint)202, 400, 300, false);
+        dragSlot.DraggingWindow = true; dragSlot.DragScrollbar = true; dragSlot.DragSlot = 5; dragSlot.PressSlot = 5;
+        NativeEventRouter.ResetPointerDragState(dragSlot);
+        bool dragResetOk = !dragSlot.DraggingWindow && !dragSlot.DragScrollbar && dragSlot.DragSlot == -1 && dragSlot.PressSlot == -1;
+        dragSlot.Surface.Dispose();
+
+        // 11e: 反复开关 Layer.Window 不会导致 DynamicSlots 膨胀
+        for (int rep = 0; rep < 5; rep = rep + 1) {
+            Node wBody = new Node(NodeKind.Column);
+            wBody.Add(new Node(NodeKind.Button));
+            wBody.Add(new Node(NodeKind.Input));
+            int lid = Layer.Window(gw, "浮窗" + rep.ToString(), wBody, 300, 200);
+            Layer.Close(gw, lid);
+        }
+        bool dynReclaimOk = gw.DynamicSlots.Count == baseDynCount;
+
+        // 11f: LogicDispatcher 空闲等待策略
+        gw.HasTickingWidgets = false;
+        WindowRuntime.logicWindows[999] = gw;
+        int idleWait = LogicDispatcher.ComputeIdleWaitMs(1000L, 1000L);
+        gw.HasTickingWidgets = true;
+        int tickWait = LogicDispatcher.ComputeIdleWaitMs(1000L, 1000L);
+        gw.HasTickingWidgets = false;
+        WindowRuntime.logicWindows.Remove(999);
+        bool idleSleepOk = idleWait == 250 && tickWait <= 16 && tickWait >= 1;
+        gw.ReleaseTree();
+        bool desktopFixOk = closeGuardOk && modalBlurOk && modalTrapOk && drawerTabOk && drawerCloseClearOk
+            && taDragOk && taDblOk && prImeSetOk && prImeCommitOk && dragResetOk && dynReclaimOk && idleSleepOk;
+
+        // 12. Wave C 回归：Textarea 滚动钳位/选区渲染/行首尾与全文跳转、单行 Input 前缀偏移与水平滚动、Password/ReadOnly 守卫、嵌套滚动透传、列表键盘自动滚入视口
+        Window wc = new Window();
+        wc.Width = 420; wc.Height = 360; wc.Scale = 100; wc.CustomTitleBar = false;
+        Node wcRoot = new Node(NodeKind.Column);
+
+        // 12a: Textarea ClampScroll + Home/End vs Ctrl+Home/End + 选区渲染 + 光标自动滚入视口
+        Node wcTa = new Node(NodeKind.Textarea);
+        wcTa.SlotId = 0;
+        wcTa.FixedHeight = 64;
+        wcTa.Text = "line0\nline1\nline2\nline3\nline4\nline5\nline6\nline7";
+        wcRoot.Add(wcTa);
+
+        // 12b: Input PrefixIcon 偏移 + 水平 ScrollX 自动跟随
+        Node wcInp = new Node(NodeKind.Input);
+        wcInp.SlotId = 1;
+        wcInp.PrefixIcon = "S";
+        wcInp.Text = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        wcRoot.Add(wcInp);
+
+        // 12c: Password 防复制/剪切 + ReadOnly 防撤销/重做/剪切 + InputOtp ReadOnly 退格保护 + 单行 StripLineBreaks
+        Node wcPwd = new Node(NodeKind.Password);
+        wcPwd.SlotId = 2;
+        wcPwd.Text = "s3cr3t";
+        wcRoot.Add(wcPwd);
+        Node wcRo = new Node(NodeKind.Input);
+        wcRo.SlotId = 3;
+        wcRo.Text = "locked";
+        wcRo.ReadOnly = true;
+        wcRoot.Add(wcRo);
+        Node wcOtp = new Node(NodeKind.InputOtp);
+        wcOtp.SlotId = 4;
+        wcOtp.Text = "1234";
+        wcOtp.ReadOnly = true;
+        wcRoot.Add(wcOtp);
+
+        // 12d: 嵌套滚动链（外层 Scroll + 内层 Textarea）
+        Node wcOuterScr = new Node(NodeKind.Scroll);
+        wcOuterScr.SlotId = 5;
+        wcOuterScr.FixedHeight = 100;
+        Node wcInnerTa = new Node(NodeKind.Textarea);
+        wcInnerTa.SlotId = 6;
+        wcInnerTa.FixedHeight = 70;
+        wcInnerTa.Text = "a\nb\nc\nd\ne\nf";
+        Node wcSpacer = new Node(NodeKind.Text);
+        wcSpacer.FixedHeight = 140;
+        wcSpacer.Text = "spacer";
+        wcOuterScr.Add(wcInnerTa);
+        wcOuterScr.Add(wcSpacer);
+        wcRoot.Add(wcOuterScr);
+
+        // 12e: List 键盘 End/Home 自动滚动 ScrollY
+        Node wcList = new Node(NodeKind.List);
+        wcList.SlotId = 7;
+        wcList.FixedHeight = 96;
+        for (int wi = 0; wi < 20; wi = wi + 1) { wcList.Items.Add("Item " + wi.ToString()); }
+        wcList.SelectedIndex = 0;
+        wcRoot.Add(wcList);
+
+        wc.RootNode = wcRoot;
+        wc.Slots = new Node?[8];
+        wc.Slots[0] = wcTa; wc.Slots[1] = wcInp; wc.Slots[2] = wcPwd; wc.Slots[3] = wcRo;
+        wc.Slots[4] = wcOtp; wc.Slots[5] = wcOuterScr; wc.Slots[6] = wcInnerTa; wc.Slots[7] = wcList;
+        wcRoot.Layout(0, 0, 420, 560, 100);
+
+        // 验证 12a
+        wcTa.ScrollY = -50;
+        NodeMeasure.ClampScroll(wcTa, 100);
+        bool taClampMinOk = wcTa.ScrollY == 0;
+        wcTa.ScrollY = 9999;
+        NodeMeasure.ClampScroll(wcTa, 100);
+        int taMaxScr = wcTa.ScrollY;
+        bool taClampMaxOk = taMaxScr > 0 && taMaxScr < 9999;
+        wcTa.ScrollY = 0;
+        wc.FocusedSlot = 0;
+        wcTa.CaretPos = 9; // "line0\nlin|e1"
+        wcTa.ClearSelection();
+        wc.HandleKeyDown(NativeEvent.KeyHome, 0);
+        bool taHomeLineOk = wcTa.CaretPos == 6;
+        wc.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        bool taEndLineOk = wcTa.CaretPos == 11;
+        wc.HandleKeyDown(NativeEvent.KeyEnd, NativeEvent.ModCmdCtrl);
+        bool taCtrlEndOk = wcTa.CaretPos == wcTa.Text.Length && wcTa.ScrollY > 0;
+        wc.HandleKeyDown(NativeEvent.KeyHome, NativeEvent.ModCmdCtrl);
+        bool taCtrlHomeOk = wcTa.CaretPos == 0 && wcTa.ScrollY == 0;
+        FramePacket taPktNoSel = FramePacket.Build(wcTa, 420, 120, 100, wc.Theme, 0, 0);
+        wcTa.SelAnchor = 0; wcTa.CaretPos = 10;
+        FramePacket taPktSel = FramePacket.Build(wcTa, 420, 120, 100, wc.Theme, 0, 0);
+        bool taSelPaintOk = taPktSel.Cmds.Count > taPktNoSel.Cmds.Count;
+        bool wc12aOk = taClampMinOk && taClampMaxOk && taHomeLineOk && taEndLineOk && taCtrlEndOk && taCtrlHomeOk && taSelPaintOk;
+
+        // 验证 12b
+        wc.FocusedSlot = 1;
+        wcInp.Layout(0, 0, 140, 36, 100);
+        wcInp.CaretPos = wcInp.Text.Length;
+        FramePacket inpPkt = FramePacket.Build(wcInp, 140, 80, 100, wc.Theme, 1, 0);
+        bool inpScrollXOk = wcInp.ScrollX > 0 && inpPkt.Cmds.Count > 0;
+        int offWithPrefix = TextEditor.InputLeftOffset(wcInp, 100);
+        wcInp.PrefixIcon = "";
+        int offNoPrefix = TextEditor.InputLeftOffset(wcInp, 100);
+        bool inpPrefixOffOk = offWithPrefix > offNoPrefix;
+        bool wc12bOk = inpScrollXOk && inpPrefixOffOk;
+
+        // 验证 12c
+        wc.FocusedSlot = 2;
+        wcPwd.SelAnchor = 0; wcPwd.CaretPos = 6;
+        wc.HandleKeyDown(88, NativeEvent.ModCmdCtrl); // Ctrl+X on Password must not cut
+        bool pwdNoCutOk = wcPwd.Text == "s3cr3t";
+        wc.FocusedSlot = 3;
+        wcRo.UndoStack.Add("older");
+        wcRo.RedoStack.Add("newer");
+        wcRo.SelAnchor = 0; wcRo.CaretPos = 6;
+        wc.HandleKeyDown(90, NativeEvent.ModCmdCtrl); // Ctrl+Z blocked
+        wc.HandleKeyDown(89, NativeEvent.ModCmdCtrl); // Ctrl+Y blocked
+        wc.HandleKeyDown(88, NativeEvent.ModCmdCtrl); // Ctrl+X blocked
+        bool roGuardOk = wcRo.Text == "locked";
+        wc.FocusedSlot = 4;
+        wc.HandleKeyDown(NativeEvent.KeyBackspace, 0);
+        bool otpRoOk = wcOtp.Text == "1234";
+        bool stripOk = TextEditor.StripLineBreaks("hello\r\nworld\n!", true) == "hello world !";
+        bool wc12cOk = pwdNoCutOk && roGuardOk && otpRoOk && stripOk;
+
+        // 验证 12d
+        FramePacket nestPkt = FramePacket.Build(wcRoot, 420, 560, 100, wc.Theme, -1, 0);
+        List<int> hitChain = nestPkt.HitScrollAreas(wcInnerTa.X + 20, wcInnerTa.Y + 20);
+        bool hitChainOk = hitChain.Count >= 2 && hitChain[0] == 6 && hitChain[1] == 5;
+        wcOuterScr.ScrollY = 0;
+        wcInnerTa.ScrollY = 9999;
+        NodeMeasure.ClampScroll(wcInnerTa, 100);
+        int innerAtBottom = wcInnerTa.ScrollY;
+        wc.HandleScrollList(6, -40, "5"); // 内层已到底，向下滚（deltaY < 0）应透传给外层 Slot 5
+        bool chainFallthroughOk = wcInnerTa.ScrollY == innerAtBottom && wcOuterScr.ScrollY > 0;
+        bool wc12dOk = hitChainOk && chainFallthroughOk;
+
+        // 验证 12e
+        wc.FocusedSlot = 7;
+        wcList.ScrollY = 0;
+        wc.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        bool listAutoEndOk = wcList.SelectedIndex == 19 && wcList.ScrollY > 0;
+        wc.HandleKeyDown(NativeEvent.KeyHome, 0);
+        bool listAutoHomeOk = wcList.SelectedIndex == 0 && wcList.ScrollY == 0;
+        bool wc12eOk = listAutoEndOk && listAutoHomeOk;
+
+        wc.ReleaseTree();
+        bool waveCOk = wc12aOk && wc12bOk && wc12cOk && wc12dOk && wc12eOk;
+
+        // 13. Wave D 回归：失焦清除悬停、8 类弹层外部遮罩与标题栏避让、Select 长列表滚动、Layer 浮窗拖拽边界钳制
+        Window wd = new Window();
+        wd.Width = 520; wd.Height = 320; wd.Scale = 100; wd.CustomTitleBar = true;
+        int wdTitleH = wd.Theme.TitleBarH;
+        // 13a: ResetPointerDragState 同时清理 HoverSlot / HoverItem
+        RenderWindowSlot wdSlot = new RenderWindowSlot(104, wd, (nint)204, 520, 320, false);
+        wdSlot.HoverSlot = 7; wdSlot.HoverItem = 3; wdSlot.PressSlot = 7; wdSlot.PressItem = 3;
+        NativeEventRouter.ResetPointerDragState(wdSlot);
+        bool wd13aOk = wdSlot.HoverSlot == -1 && wdSlot.HoverItem == -1 && wdSlot.PressSlot == -1 && wdSlot.PressItem == -1;
+        wdSlot.Surface.Dispose();
+
+        // 13b: Select / Cascader / ColorPicker / DatePicker / TimePicker / Popover / DateRangePicker / TreeSelect / CommandPalette 外部遮罩与标题栏避让
+        NodeKind[] popKinds = new NodeKind[] {
+            NodeKind.Select, NodeKind.Cascader, NodeKind.ColorPicker, NodeKind.DatePicker,
+            NodeKind.TimePicker, NodeKind.Popover, NodeKind.DateRangePicker, NodeKind.TreeSelect, NodeKind.CommandPalette
+        };
+        bool wd13bOk = true;
+        for (int pk = 0; pk < popKinds.Length; pk = pk + 1) {
+            Node pn = new Node(popKinds[pk]);
+            pn.SlotId = pk;
+            pn.Expanded = true;
+            if (popKinds[pk] == NodeKind.Cascader) { pn.Items.Add("A/1"); pn.Items.Add("B/2"); }
+            else if (popKinds[pk] == NodeKind.TreeSelect) { pn.Items.Add("0:Root"); pn.Items.Add("1:Leaf"); }
+            else { pn.Items.Add("One"); pn.Items.Add("Two"); }
+            pn.Layout(20, wdTitleH + 10, 200, 36, 100);
+            FramePacket pp = FramePacket.Build(pn, 520, 320, 100, wd.Theme, pk, wdTitleH);
+            bool foundBackdrop = false;
+            bool foundOwnerBlocker = (popKinds[pk] != NodeKind.Select && popKinds[pk] != NodeKind.CommandPalette);
+            for (int hi = 0; hi < pp.Hits.Count; hi = hi + 1) {
+                HitRegion hr = pp.Hits[hi];
+                if (hr.Kind == HitKind.ModalBackdrop && hr.SlotId == pk && hr.Y >= wdTitleH) { foundBackdrop = true; }
+                if (hr.Kind == HitKind.Blocker && hr.SlotId == pk) { foundOwnerBlocker = true; }
+            }
+            if (!foundBackdrop || !foundOwnerBlocker) { wd13bOk = false; }
+        }
+
+        // 13c: 长 Select 下拉框支持 ScrollArea、ScrollMaxY 钳制与重开复位
+        Node longSel = new Node(NodeKind.Select);
+        longSel.SlotId = 0;
+        longSel.Expanded = true;
+        for (int si = 0; si < 30; si = si + 1) { longSel.Items.Add("Option " + si.ToString()); }
+        Node wdRoot = new Node(NodeKind.Column);
+        wdRoot.Add(longSel);
+        wd.RootNode = wdRoot;
+        wd.Slots = new Node?[1];
+        wd.Slots[0] = longSel;
+        wdRoot.Layout(20, wdTitleH + 10, 200, 36, 100);
+        FramePacket selPkt = FramePacket.Build(wdRoot, 520, 320, 100, wd.Theme, 0, wdTitleH);
+        bool selHasScrollArea = false;
+        for (int hi = 0; hi < selPkt.Hits.Count; hi = hi + 1) {
+            if (selPkt.Hits[hi].Kind == HitKind.ScrollArea && selPkt.Hits[hi].SlotId == 0) { selHasScrollArea = true; }
+        }
+        longSel.ScrollY = 9999;
+        NodeMeasure.ClampScroll(longSel, 100);
+        bool selClampOk = selHasScrollArea && longSel.ScrollMaxY > 0 && longSel.ScrollY == longSel.ScrollMaxY;
+        wd.HandleClickSlot(0); // 关闭
+        wd.HandleClickSlot(0); // 重新展开应重置 ScrollY = 0
+        bool wd13cOk = selClampOk && longSel.Expanded && longSel.ScrollY == 0;
+
+        // 13d: LayerManager.Drag 边界钳制，防止浮窗拖出视口累积死区偏移
+        int fwId = Layer.Window(wd, "可拖浮窗", "测试边界钳制");
+        LayerManager.Drag(wd, fwId, -5000, -5000);
+        LayerEntry? fwe = wd.FindLayerById(fwId);
+        int minOffX = fwe != null ? fwe.OffsetX : -9999;
+        int minOffY = fwe != null ? fwe.OffsetY : -9999;
+        LayerManager.Drag(wd, fwId, 5000, 5000);
+        int maxOffX = fwe != null ? fwe.OffsetX : 9999;
+        int maxOffY = fwe != null ? fwe.OffsetY : 9999;
+        bool wd13dOk = minOffX > -500 && minOffY > -500 && maxOffX < 500 && maxOffY < 500 && maxOffX >= minOffX && maxOffY >= minOffY;
+        wd.ReleaseTree();
+        bool waveDOk = wd13aOk && wd13bOk && wd13cOk && wd13dOk;
+
+        // 14. Wave E 回归：TableSorter 同前缀字典序兜底与选区重映射、Modal/Drawer 内嵌 NativeView 防自遮挡、CommandPalette 零幽灵间距、MenuBar 单击切菜单、Tree 跳过折叠子项、Select 键盘自动滚动与 CustomWidget Tab 焦点生命周期
+        Window we = new Window();
+        we.Width = 600; we.Height = 420; we.Scale = 100; we.CustomTitleBar = true;
+        int weTitleH = we.Theme.TitleBarH;
+        Node weRoot = new Node(NodeKind.Column);
+
+        // 14a: TableSorter ISO 日期排序（2026-12-31 vs 2026-01-02）+ SelectedIndex/SelectedIndices/SelectionAnchor 跟随重映射
+        Node weTbl = new Node(NodeKind.Table);
+        weTbl.SlotId = 0;
+        weTbl.Items.Add("2026-12-31|Late");
+        weTbl.Items.Add("2026-01-02|Early");
+        weTbl.Items.Add("2026-06-15|Mid");
+        weTbl.SelectedIndex = 0; // "2026-12-31|Late"
+        weTbl.SelectionAnchor = 2; // "2026-06-15|Mid"
+        weTbl.SelectedIndices.Add(0);
+        weTbl.SelectedIndices.Add(2);
+        weRoot.Add(weTbl);
+
+        // 14b: Tree 键盘导航跳过折叠子节点
+        Node weTree = new Node(NodeKind.Tree);
+        weTree.SlotId = 1;
+        weTree.FixedHeight = 140;
+        weTree.Items.Add("0:ParentA");
+        weTree.Items.Add("1:ChildA1");
+        weTree.Items.Add("1:ChildA2");
+        weTree.Items.Add("0:ParentB");
+        weTree.SelectedIndex = 0;
+        weTree.Value = 1; // 折叠第 0 行 ParentA
+        weRoot.Add(weTree);
+
+        // 14c: 长 Select 键盘 End 自动滚入视口 + Filterable 输入重置 ScrollY
+        Node weSel = new Node(NodeKind.Select);
+        weSel.SlotId = 2;
+        weSel.Expanded = true;
+        weSel.Filterable = false;
+        for (int si = 0; si < 20; si = si + 1) { weSel.Items.Add("Row " + si.ToString()); }
+        weRoot.Add(weSel);
+
+        // 14d: CustomWidget Tab 切换与点击 Input 触发 OnFocus / OnBlur
+        ExtProbeWidget weCw = new ExtProbeWidget();
+        Node weCwNode = new Node(NodeKind.Custom);
+        weCwNode.SlotId = 3;
+        weCwNode.Widget = weCw;
+        Node weInp = new Node(NodeKind.Input);
+        weInp.SlotId = 4;
+        weInp.Text = "hello";
+        weRoot.Add(weCwNode);
+        weRoot.Add(weInp);
+
+        we.RootNode = weRoot;
+        we.Slots = new Node?[5];
+        we.Slots[0] = weTbl; we.Slots[1] = weTree; we.Slots[2] = weSel; we.Slots[3] = weCwNode; we.Slots[4] = weInp;
+        weRoot.Layout(0, weTitleH, 600, 420 - weTitleH, 100);
+
+        TableSorter.HandleTableSort(we, 0, 0);
+        bool we14aOk = weTbl.Items[0] == "2026-01-02|Early"
+            && weTbl.Items[1] == "2026-06-15|Mid"
+            && weTbl.Items[2] == "2026-12-31|Late"
+            && weTbl.SelectedIndex == 2
+            && weTbl.SelectionAnchor == 1
+            && weTbl.SelectedIndices.Count == 2 && weTbl.SelectedIndices[0] == 2 && weTbl.SelectedIndices[1] == 1;
+
+        we.FocusedSlot = 1;
+        we.HandleKeyDown(NativeEvent.KeyDown, 0);
+        bool we14bOk = weTree.SelectedIndex == 3;
+
+        we.FocusedSlot = 2;
+        weSel.ScrollY = 0;
+        we.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        bool selKeyScrOk = weSel.SelectedIndex == 19 && weSel.ScrollY > 0;
+        weSel.Filterable = true;
+        we.HandleTextInput("1");
+        bool we14cOk = selKeyScrOk && weSel.ScrollY == 0;
+
+        we.FocusedSlot = 4;
+        we.HandleKeyDown(NativeEvent.KeyTab, NativeEvent.ModShift); // Shift+Tab -> CustomWidget (slot 3)
+        int cwFocAfterTab = weCw.FocusCount;
+        we.HandleInputClick(4, weInp.X + 10, weInp.Y + 10); // 点击 Input -> 触发 CustomWidget OnBlur
+        bool we14dOk = cwFocAfterTab == 1 && weCw.BlurCount == 1;
+
+        // 14e: NodeKind.Modal / Drawer 内嵌 NativeView 不被自身背景遮挡，而底层兄弟 NativeView 仍被遮挡 + Column 内 CommandPalette 不加幽灵间距
+        Node colGap = new Node(NodeKind.Column);
+        colGap.Gap = 20;
+        Node tA = new Node(NodeKind.Text); tA.FixedHeight = 30; tA.Text = "A";
+        Node cp = new Node(NodeKind.CommandPalette); cp.Expanded = false;
+        Node tB = new Node(NodeKind.Text); tB.FixedHeight = 30; tB.Text = "B";
+        colGap.Add(tA); colGap.Add(cp); colGap.Add(tB);
+        colGap.Layout(0, 0, 400, 300, 100);
+        bool cpGapOk = (tB.Y - (tA.Y + tA.H)) == 20;
+
+        ExtProbeEmbed bgEmb = new ExtProbeEmbed();
+        ExtProbeEmbed modEmb = new ExtProbeEmbed();
+        Node modRoot = new Node(NodeKind.Column);
+        Node bgNv = new Node(NodeKind.NativeView); bgNv.Flex = 1; bgNv.Embed = bgEmb;
+        Node modNode = new Node(NodeKind.Modal); modNode.SlotId = 0; modNode.Visible = true; modNode.Text = "内嵌模态";
+        Node modNv = new Node(NodeKind.NativeView); modNv.FixedHeight = 120; modNv.Embed = modEmb;
+        modNode.Add(modNv);
+        modRoot.Add(bgNv); modRoot.Add(modNode);
+        modRoot.Layout(0, weTitleH, 600, 420 - weTitleH, 100);
+        FramePacket modPkt = FramePacket.Build(modRoot, 600, 420, 100, we.Theme, -1, weTitleH);
+        modPkt.ResolveNativeChildAirspace();
+        bool modAirOk = modPkt.NativeChildren.Count == 2
+            && !modPkt.NativeChildren[0].Visible && modPkt.NativeChildren[0].Occluded
+            && modPkt.NativeChildren[1].Visible && !modPkt.NativeChildren[1].Occluded;
+
+        // 14f: MenuBar 展开菜单时，相邻顶层菜单头仍可单击直接命中（位于 ModalBackdrop 之上）
+        Node mb = new Node(NodeKind.MenuBar);
+        mb.SlotId = 0;
+        mb.Expanded = true;
+        mb.SelectedIndex = 0;
+        MenuItem mFile = new MenuItem("File");
+        mFile.Children.Add(new MenuItem("Open"));
+        MenuItem mEdit = new MenuItem("Edit");
+        mEdit.Children.Add(new MenuItem("Copy"));
+        mb.MenuItems.Add(mFile);
+        mb.MenuItems.Add(mEdit);
+        mb.Layout(0, weTitleH, 400, 34, 100);
+        FramePacket mbPkt = FramePacket.Build(mb, 600, 420, 100, we.Theme, 0, weTitleH);
+        HitRegion mbHit;
+        bool mbSwitchOk = mbPkt.HitTest(82, weTitleH + 17, out mbHit)
+            && mbHit.Kind == HitKind.TabItem && mbHit.ItemIndex == (20000 + 1);
+        bool we14eOk = cpGapOk && modAirOk && mbSwitchOk;
+
+        we.ReleaseTree();
+        bool waveEOk = we14aOk && we14bOk && we14cOk && we14dOk && we14eOk;
+
+        // 15. Wave F 全量组件审查回归：中文 UTF-8 安全截断、Ribbon 窄屏防重叠折叠钮、窄窗选择器左边界钳制、Transfer 31 位掩码防回卷与禁用态保护、CommandPalette 长列表滚动视窗、AutoComplete/TagInput IME 预编辑与遮罩
+        Window wf = new Window();
+        wf.Width = 220; wf.Height = 320; wf.Scale = 100; wf.CustomTitleBar = false;
+        // 15a: TypographyWidget.Ellipsize 中文 UTF-8 字符边界不劈裂
+        string zhText = "中文测试长标题文本省略号验证";
+        string ell = TypographyWidget.Ellipsize(zhText, 70, 14, false);
+        bool ellEndsDots = ell.Length >= 3 && ell.Substring(ell.Length - 3, 3) == "...";
+        string ellPref = ellEndsDots ? ell.Substring(0, ell.Length - 3) : "";
+        bool wf15aOk = ellEndsDots && ellPref.Length > 0 && ellPref.Length < zhText.Length
+            && TextEditor.SnapCharBoundary(zhText, ellPref.Length) == ellPref.Length
+            && zhText.Substring(0, ellPref.Length) == ellPref;
+
+        // 15b: Ribbon 窄屏下标签页不覆盖右侧折叠按钮
+        Node wfRib = new Node(NodeKind.Ribbon);
+        wfRib.SlotId = 0;
+        wfRib.Columns = "开始|插入|页面布局|公式|数据|审阅|视图";
+        wfRib.Expanded = true;
+        wfRib.Layout(0, 0, 180, 96, 100);
+        FramePacket ribPkt = FramePacket.Build(wfRib, 220, 320, 100, wf.Theme, -1, 0);
+        int ribTogX = -1;
+        int ribMaxTabRight = -1;
+        for (int hi = 0; hi < ribPkt.Hits.Count; hi = hi + 1) {
+            HitRegion hr = ribPkt.Hits[hi];
+            if (hr.Kind == HitKind.Click && hr.SlotId == 0) { ribTogX = hr.X; }
+            if (hr.Kind == HitKind.TabItem && hr.SlotId == 0 && (hr.X + hr.W) > ribMaxTabRight) { ribMaxTabRight = hr.X + hr.W; }
+        }
+        bool wf15bOk = ribTogX > 0 && ribMaxTabRight > 0 && ribMaxTabRight <= ribTogX;
+
+        // 15c: DatePicker / DateRangePicker 窄窗左边界 px >= 8；Disabled 态禁止展开弹窗且 Calendar 导航按钮传递 Disabled
+        Node wfDp = new Node(NodeKind.DatePicker); wfDp.SlotId = 1; wfDp.Expanded = true; wfDp.Layout(10, 10, 120, 34, 100);
+        FramePacket dpPkt = FramePacket.Build(wfDp, 180, 320, 100, wf.Theme, -1, 0);
+        bool dpClampOk = false;
+        for (int hi = 0; hi < dpPkt.Hits.Count; hi = hi + 1) {
+            if (dpPkt.Hits[hi].Kind == HitKind.Blocker && dpPkt.Hits[hi].X >= 8) { dpClampOk = true; }
+        }
+        wfDp.Disabled = true;
+        FramePacket dpDisPkt = FramePacket.Build(wfDp, 180, 320, 100, wf.Theme, -1, 0);
+        bool dpDisNoPopup = true;
+        for (int hi = 0; hi < dpDisPkt.Hits.Count; hi = hi + 1) {
+            if (dpDisPkt.Hits[hi].Kind == HitKind.ModalBackdrop) { dpDisNoPopup = false; }
+        }
+        Node wfCal = new Node(NodeKind.Calendar); wfCal.SlotId = 2; wfCal.Disabled = true; wfCal.Layout(0, 0, 220, 220, 100);
+        FramePacket calPkt = FramePacket.Build(wfCal, 220, 320, 100, wf.Theme, -1, 0);
+        bool calNavDisOk = false;
+        for (int hi = 0; hi < calPkt.Hits.Count; hi = hi + 1) {
+            if (calPkt.Hits[hi].Kind == HitKind.PopupNavPrev && calPkt.Hits[hi].Disabled) { calNavDisOk = true; }
+        }
+        bool wf15cOk = dpClampOk && dpDisNoPopup && calNavDisOk;
+
+        // 15d: Transfer 超过 31 项不发生 1 << 32 位回卷；HandleSelectList 拦截 Disabled
+        Node wfTr = new Node(NodeKind.Transfer); wfTr.SlotId = 0;
+        for (int ti = 0; ti < 35; ti = ti + 1) { wfTr.Items.Add("T" + ti.ToString()); }
+        Node wfRoot = new Node(NodeKind.Column); wfRoot.Add(wfTr);
+        wf.RootNode = wfRoot; wf.Slots = new Node?[1]; wf.Slots[0] = wfTr;
+        InteractionRouter.HandleSelectList(wf, 0, 32, 0);
+        bool trNoWrapOk = wfTr.Value == 0;
+        wfTr.Disabled = true;
+        InteractionRouter.HandleSelectList(wf, 0, 0, 0);
+        bool trDisOk = wfTr.Value == 0;
+        bool wf15dOk = trNoWrapOk && trDisOk;
+
+        // 15e: CommandPalette > 8 项时键盘下移至第 10 项可见；AutoComplete IME 预编辑与外部遮罩
+        Node wfCp = new Node(NodeKind.CommandPalette); wfCp.SlotId = 3; wfCp.Expanded = true; wfCp.SelectedIndex = 10;
+        for (int ci = 0; ci < 12; ci = ci + 1) { wfCp.MenuItems.Add(new MenuItem("Cmd " + ci.ToString())); }
+        FramePacket cpPkt = FramePacket.Build(wfCp, 600, 420, 100, wf.Theme, 3, 0);
+        bool cpScrollOk = false;
+        for (int hi = 0; hi < cpPkt.Hits.Count; hi = hi + 1) {
+            if (cpPkt.Hits[hi].Kind == HitKind.SelectOption && cpPkt.Hits[hi].ItemIndex == 10) { cpScrollOk = true; }
+        }
+        Node wfAc = new Node(NodeKind.AutoComplete); wfAc.SlotId = 4; wfAc.Expanded = true; wfAc.ImePreedit = "zhong";
+        wfAc.Items.Add("中国"); wfAc.Items.Add("中山"); wfAc.Layout(10, 10, 180, 34, 100);
+        FramePacket acPkt = FramePacket.Build(wfAc, 300, 260, 100, wf.Theme, 4, 0);
+        bool acBackdropOk = false;
+        for (int hi = 0; hi < acPkt.Hits.Count; hi = hi + 1) {
+            if (acPkt.Hits[hi].Kind == HitKind.ModalBackdrop && acPkt.Hits[hi].SlotId == 4) { acBackdropOk = true; }
+        }
+        bool wf15eOk = cpScrollOk && acBackdropOk && acPkt.Cmds.Count > 4;
+        wf.ReleaseTree();
+        bool waveFOk = wf15aOk && wf15bOk && wf15cOk && wf15dOk && wf15eOk;
+
+        // 16. Wave G 回归：纯 Zan NodeStyle 关键帧动画（单次 forwards + 无限 alternate 60fps 帧率升级）、Collapse 展开/收起平滑过渡
+        Window wg = new Window();
+        wg.Width = 400; wg.Height = 300; wg.Scale = 100; wg.CustomTitleBar = false;
+        // 16a: 单次关键帧（fade-up forwards）在 0ms/100ms 处于插值中并标记 ActiveThisFrame，300ms 后稳定落位不再空转
+        Node kfOne = new Node(NodeKind.Button);
+        kfOne.SlotId = 0; kfOne.Text = "FadeUp";
+        NodeStyle kfSt1 = new NodeStyle();
+        kfSt1.AnimDurationMs = 200;
+        kfSt1.AnimFromY = 20;
+        kfSt1.AnimToY = 0;
+        kfSt1.AnimFromOpacity = 0;
+        kfSt1.AnimToOpacity = 255;
+        kfSt1.AnimCurve = 0;
+        kfSt1.AnimFlags = 8; // forwards
+        kfOne.Style = kfSt1;
+        kfOne.Layout(20, 40, 120, 36, 100);
+        FramePacket kfPkt1 = FramePacket.Build(kfOne, 400, 300, 100, wg.Theme, -1, 0);
+        bool hasKfCmd1 = false;
+        for (int ki = 0; ki < kfPkt1.Cmds.Count; ki = ki + 1) {
+            if (kfPkt1.Cmds[ki].Kind == DrawCmdKind.KeyframeGroup) { hasKfCmd1 = true; break; }
+        }
+        Surface kfSurf = new Surface(400, 300);
+        CpuRenderBackend kfCpu = new CpuRenderBackend(kfSurf);
+        AnimEngine kfAnim = new AnimEngine();
+        kfAnim.BeginFrame();
+        FrameReplayer.Replay(kfCpu, (nint)1, kfPkt1, kfAnim, -1, -1, -1, -1, 0, 0, 1000L, false);
+        bool kf1StartActive = kfAnim.ActiveThisFrame;
+        kfAnim.BeginFrame();
+        FrameReplayer.Replay(kfCpu, (nint)1, kfPkt1, kfAnim, -1, -1, -1, -1, 0, 0, 1100L, false);
+        bool kf1MidActive = kfAnim.ActiveThisFrame;
+        kfAnim.BeginFrame();
+        FrameReplayer.Replay(kfCpu, (nint)1, kfPkt1, kfAnim, -1, -1, -1, -1, 0, 0, 1300L, false);
+        bool kf1EndSettled = !kfAnim.ActiveThisFrame;
+        bool wg16aOk = hasKfCmd1 && FrameReplayer.ContinuousAnimLevel(kfPkt1) == 0 && kf1StartActive && kf1MidActive && kf1EndSettled;
+
+        // 16b: 无限往返关键帧（infinite + alternate）触发 ContinuousAnimLevel == 3 且跨周期持续活跃
+        Node kfInf = new Node(NodeKind.Badge);
+        kfInf.SlotId = 1; kfInf.Text = "Pulse";
+        NodeStyle kfSt2 = new NodeStyle();
+        kfSt2.AnimDurationMs = 400;
+        kfSt2.AnimFromX = -8;
+        kfSt2.AnimToX = 8;
+        kfSt2.AnimCurve = 4; // ease-in-out
+        kfSt2.AnimFlags = 3; // infinite | alternate
+        kfInf.Style = kfSt2;
+        kfInf.Layout(20, 90, 80, 28, 100);
+        FramePacket kfPkt2 = FramePacket.Build(kfInf, 400, 300, 100, wg.Theme, -1, 0);
+        kfAnim.BeginFrame();
+        FrameReplayer.Replay(kfCpu, (nint)1, kfPkt2, kfAnim, -1, -1, -1, -1, 0, 0, 2600L, false);
+        bool wg16bOk = FrameReplayer.ContinuousAnimLevel(kfPkt2) == 3 && kfAnim.ActiveThisFrame;
+        kfSurf.Dispose();
+
+        // 16c: Collapse 展开时发射 DrawCmdKind.Panel 实现平滑滑入淡出过渡
+        Node wgCol = new Node(NodeKind.Collapse);
+        wgCol.SlotId = 2; wgCol.Text = "详情"; wgCol.Expanded = true;
+        Node wgChild = new Node(NodeKind.Text); wgChild.Text = "折叠面板内容";
+        wgCol.Add(wgChild);
+        wgCol.Layout(10, 10, 300, 120, 100);
+        FramePacket colPkt = FramePacket.Build(wgCol, 400, 300, 100, wg.Theme, -1, 0);
+        bool wg16cOk = false;
+        for (int ci = 0; ci < colPkt.Cmds.Count; ci = ci + 1) {
+            if (colPkt.Cmds[ci].Kind == DrawCmdKind.Panel && colPkt.Cmds[ci].SlotId == 500002) { wg16cOk = true; break; }
+        }
+        wg.ReleaseTree();
+        bool waveGOk = wg16aOk && wg16bOk && wg16cOk;
+
+        // 17. Wave H 回归：交互细节与视觉质感（实心按钮同色投影+细高光、输入框双层聚焦光晕环、Slider 悬停扩散光晕+数值气泡、List/Table 选中左侧胶囊指示条）
+        Window wh = new Window();
+        wh.Width = 420; wh.Height = 320; wh.Scale = 100; wh.CustomTitleBar = false;
+        wh.Theme.CardMaterial = 1;
+        Node whBtn = new Node(NodeKind.PrimaryButton); whBtn.SlotId = 0; whBtn.Text = "确认";
+        whBtn.Layout(20, 20, 120, 36, 100);
+        FramePacket whBtnPkt = FramePacket.Build(whBtn, 420, 320, 100, wh.Theme, -1, 0);
+        bool whBtnShadowOk = false;
+        bool whBtnRimOk = false;
+        for (int bi = 0; bi < whBtnPkt.Cmds.Count; bi = bi + 1) {
+            if (whBtnPkt.Cmds[bi].Kind == DrawCmdKind.DropShadow) { whBtnShadowOk = true; }
+            if (whBtnPkt.Cmds[bi].Kind == DrawCmdKind.FillRect && whBtnPkt.Cmds[bi].H <= 2) { whBtnRimOk = true; }
+        }
+        Node whInp = new Node(NodeKind.Input); whInp.SlotId = 1; whInp.Text = "halo";
+        whInp.Layout(20, 70, 200, 36, 100);
+        FramePacket whInpPkt = FramePacket.Build(whInp, 420, 320, 100, wh.Theme, 1, 0);
+        int whHaloRings = 0;
+        for (int ii = 0; ii < whInpPkt.Cmds.Count; ii = ii + 1) {
+            if (whInpPkt.Cmds[ii].Kind == DrawCmdKind.BorderRoundRect && whInpPkt.Cmds[ii].X < whInp.X) { whHaloRings = whHaloRings + 1; }
+        }
+        Node whSld = new Node(NodeKind.Slider); whSld.SlotId = 2; whSld.MinValue = 0; whSld.MaxValue = 100; whSld.Value = 42;
+        whSld.Layout(20, 120, 200, 30, 100);
+        FramePacket whSldPkt = FramePacket.Build(whSld, 420, 320, 100, wh.Theme, -1, 0);
+        bool whSldHaloCmd = false;
+        for (int si = 0; si < whSldPkt.Cmds.Count; si = si + 1) {
+            if (whSldPkt.Cmds[si].Kind == DrawCmdKind.FillCircle && whSldPkt.Cmds[si].Hoverable && whSldPkt.Cmds[si].FontSize > 0) { whSldHaloCmd = true; }
+        }
+        bool whSldTipOk = whSldPkt.HitTooltip(100, 135) == "42";
+        Node whList = new Node(NodeKind.List); whList.SlotId = 3; whList.Items.Add("Alpha"); whList.Items.Add("Beta"); whList.SelectedIndex = 0;
+        whList.Layout(20, 160, 200, 90, 100);
+        FramePacket whListPkt = FramePacket.Build(whList, 420, 320, 100, wh.Theme, -1, 0);
+        bool whListPillOk = false;
+        for (int li = 0; li < whListPkt.Cmds.Count; li = li + 1) {
+            if (whListPkt.Cmds[li].Kind == DrawCmdKind.FillRoundRect && whListPkt.Cmds[li].Color == wh.Theme.Accent && whListPkt.Cmds[li].W <= 4) { whListPillOk = true; }
+        }
+        wh.ReleaseTree();
+        bool waveHOk = whBtnShadowOk && whBtnRimOk && whHaloRings >= 2 && whSldHaloCmd && whSldTipOk && whListPillOk;
+
+        // 18. Wave I 回归：Airspace 非重叠不误隐藏外部原生窗口 + Tabs 溢出滚动/图标徽章禁用/键盘跳过/样式变体/纵向与内嵌面板切换
+        Window wi = new Window();
+        wi.Width = 640; wi.Height = 400; wi.Scale = 100; wi.CustomTitleBar = false;
+        ExtProbeEmbed wiEmb = new ExtProbeEmbed();
+        Node wiRow = new Node(NodeKind.Row);
+        Node wiLeftNv = new Node(NodeKind.NativeView);
+        wiLeftNv.SlotId = 0; wiLeftNv.Flex = 1; wiLeftNv.Embed = wiEmb;
+        Node wiSpacer = new Node(NodeKind.Column); wiSpacer.Flex = 1;
+        Node wiRightCol = new Node(NodeKind.Column); wiRightCol.Flex = 1;
+        Node wiRightSel = new Node(NodeKind.Select);
+        wiRightSel.SlotId = 1; wiRightSel.Items.Add("选项A"); wiRightSel.Items.Add("选项B");
+        wiRightCol.Add(wiRightSel);
+        wiRow.Add(wiLeftNv); wiRow.Add(wiSpacer); wiRow.Add(wiRightCol);
+        wi.RootNode = wiRow;
+        wiRow.Layout(0, 0, 640, 400, 100);
+
+        // 18a: 右侧 Select 展开 & 右侧 Drawer 展开均不隐藏左侧非重叠 NativeView；左侧 Drawer 覆盖时正确隐藏
+        wiRightSel.Expanded = true;
+        FramePacket wiPktSel = FramePacket.Build(wiRow, 640, 400, 100, wi.Theme, 1, 0);
+        wiPktSel.ResolveNativeChildAirspace();
+        bool wiSelNoHideOk = wiPktSel.NativeChildren.Count == 1
+            && wiPktSel.NativeChildren[0].Visible && !wiPktSel.NativeChildren[0].Occluded;
+        wiRightSel.Expanded = false;
+
+        Node wiRDrBody = new Node(NodeKind.Text); wiRDrBody.Text = "不覆盖左侧窗口";
+        int rDrId = Layer.Drawer(wi, "右侧抽屉", wiRDrBody, "right", 260);
+        FramePacket wiPktRDr = FramePacket.Build(wiRow, 640, 400, 100, wi.Theme, -1, 0);
+        PaintContext wiLCtx1 = new PaintContext(wiPktRDr.Cmds);
+        Layer.EmitAll(wi, wi.ActiveLayers, wiLCtx1, wiPktRDr.Hits, wiPktRDr, wi.Theme, 100, -1);
+        wiPktRDr.ResolveNativeChildAirspace();
+        bool wiRDrNoHideOk = wiPktRDr.NativeChildren.Count == 1
+            && wiPktRDr.NativeChildren[0].Visible && !wiPktRDr.NativeChildren[0].Occluded;
+        Layer.Close(wi, rDrId);
+
+        Node wiLDrBody = new Node(NodeKind.Text); wiLDrBody.Text = "覆盖左侧窗口";
+        int lDrId = Layer.Drawer(wi, "左侧抽屉", wiLDrBody, "left", 280);
+        FramePacket wiPktLDr = FramePacket.Build(wiRow, 640, 400, 100, wi.Theme, -1, 0);
+        PaintContext wiLCtx2 = new PaintContext(wiPktLDr.Cmds);
+        Layer.EmitAll(wi, wi.ActiveLayers, wiLCtx2, wiPktLDr.Hits, wiPktLDr, wi.Theme, 100, -1);
+        wiPktLDr.ResolveNativeChildAirspace();
+        bool wiLDrHideOk = wiPktLDr.NativeChildren.Count == 1
+            && !wiPktLDr.NativeChildren[0].Visible && wiPktLDr.NativeChildren[0].Occluded;
+        Layer.Close(wi, lDrId);
+        bool wi18aOk = wiSelNoHideOk && wiRDrNoHideOk && wiLDrHideOk;
+
+        // 18b: Tabs 溢出水平滚动 + 左右箭头步进
+        Node wiTabsOv = new Node(NodeKind.Tabs);
+        wiTabsOv.SlotId = 0;
+        for (int ti = 0; ti < 8; ti = ti + 1) { wiTabsOv.Items.Add("标签页项目" + ti.ToString()); }
+        // 18c: Tabs 图标/徽章/禁用态 + 键盘跳过禁用项 + line/card 变体
+        Node wiTabsMeta = new Node(NodeKind.Tabs);
+        wiTabsMeta.SlotId = 1;
+        wiTabsMeta.Variant = "line";
+        wiTabsMeta.Items.Add("icon:home|概览|3");
+        wiTabsMeta.Items.Add("!禁用页");
+        wiTabsMeta.Items.Add("设置");
+        wiTabsMeta.SelectedIndex = 0;
+        // 18d: Tabs 纵向模式 + 内嵌 Children 面板切换
+        Node wiTabsVert = new Node(NodeKind.Tabs);
+        wiTabsVert.SlotId = 2;
+        wiTabsVert.Vertical = true;
+        wiTabsVert.Items.Add("面板A");
+        wiTabsVert.Items.Add("面板B");
+        wiTabsVert.SelectedIndex = 0;
+        Node wiPaneA = new Node(NodeKind.Text); wiPaneA.Text = "A内容";
+        Node wiPaneB = new Node(NodeKind.Text); wiPaneB.Text = "B内容";
+        wiTabsVert.Add(wiPaneA);
+        wiTabsVert.Add(wiPaneB);
+
+        wi.Slots = new Node?[3];
+        wi.Slots[0] = wiTabsOv; wi.Slots[1] = wiTabsMeta; wi.Slots[2] = wiTabsVert;
+
+        wiTabsOv.Layout(0, 0, 300, 38, 100);
+        FramePacket wiOvPkt = FramePacket.Build(wiTabsOv, 640, 400, 100, wi.Theme, -1, 0);
+        bool ovMaxOk = wiTabsOv.ScrollMaxX > 0 && wiOvPkt.Cmds.Count > 0;
+        InteractionRouter.HandlePopupNav(wi, 0, 1);
+        int ovAfterRight = wiTabsOv.ScrollX;
+        InteractionRouter.HandlePopupNav(wi, 0, -1);
+        bool wi18bOk = ovMaxOk && ovAfterRight > 0 && wiTabsOv.ScrollX == 0;
+
+        wiTabsMeta.Layout(0, 0, 360, 38, 100);
+        FramePacket wiLinePkt = FramePacket.Build(wiTabsMeta, 640, 400, 100, wi.Theme, 1, 0);
+        wiTabsMeta.Variant = "card";
+        FramePacket wiCardPkt = FramePacket.Build(wiTabsMeta, 640, 400, 100, wi.Theme, 1, 0);
+        InteractionRouter.HandleSelectList(wi, 1, 1, 0); // 点击禁用项应无效
+        bool disBlockOk = wiTabsMeta.SelectedIndex == 0;
+        wi.FocusedSlot = 1;
+        wi.HandleKeyDown(NativeEvent.KeyRight, 0); // 键盘右移跳过索引 1 落到索引 2
+        bool wi18cOk = wiLinePkt.Cmds.Count > 0 && wiCardPkt.Cmds.Count > 0 && disBlockOk && wiTabsMeta.SelectedIndex == 2;
+
+        wiTabsVert.Layout(0, 0, 400, 200, 100);
+        bool pane0ActiveOk = wiPaneA.W > 0 && wiPaneA.H > 0 && wiPaneB.W == 0 && wiPaneB.H == 0;
+        InteractionRouter.HandleSelectList(wi, 2, 1, 0);
+        wiTabsVert.Layout(0, 0, 400, 200, 100);
+        FramePacket wiVertPkt = FramePacket.Build(wiTabsVert, 400, 200, 100, wi.Theme, -1, 0);
+        bool wi18dOk = pane0ActiveOk && wiPaneA.W == 0 && wiPaneA.H == 0 && wiPaneB.W > 0 && wiPaneB.H > 0 && wiVertPkt.Cmds.Count > 0;
+
+        wi.ReleaseTree();
+        bool waveIOk = wi18aOk && wi18bOk && wi18cOk && wi18dOk;
+
+        // 19. Wave J 回归：旧版视觉语义兼容与紧凑尺寸（secondary/muted 文字色、small 字号、radio 圆形单选、text 透明禁用按钮、NoShrink 布局防挤压、1.0 紧凑高度）
+        Window wj = new Window();
+        wj.Width = 400; wj.Height = 300; wj.Scale = 100; wj.CustomTitleBar = false;
+        Node wjSecTxt = new Node(NodeKind.Text); wjSecTxt.Text = "辅助说明"; wjSecTxt.Variant = "secondary"; wjSecTxt.Size = "sm";
+        wjSecTxt.Layout(10, 10, 120, 20, 100);
+        FramePacket wjTxtPkt = FramePacket.Build(wjSecTxt, 400, 300, 100, wj.Theme, -1, 0);
+        bool wjSecColorOk = false;
+        for (int ji = 0; ji < wjTxtPkt.Cmds.Count; ji = ji + 1) {
+            if (wjTxtPkt.Cmds[ji].Kind == DrawCmdKind.DrawText && wjTxtPkt.Cmds[ji].Color == wj.Theme.Muted && wjTxtPkt.Cmds[ji].FontSize == 12) { wjSecColorOk = true; }
+        }
+        Node wjRadio = new Node(NodeKind.Checkbox); wjRadio.Variant = "radio"; wjRadio.Checked = true; wjRadio.Text = "选项一";
+        wjRadio.Layout(10, 40, 120, 24, 100);
+        FramePacket wjRadPkt = FramePacket.Build(wjRadio, 400, 300, 100, wj.Theme, -1, 0);
+        bool wjRadioCircleOk = false;
+        for (int ji = 0; ji < wjRadPkt.Cmds.Count; ji = ji + 1) {
+            if (wjRadPkt.Cmds[ji].Kind == DrawCmdKind.FillCircle) { wjRadioCircleOk = true; }
+        }
+        Node wjTxtBtn = new Node(NodeKind.Button); wjTxtBtn.Variant = "text"; wjTxtBtn.Disabled = true; wjTxtBtn.Text = "禁用命令";
+        wjTxtBtn.Layout(10, 70, 90, 24, 100);
+        FramePacket wjBtnPkt = FramePacket.Build(wjTxtBtn, 400, 300, 100, wj.Theme, -1, 0);
+        bool wjDisTextBtnClean = true;
+        for (int ji = 0; ji < wjBtnPkt.Cmds.Count; ji = ji + 1) {
+            if (wjBtnPkt.Cmds[ji].Kind == DrawCmdKind.FillRoundRect) { wjDisTextBtnClean = false; }
+        }
+        Node wjRow = new Node(NodeKind.Row); wjRow.Gap = 4;
+        Node wjFixed = new Node(NodeKind.Button); wjFixed.Text = "固定按钮";
+        NodeStyle wjNs = new NodeStyle(); wjNs.NoShrink = true; wjNs.WidthPx = 100; wjFixed.Style = wjNs;
+        Node wjFlex = new Node(NodeKind.Text); wjFlex.Text = "可挤压内容文本很长很长";
+        NodeStyle wjFlexSt = new NodeStyle(); wjFlexSt.WidthPx = 200; wjFlex.Style = wjFlexSt;
+        wjRow.Add(wjFixed); wjRow.Add(wjFlex);
+        wjRow.Layout(0, 0, 160, 32, 100);
+        bool wjNoShrinkOk = wjFixed.W == 100 && wjFlex.W < 200;
+        Node wjSmBtn = new Node(NodeKind.Button); wjSmBtn.Size = "sm";
+        Node wjMdBtn = new Node(NodeKind.Button);
+        Node wjLgBtn = new Node(NodeKind.Button); wjLgBtn.Size = "lg";
+        bool wjCompactOk = wjSmBtn.MeasureHeight(200, 100) == 24 && wjMdBtn.MeasureHeight(200, 100) == 28 && wjLgBtn.MeasureHeight(200, 100) == 32;
+        wj.ReleaseTree();
+        bool waveJOk = wjSecColorOk && wjRadioCircleOk && wjDisTextBtnClean && wjNoShrinkOk && wjCompactOk;
+
+        // 20. Wave K 回归：悬停前景色/边框色/阴影完整落盘 + 任意角度/三色标线性渐变光栅化
+        Window wk = new Window();
+        wk.Width = 400; wk.Height = 300; wk.Scale = 100; wk.CustomTitleBar = false;
+        Node wkBtn = new Node(NodeKind.Button);
+        wkBtn.SlotId = 0; wkBtn.Text = "悬停按钮";
+        NodeStyle wkSt = new NodeStyle();
+        wkSt.Color = unchecked((int)0xFF222222U);
+        wkSt.HoverColor = unchecked((int)0xFF00AAFFU);
+        wkSt.BorderColor = unchecked((int)0xFF444444U);
+        wkSt.HoverBorderColor = unchecked((int)0xFFFF5500U);
+        wkSt.HoverShadowBlur = 10;
+        wkSt.HoverShadowOffsetY = 3;
+        wkSt.HoverShadowColor = unchecked((int)0x80000000U);
+        wkSt.Bg = unchecked((int)0xFFFF0000U);
+        wkSt.BgMid = unchecked((int)0xFF00FF00U);
+        wkSt.BgEnd = unchecked((int)0xFF0000FFU);
+        wkSt.BgAngle = 135;
+        wkBtn.Style = wkSt;
+        wkBtn.Layout(20, 20, 120, 40, 100);
+        FramePacket wkPkt = FramePacket.Build(wkBtn, 400, 300, 100, wk.Theme, -1, 0);
+        bool wkHoverTxtOk = false;
+        bool wkHoverBorderOk = false;
+        bool wkHoverShadowOk = false;
+        bool wkGradExCmdOk = false;
+        for (int ki = 0; ki < wkPkt.Cmds.Count; ki = ki + 1) {
+            DrawCmd c = wkPkt.Cmds[ki];
+            if (c.Kind == DrawCmdKind.DrawText && c.Hoverable && c.HoverColor == wkSt.HoverColor) { wkHoverTxtOk = true; }
+            if (c.Kind == DrawCmdKind.BorderRoundRect && c.Hoverable && c.HoverColor == wkSt.HoverBorderColor) { wkHoverBorderOk = true; }
+            if (c.Kind == DrawCmdKind.DropShadow && c.Hoverable && c.ActiveColor == 10 && c.HoverColor == wkSt.HoverShadowColor) { wkHoverShadowOk = true; }
+            if (c.Kind == DrawCmdKind.LinearGradient && c.ActiveColor == wkSt.BgMid && c.FontSize == 136) { wkGradExCmdOk = true; }
+        }
+        Surface wkSurf = new Surface(100, 100);
+        wkSurf.Clear(unchecked((int)0xFF000000U));
+        wkSurf.FillLinearGradientEx(0, 0, 100, 100, 0, unchecked((int)0xFFFF0000U), unchecked((int)0xFF00FF00U), unchecked((int)0xFF0000FFU), 135);
+        Span<int> wkPix = new Span<int>(wkSurf.PixelsPtr(), 100 * 100);
+        int pTL = wkPix[2 * 100 + 2];
+        int pMid = wkPix[50 * 100 + 50];
+        int pBR = wkPix[97 * 100 + 97];
+        bool wkGradPixOk = ((pTL >> 16) & 255) > 200 && ((pMid >> 8) & 255) > 200 && (pBR & 255) > 200;
+        wkSurf.Dispose();
+        wk.ReleaseTree();
+        bool waveKOk = wkHoverTxtOk && wkHoverBorderOk && wkHoverShadowOk && wkGradExCmdOk && wkGradPixOk;
+
+        // 21. Wave L 回归：带样式 Row/Column 绘制背景与单边边框不误加卡片四边框 + 纯图标按钮紧凑正方形测量
+        Window wl = new Window();
+        wl.Width = 400; wl.Height = 200; wl.Scale = 100; wl.CustomTitleBar = false;
+        Node wlRow = new Node(NodeKind.Row);
+        NodeStyle wlSt = new NodeStyle();
+        wlSt.Bg = unchecked((int)0xFF1E222AU);
+        wlSt.BorderTopColor = unchecked((int)0xFF3A404CU);
+        wlRow.Style = wlSt;
+        wlRow.Layout(0, 170, 400, 26, 100);
+        FramePacket wlPkt = FramePacket.Build(wlRow, 400, 200, 100, wl.Theme, -1, 0);
+        bool wlRowBgOk = false;
+        bool wlRowTopBdrOk = false;
+        bool wlRowNoCardBox = true;
+        for (int li = 0; li < wlPkt.Cmds.Count; li = li + 1) {
+            DrawCmd c = wlPkt.Cmds[li];
+            if (c.Kind == DrawCmdKind.FillRoundRect && c.Color == wlSt.Bg) { wlRowBgOk = true; }
+            if (c.Kind == DrawCmdKind.FillRect && c.Color == wlSt.BorderTopColor && c.H <= 2) { wlRowTopBdrOk = true; }
+            if (c.Kind == DrawCmdKind.BorderRoundRect) { wlRowNoCardBox = false; }
+        }
+        Node wlIconBtn = new Node(NodeKind.Button);
+        wlIconBtn.Size = "sm";
+        wlIconBtn.Icon = "chevron-left";
+        bool wlIconSqOk = wlIconBtn.MeasureWidth(100) == 24 && wlIconBtn.MeasureHeight(200, 100) == 24;
+        wl.ReleaseTree();
+        bool waveLOk = wlRowBgOk && wlRowTopBdrOk && wlRowNoCardBox && wlIconSqOk;
+
+        if (!imeCaretTracked || !gpuVectorOk || !cwOk || !embOk || !p03Ok || !p11Ok || !p12Ok || !p13Ok || !hzOk || !vkModeOk || !p21Ok || !airspaceOk || !desktopFixOk || !waveCOk || !waveDOk || !waveEOk || !waveFOk || !waveGOk || !waveHOk || !waveIOk || !waveJOk || !waveKOk || !waveLOk) {
+            Console.WriteLine("FAIL: Phase1ExtTest ime=" + imeCaretTracked.ToString() + ", airspace=" + airspaceOk.ToString() + ", desktopFix=" + desktopFixOk.ToString()
+                + ", waveC=" + waveCOk.ToString()
+                + ", waveD=" + waveDOk.ToString()
+                + ", waveE=" + waveEOk.ToString()
+                + ", waveF=" + waveFOk.ToString()
+                + ", waveG=" + waveGOk.ToString()
+                + ", waveH=" + waveHOk.ToString()
+                + ", waveI=" + waveIOk.ToString()
+                + ", waveJ=" + waveJOk.ToString() + " [sec=" + wjSecColorOk.ToString() + ",rad=" + wjRadioCircleOk.ToString() + ",disTxt=" + wjDisTextBtnClean.ToString() + ",noShr=" + wjNoShrinkOk.ToString() + ",cmp=" + wjCompactOk.ToString() + "]"
+                + ", waveK=" + waveKOk.ToString() + " [hTxt=" + wkHoverTxtOk.ToString() + ",hBdr=" + wkHoverBorderOk.ToString() + ",hSh=" + wkHoverShadowOk.ToString() + ",gCmd=" + wkGradExCmdOk.ToString() + ",gPix=" + wkGradPixOk.ToString() + "]"
+                + ", waveL=" + waveLOk.ToString() + " [rBg=" + wlRowBgOk.ToString() + ",rTop=" + wlRowTopBdrOk.ToString() + ",noBox=" + wlRowNoCardBox.ToString() + ",icoSq=" + wlIconSqOk.ToString() + "]"
+                + " [18a=" + wi18aOk.ToString() + "(sel=" + wiSelNoHideOk.ToString() + ",rDr=" + wiRDrNoHideOk.ToString() + ",lDr=" + wiLDrHideOk.ToString() + "),18b=" + wi18bOk.ToString() + ",18c=" + wi18cOk.ToString() + ",18d=" + wi18dOk.ToString() + "]"
+                + " [btn=" + (whBtnShadowOk && whBtnRimOk).ToString() + ",halo=" + whHaloRings.ToString() + ",sld=" + (whSldHaloCmd && whSldTipOk).ToString() + ",pill=" + whListPillOk.ToString() + "]"
+                + " [16a=" + wg16aOk.ToString() + ",16b=" + wg16bOk.ToString() + ",16c=" + wg16cOk.ToString() + "]"
+                + " [15a=" + wf15aOk.ToString() + ",15b=" + wf15bOk.ToString() + ",15c=" + wf15cOk.ToString() + ",15d=" + wf15dOk.ToString() + ",15e=" + wf15eOk.ToString() + "]"
+                + " [14a=" + we14aOk.ToString() + ",14b=" + we14bOk.ToString() + ",14c=" + we14cOk.ToString() + ",14d=" + we14dOk.ToString() + ",14e=" + we14eOk.ToString()
+                + "(cpGap=" + cpGapOk.ToString() + ",modAir=" + modAirOk.ToString() + ",mbSw=" + mbSwitchOk.ToString() + ")]"
+                + " [13a=" + wd13aOk.ToString() + ",13b=" + wd13bOk.ToString() + ",13c=" + wd13cOk.ToString() + ",13d=" + wd13dOk.ToString() + "]"
+                + " [12a=" + wc12aOk.ToString() + ",12b=" + wc12bOk.ToString() + ",12c=" + wc12cOk.ToString()
+                + ",12d=" + wc12dOk.ToString() + ",12e=" + wc12eOk.ToString() + "]"
+                + " [close=" + closeGuardOk.ToString() + ",mBlur=" + modalBlurOk.ToString() + ",mTrap=" + modalTrapOk.ToString()
+                + ",drTab=" + drawerTabOk.ToString() + ",drClr=" + drawerCloseClearOk.ToString() + ",taDrag=" + taDragOk.ToString()
+                + ",taDbl=" + taDblOk.ToString() + ",prIme=" + (prImeSetOk && prImeCommitOk).ToString() + ",dragRst=" + dragResetOk.ToString()
+                + ",dynRec=" + dynReclaimOk.ToString() + ",idle=" + idleSleepOk.ToString() + "]"
                 + ", gpuVec=" + gpuVectorOk.ToString()
                 + ", cw=" + cwOk.ToString()
                 + ", emb=" + embOk.ToString()

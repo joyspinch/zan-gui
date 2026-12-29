@@ -61,6 +61,43 @@ public class PaintContext {
         this.cmds[index] = group;
     }
 
+    // 通用节点关键帧动画分组：复用 DrawCmd 既有字段零结构膨胀，支持位移/透明度的单次与循环/往返动画。
+    internal int BeginKeyframe(
+        int slotId,
+        int fromX,
+        int toX,
+        int fromY,
+        int toY,
+        int fromAlpha,
+        int toAlpha,
+        int durationMs,
+        int delayMs,
+        int curve,
+        int flags
+    ) {
+        if (durationMs <= 0) { return -1; }
+        int index = this.cmds.Count;
+        DrawCmd group = new DrawCmd();
+        group.Kind = DrawCmdKind.KeyframeGroup;
+        group.SlotId = slotId;
+        group.AnimDurationMs = durationMs;
+        group.ItemIndex = delayMs;
+        group.Color = (fromX & 0xFFFF) | ((toX & 0xFFFF) << 16);
+        group.HoverColor = (fromY & 0xFFFF) | ((toY & 0xFFFF) << 16);
+        int fa = fromAlpha < 0 ? 0 : (fromAlpha > 255 ? 255 : fromAlpha);
+        int ta = toAlpha < 0 ? 0 : (toAlpha > 255 ? 255 : toAlpha);
+        group.ActiveColor = (fa & 0xFF) | ((ta & 0xFF) << 8) | ((curve & 0x0F) << 16) | ((flags & 0xFF) << 24);
+        this.cmds.Add(group);
+        return index;
+    }
+
+    internal void EndKeyframe(int index) {
+        if (index < 0) { return; }
+        DrawCmd group = this.cmds[index];
+        group.W = this.cmds.Count - index - 1;
+        this.cmds[index] = group;
+    }
+
     public void FillRect(int x, int y, int w, int h, int color) {
         DrawCmd c = new DrawCmd();
         c.Kind = DrawCmdKind.FillRect;
@@ -88,14 +125,14 @@ public class PaintContext {
         this.FillInteractiveRoundRect(x, y, w, h, radius, color, hoverColor, 0, 0, slotId, itemIdx);
     }
 
-    internal void FillInteractiveRoundRect(int x, int y, int w, int h, int radius, int color, int hoverColor, int activeColor, int durationMs, int slotId, int itemIdx, int colorProp = 10, bool rim = false, int gradientEnd = 0, bool horizontal = true) {
+    internal void FillInteractiveRoundRect(int x, int y, int w, int h, int radius, int color, int hoverColor, int activeColor, int durationMs, int slotId, int itemIdx, int colorProp = 10, bool rim = false, int gradientEnd = 0, bool horizontal = true, bool spring = false) {
         DrawCmd c = new DrawCmd();
         c.Kind = DrawCmdKind.FillRoundRect;
         c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
         c.Color = color; c.HoverColor = hoverColor; c.ActiveColor = activeColor;
         c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx;
         c.GradientEnd = gradientEnd; c.Centered = horizontal;
-        c.InteractiveRim = rim; c.AnimProp = colorProp; c.AnimDurationMs = durationMs;
+        c.InteractiveRim = rim; c.AnimProp = colorProp; c.AnimDurationMs = durationMs; c.Spring = spring;
         this.cmds.Add(c);
     }
 
@@ -107,11 +144,34 @@ public class PaintContext {
         this.cmds.Add(c);
     }
 
+    internal void HoverDropShadow(int x, int y, int w, int h, int radius, int blur, int offsetY, int color, int hoverBlur, int hoverColor, int durationMs, int slotId, int itemIdx) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DropShadow;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.FontSize = blur; c.GradientEnd = offsetY; c.Color = color;
+        c.ActiveColor = hoverBlur; c.HoverColor = hoverColor;
+        c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx;
+        c.AnimProp = 17; c.AnimDurationMs = durationMs;
+        this.cmds.Add(c);
+    }
+
     public void LinearGradient(int x, int y, int w, int h, int radius, int colorA, int colorB, bool horizontal) {
         DrawCmd c = new DrawCmd();
         c.Kind = DrawCmdKind.LinearGradient;
         c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
         c.Color = colorA; c.HoverColor = colorB; c.Centered = horizontal;
+        this.cmds.Add(c);
+    }
+
+    public void LinearGradientEx(int x, int y, int w, int h, int radius, int colorA, int colorMid, int colorB, int angleDeg) {
+        int deg = angleDeg % 360;
+        if (deg < 0) { deg = deg + 360; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.LinearGradient;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = colorA; c.ActiveColor = colorMid; c.HoverColor = colorB;
+        c.FontSize = deg + 1;
+        c.Centered = deg == 90 || deg == 270;
         this.cmds.Add(c);
     }
 
@@ -138,6 +198,16 @@ public class PaintContext {
         DrawCmd c = new DrawCmd();
         c.Kind = DrawCmdKind.BorderRoundRect;
         c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius; c.Color = color;
+        this.cmds.Add(c);
+    }
+
+    internal void HoverBorderRoundRect(int x, int y, int w, int h, int radius, int color, int hoverColor, int durationMs, int slotId, int itemIdx) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.BorderRoundRect;
+        c.X = x; c.Y = y; c.W = w; c.H = h; c.Radius = radius;
+        c.Color = color; c.HoverColor = hoverColor;
+        c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx;
+        c.AnimProp = 15; c.AnimDurationMs = durationMs;
         this.cmds.Add(c);
     }
 
@@ -186,6 +256,18 @@ public class PaintContext {
         this.cmds.Add(c);
     }
 
+    // 悬停/按压时平滑扩散的光晕圆（用于 Slider 拇指交互反馈等）
+    internal void FillHoverHaloCircle(int cx, int cy, int baseRadius, int hoverExpandPx, int color, int slotId, int animProp, int durationMs) {
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.FillCircle;
+        c.X = cx; c.Y = cy; c.Radius = baseRadius; c.Color = color;
+        c.FontSize = hoverExpandPx;
+        c.Hoverable = true;
+        c.SlotId = slotId; c.ItemIndex = -1;
+        c.AnimProp = animProp; c.AnimDurationMs = durationMs;
+        this.cmds.Add(c);
+    }
+
     public void DrawText(int x, int y, int w, int h, string text, int color, int fontSize, bool bold, bool centered) {
         if (text == null || text == "") { return; }
         DrawCmd c = new DrawCmd();
@@ -193,6 +275,18 @@ public class PaintContext {
         c.X = x; c.Y = y; c.W = w; c.H = h;
         c.Text = text; c.Color = color; c.FontSize = fontSize;
         c.Bold = bold; c.Centered = centered;
+        this.cmds.Add(c);
+    }
+
+    internal void DrawHoverText(int x, int y, int w, int h, string text, int color, int hoverColor, int fontSize, bool bold, bool centered, int durationMs, int slotId, int itemIdx) {
+        if (text == null || text == "") { return; }
+        DrawCmd c = new DrawCmd();
+        c.Kind = DrawCmdKind.DrawText;
+        c.X = x; c.Y = y; c.W = w; c.H = h;
+        c.Text = text; c.Color = color; c.HoverColor = hoverColor; c.FontSize = fontSize;
+        c.Bold = bold; c.Centered = centered;
+        c.Hoverable = true; c.SlotId = slotId; c.ItemIndex = itemIdx;
+        c.AnimProp = 16; c.AnimDurationMs = durationMs;
         this.cmds.Add(c);
     }
 

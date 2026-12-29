@@ -84,11 +84,20 @@ public class WindowHost : IWindowHost {
     private nint curHand;
     private nint curIBeam;
     private nint curResizeH;
+    private nint curResizeV;
+    private nint curCrosshair;
+    private nint curGrab;
+    private long lastClickMs;
+    private int lastClickX;
+    private int lastClickY;
+    private int lastClickCount;
+    private nint lastClickWin;
     private List<nint> wins = new List<nint>();
     private List<nint> gcs = new List<nint>();
     private List<int> widths = new List<int>();
     private List<int> heights = new List<int>();
     private List<NativeEvent> events = new List<NativeEvent>();
+    private List<nint> reparentedChildren = new List<nint>();
     private string clipBuf = "";
     private XimBridge xim = new XimBridge();
 
@@ -179,6 +188,9 @@ public class WindowHost : IWindowHost {
             this.curHand = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 60U);
             this.curIBeam = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 152U);
             this.curResizeH = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 108U);
+            this.curResizeV = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 116U);
+            this.curCrosshair = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 34U);
+            this.curGrab = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateFontCursor, this.dpy, 58U);
         }
         return true;
     }
@@ -192,6 +204,9 @@ public class WindowHost : IWindowHost {
             if (this.curHand != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curHand); this.curHand = (nint)0; }
             if (this.curIBeam != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curIBeam); this.curIBeam = (nint)0; }
             if (this.curResizeH != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curResizeH); this.curResizeH = (nint)0; }
+            if (this.curResizeV != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curResizeV); this.curResizeV = (nint)0; }
+            if (this.curCrosshair != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curCrosshair); this.curCrosshair = (nint)0; }
+            if (this.curGrab != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFreeCursor, this.dpy, this.curGrab); this.curGrab = (nint)0; }
         }
         if (this.evBuf != (nint)0) { NativeMemory.Free(this.evBuf); this.evBuf = (nint)0; }
         if (this.keyTextBuf != (nint)0) { NativeMemory.Free(this.keyTextBuf); this.keyTextBuf = (nint)0; }
@@ -248,7 +263,7 @@ public class WindowHost : IWindowHost {
         if (xid == (nint)0) { return (nint)0; }
         nint gc = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateGC, this.dpy, xid, 0L, (nint)0);
         if (this.fnXSelectInput != (nint)0) {
-            long mask = 0x1 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000;
+            long mask = 0x1 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000;
             NativeMemory.InvokeWithCC<int>("c", this.fnXSelectInput, this.dpy, xid, mask);
         }
         if (this.atomWmDelete != 0L && this.fnXSetWMProtocols != (nint)0) {
@@ -425,6 +440,8 @@ public class WindowHost : IWindowHost {
             NativeMemory.InvokeWithCC<int>("c", this.fnXNextEvent, this.dpy, this.evBuf);
             int evType = Marshal.ReadInt32(this.evBuf, 0);
             nint win = Marshal.ReadIntPtr(this.evBuf, 32);
+            bool isHostWin = this.IndexOf(win) >= 0;
+            if (!isHostWin && (evType == 2 || evType == 4 || evType == 5 || evType == 6)) { continue; }
             if (evType == 2 && this.fnXLookupString != (nint)0 && this.keyTextBuf != (nint)0 && this.keysymBuf != (nint)0) {
                 int state = Marshal.ReadInt32(this.evBuf, 80);
                 int mods = 0;
@@ -457,16 +474,65 @@ public class WindowHost : IWindowHost {
                 }
             } else if (evType == 6) {
                 this.events.Add(NativeEvent.Of(NativeEvent.KindMove, Marshal.ReadInt32(this.evBuf, 64), Marshal.ReadInt32(this.evBuf, 68), win));
+            } else if (evType == 10 && isHostWin) {
+                this.events.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, win));
             } else if (evType == 4 || evType == 5) {
+                int state = Marshal.ReadInt32(this.evBuf, 80);
+                int mods = 0;
+                if ((state & 4) != 0) { mods = mods | NativeEvent.ModCmdCtrl; }
+                if ((state & 1) != 0) { mods = mods | NativeEvent.ModShift; }
+                if ((state & 8) != 0) { mods = mods | NativeEvent.ModAlt; }
                 int btn = Marshal.ReadInt32(this.evBuf, 84);
                 int mx = Marshal.ReadInt32(this.evBuf, 64);
                 int my = Marshal.ReadInt32(this.evBuf, 68);
                 if (evType == 4 && (btn == 4 || btn == 5)) {
-                    this.events.Add(NativeEvent.Of(NativeEvent.KindWheel, 0, btn == 4 ? 30 : -30, win));
+                    int delta = btn == 4 ? 30 : -30;
+                    if ((state & 1) != 0) {
+                        NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, win);
+                        hw.Modifiers = mods;
+                        this.events.Add(hw);
+                    } else {
+                        NativeEvent vw = NativeEvent.Of(NativeEvent.KindWheel, 0, delta, win);
+                        vw.Modifiers = mods;
+                        this.events.Add(vw);
+                    }
+                } else if (evType == 4 && (btn == 6 || btn == 7)) {
+                    NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, btn == 6 ? 30 : -30, 0, win);
+                    hw.Modifiers = mods;
+                    this.events.Add(hw);
                 } else if (btn == 1) {
-                    this.events.Add(NativeEvent.Of(evType == 4 ? NativeEvent.KindDown : NativeEvent.KindUp, mx, my, win));
+                    if (evType == 4) {
+                        long nowMs = Stopwatch.GetMilliseconds();
+                        int cdx = mx - this.lastClickX; if (cdx < 0) { cdx = -cdx; }
+                        int cdy = my - this.lastClickY; if (cdy < 0) { cdy = -cdy; }
+                        if (this.lastClickWin == win && this.lastClickMs > 0L && (nowMs - this.lastClickMs) <= 420L && cdx <= 8 && cdy <= 8) {
+                            this.lastClickCount = this.lastClickCount + 1;
+                            if (this.lastClickCount > 3) { this.lastClickCount = 1; }
+                        } else {
+                            this.lastClickCount = 1;
+                        }
+                        this.lastClickMs = nowMs;
+                        this.lastClickX = mx;
+                        this.lastClickY = my;
+                        this.lastClickWin = win;
+                        NativeEvent de = NativeEvent.Of(NativeEvent.KindDown, mx, my, win);
+                        de.Modifiers = mods;
+                        this.events.Add(de);
+                        if (this.lastClickCount >= 2) {
+                            NativeEvent dce = NativeEvent.Of(NativeEvent.KindDoubleClick, mx, my, win);
+                            dce.KeyCode = this.lastClickCount;
+                            dce.Modifiers = mods;
+                            this.events.Add(dce);
+                        }
+                    } else {
+                        NativeEvent ue = NativeEvent.Of(NativeEvent.KindUp, mx, my, win);
+                        ue.Modifiers = mods;
+                        this.events.Add(ue);
+                    }
                 } else if (evType == 4 && btn == 3) {
-                    this.events.Add(NativeEvent.Of(NativeEvent.KindRightDown, mx, my, win));
+                    NativeEvent re = NativeEvent.Of(NativeEvent.KindRightDown, mx, my, win);
+                    re.Modifiers = mods;
+                    this.events.Add(re);
                 }
             } else if (evType == 22) {
                 int nw = Marshal.ReadInt32(this.evBuf, 56);
@@ -501,10 +567,15 @@ public class WindowHost : IWindowHost {
 
     public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
         if (this.dpy == (nint)0 || parentHwnd == (nint)0 || childHandle == (nint)0) { return; }
-        if (this.fnXReparentWindow != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnXReparentWindow, this.dpy, childHandle, parentHwnd, xPx, yPx);
+        bool alreadyReparented = false;
+        for (int i = 0; i < this.reparentedChildren.Count; i = i + 1) {
+            if (this.reparentedChildren[i] == childHandle) { alreadyReparented = true; break; }
         }
-        if (this.fnXMoveResizeWindow != (nint)0 && wPx > 0 && hPx > 0) {
+        if (!alreadyReparented && this.fnXReparentWindow != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXReparentWindow, this.dpy, childHandle, parentHwnd, xPx, yPx);
+            this.reparentedChildren.Add(childHandle);
+        }
+        if (visible && this.fnXMoveResizeWindow != (nint)0 && wPx > 0 && hPx > 0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnXMoveResizeWindow, this.dpy, childHandle, xPx, yPx, (uint)wPx, (uint)hPx);
         }
         if (visible && this.fnXMapWindow != (nint)0) {
@@ -517,6 +588,9 @@ public class WindowHost : IWindowHost {
 
     public void DetachNativeChild(nint parentHwnd, nint childHandle) {
         if (this.dpy == (nint)0 || childHandle == (nint)0) { return; }
+        for (int i = this.reparentedChildren.Count - 1; i >= 0; i = i - 1) {
+            if (this.reparentedChildren[i] == childHandle) { this.reparentedChildren.RemoveAt(i); break; }
+        }
         if (this.fnXUnmapWindow != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnXUnmapWindow, this.dpy, childHandle);
         }
@@ -673,6 +747,9 @@ public class WindowHost : IWindowHost {
         if (cursorKind == NativeEvent.CursorPointer && this.curHand != (nint)0) { cur = this.curHand; }
         else if (cursorKind == NativeEvent.CursorIBeam && this.curIBeam != (nint)0) { cur = this.curIBeam; }
         else if (cursorKind == NativeEvent.CursorResizeH && this.curResizeH != (nint)0) { cur = this.curResizeH; }
+        else if (cursorKind == NativeEvent.CursorResizeV && this.curResizeV != (nint)0) { cur = this.curResizeV; }
+        else if (cursorKind == NativeEvent.CursorCrosshair && this.curCrosshair != (nint)0) { cur = this.curCrosshair; }
+        else if (cursorKind == NativeEvent.CursorGrab && this.curGrab != (nint)0) { cur = this.curGrab; }
         if (cur != (nint)0) {
             for (int i = 0; i < this.wins.Count; i = i + 1) {
                 NativeMemory.InvokeWithCC<int>("c", this.fnXDefineCursor, this.dpy, this.wins[i], cur);

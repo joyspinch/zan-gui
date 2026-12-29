@@ -26,7 +26,7 @@ internal static class InteractionRouter {
             return;
         }
         if (slotId == Window.SysSlotClose) {
-            w.Close();
+            w.HandleCloseRequest();
             return;
         }
         if (slotId >= Layer.SlotBase) {
@@ -93,6 +93,7 @@ internal static class InteractionRouter {
             if (isPopup) {
                 if (node.Expanded) {
                     InteractionRouter.CollapseAllSelects(w, slotId);
+                    node.ScrollY = 0;
                     if ((node.Kind == NodeKind.Select && node.Filterable) || node.Kind == NodeKind.CommandPalette) {
                         w.FocusedSlot = slotId;
                         if (node.Kind == NodeKind.CommandPalette) { node.SelectedIndex = 0; }
@@ -306,8 +307,8 @@ internal static class InteractionRouter {
             }
         }
         for (int i = 0; i < w.DynamicSlots.Count; i = i + 1) {
-            Node n = w.DynamicSlots[i];
-            if (n.SlotId == exceptSlot) { continue; }
+            Node? n = w.DynamicSlots[i];
+            if (n == null || n.SlotId == exceptSlot) { continue; }
             if (n.Expanded && InteractionRouter.IsCollapsiblePopup(n.Kind)) {
                 n.Expanded = false;
                 n.OpenSubmenuIndex = -1;
@@ -406,6 +407,17 @@ internal static class InteractionRouter {
             w.SyncAndPublish();
             return;
         }
+        if (node.Kind == NodeKind.Tabs && node.ScrollMaxX > 0) {
+            int step = 120 * w.EffectiveScale() / 100;
+            int next = node.ScrollX + delta * step;
+            if (next < 0) { next = 0; }
+            if (next > node.ScrollMaxX) { next = node.ScrollMaxX; }
+            if (next != node.ScrollX) {
+                node.ScrollX = next;
+                w.PublishScrollOnly(node);
+            }
+            return;
+        }
         if (node.Kind == NodeKind.Carousel && node.Items.Count > 0) {
             int cnt = node.Items.Count;
             int cur = node.SelectedIndex >= 0 && node.SelectedIndex < cnt ? node.SelectedIndex : 0;
@@ -444,7 +456,7 @@ internal static class InteractionRouter {
             return;
         }
         Node? node = w.ResolveSlot(slotId);
-        if (node == null) { return; }
+        if (node == null || node.Disabled) { return; }
         if (node.Kind == NodeKind.Ribbon) {
             if (itemIdx >= 1000) {
                 node.Value = itemIdx - 1000;
@@ -460,7 +472,7 @@ internal static class InteractionRouter {
             return;
         }
         if (node.Kind == NodeKind.CheckboxGroup || node.Kind == NodeKind.Transfer) {
-            if (itemIdx < 0 || itemIdx >= node.Items.Count) { return; }
+            if (itemIdx < 0 || itemIdx >= node.Items.Count || itemIdx >= 31) { return; }
             node.Value = node.Value ^ (1 << itemIdx);
             node.SelectedIndex = itemIdx;
             Action<int>? onSelB = node.OnSelect;
@@ -624,9 +636,13 @@ internal static class InteractionRouter {
             }
             if (itemIdx >= 30000 && itemIdx < 40000) {
                 int ci = itemIdx - 30000;
-                if (ci >= 0 && ci < node.Items.Count) {
-                    node.Items.RemoveAt(ci);
-                    if (node.SelectedIndex >= node.Items.Count) { node.SelectedIndex = node.Items.Count - 1; }
+                int prevCount = NavWidget.TabItemCount(node);
+                if (ci >= 0 && ci < prevCount) {
+                    if (node.MenuItems.Count > 0) { node.MenuItems.RemoveAt(ci); }
+                    else { node.Items.RemoveAt(ci); }
+                    if (node.Children.Count == prevCount) { node.Children.RemoveAt(ci); }
+                    int rem = NavWidget.TabItemCount(node);
+                    if (node.SelectedIndex >= rem) { node.SelectedIndex = rem - 1; }
                     else if (node.SelectedIndex > ci) { node.SelectedIndex = node.SelectedIndex - 1; }
                     Action<int>? onCls = node.OnTabClose;
                     if (onCls != null) {
@@ -637,6 +653,44 @@ internal static class InteractionRouter {
                 if (!w.Closed) { w.SyncAndPublish(); }
                 return;
             }
+            int tabCount = NavWidget.TabItemCount(node);
+            if (itemIdx < 0 || itemIdx >= tabCount || NavWidget.IsTabDisabled(node, itemIdx)) { return; }
+            node.SelectedIndex = itemIdx;
+            node.Value = itemIdx;
+            if (node.ScrollMaxX > 0 && !node.Vertical) {
+                System.Collections.Generic.List<MenuItem> tItems = NavWidget.ResolveTabItems(node);
+                int sc = w.EffectiveScale();
+                int xOff = 0;
+                int selW = 0;
+                for (int ti = 0; ti < tItems.Count; ti = ti + 1) {
+                    int tw = NavWidget.MeasureTabWidth(tItems[ti], sc, node.Closable, ti == itemIdx);
+                    if (ti == itemIdx) { selW = tw; break; }
+                    xOff = xOff + tw;
+                }
+                int navW = 24 * sc / 100;
+                int addW = node.Addable ? (32 * sc / 100) : 0;
+                int stripW = node.W - 6 * sc / 100 - addW - (navW * 2 + 4 * sc / 100);
+                if (stripW > 20) {
+                    if (xOff < node.ScrollX) { node.ScrollX = xOff; }
+                    else if (xOff + selW > node.ScrollX + stripW) { node.ScrollX = xOff + selW - stripW; }
+                    if (node.ScrollX < 0) { node.ScrollX = 0; }
+                    if (node.ScrollX > node.ScrollMaxX) { node.ScrollX = node.ScrollMaxX; }
+                }
+            }
+            if (node.MenuItems.Count > 0 && itemIdx < node.MenuItems.Count) {
+                Action? tabClick = node.MenuItems[itemIdx].OnClick;
+                if (tabClick != null) {
+                    try { tabClick(); }
+                    catch (Exception ex) { w.NotifyError(ex); }
+                }
+            }
+            Action<int>? onSelTab = node.OnSelect;
+            if (onSelTab != null) {
+                try { onSelTab(itemIdx); }
+                catch (Exception ex) { w.NotifyError(ex); }
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
         }
         if (node.Kind == NodeKind.Select && node.MultiSelect) {
             if (itemIdx >= 30000) {
@@ -865,15 +919,88 @@ internal static class InteractionRouter {
         if (!w.Closed) { w.SyncAndPublish(); }
     }
 
-    public static void HandleScrollList(Window w, int slotId, int deltaY) {
-        if (w.Closed) { return; }
+    internal static bool EnsureRowVisible(Window w, Node node, int rowIdx) {
+        if (rowIdx < 0 || node.H <= 0) { return false; }
+        int s = w.EffectiveScale();
+        int prev = node.ScrollY;
+        if (node.Kind == NodeKind.List) {
+            int pad = 6 * s / 100;
+            int rowH = 30 * s / 100;
+            int viewH = node.H - pad * 2;
+            if (viewH < rowH) { viewH = rowH; }
+            int topY = rowIdx * rowH;
+            int botY = topY + rowH;
+            if (topY < node.ScrollY) { node.ScrollY = topY; }
+            else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
+            node.ClampScroll(s);
+        } else if (node.Kind == NodeKind.Table) {
+            int headerH = 30 * s / 100;
+            int rowH = 28 * s / 100;
+            int viewH = node.H - headerH;
+            if (viewH < rowH) { viewH = rowH; }
+            int topY = rowIdx * rowH;
+            int botY = topY + rowH;
+            if (topY < node.ScrollY) { node.ScrollY = topY; }
+            else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
+            node.ClampScroll(s);
+        } else if (node.Kind == NodeKind.Tree) {
+            int pad = 6 * s / 100;
+            int rowH = 30 * s / 100;
+            int viewH = node.H - pad * 2;
+            if (viewH < rowH) { viewH = rowH; }
+            int visRow = -1;
+            int visCount = 0;
+            int hiddenAbove = 99;
+            for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
+                string tr = node.Items[ti];
+                int tlvl = (tr.Length >= 2 && tr[1] == ':' && tr[0] >= '0' && tr[0] <= '6') ? ((int)tr[0] - (int)'0') : 0;
+                if (tlvl > hiddenAbove) { continue; }
+                hiddenAbove = 99;
+                if (ti == rowIdx) { visRow = visCount; break; }
+                visCount = visCount + 1;
+                if (ti < 31 && (node.Value & (1 << ti)) != 0) {
+                    hiddenAbove = tlvl;
+                }
+            }
+            if (visRow >= 0) {
+                int topY = visRow * rowH;
+                int botY = topY + rowH;
+                if (topY < node.ScrollY) { node.ScrollY = topY; }
+                else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
+                node.ClampScroll(s);
+            }
+        }
+        return node.ScrollY != prev;
+    }
+
+    private static bool TryScrollOneY(Window w, int slotId, int deltaY) {
         Node? node = w.ResolveSlot(slotId);
-        if (node == null) { return; }
+        if (node == null) { return false; }
         int prev = node.ScrollY;
         node.ScrollY = node.ScrollY - deltaY;
         node.ClampScroll(w.EffectiveScale());
         if (node.ScrollY != prev) {
             w.PublishScrollOnly(node);
+            return true;
+        }
+        return false;
+    }
+
+    public static void HandleScrollList(Window w, int slotId, int deltaY, string fallbackChain = "") {
+        if (w.Closed) { return; }
+        if (InteractionRouter.TryScrollOneY(w, slotId, deltaY)) { return; }
+        if (fallbackChain == null || fallbackChain == "") { return; }
+        int p = 0;
+        while (p < fallbackChain.Length) {
+            int sep = p;
+            while (sep < fallbackChain.Length && fallbackChain[sep] != ',') { sep = sep + 1; }
+            if (sep > p) {
+                int fbSlot;
+                if (int.TryParse(fallbackChain.Substring(p, sep - p), out fbSlot)) {
+                    if (InteractionRouter.TryScrollOneY(w, fbSlot, deltaY)) { return; }
+                }
+            }
+            p = sep + 1;
         }
     }
 
@@ -903,10 +1030,9 @@ internal static class InteractionRouter {
         }
     }
 
-    public static void HandleHScroll(Window w, int slotId, int deltaX) {
-        if (w.Closed) { return; }
+    private static bool TryScrollOneX(Window w, int slotId, int deltaX) {
         Node? node = w.ResolveSlot(slotId);
-        if (node == null || node.ScrollMaxX <= 0) { return; }
+        if (node == null || node.ScrollMaxX <= 0) { return false; }
         int prev = node.ScrollX;
         int next = prev - deltaX;
         if (next < 0) { next = 0; }
@@ -914,6 +1040,26 @@ internal static class InteractionRouter {
         if (next != prev) {
             node.ScrollX = next;
             w.PublishScrollOnly(node);
+            return true;
+        }
+        return false;
+    }
+
+    public static void HandleHScroll(Window w, int slotId, int deltaX, string fallbackChain = "") {
+        if (w.Closed) { return; }
+        if (InteractionRouter.TryScrollOneX(w, slotId, deltaX)) { return; }
+        if (fallbackChain == null || fallbackChain == "") { return; }
+        int p = 0;
+        while (p < fallbackChain.Length) {
+            int sep = p;
+            while (sep < fallbackChain.Length && fallbackChain[sep] != ',') { sep = sep + 1; }
+            if (sep > p) {
+                int fbSlot;
+                if (int.TryParse(fallbackChain.Substring(p, sep - p), out fbSlot)) {
+                    if (InteractionRouter.TryScrollOneX(w, fbSlot, deltaX)) { return; }
+                }
+            }
+            p = sep + 1;
         }
     }
 

@@ -19,10 +19,17 @@ internal static class SurfaceEffects {
         int span = horizontal ? (w > 1 ? w - 1 : 1) : (h > 1 ? h - 1 : 1);
         Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
         double fr = (double)r;
+        double r2 = fr * fr;
+        double inR = fr > 0.80 ? (fr - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR = fr + 0.80;
+        double outR2 = outR * outR;
         double cxL = (double)x + fr;
         double cxR = (double)(x + w) - fr;
         double cyT = (double)y + fr;
         double cyB = (double)(y + h) - fr;
+        int topCornerEnd = y + r;
+        int botCornerStart = y + h - r;
         int leftEnd = x + r;
         int rightStart = x + w - r;
         if (leftEnd < x0) { leftEnd = x0; }
@@ -31,9 +38,8 @@ internal static class SurfaceEffects {
         if (rightStart > x1) { rightStart = x1; }
         for (int py = y0; py < y1; py = py + 1) {
             int rowOff = py * s.width;
-            double fy = (double)py + 0.5;
-            double dy = fy < cyT ? (cyT - fy) : (fy > cyB ? (fy - cyB) : 0.0);
-            double dy2 = dy * dy;
+            bool straightRow = r == 0 || (py >= topCornerEnd && py < botCornerStart);
+            double cyC = py < topCornerEnd ? cyT : cyB;
             if (!horizontal) {
                 int tNum = py - y;
                 int ca = a0 + (a1 - a0) * tNum / span;
@@ -41,7 +47,7 @@ internal static class SurfaceEffects {
                 int cg = g0 + (g1 - g0) * tNum / span;
                 int cb = b0 + (b1 - b0) * tNum / span;
                 int col = (ca << 24) | (cr << 16) | (cg << 8) | cb;
-                if (dy == 0.0) {
+                if (straightRow) {
                     if (ca == 255) {
                         for (int px = x0; px < x1; px = px + 1) { buf[rowOff + px] = col; }
                     } else {
@@ -50,11 +56,14 @@ internal static class SurfaceEffects {
                     continue;
                 }
                 for (int px = x0; px < leftEnd; px = px + 1) {
-                    double dx = cxL - ((double)px + 0.5);
-                    double cov = fr + 0.5 - Math.Sqrt(dx * dx + dy2);
-                    if (cov > 0.0) {
-                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
-                        if (a > 0) { buf[rowOff + px] = a == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    int cov = Surface.CircleCov8x8(px, py, cxL, cyC, fr, r2, inR2, outR2);
+                    if (cov > 0) {
+                        if (ca == 255) {
+                            buf[rowOff + px] = cov >= 255 ? col : Surface.BlendPixelAA(buf[rowOff + px], col, cov);
+                        } else {
+                            int a = (cov * (ca + 1)) >> 8;
+                            if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                        }
                     }
                 }
                 if (ca == 255) {
@@ -63,11 +72,14 @@ internal static class SurfaceEffects {
                     for (int px = leftEnd; px < rightStart; px = px + 1) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, ca); }
                 }
                 for (int px = rightStart; px < x1; px = px + 1) {
-                    double dx = ((double)px + 0.5) - cxR;
-                    double cov = fr + 0.5 - Math.Sqrt(dx * dx + dy2);
-                    if (cov > 0.0) {
-                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
-                        if (a > 0) { buf[rowOff + px] = a == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    int cov = Surface.CircleCov8x8(px, py, cxR, cyC, fr, r2, inR2, outR2);
+                    if (cov > 0) {
+                        if (ca == 255) {
+                            buf[rowOff + px] = cov >= 255 ? col : Surface.BlendPixelAA(buf[rowOff + px], col, cov);
+                        } else {
+                            int a = (cov * (ca + 1)) >> 8;
+                            if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                        }
                     }
                 }
                 continue;
@@ -79,16 +91,117 @@ internal static class SurfaceEffects {
                 int cg = g0 + (g1 - g0) * tNum / span;
                 int cb = b0 + (b1 - b0) * tNum / span;
                 int col = (ca << 24) | (cr << 16) | (cg << 8) | cb;
-                double fx = (double)px + 0.5;
-                double dx = fx < cxL ? (cxL - fx) : (fx > cxR ? (fx - cxR) : 0.0);
-                if (dx == 0.0 || dy == 0.0) {
+                if (straightRow || (px >= leftEnd && px < rightStart)) {
                     buf[rowOff + px] = ca == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, ca);
                 } else {
-                    double dist = Math.Sqrt(dx * dx + dy2);
-                    double cov = fr + 0.5 - dist;
-                    if (cov > 0.0) {
-                        int a = cov >= 1.0 ? ca : (int)(cov * (double)ca + 0.5);
-                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                    double cxC = px < leftEnd ? cxL : cxR;
+                    int cov = Surface.CircleCov8x8(px, py, cxC, cyC, fr, r2, inR2, outR2);
+                    if (cov > 0) {
+                        if (ca == 255) {
+                            buf[rowOff + px] = cov >= 255 ? col : Surface.BlendPixelAA(buf[rowOff + px], col, cov);
+                        } else {
+                            int a = (cov * (ca + 1)) >> 8;
+                            if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 任意角度与多色阶（2/3 色标）线性渐变：严格遵循 CSS 渐变角（0deg=向上, 90deg=向右, 180deg=向下）+ 8x8 圆角抗锯齿。
+    public static void FillLinearGradientEx(Surface s, int x, int y, int w, int h, int radius, int colorA, int colorMid, int colorB, int angleDeg) {
+        if (s.pixels == (nint)0 || w <= 0 || h <= 0) { return; }
+        int deg = angleDeg % 360;
+        if (deg < 0) { deg = deg + 360; }
+        if (colorMid == 0 && (deg == 90 || deg == 180)) {
+            SurfaceEffects.FillLinearGradient(s, x, y, w, h, radius, colorA, colorB, deg == 90);
+            return;
+        }
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int x0 = x < s.clipX0 ? s.clipX0 : x;
+        int y0 = y < s.clipY0 ? s.clipY0 : y;
+        int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
+        int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
+        if (x0 >= x1 || y0 >= y1) { return; }
+        double rad = (double)deg * 0.017453292519943295;
+        double dx = Math.Sin(rad);
+        double dy = -Math.Cos(rad);
+        double hw = (double)w * 0.5;
+        double hh = (double)h * 0.5;
+        double halfLen = Math.Abs(dx) * hw + Math.Abs(dy) * hh;
+        if (halfLen < 0.0001) { halfLen = 1.0; }
+        double invFull = 0.5 / halfLen;
+        double midX = (double)x + hw;
+        double midY = (double)y + hh;
+        int a0 = (colorA >> 24) & 255; int r0 = (colorA >> 16) & 255; int g0 = (colorA >> 8) & 255; int b0 = colorA & 255;
+        int am = (colorMid >> 24) & 255; int rm = (colorMid >> 16) & 255; int gm = (colorMid >> 8) & 255; int bm = colorMid & 255;
+        int a1 = (colorB >> 24) & 255; int r1 = (colorB >> 16) & 255; int g1 = (colorB >> 8) & 255; int b1 = colorB & 255;
+        bool hasMid = colorMid != 0;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        double fr = (double)r;
+        double r2 = fr * fr;
+        double inR = fr > 0.80 ? (fr - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR = fr + 0.80;
+        double outR2 = outR * outR;
+        double cxL = (double)x + fr;
+        double cxR = (double)(x + w) - fr;
+        double cyT = (double)y + fr;
+        double cyB = (double)(y + h) - fr;
+        int topCornerEnd = y + r;
+        int botCornerStart = y + h - r;
+        int leftEnd = x + r;
+        int rightStart = x + w - r;
+        if (leftEnd < x0) { leftEnd = x0; }
+        if (leftEnd > x1) { leftEnd = x1; }
+        if (rightStart < leftEnd) { rightStart = leftEnd; }
+        if (rightStart > x1) { rightStart = x1; }
+        for (int py = y0; py < y1; py = py + 1) {
+            int rowOff = py * s.width;
+            bool straightRow = r == 0 || (py >= topCornerEnd && py < botCornerStart);
+            double cyC = py < topCornerEnd ? cyT : cyB;
+            double pyProj = ((double)py + 0.5 - midY) * dy;
+            for (int px = x0; px < x1; px = px + 1) {
+                double t = 0.5 + (((double)px + 0.5 - midX) * dx + pyProj) * invFull;
+                if (t < 0.0) { t = 0.0; }
+                else if (t > 1.0) { t = 1.0; }
+                int ca; int cr; int cg; int cb;
+                if (hasMid) {
+                    if (t <= 0.5) {
+                        double u = t * 2.0;
+                        ca = a0 + (int)((double)(am - a0) * u + 0.5);
+                        cr = r0 + (int)((double)(rm - r0) * u + 0.5);
+                        cg = g0 + (int)((double)(gm - g0) * u + 0.5);
+                        cb = b0 + (int)((double)(bm - b0) * u + 0.5);
+                    } else {
+                        double u = (t - 0.5) * 2.0;
+                        ca = am + (int)((double)(a1 - am) * u + 0.5);
+                        cr = rm + (int)((double)(r1 - rm) * u + 0.5);
+                        cg = gm + (int)((double)(g1 - gm) * u + 0.5);
+                        cb = bm + (int)((double)(b1 - bm) * u + 0.5);
+                    }
+                } else {
+                    ca = a0 + (int)((double)(a1 - a0) * t + 0.5);
+                    cr = r0 + (int)((double)(r1 - r0) * t + 0.5);
+                    cg = g0 + (int)((double)(g1 - g0) * t + 0.5);
+                    cb = b0 + (int)((double)(b1 - b0) * t + 0.5);
+                }
+                int col = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+                if (straightRow || (px >= leftEnd && px < rightStart)) {
+                    buf[rowOff + px] = ca == 255 ? col : Surface.BlendPixel(buf[rowOff + px], col, ca);
+                } else {
+                    double cxC = px < leftEnd ? cxL : cxR;
+                    int cov = Surface.CircleCov8x8(px, py, cxC, cyC, fr, r2, inR2, outR2);
+                    if (cov > 0) {
+                        if (ca == 255) {
+                            buf[rowOff + px] = cov >= 255 ? col : Surface.BlendPixelAA(buf[rowOff + px], col, cov);
+                        } else {
+                            int a = (cov * (ca + 1)) >> 8;
+                            if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], col, a); }
+                        }
                     }
                 }
             }
@@ -220,6 +333,28 @@ internal static class SurfaceEffects {
     }
 
     // 连续解析圆角盒 SDF 1px 内描边（直边与圆角零接缝、亚像素顺滑抗锯齿）。
+    // 同心 8x8 布尔环精确面积覆盖率（outer(r) - inner(r-1)）：零外溢、零切点缺口、四角与直边等宽丝滑衔接。
+    private static int RingCov8x8(int px, int py, double cx, double cy, double fr, double rOut2, double rIn2, double outGuard2, double inGuard2) {
+        double dx = ((double)px + 0.5) - cx;
+        double dy = ((double)py + 0.5) - cy;
+        double d2 = dx * dx + dy * dy;
+        if (d2 >= outGuard2) { return 0; }
+        if (fr > 1.80 && d2 <= inGuard2) { return 0; }
+        int hits = 0;
+        double baseX = (double)px - cx + 0.0625;
+        double baseY = (double)py - cy + 0.0625;
+        for (int sy = 0; sy < 8; sy = sy + 1) {
+            double sdy = baseY + (double)sy * 0.125;
+            double sdy2 = sdy * sdy;
+            for (int sx = 0; sx < 8; sx = sx + 1) {
+                double sdx = baseX + (double)sx * 0.125;
+                double sd2 = sdx * sdx + sdy2;
+                if (sd2 <= rOut2 && sd2 > rIn2) { hits = hits + 1; }
+            }
+        }
+        return (hits * 255 + 32) >> 6;
+    }
+
     public static void DrawRoundRectBorder(Surface s, int x, int y, int w, int h, int radius, int argb) {
         if (s.pixels == (nint)0 || w <= 2 || h <= 2) { return; }
         int baseA = (argb >> 24) & 255;
@@ -232,57 +367,76 @@ internal static class SurfaceEffects {
         int x1 = x + w > s.clipX1 ? s.clipX1 : x + w;
         int y1 = y + h > s.clipY1 ? s.clipY1 : y + h;
         if (x0 >= x1 || y0 >= y1) { return; }
-        double fr = (double)r;
-        double hw = (double)w * 0.5;
-        double hh = (double)h * 0.5;
-        double cx = (double)x + hw;
-        double cy = (double)y + hh;
-        double bx = hw - fr;
-        double by = hh - fr;
-        int midY0 = y + r + 1;
-        int midY1 = y + h - r - 1;
+        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        int topCornerEnd = y + r;
+        int botCornerStart = y + h - r;
+        int leftCornerEnd = x + r;
+        int rightCornerStart = x + w - r;
         int leftX = x;
         int rightX = x + w - 1;
-        int skipX0 = x + r + 1;
-        int skipX1 = x + w - r - 1;
-        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        double fr = (double)r;
+        double rOut2 = fr * fr;
+        double rIn = fr > 1.0 ? (fr - 1.0) : 0.0;
+        double rIn2 = rIn * rIn;
+        double outGuard = fr + 0.80;
+        double outGuard2 = outGuard * outGuard;
+        double inGuard = fr > 1.80 ? (fr - 1.80) : 0.0;
+        double inGuard2 = inGuard * inGuard;
+        double cxL = (double)x + fr;
+        double cxR = (double)(x + w) - fr;
+        double cyT = (double)y + fr;
+        double cyB = (double)(y + h) - fr;
+        bool opaque = baseA == 255;
         for (int py = y0; py < y1; py = py + 1) {
             int rowOff = py * s.width;
-            if (py >= midY0 && py < midY1) {
-                if (leftX >= x0 && leftX < x1) {
-                    buf[rowOff + leftX] = Surface.BlendPixel(buf[rowOff + leftX], argb, baseA);
-                }
-                if (rightX >= x0 && rightX < x1) {
-                    buf[rowOff + rightX] = Surface.BlendPixel(buf[rowOff + rightX], argb, baseA);
+            if (r == 0 || (py >= topCornerEnd && py < botCornerStart)) {
+                bool isTopOrBot = (py == y || py == y + h - 1);
+                if (isTopOrBot) {
+                    for (int px = x0; px < x1; px = px + 1) {
+                        buf[rowOff + px] = opaque ? argb : Surface.BlendPixel(buf[rowOff + px], argb, baseA);
+                    }
+                } else {
+                    if (leftX >= x0 && leftX < x1) {
+                        buf[rowOff + leftX] = opaque ? argb : Surface.BlendPixel(buf[rowOff + leftX], argb, baseA);
+                    }
+                    if (rightX >= x0 && rightX < x1) {
+                        buf[rowOff + rightX] = opaque ? argb : Surface.BlendPixel(buf[rowOff + rightX], argb, baseA);
+                    }
                 }
                 continue;
             }
-            bool isTopOrBot = (py == y || py == y + h - 1);
-            if (isTopOrBot && skipX0 < skipX1) {
-                int mStart = skipX0 > x0 ? skipX0 : x0;
-                int mEnd = skipX1 < x1 ? skipX1 : x1;
+            bool isTopOrBotRow = (py == y || py == y + h - 1);
+            if (isTopOrBotRow && leftCornerEnd < rightCornerStart) {
+                int mStart = leftCornerEnd > x0 ? leftCornerEnd : x0;
+                int mEnd = rightCornerStart < x1 ? rightCornerStart : x1;
                 for (int px = mStart; px < mEnd; px = px + 1) {
-                    buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, baseA);
+                    buf[rowOff + px] = opaque ? argb : Surface.BlendPixel(buf[rowOff + px], argb, baseA);
                 }
             }
-            double qy = Math.Abs((double)py + 0.5 - cy) - by;
-            double oy = qy > 0.0 ? qy : 0.0;
-            double oy2 = oy * oy;
-            for (int px = x0; px < x1; px = px + 1) {
-                if (skipX0 < skipX1 && px >= skipX0 && px < skipX1) {
-                    px = skipX1 - 1;
-                    continue;
+            double cyC = py < topCornerEnd ? cyT : cyB;
+            int lEnd = leftCornerEnd < x1 ? leftCornerEnd : x1;
+            for (int px = x0; px < lEnd; px = px + 1) {
+                int cov = SurfaceEffects.RingCov8x8(px, py, cxL, cyC, fr, rOut2, rIn2, outGuard2, inGuard2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
-                double qx = Math.Abs((double)px + 0.5 - cx) - bx;
-                double ox = qx > 0.0 ? qx : 0.0;
-                double inner = qx > qy ? qx : qy;
-                if (inner > 0.0) { inner = 0.0; }
-                double len = (ox > 0.0 && oy > 0.0) ? Math.Sqrt(ox * ox + oy2) : (ox + oy);
-                double sd = len + inner - fr;
-                double cov = 1.0 - Math.Abs(sd + 0.5);
-                if (cov > 0.0) {
-                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+            }
+            int rStart = rightCornerStart > x0 ? rightCornerStart : x0;
+            if (rStart < lEnd) { rStart = lEnd; }
+            for (int px = rStart; px < x1; px = px + 1) {
+                int cov = SurfaceEffects.RingCov8x8(px, py, cxR, cyC, fr, rOut2, rIn2, outGuard2, inGuard2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
             }
         }
@@ -456,6 +610,12 @@ internal static class SurfaceEffects {
         int th = thickness > 1 ? thickness : 2;
         double outerR = (double)radius;
         double innerR = (double)(radius - th);
+        if (innerR < 0.0) { innerR = 0.0; }
+        double rOut2 = outerR * outerR;
+        double rIn2 = innerR * innerR;
+        double outGuard2 = (outerR + 0.80) * (outerR + 0.80);
+        double inGuard = innerR > 0.80 ? (innerR - 0.80) : 0.0;
+        double inGuard2 = inGuard * inGuard;
         int x0 = cx - radius - 2;
         int y0 = cy - radius - 2;
         int x1 = cx + radius + 3;
@@ -465,27 +625,24 @@ internal static class SurfaceEffects {
         if (x1 > s.clipX1) { x1 = s.clipX1; }
         if (y1 > s.clipY1) { y1 = s.clipY1; }
         if (x0 >= x1 || y0 >= y1) { return; }
+        double fcx = (double)cx;
+        double fcy = (double)cy;
         double twoPi = 6.283185307;
         Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
         for (int py = y0; py < y1; py = py + 1) {
             int rowOff = py * s.width;
-            double dy = (double)(py - cy);
+            double dy = ((double)py + 0.5) - fcy;
             for (int px = x0; px < x1; px = px + 1) {
-                double dx = (double)(px - cx);
-                double dist = Math.Sqrt(dx * dx + dy * dy);
-                if (dist < innerR - 1.0 || dist > outerR + 1.0) { continue; }
-                double covOut = outerR + 0.5 - dist;
-                double covIn = dist - (innerR - 0.5);
-                double cov = covOut < covIn ? covOut : covIn;
-                if (cov <= 0.0) { continue; }
-                if (cov > 1.0) { cov = 1.0; }
+                int cov = SurfaceEffects.RingCov8x8(px, py, fcx, fcy, outerR, rOut2, rIn2, outGuard2, inGuard2);
+                if (cov <= 0) { continue; }
+                double dx = ((double)px + 0.5) - fcx;
                 double ang = Math.Atan2(dy, dx) - phaseRad;
                 while (ang < 0.0) { ang = ang + twoPi; }
                 while (ang >= twoPi) { ang = ang - twoPi; }
                 if (ang <= 4.4) {
                     double tail = ang / 4.4;
-                    int a = (int)(cov * tail * (double)baseA);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    int a = (int)((double)cov * tail * (double)baseA / 255.0 + 0.5);
+                    if (a > 0) { buf[rowOff + px] = baseA == 255 ? Surface.BlendPixelAA(buf[rowOff + px], argb, a) : Surface.BlendPixel(buf[rowOff + px], argb, a); }
                 }
             }
         }

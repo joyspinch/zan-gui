@@ -4,8 +4,52 @@ using Zan.Gui.Core;
 namespace Zan.Gui.Overlay;
 
 // 统一 Layer 弹层生命周期管理器（从 Window.zan 剥离的独立职责模块）：
-// 负责弹层入队、超时清理、按 ID/类型/全部关闭、置顶排序与拖拽偏移更新。
+// 负责弹层入队、超时清理、按 ID/类型/全部关闭、模态焦点隔离、动态槽回收、置顶排序与拖拽偏移更新。
 internal static class LayerManager {
+    internal static bool IsModal(LayerEntry e) {
+        return e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer
+            || (e.Shade && (e.Kind == LayerKind.Alert || e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Prompt || e.Kind == LayerKind.Window));
+    }
+
+    internal static LayerEntry? TopModalLayer(Window win) {
+        for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
+            LayerEntry e = win.ActiveLayers[i];
+            if (LayerManager.IsModal(e)) { return e; }
+        }
+        return null;
+    }
+
+    internal static bool SubtreeContainsSlot(Node? root, int slotId) {
+        if (root == null || slotId < 0) { return false; }
+        if (root.SlotId == slotId) { return true; }
+        for (int i = 0; i < root.Children.Count; i = i + 1) {
+            if (LayerManager.SubtreeContainsSlot(root.Children[i], slotId)) { return true; }
+        }
+        return false;
+    }
+
+    internal static bool LayerOwnsFocus(LayerEntry e, int focusedSlot) {
+        if (focusedSlot < 0) { return false; }
+        if (focusedSlot >= Layer.SlotBase && (focusedSlot - Layer.SlotBase) / 4 == e.Id) { return true; }
+        return e.Content != null && LayerManager.SubtreeContainsSlot(e.Content, focusedSlot);
+    }
+
+    private static void BlurCurrentFocus(Window win) {
+        if (win.FocusedSlot < 0) { return; }
+        Node? prev = win.ResolveSlot(win.FocusedSlot);
+        if (prev != null) {
+            prev.ClearSelection();
+            if (prev.Kind == NodeKind.Custom) {
+                CustomWidget? pcw = prev.Widget;
+                if (pcw != null) {
+                    try { pcw.OnBlur(); }
+                    catch (Exception ex) { win.NotifyError(ex); }
+                }
+            }
+        }
+        win.FocusedSlot = -1;
+    }
+
     public static void Add(Window win, LayerEntry entry) {
         if (win.Closed || entry == null) { return; }
         if (entry.AutoCloseMs > 0) {
@@ -13,7 +57,10 @@ internal static class LayerManager {
         }
         win.ActiveLayers.Add(entry);
         if (entry.Kind == LayerKind.Prompt) {
+            LayerManager.BlurCurrentFocus(win);
             win.FocusedSlot = Layer.SlotBase + entry.Id * 4 + 3;
+        } else if (LayerManager.IsModal(entry)) {
+            LayerManager.BlurCurrentFocus(win);
         }
         win.SyncAndPublish();
     }
@@ -24,8 +71,8 @@ internal static class LayerManager {
         for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
             LayerEntry e = win.ActiveLayers[i];
             if (e.ExpireAtMs > 0 && nowMs >= e.ExpireAtMs) {
-                if (win.FocusedSlot == Layer.SlotBase + e.Id * 4 + 3) { win.FocusedSlot = -1; }
-                LayerManager.ClearCallbacks(e);
+                if (LayerManager.LayerOwnsFocus(e, win.FocusedSlot)) { win.FocusedSlot = -1; }
+                LayerManager.ClearCallbacks(win, e);
                 win.ActiveLayers.RemoveAt(i);
                 removed = true;
             }
@@ -38,8 +85,8 @@ internal static class LayerManager {
         for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
             LayerEntry e = win.ActiveLayers[i];
             if (e.Id == id) {
-                if (win.FocusedSlot == Layer.SlotBase + e.Id * 4 + 3) { win.FocusedSlot = -1; }
-                LayerManager.ClearCallbacks(e);
+                if (LayerManager.LayerOwnsFocus(e, win.FocusedSlot)) { win.FocusedSlot = -1; }
+                LayerManager.ClearCallbacks(win, e);
                 win.ActiveLayers.RemoveAt(i);
                 win.SyncAndPublish();
                 return;
@@ -56,7 +103,9 @@ internal static class LayerManager {
     public static void CloseAll(Window win) {
         if (win.Closed || win.ActiveLayers.Count == 0) { return; }
         for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
-            LayerManager.ClearCallbacks(win.ActiveLayers[i]);
+            LayerEntry e = win.ActiveLayers[i];
+            if (LayerManager.LayerOwnsFocus(e, win.FocusedSlot)) { win.FocusedSlot = -1; }
+            LayerManager.ClearCallbacks(win, e);
         }
         win.ActiveLayers.Clear();
         if (win.FocusedSlot >= Layer.SlotBase) { win.FocusedSlot = -1; }
@@ -69,7 +118,8 @@ internal static class LayerManager {
         for (int i = win.ActiveLayers.Count - 1; i >= 0; i = i - 1) {
             LayerEntry e = win.ActiveLayers[i];
             if (e.Kind == kind) {
-                LayerManager.ClearCallbacks(e);
+                if (LayerManager.LayerOwnsFocus(e, win.FocusedSlot)) { win.FocusedSlot = -1; }
+                LayerManager.ClearCallbacks(win, e);
                 win.ActiveLayers.RemoveAt(i);
                 removed = true;
             }
@@ -102,8 +152,34 @@ internal static class LayerManager {
         if (win.Closed || (dx == 0 && dy == 0)) { return; }
         LayerEntry? le = LayerManager.FindById(win, layerId);
         if (le == null || !le.Draggable || le.Maximized) { return; }
-        le.OffsetX = le.OffsetX + dx;
-        le.OffsetY = le.OffsetY + dy;
+        int baseS = win.Scale > 0 ? win.Scale : 200;
+        int s = win.EffectiveScale();
+        int wPx = win.ClientWidthPx > 0 ? win.ClientWidthPx : (win.Width * baseS / 100);
+        int hPx = win.ClientHeightPx > 0 ? win.ClientHeightPx : (win.Height * baseS / 100);
+        int topInset = win.CustomTitleBar ? (win.Theme.TitleBarH * s / 100) : 0;
+        int bodyH = hPx - topInset;
+        if (bodyH < 1) { bodyH = hPx; }
+        int w = (le.Width > 0 ? le.Width : 360) * s / 100;
+        if (w > wPx - 40 * s / 100) { w = wPx - 40 * s / 100; }
+        int defH = le.Height > 0 ? le.Height : (le.Kind == LayerKind.Prompt ? 186 : 168);
+        int h = defH * s / 100;
+        if (h > bodyH - 24 * s / 100) { h = bodyH - 24 * s / 100; }
+        int baseX = (wPx - w) / 2;
+        int baseY = topInset + (bodyH - h) / 2;
+        int minX = 8;
+        int maxX = wPx - w - 8;
+        if (maxX < minX) { maxX = minX; }
+        int minY = topInset + 8;
+        int maxY = hPx - h - 8;
+        if (maxY < minY) { maxY = minY; }
+        int nx = baseX + le.OffsetX + dx;
+        int ny = baseY + le.OffsetY + dy;
+        if (nx < minX) { nx = minX; }
+        if (nx > maxX) { nx = maxX; }
+        if (ny < minY) { ny = minY; }
+        if (ny > maxY) { ny = maxY; }
+        le.OffsetX = nx - baseX;
+        le.OffsetY = ny - baseY;
         win.SyncAndPublish();
     }
 
@@ -125,18 +201,20 @@ internal static class LayerManager {
 
     public static void ReleaseAll(Window win) {
         for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
-            LayerManager.ClearCallbacks(win.ActiveLayers[i]);
+            LayerManager.ClearCallbacks(win, win.ActiveLayers[i]);
         }
         win.ActiveLayers.Clear();
     }
 
-    private static void ClearCallbacks(LayerEntry e) {
+    private static void ClearCallbacks(Window win, LayerEntry e) {
         e.OnYes = null;
         e.OnCancel = null;
         e.OnSubmit = null;
         e.OnSelect = null;
+        e.ImePreedit = "";
         Node? content = e.Content;
         if (content != null) {
+            win.UnregisterDynamicSubtree(content);
             Zan.Gui.Components.CompositeExpander.DetachSubtree(content);
             e.Content = null;
         }

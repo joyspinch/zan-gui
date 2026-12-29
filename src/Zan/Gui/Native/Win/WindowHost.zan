@@ -50,6 +50,9 @@ public class WindowHost : IWindowHost {
     private nint fnBitBlt;
     private nint fnGdiFlush;
     private nint fnSetParent;
+    private nint fnGetParent;
+    private nint fnGetWindowLongW;
+    private nint fnSetWindowLongW;
     private nint fnMoveWindow;
     private nint fnGetDpiForWindow;
     private nint fnGetDpiForSystem;
@@ -110,6 +113,11 @@ public class WindowHost : IWindowHost {
     private int dwmFastCount;
     private long desiredCursorIdc = 32512L;
     private int pendingHighSurrogate;
+    private long lastClickTicks;
+    private int lastClickX;
+    private int lastClickY;
+    private int lastClickCount;
+    private nint lastClickHwnd;
 
     public bool Init() {
         if (this.ready) { return this.fnCreateWindowExW != (nint)0; }
@@ -152,6 +160,9 @@ public class WindowHost : IWindowHost {
         this.fnGetDC = Interop.Symbol(user32, "GetDC");
         this.fnReleaseDC = Interop.Symbol(user32, "ReleaseDC");
         this.fnSetParent = Interop.Symbol(user32, "SetParent");
+        this.fnGetParent = Interop.Symbol(user32, "GetParent");
+        this.fnGetWindowLongW = Interop.Symbol(user32, "GetWindowLongW");
+        this.fnSetWindowLongW = Interop.Symbol(user32, "SetWindowLongW");
         this.fnMoveWindow = Interop.Symbol(user32, "MoveWindow");
         this.fnGetDpiForWindow = Interop.Symbol(user32, "GetDpiForWindow");
         this.fnGetDpiForSystem = Interop.Symbol(user32, "GetDpiForSystem");
@@ -437,9 +448,10 @@ public class WindowHost : IWindowHost {
             }
         }
         if (msg == 0x0084) {
-            // WM_NCHITTEST：原生八方向边角缩放命中，系统自动切换所有双向箭头光标
+            // WM_NCHITTEST：原生八方向边角缩放命中，尊重 WS_THICKFRAME（非可缩放窗口禁止边框拉伸）
             bool zoomed = this.fnIsZoomed != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnIsZoomed, hwnd) != 0;
-            if (!zoomed && this.fnGetWindowRect != (nint)0 && this.rectBuf != (nint)0 &&
+            bool resizable = this.fnGetWindowLongW == (nint)0 || (NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowLongW, hwnd, -16) & 0x00040000) != 0;
+            if (!zoomed && resizable && this.fnGetWindowRect != (nint)0 && this.rectBuf != (nint)0 &&
                 NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowRect, hwnd, this.rectBuf) != 0) {
                 int left = Marshal.ReadInt32(this.rectBuf, 0);
                 int top = Marshal.ReadInt32(this.rectBuf, 4);
@@ -560,7 +572,7 @@ public class WindowHost : IWindowHost {
             return (nint)0;
         }
         if (msg == 0x02E0 && lp != (nint)0) {
-            // WM_DPICHANGED：跨屏切换不同缩放比显示器时按建议 RECT 实时重排
+            // WM_DPICHANGED：跨屏切换不同缩放比显示器时按建议 RECT 实时重排并同步 lastScale
             int rl = Marshal.ReadInt32(lp, 0);
             int rt = Marshal.ReadInt32(lp, 4);
             int rr = Marshal.ReadInt32(lp, 8);
@@ -569,8 +581,19 @@ public class WindowHost : IWindowHost {
             int nh = rb - rt;
             if (nw > 0 && nh > 0 && this.fnSetWindowPos != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, rl, rt, nw, nh, 0x0214);
-                Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
-                if (liveResize != null) { liveResize(hwnd, this.ClientWidthPx(hwnd), this.ClientHeightPx(hwnd)); }
+                int cw = this.ClientWidthPx(hwnd);
+                int ch = this.ClientHeightPx(hwnd);
+                int idx = this.FindWindowIndex(hwnd);
+                if (idx >= 0) {
+                    if (cw > 0) { this.lastW[idx] = cw; }
+                    if (ch > 0) { this.lastH[idx] = ch; }
+                    this.lastScale[idx] = this.ScaleOf(hwnd);
+                }
+                if (cw > 0 && ch > 0) {
+                    Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
+                    if (liveResize != null) { liveResize(hwnd, cw, ch); }
+                    else { this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, cw, ch, hwnd)); }
+                }
             }
             return (nint)0;
         }
@@ -588,6 +611,10 @@ public class WindowHost : IWindowHost {
                 return NativeMemory.InvokeWithCC<nint>("c", this.fnDefWindowProcW, hwnd, msg, wp, lp);
             }
             return (nint)0;
+        }
+        if (msg == 0x0008 || msg == 0x001F || msg == 0x0215) {
+            // WM_KILLFOCUS / WM_CANCELMODE / WM_CAPTURECHANGED：窗口失焦或捕获被系统打断时立即复位拖拽状态
+            this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, hwnd));
         }
         if (msg == 0x0010) {
             // WM_CLOSE：交由 WindowRuntime 走干净关闭流程
@@ -850,14 +877,19 @@ public class WindowHost : IWindowHost {
             long lp = (long)Marshal.ReadIntPtr(this.msgBuf, 24);
             int x = (int)(short)(lp & 0xFFFFL);
             int y = (int)(short)((lp >> 16) & 0xFFFFL);
+            bool isHostWin = this.FindWindowIndex(h) >= 0;
             if (msg == 0x0012) {
                 this.events.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, h != (nint)0 ? h : this.primaryHwnd));
+            } else if (!isHostWin) {
+                // 属于嵌入子 HWND（WebView2/视频/外部窗口）的消息原样交给 Translate/Dispatch，不劫持为宿主 UI 事件
             } else if (msg == 0x0200) {
+                NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, x, y, h);
+                mvEv.Modifiers = this.ReadModifiers();
                 int cnt = this.events.Count;
                 if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == h) {
-                    this.events[cnt - 1] = NativeEvent.Of(NativeEvent.KindMove, x, y, h);
+                    this.events[cnt - 1] = mvEv;
                 } else {
-                    this.events.Add(NativeEvent.Of(NativeEvent.KindMove, x, y, h));
+                    this.events.Add(mvEv);
                 }
             } else if (msg == 0x0201 || msg == 0x0203) {
                 if (this.fnSetFocus != (nint)0 && h != (nint)0) {
@@ -866,10 +898,29 @@ public class WindowHost : IWindowHost {
                 if (this.fnSetCapture != (nint)0 && h != (nint)0) {
                     NativeMemory.InvokeWithCC<nint>("c", this.fnSetCapture, h);
                 }
-                this.events.Add(NativeEvent.Of(NativeEvent.KindDown, x, y, h));
+                int mods = this.ReadModifiers();
+                NativeEvent dnEv = NativeEvent.Of(NativeEvent.KindDown, x, y, h);
+                dnEv.Modifiers = mods;
+                this.events.Add(dnEv);
+                long nowMs = Environment.TickCount64;
+                int dx = x - this.lastClickX;
+                int dy = y - this.lastClickY;
+                if (dx < 0) { dx = -dx; }
+                if (dy < 0) { dy = -dy; }
+                bool sameSpot = this.lastClickHwnd == h && (nowMs - this.lastClickTicks) <= 450 && dx <= 8 && dy <= 8;
                 if (msg == 0x0203) {
+                    this.lastClickCount = sameSpot && this.lastClickCount >= 2 ? 3 : 2;
+                } else {
+                    this.lastClickCount = sameSpot && this.lastClickCount == 2 ? 3 : 1;
+                }
+                this.lastClickTicks = nowMs;
+                this.lastClickX = x;
+                this.lastClickY = y;
+                this.lastClickHwnd = h;
+                if (this.lastClickCount >= 2) {
                     NativeEvent dc = NativeEvent.Of(NativeEvent.KindDoubleClick, x, y, h);
-                    dc.KeyCode = 2;
+                    dc.KeyCode = this.lastClickCount;
+                    dc.Modifiers = mods;
                     this.events.Add(dc);
                 }
             } else if (msg == 0x0202) {
@@ -880,30 +931,41 @@ public class WindowHost : IWindowHost {
                 upEv.Modifiers = this.ReadModifiers();
                 this.events.Add(upEv);
             } else if (msg == 0x0204) {
-                this.events.Add(NativeEvent.Of(NativeEvent.KindRightDown, x, y, h));
+                NativeEvent rdEv = NativeEvent.Of(NativeEvent.KindRightDown, x, y, h);
+                rdEv.Modifiers = this.ReadModifiers();
+                this.events.Add(rdEv);
             } else if (msg == 0x020A) {
                 int delta = (int)(short)((wp >> 16) & 0xFFFFL) / 4;
                 if (delta != 0) {
                     int mods = this.ReadModifiers();
                     if ((mods & NativeEvent.ModShift) != 0) {
-                        this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, h));
+                        NativeEvent hwEv = NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, h);
+                        hwEv.Modifiers = mods;
+                        this.events.Add(hwEv);
                     } else {
                         int cnt = this.events.Count;
-                        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindWheel && this.events[cnt - 1].Hwnd == h) {
-                            this.events[cnt - 1] = NativeEvent.Of(NativeEvent.KindWheel, 0, this.events[cnt - 1].Y + delta, h);
+                        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindWheel && this.events[cnt - 1].Hwnd == h && this.events[cnt - 1].Modifiers == mods) {
+                            NativeEvent whEv = NativeEvent.Of(NativeEvent.KindWheel, 0, this.events[cnt - 1].Y + delta, h);
+                            whEv.Modifiers = mods;
+                            this.events[cnt - 1] = whEv;
                         } else {
-                            this.events.Add(NativeEvent.Of(NativeEvent.KindWheel, 0, delta, h));
+                            NativeEvent whEv = NativeEvent.Of(NativeEvent.KindWheel, 0, delta, h);
+                            whEv.Modifiers = mods;
+                            this.events.Add(whEv);
                         }
                     }
                 }
             } else if (msg == 0x020E) {
                 int hdelta = -(int)(short)((wp >> 16) & 0xFFFFL) / 4;
                 if (hdelta != 0) {
-                    this.events.Add(NativeEvent.Of(NativeEvent.KindHWheel, hdelta, 0, h));
+                    NativeEvent hwEv = NativeEvent.Of(NativeEvent.KindHWheel, hdelta, 0, h);
+                    hwEv.Modifiers = this.ReadModifiers();
+                    this.events.Add(hwEv);
                 }
-            } else if (msg == 0x0100) {
+            } else if (msg == 0x0100 || msg == 0x0104) {
                 int mapped = WindowHost.MapWinVk((int)(wp & 0xFFFFL));
                 int mods = this.ReadModifiers();
+                if (msg == 0x0104) { mods = mods | NativeEvent.ModAlt; }
                 if (mapped != 0 && (mapped < 48 || (mods & (NativeEvent.ModCmdCtrl | NativeEvent.ModAlt)) != 0)) {
                     this.events.Add(NativeEvent.KeyMod(mapped, mods, h));
                 }
@@ -922,7 +984,7 @@ public class WindowHost : IWindowHost {
                     this.pendingHighSurrogate = 0;
                 } else {
                     this.pendingHighSurrogate = 0;
-                    if (ch >= 32 && this.charBuf != (nint)0) {
+                    if (ch >= 32 && ch != 127 && this.charBuf != (nint)0) {
                         Marshal.WriteInt16(this.charBuf, 0, (short)ch);
                         Marshal.WriteInt16(this.charBuf, 2, (short)0);
                         string utf8 = TextRasterizer.Utf16ToUtf8(this.charBuf, 1);
@@ -1012,14 +1074,35 @@ public class WindowHost : IWindowHost {
 
     public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) {
         if (parentHwnd == (nint)0 || childHandle == (nint)0) { return; }
-        if (this.fnSetParent != (nint)0) {
-            NativeMemory.InvokeWithCC<nint>("c", this.fnSetParent, childHandle, parentHwnd);
+        nint curParent = this.fnGetParent != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", this.fnGetParent, childHandle) : (nint)0;
+        if (curParent != parentHwnd) {
+            if (this.fnGetWindowLongW != (nint)0 && this.fnSetWindowLongW != (nint)0) {
+                int style = NativeMemory.InvokeWithCC<int>("c", this.fnGetWindowLongW, childHandle, -16);
+                // 剥离顶层弹窗/标题栏/边框样式，转为 WS_CHILD | WS_CLIPSIBLINGS，防止外嵌顶层 HWND 残影与层级错乱
+                int childStyle = (style & ~unchecked((int)0x80C40000U)) | 0x44000000;
+                if (childStyle != style) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowLongW, childHandle, -16, childStyle);
+                }
+            }
+            if (this.fnSetParent != (nint)0) {
+                NativeMemory.InvokeWithCC<nint>("c", this.fnSetParent, childHandle, parentHwnd);
+            }
         }
-        if (this.fnMoveWindow != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnMoveWindow, childHandle, xPx, yPx, wPx, hPx, 1);
-        }
-        if (this.fnShowWindow != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, childHandle, visible ? 5 : 0);
+        if (this.fnSetWindowPos != (nint)0) {
+            // SWP_NOZORDER(0x0004) | SWP_NOACTIVATE(0x0010)：绝不抢占宿主键盘焦点
+            if (visible && wPx > 0 && hPx > 0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, childHandle, (nint)0, xPx, yPx, wPx, hPx, 0x0054);
+            } else {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, childHandle, (nint)0, 0, 0, 0, 0, 0x0097);
+            }
+        } else {
+            if (visible && wPx > 0 && hPx > 0 && this.fnMoveWindow != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnMoveWindow, childHandle, xPx, yPx, wPx, hPx, 1);
+            }
+            if (this.fnShowWindow != (nint)0) {
+                // SW_SHOWNA(8) / SW_HIDE(0)：不抢焦点
+                NativeMemory.InvokeWithCC<int>("c", this.fnShowWindow, childHandle, visible ? 8 : 0);
+            }
         }
     }
 

@@ -7,6 +7,174 @@ namespace Zan.Gui.Widgets;
 
 // 导航与流程原子组件（Tabs / MenuBar / Steps / Timeline）。
 internal static class NavWidget {
+    internal static List<MenuItem> ResolveTabItems(Node node) {
+        if (node.MenuItems.Count > 0) { return node.MenuItems; }
+        List<MenuItem> res = new List<MenuItem>();
+        for (int i = 0; i < node.Items.Count; i = i + 1) {
+            string raw = node.Items[i];
+            if (raw != null && (raw.StartsWith("!") || raw.StartsWith("icon:") || raw.IndexOf("|") >= 0)) {
+                res.Add(MenuItem.ParseShorthand(raw, i));
+            } else {
+                MenuItem m = new MenuItem(raw != null ? raw : "");
+                m.ActionId = i;
+                res.Add(m);
+            }
+        }
+        return res;
+    }
+
+    internal static int TabItemCount(Node node) {
+        return node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
+    }
+
+    internal static bool IsTabDisabled(Node node, int idx) {
+        if (node.Disabled) { return true; }
+        if (node.MenuItems.Count > 0) {
+            return idx < 0 || idx >= node.MenuItems.Count || node.MenuItems[idx].Disabled;
+        }
+        if (idx < 0 || idx >= node.Items.Count) { return true; }
+        string raw = node.Items[idx];
+        return raw != null && raw.StartsWith("!");
+    }
+
+    internal static int MeasureTabWidth(MenuItem it, int s, bool closable, bool bold) {
+        int fs = NodeMeasure.ThemeFontPx(13, s);
+        int tw = PlatformHost.MeasureTextWidth(it.Label, fs, bold);
+        int extra = 22 * s / 100;
+        if (it.Icon != "") { extra = extra + 18 * s / 100; }
+        if (it.Shortcut != "") {
+            int bw = PlatformHost.MeasureTextWidth(it.Shortcut, NodeMeasure.ThemeFontPx(10, s), true) + 12 * s / 100;
+            extra = extra + bw + 6 * s / 100;
+        }
+        if (closable) { extra = extra + 18 * s / 100; }
+        int w = tw + extra;
+        int minW = 54 * s / 100;
+        int maxW = 220 * s / 100;
+        if (w < minW) { w = minW; }
+        if (w > maxW) { w = maxW; }
+        return w;
+    }
+
+    internal static int HitTestTabIndex(Node? node, int xPx, int yPx, int s) {
+        if (node == null || node.Kind != NodeKind.Tabs || !node.Visible) { return -1; }
+        bool hasPane = node.Children.Count > 0;
+        int barX = node.X;
+        int barY = node.Y;
+        int barW = node.W;
+        int barH = hasPane && !node.Vertical ? (30 * s / 100) : node.H;
+        if (node.Vertical && hasPane) {
+            barW = 148 * s / 100;
+            if (barW > node.W / 3 && node.W > 120 * s / 100) { barW = node.W / 3; }
+            barH = node.H;
+        }
+        if (xPx < barX || xPx >= barX + barW || yPx < barY || yPx >= barY + barH) { return -1; }
+        List<MenuItem> items = NavWidget.ResolveTabItems(node);
+        int count = items.Count;
+        if (count <= 0) { return -1; }
+        if (node.Vertical) {
+            int pad = 4 * s / 100;
+            int rowH = 30 * s / 100;
+            int idx = (yPx - (barY + pad) + node.ScrollY) / rowH;
+            return idx >= 0 && idx < count ? idx : -1;
+        }
+        bool isLine = node.Variant == "line" || node.Variant == "underline";
+        bool isCard = node.Variant == "card" || node.Variant == "browser";
+        int padX = isLine ? (2 * s / 100) : (3 * s / 100);
+        int addBtnW = node.Addable ? (28 * s / 100) : 0;
+        int availW = barW - padX * 2 - (node.Addable ? (addBtnW + 4 * s / 100) : 0);
+        if (availW <= 0) { return -1; }
+        int[] widths = new int[count];
+        int totalNatW = 0;
+        bool hasRich = false;
+        for (int i = 0; i < count; i = i + 1) {
+            MenuItem it = items[i];
+            if (it.Icon != "" || it.Shortcut != "") { hasRich = true; }
+            int w = NavWidget.MeasureTabWidth(it, s, node.Closable, i == node.SelectedIndex);
+            widths[i] = w;
+            totalNatW = totalNatW + w;
+        }
+        bool overflow = totalNatW > availW;
+        int navW = overflow ? (24 * s / 100) : 0;
+        int stripX = barX + padX + (overflow ? (navW + 2 * s / 100) : 0);
+        int stripW = availW - (overflow ? (navW * 2 + 4 * s / 100) : 0);
+        if (stripW < 20) { stripW = availW; overflow = false; navW = 0; stripX = barX + padX; }
+        if (xPx < stripX || xPx >= stripX + stripW) { return -1; }
+        bool useEqual = !overflow && !isLine && !isCard && !hasRich;
+        int curX = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            int tw = widths[i];
+            if (useEqual) {
+                int eqW = stripW / count;
+                tw = (i == count - 1) ? (stripW - eqW * (count - 1)) : eqW;
+            }
+            int tx = stripX + curX - node.ScrollX;
+            if (xPx >= tx && xPx < tx + tw) { return i; }
+            curX = curX + tw;
+        }
+        return -1;
+    }
+
+    private static void EmitTabContent(
+        PaintContext ctx,
+        List<HitRegion> hits,
+        Node node,
+        MenuItem it,
+        int i,
+        int tx,
+        int ty,
+        int tw,
+        int thPx,
+        int fg,
+        int iconFg,
+        int badgeBg,
+        int badgeFg,
+        Theme th,
+        int s,
+        bool sel,
+        bool useMovingFillText
+    ) {
+        NodeStyle? st = node.Style;
+        int padX = 8 * s / 100;
+        int clReserve = node.Closable ? (18 * s / 100) : 0;
+        int curX = tx + padX;
+        int rightLim = tx + tw - padX - clReserve;
+        int icoSz = 13 * s / 100;
+        if (it.Icon != "" && rightLim - curX > icoSz + 6 * s / 100) {
+            ctx.DrawPath(curX, ty + (thPx - icoSz) / 2, icoSz, icoSz, it.Icon, iconFg, false, 2 * s / 100);
+            curX = curX + icoSz + 5 * s / 100;
+        }
+        int badgeW = 0;
+        int badgeH = 16 * s / 100;
+        int badgeFs = th.ScaleFontPx(10, s);
+        if (it.Shortcut != "") {
+            int bw = PlatformHost.MeasureTextWidth(it.Shortcut, badgeFs, true) + 10 * s / 100;
+            if (rightLim - curX > bw + 18 * s / 100) {
+                badgeW = bw;
+                rightLim = rightLim - badgeW - 4 * s / 100;
+            }
+        }
+        int textW = rightLim - curX;
+        if (textW < 4) { textW = 4; }
+        int fs = NodeStyle.ResolveFontPx(st, th, 13, s);
+        bool bold = sel || NodeStyle.IsBold(st, false);
+        string shown = TypographyWidget.Ellipsize(it.Label, textW, fs, bold);
+        bool centered = it.Icon == "" && badgeW == 0 && !node.Vertical;
+        if (useMovingFillText && node.SlotId >= 0) {
+            ctx.DrawTextOnMovingFill(centered ? tx : curX, ty, centered ? (tw - clReserve) : textW, thPx, shown, fg, fs, bold, node.SlotId);
+        } else {
+            ctx.DrawText(centered ? tx : curX, ty, centered ? (tw - clReserve) : textW, thPx, shown, fg, fs, bold, centered);
+        }
+        if (shown != it.Label && it.Label != "") {
+            FramePacket.AddTooltipTo(hits, tx, ty, tw - clReserve, thPx, it.Label);
+        }
+        if (badgeW > 0) {
+            int bx = rightLim + 4 * s / 100;
+            int by = ty + (thPx - badgeH) / 2;
+            ctx.FillRoundRect(bx, by, badgeW, badgeH, badgeH / 2, badgeBg);
+            ctx.DrawText(bx, by, badgeW, badgeH, it.Shortcut, badgeFg, badgeFs, true, true);
+        }
+    }
+
     public static bool TryEmit(
         Node node,
         PaintContext ctx,
@@ -19,70 +187,254 @@ internal static class NavWidget {
         int rad,
         int focusedSlot
     ) {
+        NodeStyle? st = node.Style;
+        int r = NodeStyle.ResolveRadius(st, rad, s);
+        int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.ResolveBtnMs();
         if (node.Kind == NodeKind.Tabs) {
-            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, rad, th.TrackBg);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, th.SurfaceBorder);
-            int count = node.Items.Count;
-            int pad = 3 * s / 100;
-            int tabH = node.H - pad * 2;
+            List<MenuItem> items = NavWidget.ResolveTabItems(node);
+            int count = items.Count;
+            bool isLine = node.Variant == "line" || node.Variant == "underline";
+            bool isCard = node.Variant == "card" || node.Variant == "browser";
+            bool hasPane = node.Children.Count > 0;
+            int barX = node.X;
+            int barY = node.Y;
+            int barW = node.W;
+            int barH = hasPane && !node.Vertical ? (30 * s / 100) : node.H;
+            if (node.Vertical && hasPane) {
+                barW = 148 * s / 100;
+                if (barW > node.W / 3 && node.W > 120 * s / 100) { barW = node.W / 3; }
+                barH = node.H;
+            }
+            int tabMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.ResolveTabMs();
+            bool tabSpring = th.ResolveSpring(th.AnimTabCurve);
             int tabRad = 6 * s / 100;
-            int addBtnW = node.Addable ? (28 * s / 100) : 0;
-            int availW = node.W - pad * 2 - (node.Addable ? (addBtnW + 4 * s / 100) : 0);
-            if (count > 0 && availW > 0 && tabH > 0) {
-                int tabW = availW / count;
-                if (tabW <= 0) { return true; }
-                bool selected = node.SelectedIndex >= 0 && node.SelectedIndex < count;
-                int activeX = node.X + pad + node.SelectedIndex * tabW;
-                int tabMs = th.ResolveTabMs();
-                bool tabSpring = th.ResolveSpring(th.AnimTabCurve);
-                int clSz = 10 * s / 100;
-                int clReserve = node.Closable ? (18 * s / 100) : 0;
-                for (int i = 0; i < count; i = i + 1) {
-                    int tx = node.X + pad + i * tabW;
-                    int ty = node.Y + pad;
-                    bool sel = i == node.SelectedIndex;
-                    if (!sel) {
-                        ctx.FillInteractiveRoundRect(tx, ty, tabW, tabH, tabRad, 0, th.RowHover, th.RowSelected, tabMs, node.SlotId, i);
-                    }
-                    int fg = sel ? th.Text : th.Muted;
-                    ctx.DrawText(tx, ty, tabW - clReserve, tabH, node.Items[i], fg, 13 * s / 100, sel, true);
-                    if (node.SlotId >= 0) {
-                        FramePacket.AddHitTo(hits, HitKind.TabItem, tx, ty, tabW, tabH, node.SlotId, i, node.Disabled);
-                    }
+            int clSz = 10 * s / 100;
+            int trackBg = (st != null && st.Bg != 0) ? st.Bg : th.TrackBg;
+            int borderCol = (st != null && st.BorderColor != 0) ? st.BorderColor : th.ContainerBorder();
+            int rowHover = (st != null && st.HoverBg != 0) ? st.HoverBg : th.RowHover;
+            int rowActive = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.RowSelected;
+            int mutedCol = NodeStyle.ResolveColor(st, th.Muted);
+            int disabledCol = (st != null && st.DisabledColor != 0) ? st.DisabledColor : NodeStyle.ApplyOpacity(th.Muted, 130);
+
+            if (node.Vertical) {
+                if (isLine) {
+                    ctx.FillRect(barX + barW - 1, barY, 1, barH, borderCol);
+                } else {
+                    ctx.FillRoundRect(barX, barY, barW, barH, r, trackBg);
+                    ctx.BorderRoundRect(barX, barY, barW, barH, r, borderCol);
                 }
-                if (selected) {
-                    ctx.FillAnimRoundRect(activeX, node.Y + pad, tabW, tabH, tabRad, th.Accent, node.SlotId, 1, tabMs, tabSpring);
+                int pad = 4 * s / 100;
+                int rowH = 30 * s / 100;
+                int addH = node.Addable ? (30 * s / 100) : 0;
+                int listH = barH - pad * 2 - (node.Addable ? (addH + 4 * s / 100) : 0);
+                int totalH = count * rowH;
+                int maxScY = totalH > listH ? (totalH - listH) : 0;
+                if (node.ScrollY < 0) { node.ScrollY = 0; }
+                if (node.ScrollY > maxScY) { node.ScrollY = maxScY; }
+                node.ScrollMaxY = maxScY;
+                if (maxScY > 0 && node.SlotId >= 0) {
+                    FramePacket.AddHitTo(hits, HitKind.ScrollArea, barX, barY, barW, listH + pad * 2, node.SlotId, -1, node.Disabled);
+                }
+                if (count > 0 && listH > 0) {
+                    int hitStart = hits.Count;
+                    ctx.SetClip(barX + 1, barY + pad, barW - 2, listH);
                     for (int i = 0; i < count; i = i + 1) {
-                        int tx = node.X + pad + i * tabW;
+                        MenuItem it = items[i];
+                        int tx = barX + pad;
+                        int tw = barW - pad * 2;
+                        int ty = barY + pad + i * rowH - node.ScrollY;
+                        if (ty + rowH < barY + pad || ty > barY + pad + listH) { continue; }
+                        bool sel = i == node.SelectedIndex;
+                        bool dis = node.Disabled || it.Disabled;
+                        if (sel) {
+                            if (isLine) {
+                                ctx.FillRoundRect(tx, ty + 1, tw, rowH - 2, tabRad, rowActive);
+                                ctx.FillAnimRoundRect(barX + barW - 3 * s / 100, ty + 4 * s / 100, 3 * s / 100, rowH - 8 * s / 100, 2, th.Accent, node.SlotId, 1, tabMs, tabSpring);
+                            } else if (isCard) {
+                                ctx.FillRoundRect(tx, ty + 1, tw, rowH - 2, tabRad, th.Surface);
+                                ctx.BorderRoundRect(tx, ty + 1, tw, rowH - 2, tabRad, borderCol);
+                                ctx.FillRoundRect(tx + 1, ty + 6 * s / 100, 3 * s / 100, rowH - 12 * s / 100, 2, th.Accent);
+                            } else {
+                                ctx.FillAnimRoundRect(tx, ty + 1, tw, rowH - 2, tabRad, th.Accent, node.SlotId, 1, tabMs, tabSpring);
+                            }
+                        } else if (!dis) {
+                            ctx.FillInteractiveRoundRect(tx, ty + 1, tw, rowH - 2, tabRad, 0, rowHover, rowActive, tabMs, node.SlotId, i);
+                        }
+                        bool darkActive = sel && !isLine && !isCard;
+                        int fg = dis ? disabledCol : (darkActive ? th.AccentText : (sel ? th.Accent : mutedCol));
+                        int bBg = darkActive ? NodeStyle.ApplyOpacity(th.AccentText, 50) : th.RowSelected;
+                        int bFg = darkActive ? th.AccentText : th.Accent;
+                        NavWidget.EmitTabContent(ctx, hits, node, it, i, tx, ty + 1, tw, rowH - 2, fg, fg, bBg, bFg, th, s, sel, false);
                         if (node.SlotId >= 0) {
-                            ctx.DrawTextOnMovingFill(tx, node.Y + pad, tabW - clReserve, tabH, node.Items[i], th.AccentText, 13 * s / 100, i == node.SelectedIndex, node.SlotId);
-                        } else if (i == node.SelectedIndex) {
-                            ctx.DrawText(tx, node.Y + pad, tabW - clReserve, tabH, node.Items[i], th.AccentText, 13 * s / 100, true, true);
+                            FramePacket.AddHitTo(hits, HitKind.TabItem, tx, ty + 1, tw, rowH - 2, node.SlotId, i, dis);
+                        }
+                        if (node.Closable && !dis) {
+                            int cx = tx + tw - 16 * s / 100;
+                            int cy = ty + (rowH - clSz) / 2;
+                            ctx.FillInteractiveRoundRect(cx - 3, cy - 3, clSz + 6, clSz + 6, 4 * s / 100, 0, rowHover, th.BtnActive, durMs, node.SlotId, 30000 + i);
+                            ctx.DrawPath(cx, cy, clSz, clSz, "close", darkActive ? th.AccentText : th.Muted, false, 2 * s / 100);
+                            if (node.SlotId >= 0) {
+                                FramePacket.AddHitTo(hits, HitKind.TabItem, cx - 3, ty, 16 * s / 100, rowH, node.SlotId, 30000 + i, false);
+                            }
                         }
                     }
+                    FramePacket.ClipHitsRange(hits, hitStart, barX + 1, barY + pad, barW - 2, listH);
+                    ctx.ResetClip();
                 }
-                if (node.Closable) {
+                if (node.Addable) {
+                    int ax = barX + pad;
+                    int ay = barY + barH - pad - addH;
+                    int pSz = 12 * s / 100;
+                    ctx.FillInteractiveRoundRect(ax, ay, barW - pad * 2, addH, tabRad, 0, rowHover, rowActive, durMs, node.SlotId, 40000);
+                    ctx.DrawPath(ax + (barW - pad * 2 - pSz) / 2, ay + (addH - pSz) / 2, pSz, pSz, "plus", th.Muted, false, 2 * s / 100);
+                    if (node.SlotId >= 0 && !node.Disabled) {
+                        FramePacket.AddHitTo(hits, HitKind.TabItem, ax, ay, barW - pad * 2, addH, node.SlotId, 40000, false);
+                    }
+                }
+            } else {
+                if (isLine) {
+                    ctx.FillRect(barX, barY + barH - 1, barW, 1, borderCol);
+                } else if (!isCard) {
+                    ctx.FillRoundRect(barX, barY, barW, barH, r, trackBg);
+                    ctx.BorderRoundRect(barX, barY, barW, barH, r, borderCol);
+                }
+                int pad = isLine ? (2 * s / 100) : (3 * s / 100);
+                int tabH = barH - pad * 2;
+                int addBtnW = node.Addable ? (28 * s / 100) : 0;
+                int availW = barW - pad * 2 - (node.Addable ? (addBtnW + 4 * s / 100) : 0);
+                if (count > 0 && availW > 0 && tabH > 0) {
+                    int[] widths = new int[count];
+                    int totalNatW = 0;
+                    bool hasRich = false;
                     for (int i = 0; i < count; i = i + 1) {
-                        int tx = node.X + pad + i * tabW;
-                        int ty = node.Y + pad;
-                        int cx = tx + tabW - 15 * s / 100;
-                        int cy = ty + (tabH - clSz) / 2;
-                        ctx.DrawPath(cx, cy, clSz, clSz, "close", i == node.SelectedIndex ? th.AccentText : th.Muted, false, 2 * s / 100);
-                        if (node.SlotId >= 0 && !node.Disabled) {
-                            FramePacket.AddHitTo(hits, HitKind.TabItem, cx - 3, ty, 16 * s / 100, tabH, node.SlotId, 30000 + i, false);
+                        MenuItem it = items[i];
+                        if (it.Icon != "" || it.Shortcut != "") { hasRich = true; }
+                        int w = NavWidget.MeasureTabWidth(it, s, node.Closable, i == node.SelectedIndex);
+                        widths[i] = w;
+                        totalNatW = totalNatW + w;
+                    }
+                    bool overflow = totalNatW > availW;
+                    int navW = overflow ? (24 * s / 100) : 0;
+                    int stripX = barX + pad + (overflow ? (navW + 2 * s / 100) : 0);
+                    int stripW = availW - (overflow ? (navW * 2 + 4 * s / 100) : 0);
+                    if (stripW < 20) { stripW = availW; overflow = false; navW = 0; stripX = barX + pad; }
+                    bool useEqual = !overflow && !isLine && !isCard && !hasRich;
+                    int[] tabXs = new int[count];
+                    int curX = 0;
+                    for (int i = 0; i < count; i = i + 1) {
+                        if (useEqual) {
+                            int eqW = stripW / count;
+                            widths[i] = (i == count - 1) ? (stripW - eqW * (count - 1)) : eqW;
                         }
+                        tabXs[i] = curX;
+                        curX = curX + widths[i];
+                    }
+                    int contentW = curX;
+                    int maxScX = contentW > stripW ? (contentW - stripW) : 0;
+                    if (node.ScrollX < 0) { node.ScrollX = 0; }
+                    if (node.ScrollX > maxScX) { node.ScrollX = maxScX; }
+                    node.ScrollMaxX = maxScX;
+                    if (overflow && node.SlotId >= 0) {
+                        int navIco = 12 * s / 100;
+                        int lx = barX + pad;
+                        int rx = stripX + stripW + 2 * s / 100;
+                        ctx.FillInteractiveRoundRect(lx, barY + pad, navW, tabH, tabRad, 0, rowHover, th.BtnActive, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavPrev, -1));
+                        ctx.DrawPath(lx + (navW - navIco) / 2, barY + pad + (tabH - navIco) / 2, navIco, navIco, "chevron-left", node.ScrollX > 0 ? th.Text : NodeStyle.ApplyOpacity(th.Muted, 110), false, 2 * s / 100);
+                        FramePacket.AddHitTo(hits, HitKind.PopupNavPrev, lx, barY + pad, navW, tabH, node.SlotId, -1, node.Disabled || node.ScrollX <= 0);
+                        ctx.FillInteractiveRoundRect(rx, barY + pad, navW, tabH, tabRad, 0, rowHover, th.BtnActive, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavNext, 1));
+                        ctx.DrawPath(rx + (navW - navIco) / 2, barY + pad + (tabH - navIco) / 2, navIco, navIco, "chevron-right", node.ScrollX < maxScX ? th.Text : NodeStyle.ApplyOpacity(th.Muted, 110), false, 2 * s / 100);
+                        FramePacket.AddHitTo(hits, HitKind.PopupNavNext, rx, barY + pad, navW, tabH, node.SlotId, 1, node.Disabled || node.ScrollX >= maxScX);
+                        FramePacket.AddHitTo(hits, HitKind.ScrollArea, stripX, barY, stripW, barH, node.SlotId, -1, node.Disabled);
+                    }
+                    int hitStart = hits.Count;
+                    if (overflow) { ctx.SetClip(stripX, barY, stripW, barH); }
+                    bool selected = node.SelectedIndex >= 0 && node.SelectedIndex < count;
+                    bool pillMode = !isLine && !isCard;
+                    for (int i = 0; i < count; i = i + 1) {
+                        MenuItem it = items[i];
+                        int tx = stripX + tabXs[i] - node.ScrollX;
+                        int tw = widths[i];
+                        int ty = barY + pad;
+                        if (overflow && (tx + tw < stripX || tx > stripX + stripW)) { continue; }
+                        bool sel = i == node.SelectedIndex;
+                        bool dis = node.Disabled || it.Disabled;
+                        if (!sel && !dis) {
+                            ctx.FillInteractiveRoundRect(tx, ty, tw, tabH, tabRad, 0, rowHover, rowActive, tabMs, node.SlotId, i);
+                        } else if (sel && isCard) {
+                            ctx.FillRoundRect(tx, ty, tw, tabH + pad, tabRad, th.Surface);
+                            ctx.BorderRoundRect(tx, ty, tw, tabH + pad, tabRad, borderCol);
+                            ctx.FillRoundRect(tx + 4 * s / 100, ty + 1, tw - 8 * s / 100, 2 * s / 100, 1, th.Accent);
+                        }
+                        if (!pillMode || !sel) {
+                            int fg = dis ? disabledCol : (sel ? th.Accent : mutedCol);
+                            NavWidget.EmitTabContent(ctx, hits, node, it, i, tx, ty, tw, tabH, fg, fg, th.RowSelected, th.Accent, th, s, sel, false);
+                        }
+                        if (node.SlotId >= 0) {
+                            FramePacket.AddHitTo(hits, HitKind.TabItem, tx, ty, tw, tabH, node.SlotId, i, dis);
+                        }
+                    }
+                    if (selected) {
+                        int activeX = stripX + tabXs[node.SelectedIndex] - node.ScrollX;
+                        int activeW = widths[node.SelectedIndex];
+                        if (isLine) {
+                            int indH = 2 * s / 100;
+                            if (indH < 2) { indH = 2; }
+                            ctx.FillAnimRoundRect(activeX + 4 * s / 100, barY + barH - indH, activeW - 8 * s / 100, indH, indH / 2, th.Accent, node.SlotId, 1, tabMs, tabSpring);
+                        } else if (pillMode) {
+                            ctx.FillAnimRoundRect(activeX, barY + pad, activeW, tabH, tabRad, th.Accent, node.SlotId, 1, tabMs, tabSpring);
+                            for (int i = 0; i < count; i = i + 1) {
+                                int tx = stripX + tabXs[i] - node.ScrollX;
+                                int tw = widths[i];
+                                if (overflow && (tx + tw < stripX || tx > stripX + stripW)) { continue; }
+                                MenuItem it = items[i];
+                                bool sel = i == node.SelectedIndex;
+                                bool useMov = !hasRich && !overflow && node.SlotId >= 0;
+                                if (useMov || sel) {
+                                    int bBg = NodeStyle.ApplyOpacity(th.AccentText, 50);
+                                    NavWidget.EmitTabContent(ctx, hits, node, it, i, tx, barY + pad, tw, tabH, th.AccentText, th.AccentText, bBg, th.AccentText, th, s, sel, useMov);
+                                }
+                            }
+                        }
+                    }
+                    if (node.Closable) {
+                        for (int i = 0; i < count; i = i + 1) {
+                            MenuItem it = items[i];
+                            bool dis = node.Disabled || it.Disabled;
+                            int tx = stripX + tabXs[i] - node.ScrollX;
+                            int tw = widths[i];
+                            int ty = barY + pad;
+                            if (overflow && (tx + tw < stripX || tx > stripX + stripW)) { continue; }
+                            int cx = tx + tw - 15 * s / 100;
+                            int cy = ty + (tabH - clSz) / 2;
+                            bool onAccent = pillMode && i == node.SelectedIndex;
+                            if (!dis && node.SlotId >= 0) {
+                                ctx.FillInteractiveRoundRect(cx - 3, cy - 3, clSz + 6, clSz + 6, 4 * s / 100, 0, onAccent ? NodeStyle.ApplyOpacity(th.AccentText, 48) : rowHover, th.BtnActive, durMs, node.SlotId, 30000 + i);
+                            }
+                            ctx.DrawPath(cx, cy, clSz, clSz, "close", onAccent ? th.AccentText : th.Muted, false, 2 * s / 100);
+                            if (node.SlotId >= 0 && !dis) {
+                                FramePacket.AddHitTo(hits, HitKind.TabItem, cx - 3, ty, 16 * s / 100, tabH, node.SlotId, 30000 + i, false);
+                            }
+                        }
+                    }
+                    if (overflow) {
+                        FramePacket.ClipHitsRange(hits, hitStart, stripX, barY, stripW, barH);
+                        ctx.ResetClip();
+                    }
+                }
+                if (node.Addable && tabH > 0) {
+                    int ax = barX + barW - pad - addBtnW;
+                    int ay = barY + pad;
+                    int pSz = 12 * s / 100;
+                    ctx.FillInteractiveRoundRect(ax, ay, addBtnW, tabH, tabRad, 0, rowHover, rowActive, durMs, node.SlotId, 40000);
+                    ctx.DrawPath(ax + (addBtnW - pSz) / 2, ay + (tabH - pSz) / 2, pSz, pSz, "plus", th.Muted, false, 2 * s / 100);
+                    if (node.SlotId >= 0 && !node.Disabled) {
+                        FramePacket.AddHitTo(hits, HitKind.TabItem, ax, ay, addBtnW, tabH, node.SlotId, 40000, false);
                     }
                 }
             }
-            if (node.Addable && tabH > 0) {
-                int ax = node.X + node.W - pad - addBtnW;
-                int ay = node.Y + pad;
-                int pSz = 12 * s / 100;
-                ctx.FillInteractiveRoundRect(ax, ay, addBtnW, tabH, tabRad, 0, th.RowHover, th.RowSelected, th.TransitionMs, node.SlotId, 40000);
-                ctx.DrawPath(ax + (addBtnW - pSz) / 2, ay + (tabH - pSz) / 2, pSz, pSz, "plus", th.Muted, false, 2 * s / 100);
-                if (node.SlotId >= 0 && !node.Disabled) {
-                    FramePacket.AddHitTo(hits, HitKind.TabItem, ax, ay, addBtnW, tabH, node.SlotId, 40000, false);
-                }
+            if (hasPane) {
+                int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
+                WidgetPainter.EmitNode(node.Children[actIdx], ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
             }
             return true;
         }
@@ -90,27 +442,31 @@ internal static class NavWidget {
             int count = node.Items.Count;
             if (count > 0) {
                 int stepW = node.W / count;
-                int r = 10 * s / 100;
-                int cy = node.Y + r + 4 * s / 100;
+                int cr = 10 * s / 100;
+                int cy = node.Y + cr + 4 * s / 100;
                 int chkSz = 11 * s / 100;
+                int numFs = th.ScaleFontPx(11, s);
+                int labelFs = NodeStyle.ResolveFontPx(st, th, 11, s);
+                int activeText = NodeStyle.ResolveColor(st, th.Text);
+                int mutedText = (st != null && st.DisabledColor != 0) ? st.DisabledColor : th.Muted;
                 for (int i = 0; i < count; i = i + 1) {
                     int cx = node.X + i * stepW + stepW / 2;
                     if (i + 1 < count) {
                         int nextCx = node.X + (i + 1) * stepW + stepW / 2;
-                        ctx.FillRect(cx + r + 4, cy - 1, nextCx - cx - r * 2 - 8, 2, i < node.SelectedIndex ? th.Accent : th.TrackBg);
+                        ctx.FillRect(cx + cr + 4, cy - 1, nextCx - cx - cr * 2 - 8, 2, i < node.SelectedIndex ? th.Accent : th.TrackBg);
                     }
                     bool done = i < node.SelectedIndex;
                     bool curr = i == node.SelectedIndex;
                     if (curr) {
-                        ctx.FillCircle(cx, cy, r + 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 60));
+                        ctx.FillCircle(cx, cy, cr + 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 60));
                     }
-                    ctx.FillCircle(cx, cy, r, (done || curr) ? th.Accent : th.TrackBg);
+                    ctx.FillCircle(cx, cy, cr, (done || curr) ? th.Accent : th.TrackBg);
                     if (done) {
                         ctx.DrawPath(cx - chkSz / 2, cy - chkSz / 2, chkSz, chkSz, "check", th.AccentText, false, 2 * s / 100);
                     } else {
-                        ctx.DrawText(cx - r, cy - r, r * 2, r * 2, (i + 1).ToString(), curr ? th.AccentText : th.Muted, 11 * s / 100, true, true);
+                        ctx.DrawText(cx - cr, cy - cr, cr * 2, cr * 2, (i + 1).ToString(), curr ? th.AccentText : mutedText, numFs, true, true);
                     }
-                    ctx.DrawText(node.X + i * stepW, cy + r + 3 * s / 100, stepW, 18 * s / 100, node.Items[i], curr ? th.Text : th.Muted, 11 * s / 100, curr, true);
+                    ctx.DrawText(node.X + i * stepW, cy + cr + 3 * s / 100, stepW, 18 * s / 100, node.Items[i], curr ? activeText : mutedText, labelFs, curr || NodeStyle.IsBold(st, false), true);
                     if (node.SlotId >= 0) {
                         FramePacket.AddHitTo(hits, HitKind.TabItem, node.X + i * stepW, node.Y, stepW, node.H, node.SlotId, i, node.Disabled);
                     }
@@ -119,13 +475,17 @@ internal static class NavWidget {
             return true;
         }
         if (node.Kind == NodeKind.Timeline) {
-            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, rad, th.InputBg);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, rad, th.SurfaceBorder);
+            int bg = (st != null && st.Bg != 0) ? st.Bg : th.InputBg;
+            int bc = (st != null && st.BorderColor != 0) ? st.BorderColor : th.ContainerBorder();
+            int textCol = NodeStyle.ResolveColor(st, th.Text);
+            int fs = NodeStyle.ResolveFontPx(st, th, 12, s);
+            ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bc);
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
             }
             int pad = 8 * s / 100;
-            int rowH = 38 * s / 100;
+            int rowH = NodeMeasure.ThemeListRowH(38, s);
             int clipY = node.Y + pad;
             int clipH = node.H - pad * 2;
             if (clipH > 4) {
@@ -139,10 +499,10 @@ internal static class NavWidget {
                     int iy = clipY + i * rowH - node.ScrollY;
                     if (iy + rowH < clipY || iy > clipY + clipH) { continue; }
                     if (i + 1 < node.Items.Count) {
-                        ctx.FillRect(dotX - 1, iy + 14 * s / 100, 2, rowH, th.SurfaceBorder);
+                        ctx.FillRect(dotX - 1, iy + 14 * s / 100, 2, rowH, bc);
                     }
                     ctx.FillCircle(dotX, iy + 14 * s / 100, 5 * s / 100, i == 0 ? th.Success : th.Accent);
-                    ctx.DrawText(dotX + 14 * s / 100, iy + 2 * s / 100, node.W - 46 * s / 100, rowH - 4 * s / 100, node.Items[i], th.Text, 12 * s / 100, i == 0, false);
+                    ctx.DrawText(dotX + 14 * s / 100, iy + 2 * s / 100, node.W - 46 * s / 100, rowH - 4 * s / 100, node.Items[i], textCol, fs, i == 0 || NodeStyle.IsBold(st, false), false);
                 }
                 PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, node.Items.Count * rowH, node.ScrollY, th, s);
                 ctx.ResetClip();

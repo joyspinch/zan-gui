@@ -18,9 +18,50 @@ internal static class NativeEventRouter {
         WindowRuntime.EnqueueLogic(msg);
     }
 
+    internal static void ResetPointerDragState(RenderWindowSlot slot) {
+        NativeEventRouter.UpdateHoverArea(slot, -1);
+        slot.DraggingWindow = false;
+        slot.DragLayerId = -1;
+        slot.DragScrollbar = false;
+        slot.DragHScrollbar = false;
+        slot.DragColResize = false;
+        slot.DragColIndex = -1;
+        slot.DragInput = false;
+        slot.DragCustom = false;
+        slot.DragReorderSlot = -1;
+        slot.DragReorderFrom = -1;
+        slot.DragReorderActive = false;
+        slot.DragSlot = -1;
+        if (slot.PressSlot >= 0) {
+            slot.PressSlot = -1;
+            slot.PressItem = -1;
+            slot.Dirty = true;
+        }
+        if (slot.HoverSlot >= 0 || slot.HoverItem >= 0) {
+            slot.HoverSlot = -1;
+            slot.HoverItem = -1;
+            slot.Dirty = true;
+        }
+    }
+
     public static void HandleNativeEvent(NativeEvent ev) {
         RenderWindowSlot? slot = NativeChildHost.FindSlotByHwnd(ev.Hwnd);
         if (slot == null) { return; }
+        if (ev.Kind == NativeEvent.KindFocusLost) {
+            if (slot.DragCustom && slot.DragSlot >= 0) {
+                LogicMsg cu = new LogicMsg();
+                cu.Kind = 36;
+                cu.WindowId = slot.WindowId;
+                cu.A = slot.DragSlot;
+                cu.B = slot.LastMouseX;
+                cu.C = slot.LastMouseY;
+                cu.D = 0;
+                cu.Text = "";
+                WindowRuntime.EnqueueLogic(cu);
+            }
+            NativeEventRouter.ResetPointerDragState(slot);
+            return;
+        }
         if (ev.Kind == NativeEvent.KindClose) {
             LogicMsg cr = new LogicMsg();
             cr.Kind = 23;
@@ -111,6 +152,22 @@ internal static class NativeEventRouter {
         if (slot.Anim.BlocksPointer(ev.X, ev.Y)) {
             if (ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindDoubleClick) { return; }
         }
+        // 点击/滚轮命中可见且未被浮层遮挡的原生嵌入子窗口时，交由子窗口原生处理并清除 Zan 文本输入焦点，避免穿透触发背景控件
+        if (ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindDoubleClick) {
+            if (frame.HitVisibleNativeChild(ev.X, ev.Y)) {
+                if (ev.Kind == NativeEvent.KindDown) {
+                    LogicMsg blur = new LogicMsg();
+                    blur.Kind = 6;
+                    blur.WindowId = slot.WindowId;
+                    blur.A = -1;
+                    WindowRuntime.EnqueueLogic(blur);
+                }
+                return;
+            }
+        }
+        if ((ev.Kind == NativeEvent.KindWheel || ev.Kind == NativeEvent.KindHWheel) && frame.HitVisibleNativeChild(slot.LastMouseX, slot.LastMouseY)) {
+            return;
+        }
         if (ev.Kind == NativeEvent.KindDoubleClick) {
             HitRegion dhr;
             if (frame.HitTest(ev.X, ev.Y, out dhr) && !dhr.Disabled) {
@@ -123,6 +180,7 @@ internal static class NativeEventRouter {
                     mc.A = dhr.SlotId;
                     mc.B = ev.X;
                     mc.C = ev.KeyCode >= 2 ? ev.KeyCode : 2;
+                    mc.D = ev.Y;
                     WindowRuntime.EnqueueLogic(mc);
                 } else if (dhr.Kind == HitKind.Custom) {
                     LogicMsg cd = new LogicMsg();
@@ -454,13 +512,21 @@ internal static class NativeEventRouter {
                 WindowRuntime.EnqueueLogic(cw);
                 return;
             }
-            int scrollSlot = frame.HitScrollArea(slot.LastMouseX, slot.LastMouseY);
-            if (scrollSlot >= 0) {
+            List<int> scrollSlots = frame.HitScrollAreas(slot.LastMouseX, slot.LastMouseY);
+            if (scrollSlots.Count > 0) {
                 LogicMsg sm = new LogicMsg();
                 sm.Kind = 10;
                 sm.WindowId = slot.WindowId;
-                sm.A = scrollSlot;
+                sm.A = scrollSlots[0];
                 sm.B = ev.Y;
+                if (scrollSlots.Count > 1) {
+                    string chain = "";
+                    for (int si = 1; si < scrollSlots.Count; si = si + 1) {
+                        if (si > 1) { chain = chain + ","; }
+                        chain = chain + scrollSlots[si].ToString();
+                    }
+                    sm.Text = chain;
+                }
                 WindowRuntime.EnqueueLogic(sm);
             }
         } else if (ev.Kind == NativeEvent.KindHWheel) {
@@ -478,13 +544,21 @@ internal static class NativeEventRouter {
                 WindowRuntime.EnqueueLogic(cw);
                 return;
             }
-            int scrollSlot = frame.HitScrollArea(slot.LastMouseX, slot.LastMouseY);
-            if (scrollSlot >= 0) {
+            List<int> scrollSlots = frame.HitScrollAreas(slot.LastMouseX, slot.LastMouseY);
+            if (scrollSlots.Count > 0) {
                 LogicMsg hsm = new LogicMsg();
                 hsm.Kind = 28;
                 hsm.WindowId = slot.WindowId;
-                hsm.A = scrollSlot;
+                hsm.A = scrollSlots[0];
                 hsm.B = ev.X;
+                if (scrollSlots.Count > 1) {
+                    string chain = "";
+                    for (int si = 1; si < scrollSlots.Count; si = si + 1) {
+                        if (si > 1) { chain = chain + ","; }
+                        chain = chain + scrollSlots[si].ToString();
+                    }
+                    hsm.Text = chain;
+                }
                 WindowRuntime.EnqueueLogic(hsm);
             }
         } else if (ev.Kind == NativeEvent.KindUp) {
@@ -511,6 +585,7 @@ internal static class NativeEventRouter {
             slot.DragReorderActive = false;
             slot.DragSlot = -1;
             int downSlot = slot.PressSlot;
+            int downItem = slot.PressItem;
             if (slot.PressSlot >= 0) {
                 slot.PressSlot = -1;
                 slot.PressItem = -1;
@@ -528,10 +603,32 @@ internal static class NativeEventRouter {
                 return;
             }
             if (wasWinDrag || wasLayerDrag || wasScrollbarDrag || wasColResize || wasInputDrag || slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
+            if (wasCustomDrag && customDragSlot >= 0) {
+                HitRegion chr;
+                bool chit = frame.HitTest(ev.X, ev.Y, out chr);
+                bool sameCustom = chit && !chr.Disabled && chr.Kind == HitKind.Custom && chr.SlotId == customDragSlot;
+                if (sameCustom) {
+                    LogicMsg cfm = new LogicMsg();
+                    cfm.Kind = 6;
+                    cfm.WindowId = slot.WindowId;
+                    cfm.A = customDragSlot;
+                    WindowRuntime.EnqueueLogic(cfm);
+                }
+                LogicMsg cu = new LogicMsg();
+                cu.Kind = 36;
+                cu.WindowId = slot.WindowId;
+                cu.A = customDragSlot;
+                cu.B = ev.X;
+                cu.C = ev.Y;
+                cu.D = ev.Modifiers;
+                cu.Text = (sameCustom && downSlot == customDragSlot) ? "click" : "";
+                WindowRuntime.EnqueueLogic(cu);
+                return;
+            }
             HitRegion hr;
             bool hit = frame.HitTest(ev.X, ev.Y, out hr);
             if (hit && hr.Kind == HitKind.Blocker) {
-                if (hr.SlotId < Layer.SlotBase) {
+                if (hr.SlotId < 0) {
                     LogicMsg fm = new LogicMsg();
                     fm.Kind = 6;
                     fm.WindowId = slot.WindowId;
@@ -551,8 +648,9 @@ internal static class NativeEventRouter {
             }
 
             if (!hit || hr.Disabled) { return; }
+            int upItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
             if (hr.Kind == HitKind.Click || hr.Kind == HitKind.SelectToggle || hr.Kind == HitKind.ModalBackdrop) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg cm = new LogicMsg();
                     cm.Kind = 2;
                     cm.WindowId = slot.WindowId;
@@ -560,7 +658,7 @@ internal static class NativeEventRouter {
                     WindowRuntime.EnqueueLogic(cm);
                 }
             } else if (hr.Kind == HitKind.ListItem || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.SelectOption || hr.Kind == HitKind.RadioItem) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg sel = new LogicMsg();
                     sel.Kind = 9;
                     sel.WindowId = slot.WindowId;
@@ -573,7 +671,7 @@ internal static class NativeEventRouter {
                 LogicMsg cu = new LogicMsg();
                 cu.Kind = 36;
                 cu.WindowId = slot.WindowId;
-                cu.A = wasCustomDrag && customDragSlot >= 0 ? customDragSlot : hr.SlotId;
+                cu.A = hr.SlotId;
                 cu.B = ev.X;
                 cu.C = ev.Y;
                 cu.D = ev.Modifiers;
@@ -588,7 +686,7 @@ internal static class NativeEventRouter {
                 cc.C = ev.Y;
                 WindowRuntime.EnqueueLogic(cc);
             } else if (hr.Kind == HitKind.StepDec || hr.Kind == HitKind.StepInc) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg st = new LogicMsg();
                     st.Kind = 12;
                     st.WindowId = slot.WindowId;
@@ -597,7 +695,7 @@ internal static class NativeEventRouter {
                     WindowRuntime.EnqueueLogic(st);
                 }
             } else if (hr.Kind == HitKind.ClearBtn) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg cl = new LogicMsg();
                     cl.Kind = 17;
                     cl.WindowId = slot.WindowId;
@@ -605,7 +703,7 @@ internal static class NativeEventRouter {
                     WindowRuntime.EnqueueLogic(cl);
                 }
             } else if (hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg nv = new LogicMsg();
                     nv.Kind = 18;
                     nv.WindowId = slot.WindowId;
@@ -614,7 +712,7 @@ internal static class NativeEventRouter {
                     WindowRuntime.EnqueueLogic(nv);
                 }
             } else if (hr.Kind == HitKind.TableSort) {
-                if (downSlot == hr.SlotId) {
+                if (downSlot == hr.SlotId && downItem == upItem) {
                     LogicMsg ts = new LogicMsg();
                     ts.Kind = 21;
                     ts.WindowId = slot.WindowId;

@@ -7,11 +7,32 @@ namespace Zan.Gui.Core;
 
 // 逻辑线程消息泵与窗口事件分发器（从 WindowRuntime 剥离）。
 internal static class LogicDispatcher {
+    internal static int ComputeIdleWaitMs(long nowMs, long lastTickMs) {
+        bool anyTick = false;
+        long minExpireDelay = 250;
+        foreach (Window w in WindowRuntime.logicWindows.Values) {
+            if (w.HasTickingWidgets) { anyTick = true; break; }
+            for (int i = 0; i < w.ActiveLayers.Count; i = i + 1) {
+                long exp = w.ActiveLayers[i].ExpireAtMs;
+                if (exp > 0) {
+                    long rem = exp - nowMs;
+                    if (rem < 1) { rem = 1; }
+                    if (rem < minExpireDelay) { minExpireDelay = rem; }
+                }
+            }
+        }
+        if (anyTick) {
+            long elapsed = lastTickMs > 0 ? (nowMs - lastTickMs) : 16;
+            int rem = 16 - (int)elapsed;
+            return rem > 1 ? rem : 1;
+        }
+        return minExpireDelay > 250 ? 250 : (int)minExpireDelay;
+    }
+
     public static void RunLoop() {
         WindowRuntime.logicThreadId = Thread.CurrentId();
         long lastExpireCheckMs = 0;
         long lastTickMs = 0;
-        int idleSpins = 0;
         while (WindowRuntime.running) {
             long nowMs = Stopwatch.GetMilliseconds();
             if (nowMs - lastExpireCheckMs >= 100) {
@@ -28,25 +49,35 @@ internal static class LogicDispatcher {
                 }
             }
             List<LogicMsg>? batch = null;
+            nint sig = (nint)0;
             lock (WindowRuntime.logicLock) {
                 if (WindowRuntime.logicQueue.Count > 0) {
                     batch = WindowRuntime.logicQueue;
                     WindowRuntime.logicQueue = new List<LogicMsg>();
+                } else {
+                    sig = WindowRuntime.logicSignal;
                 }
             }
             if (batch == null) {
-                // 自适应低延迟休眠：刚处理完交互的前 200ms 保持 1ms 响应，静止后回退 4ms 零占用
-                idleSpins = idleSpins + 1;
-                Thread.Sleep(idleSpins < 150 ? 1 : 4);
+                // 事件驱动阻塞等待：无动画与定时弹层时按 250ms 深度休眠，有新事件通过信号量 <0.1ms 瞬时唤醒
+                int waitMs = LogicDispatcher.ComputeIdleWaitMs(nowMs, lastTickMs);
+                if (sig != (nint)0) {
+                    if (Semaphore.WaitFor(sig, waitMs)) {
+                        lock (WindowRuntime.logicLock) {
+                            WindowRuntime.logicSignaled = false;
+                        }
+                    }
+                } else {
+                    Thread.Sleep(waitMs);
+                }
                 continue;
             }
-            idleSpins = 0;
             for (int i = 0; i < batch.Count; i = i + 1) {
                 LogicMsg m = batch[i];
                 // 合并同批次连续滚轮/缩放/拖拽/滚动条拖动事件，避免重复重排与重绘
                 if (m.Kind == 10) {
                     int totalDelta = m.B;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 10 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 10 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
                         i = i + 1;
                         totalDelta = totalDelta + batch[i].B;
                     }
@@ -58,7 +89,7 @@ internal static class LogicDispatcher {
                     }
                 } else if (m.Kind == 28) {
                     int totalDx = m.B;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 28 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                    while (i + 1 < batch.Count && batch[i + 1].Kind == 28 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
                         i = i + 1;
                         totalDx = totalDx + batch[i].B;
                     }
@@ -139,7 +170,7 @@ internal static class LogicDispatcher {
                 } else if (m.Kind == 10) {
                     Window w;
                     if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleScrollList(m.A, m.B);
+                        w.HandleScrollList(m.A, m.B, m.Text);
                     }
                 } else if (m.Kind == 11) {
                     Window w;
@@ -236,7 +267,7 @@ internal static class LogicDispatcher {
                 } else if (m.Kind == 28) {
                     Window w;
                     if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleHScroll(m.A, m.B);
+                        w.HandleHScroll(m.A, m.B, m.Text);
                     }
                 } else if (m.Kind == 29) {
                     Window w;
@@ -256,7 +287,7 @@ internal static class LogicDispatcher {
                 } else if (m.Kind == 32) {
                     Window w;
                     if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleInputMultiClick(m.A, m.B, m.C);
+                        w.HandleInputMultiClick(m.A, m.B, m.C, m.D);
                     }
                 } else if (m.Kind == 33) {
                     Window w;

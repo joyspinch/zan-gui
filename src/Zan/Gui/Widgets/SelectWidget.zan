@@ -19,13 +19,26 @@ internal static class SelectWidget {
         int rad,
         int focusedSlot
     ) {
+        NodeStyle? st = node.Style;
+        int r = NodeStyle.ResolveRadius(st, rad, s);
+        int durMs = (st != null && st.TransitionMs > 0) ? st.TransitionMs : th.ResolveBtnMs();
         if (node.Kind == NodeKind.Select) {
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
+            bool isOpen = !node.Disabled && node.Expanded;
+            int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, isOpen);
+            int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
+            int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            if (!node.Disabled && node.SlotId >= 0) {
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, r, boxBg, hoverBg, activeBg, durMs, node.SlotId, -1);
+            } else {
+                ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, boxBg);
+            }
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, isOpen, hasErr));
             bool hasSel = node.MultiSelect ? (node.SelectedIndices.Count > 0) : (node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count);
             string label = (!node.MultiSelect && hasSel) ? node.Items[node.SelectedIndex] : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择..."));
             int padX = 12 * s / 100;
@@ -48,7 +61,7 @@ internal static class SelectWidget {
                 int pillH = boxH - 10 * s / 100;
                 if (pillH < 18 * s / 100) { pillH = 18 * s / 100; }
                 int pillY = node.Y + (boxH - pillH) / 2;
-                int tagFs = 11 * s / 100;
+                int tagFs = th.ScaleFontPx(11, s);
                 int clIco = 8 * s / 100;
                 int shownCnt = 0;
                 ctx.SetClip(node.X + 2, node.Y + 2, node.W - rightReserve - 2, boxH - 4);
@@ -78,7 +91,9 @@ internal static class SelectWidget {
                 }
                 ctx.ResetClip();
             } else {
-                ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, boxH, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
+                int lblFs = NodeStyle.ResolveFontPx(st, th, 13, s);
+                int lblFg = NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasSel);
+                ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, boxH, label, lblFg, lblFs, NodeStyle.IsBold(st, false), false);
             }
             int chevSz = 14 * s / 100;
             ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
@@ -88,7 +103,7 @@ internal static class SelectWidget {
             if (node.SlotId >= 0 && clearX >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 2, boxH, node.SlotId, -1, false);
             }
-            if (node.Expanded && node.Items.Count > 0) {
+            if (!node.Disabled && node.Expanded && node.Items.Count > 0) {
                 int rowH = 30 * s / 100;
                 int filterBarH = node.Filterable ? (34 * s / 100) : 0;
                 string q = (node.Filterable && node.FilterText != null) ? node.FilterText.ToLower() : "";
@@ -107,6 +122,12 @@ internal static class SelectWidget {
                 int my = node.Y + boxH + 4 * s / 100;
                 if (my + menuH > pkt.HeightPx - 8) { my = node.Y - menuH - 4 * s / 100; }
                 if (my < minTop) { my = minTop; }
+                int topInset = pkt.TopInsetPx;
+                int bodyH = pkt.HeightPx - topInset;
+                if (bodyH < 1) { bodyH = pkt.HeightPx; }
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+                }
                 int rise = th.PanelOffset * s / 200;
                 int panel = overlayCtx.BeginPanel(node.SlotId, 0, my < node.Y ? rise : -rise, false);
                 overlayCtx.DropShadow(node.X, my, node.W, menuH, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
@@ -114,9 +135,8 @@ internal static class SelectWidget {
                     overlayCtx.BackdropBlur(node.X, my, node.W, menuH, rad, th.BackdropBlur * s / 100);
                 }
                 overlayCtx.FillRoundRect(node.X, my, node.W, menuH, rad, th.Surface);
-                overlayCtx.BorderRoundRect(node.X, my, node.W, menuH, rad, th.Accent);
-                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, my, node.W, menuH, -1, -1, false);
-                overlayCtx.SetClip(node.X + 2, my + 2, node.W - 4, menuH - 4);
+                overlayCtx.BorderRoundRect(node.X, my, node.W, menuH, rad, th.ContainerBorder());
+                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, my, node.W, menuH, node.SlotId, -1, false);
                 int listTop = my + 4 * s / 100;
                 if (node.Filterable) {
                     int fx = node.X + 6 * s / 100;
@@ -128,29 +148,49 @@ internal static class SelectWidget {
                     int sIco = 12 * s / 100;
                     overlayCtx.DrawPath(fx + 6 * s / 100, fy + (fh - sIco) / 2, sIco, sIco, "search", th.Accent, false, 1 * s / 100);
                     string ftxt = (node.FilterText != null && node.FilterText != "") ? node.FilterText : "输入筛选...";
-                    overlayCtx.DrawText(fx + 22 * s / 100, fy, fw - 26 * s / 100, fh, ftxt, (node.FilterText != null && node.FilterText != "") ? th.Text : th.Muted, 12 * s / 100, false, false);
+                    overlayCtx.DrawText(fx + 22 * s / 100, fy, fw - 26 * s / 100, fh, ftxt, (node.FilterText != null && node.FilterText != "") ? th.Text : th.Muted, th.ScaleFontPx(12, s), false, false);
                     listTop = my + filterBarH + 2 * s / 100;
                 }
+                int listAreaH = my + menuH - listTop - 4 * s / 100;
+                if (listAreaH < rowH) { listAreaH = rowH; }
+                int listContentH = matched.Count * rowH;
+                int maxSc = listContentH > listAreaH ? (listContentH - listAreaH) : 0;
+                if (node.ScrollY < 0) { node.ScrollY = 0; }
+                if (node.ScrollY > maxSc) { node.ScrollY = maxSc; }
+                node.ScrollMaxY = maxSc;
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.ScrollArea, node.X, listTop, node.W, listAreaH, node.SlotId, -1, false);
+                }
+                overlayCtx.SetClip(node.X + 2, listTop, node.W - 4, listAreaH);
                 if (matched.Count == 0) {
-                    overlayCtx.DrawText(node.X + padX, listTop, node.W - padX * 2, rowH, "无匹配选项", th.Muted, 12 * s / 100, false, true);
+                    overlayCtx.DrawText(node.X + padX, listTop, node.W - padX * 2, rowH, "无匹配选项", th.Muted, th.ScaleFontPx(12, s), false, true);
                 } else {
                     int chkSz = 13 * s / 100;
+                    int optFs = th.ScaleFontPx(13, s);
+                    int listBot = listTop + listAreaH;
+                    int sbReserve = maxSc > 0 ? (10 * s / 100) : 0;
                     for (int m = 0; m < matched.Count; m = m + 1) {
                         int origIdx = matched[m];
-                        int iy = listTop + m * rowH;
-                        if (iy + rowH > my + menuH + rowH / 2) { break; }
+                        int iy = listTop + m * rowH - node.ScrollY;
+                        if (iy + rowH <= listTop) { continue; }
+                        if (iy >= listBot) { break; }
                         bool sel = node.IsItemSelected(origIdx);
-                        overlayCtx.FillInteractiveRoundRect(node.X + 4 * s / 100, iy, node.W - 8 * s / 100, rowH - 2, 6 * s / 100,
-                            sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
-                        overlayCtx.DrawText(node.X + padX, iy, node.W - padX * 2 - 18 * s / 100, rowH - 2, node.Items[origIdx], sel ? th.Accent : th.Text, 13 * s / 100, sel, false);
+                        overlayCtx.FillInteractiveRoundRect(node.X + 4 * s / 100, iy, node.W - 8 * s / 100 - sbReserve, rowH - 2, 6 * s / 100,
+                            sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, origIdx);
+                        overlayCtx.DrawText(node.X + padX, iy, node.W - padX * 2 - 18 * s / 100 - sbReserve, rowH - 2, node.Items[origIdx], sel ? th.Accent : th.Text, optFs, sel, false);
                         if (sel) {
-                            overlayCtx.DrawPath(node.X + node.W - 22 * s / 100, iy + (rowH - 2 - chkSz) / 2, chkSz, chkSz, "check", th.Accent, false, 2 * s / 100);
+                            overlayCtx.DrawPath(node.X + node.W - 22 * s / 100 - sbReserve, iy + (rowH - 2 - chkSz) / 2, chkSz, chkSz, "check", th.Accent, false, 2 * s / 100);
                         }
                         if (node.SlotId >= 0) {
-                            FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, node.X, iy, node.W, rowH, node.SlotId, origIdx, false);
+                            int hy0 = iy < listTop ? listTop : iy;
+                            int hy1 = iy + rowH > listBot ? listBot : (iy + rowH);
+                            if (hy1 > hy0) {
+                                FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, node.X, hy0, node.W - sbReserve, hy1 - hy0, node.SlotId, origIdx, false);
+                            }
                         }
                     }
                 }
+                PanelSurface.EmitScrollbar(overlayCtx, overlayHits, node, node.X + node.W, listTop, listAreaH, listContentH, node.ScrollY, th, s);
                 overlayCtx.ResetClip();
                 overlayCtx.EndPanel(panel);
             }
@@ -161,21 +201,31 @@ internal static class SelectWidget {
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
+            bool isOpen = !node.Disabled && node.Expanded;
+            int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, isOpen);
+            int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
+            int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            if (!node.Disabled && node.SlotId >= 0) {
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, r, boxBg, hoverBg, activeBg, durMs, node.SlotId, -1);
+            } else {
+                ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, boxBg);
+            }
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, isOpen, hasErr));
             bool hasSel = node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count;
             string label = hasSel ? node.Items[node.SelectedIndex] : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择级联项..."));
             int padX = 12 * s / 100;
-            ctx.DrawText(node.X + padX, node.Y, node.W - padX - 24 * s / 100, boxH, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
+            ctx.DrawText(node.X + padX, node.Y, node.W - padX - 24 * s / 100, boxH, label, NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasSel), NodeStyle.ResolveFontPx(st, th, 13, s), NodeStyle.IsBold(st, false), false);
             int chevSz = 14 * s / 100;
-            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", (!node.Disabled && node.Expanded) ? th.Accent : th.Muted, false, 2 * s / 100);
             if (hasErr && errH > 0) {
                 TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
             }
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
             }
-            if (node.Expanded && node.Items.Count > 0) {
+            if (!node.Disabled && node.Expanded && node.Items.Count > 0) {
                 List<string> parents = new List<string>();
                 for (int i = 0; i < node.Items.Count; i = i + 1) {
                     string raw = node.Items[i];
@@ -212,25 +262,31 @@ internal static class SelectWidget {
                 int px = node.X;
                 if (px + pw > pkt.WidthPx - 8) { px = pkt.WidthPx - pw - 8; }
                 if (px < 8) { px = 8; }
-                int py = node.Y + node.H + 4 * s / 100;
+                int py = node.Y + boxH + 4 * s / 100;
                 if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
                 int minPy = pkt.TopInsetPx + 4 * s / 100;
                 if (py < minPy) { py = minPy; }
+                int topInset = pkt.TopInsetPx;
+                int bodyH = pkt.HeightPx - topInset;
+                if (bodyH < 1) { bodyH = pkt.HeightPx; }
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+                }
                 int rise = th.PanelOffset * s / 200;
                 int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? rise : -rise, false);
                 overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
                 if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
                 overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
-                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.ContainerBorder());
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
-                overlayCtx.FillRect(px + colW + 6 * s / 100, py + 6 * s / 100, 1, ph - 12 * s / 100, th.SurfaceBorder);
+                overlayCtx.FillRect(px + colW + 6 * s / 100, py + 6 * s / 100, 1, ph - 12 * s / 100, th.ContainerBorder());
                 int rIco = 10 * s / 100;
                 for (int pi = 0; pi < parents.Count; pi = pi + 1) {
                     int iy = py + 5 * s / 100 + pi * rowH;
                     if (iy + rowH > py + ph) { break; }
                     bool act = pi == activeParent;
-                    overlayCtx.FillInteractiveRoundRect(px + 4 * s / 100, iy, colW - 2 * s / 100, rowH - 2, 5 * s / 100, act ? th.RowSelected : 0, act ? th.RowSelected : th.RowHover, node.SlotId, 1000 + pi);
-                    overlayCtx.DrawText(px + 10 * s / 100, iy, colW - 24 * s / 100, rowH - 2, parents[pi], act ? th.Accent : th.Text, 12 * s / 100, act, false);
+                    overlayCtx.FillInteractiveRoundRect(px + 4 * s / 100, iy, colW - 2 * s / 100, rowH - 2, 5 * s / 100, act ? th.RowSelected : 0, act ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, 1000 + pi);
+                    overlayCtx.DrawText(px + 10 * s / 100, iy, colW - 24 * s / 100, rowH - 2, parents[pi], act ? th.Accent : th.Text, th.ScaleFontPx(12, s), act, false);
                     overlayCtx.DrawPath(px + colW - 14 * s / 100, iy + (rowH - 2 - rIco) / 2, rIco, rIco, "chevron-right", act ? th.Accent : th.Muted, false, 1 * s / 100);
                     if (node.SlotId >= 0) {
                         FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, px + 4 * s / 100, iy, colW - 2 * s / 100, rowH - 2, node.SlotId, 1000 + pi, false);
@@ -242,8 +298,8 @@ internal static class SelectWidget {
                     if (iy + rowH > py + ph) { break; }
                     int origIdx = childOrig[ci];
                     bool sel = origIdx == node.SelectedIndex;
-                    overlayCtx.FillInteractiveRoundRect(rx, iy, colW - 4 * s / 100, rowH - 2, 5 * s / 100, sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
-                    overlayCtx.DrawText(rx + 8 * s / 100, iy, colW - 16 * s / 100, rowH - 2, childNames[ci], sel ? th.Accent : th.Text, 12 * s / 100, sel, false);
+                    overlayCtx.FillInteractiveRoundRect(rx, iy, colW - 4 * s / 100, rowH - 2, 5 * s / 100, sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, origIdx);
+                    overlayCtx.DrawText(rx + 8 * s / 100, iy, colW - 16 * s / 100, rowH - 2, childNames[ci], sel ? th.Accent : th.Text, th.ScaleFontPx(12, s), sel, false);
                     if (node.SlotId >= 0) {
                         FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, rx, iy, colW - 4 * s / 100, rowH - 2, node.SlotId, origIdx, false);
                     }
@@ -252,7 +308,6 @@ internal static class SelectWidget {
             }
             return true;
         }
-        return false;
         return false;
     }
 }

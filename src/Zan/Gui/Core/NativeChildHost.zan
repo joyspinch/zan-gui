@@ -22,6 +22,7 @@ internal static class NativeChildHost {
 
     internal static void ApplyInitialWindowProps(nint hwnd, Window w) {
         if (hwnd == (nint)0 || w == null) { return; }
+        PlatformHost.SetWindowAppearance(hwnd, w.Theme.IsDark());
         if (w.AlwaysOnTop) { PlatformHost.SetAlwaysOnTop(hwnd, true); }
         if (w.Transparent || w.ToolWindow || !w.Resizable) {
             PlatformHost.SetWindowStyle(hwnd, w.CustomTitleBar, w.Transparent, w.ToolWindow, w.Resizable);
@@ -38,6 +39,7 @@ internal static class NativeChildHost {
                 emb.OnDetach();
                 emb.Attached = false;
                 emb.ParentHandle = (nint)0;
+                emb.LastVisible = true;
             }
         }
         slot.AttachedEmbeds.Clear();
@@ -45,6 +47,11 @@ internal static class NativeChildHost {
             PlatformHost.DetachNativeChild(slot.Hwnd, slot.AttachedChildren[i]);
         }
         slot.AttachedChildren.Clear();
+        slot.SyncedChildX.Clear();
+        slot.SyncedChildY.Clear();
+        slot.SyncedChildW.Clear();
+        slot.SyncedChildH.Clear();
+        slot.SyncedChildVisible.Clear();
     }
 
     internal static void SyncNativeChildren(RenderWindowSlot slot, List<NativeChildRect> desired) {
@@ -59,6 +66,7 @@ internal static class NativeChildHost {
                     oldEmb.OnDetach();
                     oldEmb.Attached = false;
                     oldEmb.ParentHandle = (nint)0;
+                    oldEmb.LastVisible = true;
                 }
                 slot.AttachedEmbeds.RemoveAt(i);
             }
@@ -74,14 +82,22 @@ internal static class NativeChildHost {
                     emb.LastY = nr.Y;
                     emb.LastW = nr.W;
                     emb.LastH = nr.H;
+                    emb.LastVisible = nr.Visible;
                     emb.OnAttach(slot.Hwnd, nr.X, nr.Y, nr.W, nr.H);
+                    if (!nr.Visible) { emb.OnVisibilityChanged(false); }
                     slot.AttachedEmbeds.Add(emb);
-                } else if (emb.LastX != nr.X || emb.LastY != nr.Y || emb.LastW != nr.W || emb.LastH != nr.H) {
-                    emb.LastX = nr.X;
-                    emb.LastY = nr.Y;
-                    emb.LastW = nr.W;
-                    emb.LastH = nr.H;
-                    emb.OnResize(nr.X, nr.Y, nr.W, nr.H);
+                } else {
+                    if (nr.W > 0 && nr.H > 0 && (emb.LastX != nr.X || emb.LastY != nr.Y || emb.LastW != nr.W || emb.LastH != nr.H)) {
+                        emb.LastX = nr.X;
+                        emb.LastY = nr.Y;
+                        emb.LastW = nr.W;
+                        emb.LastH = nr.H;
+                        emb.OnResize(nr.X, nr.Y, nr.W, nr.H);
+                    }
+                    if (emb.LastVisible != nr.Visible) {
+                        emb.LastVisible = nr.Visible;
+                        emb.OnVisibilityChanged(nr.Visible);
+                    }
                 }
                 if (emb.Handle != (nint)0) {
                     nr.Handle = emb.Handle;
@@ -98,17 +114,38 @@ internal static class NativeChildHost {
             if (!keep) {
                 PlatformHost.DetachNativeChild(slot.Hwnd, oldH);
                 slot.AttachedChildren.RemoveAt(i);
+                slot.SyncedChildX.RemoveAt(i);
+                slot.SyncedChildY.RemoveAt(i);
+                slot.SyncedChildW.RemoveAt(i);
+                slot.SyncedChildH.RemoveAt(i);
+                slot.SyncedChildVisible.RemoveAt(i);
             }
         }
         for (int j = 0; j < desired.Count; j = j + 1) {
             NativeChildRect nr = desired[j];
             if (nr.Handle == (nint)0) { continue; }
-            bool exists = false;
+            int idx = -1;
             for (int i = 0; i < slot.AttachedChildren.Count; i = i + 1) {
-                if (slot.AttachedChildren[i] == nr.Handle) { exists = true; break; }
+                if (slot.AttachedChildren[i] == nr.Handle) { idx = i; break; }
             }
-            if (!exists) { slot.AttachedChildren.Add(nr.Handle); }
-            PlatformHost.SyncNativeChild(slot.Hwnd, nr.Handle, nr.X, nr.Y, nr.W, nr.H, nr.Visible);
+            if (idx < 0) {
+                slot.AttachedChildren.Add(nr.Handle);
+                slot.SyncedChildX.Add(nr.X);
+                slot.SyncedChildY.Add(nr.Y);
+                slot.SyncedChildW.Add(nr.W);
+                slot.SyncedChildH.Add(nr.H);
+                slot.SyncedChildVisible.Add(nr.Visible);
+                PlatformHost.SyncNativeChild(slot.Hwnd, nr.Handle, nr.X, nr.Y, nr.W, nr.H, nr.Visible);
+            } else if (slot.SyncedChildX[idx] != nr.X || slot.SyncedChildY[idx] != nr.Y
+                || slot.SyncedChildW[idx] != nr.W || slot.SyncedChildH[idx] != nr.H
+                || slot.SyncedChildVisible[idx] != nr.Visible) {
+                slot.SyncedChildX[idx] = nr.X;
+                slot.SyncedChildY[idx] = nr.Y;
+                slot.SyncedChildW[idx] = nr.W;
+                slot.SyncedChildH[idx] = nr.H;
+                slot.SyncedChildVisible[idx] = nr.Visible;
+                PlatformHost.SyncNativeChild(slot.Hwnd, nr.Handle, nr.X, nr.Y, nr.W, nr.H, nr.Visible);
+            }
         }
     }
 

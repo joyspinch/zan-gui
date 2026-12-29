@@ -25,7 +25,7 @@ internal static class ButtonWidget {
             bool isSuccess = v == "success";
             bool isWarning = v == "warning";
             bool isDanger = v == "danger" || v == "error";
-            bool isGhost = v == "ghost";
+            bool isGhost = v == "ghost" || v == "text";
             bool isOutline = v == "outline";
             bool solid = primary || isSuccess || isWarning || isDanger;
             NodeStyle? st = node.Style;
@@ -35,7 +35,7 @@ internal static class ButtonWidget {
             int baseHover = th.BtnHover;
             int baseActive = th.BtnActive;
             int baseFg = th.Text;
-            int baseBorder = th.SurfaceBorder;
+            int baseBorder = th.ControlBorder();
             if (primary) {
                 baseBg = th.Accent; baseHover = th.AccentHover; baseFg = th.AccentText; baseBorder = 0;
                 baseActive = th.AccentActive;
@@ -55,7 +55,7 @@ internal static class ButtonWidget {
             }
             bool blocked = node.Disabled || node.Loading;
             int bg = node.Disabled
-                ? ((st != null && st.DisabledBg != 0) ? st.DisabledBg : th.BtnDisabled)
+                ? (isGhost ? 0 : ((st != null && st.DisabledBg != 0) ? st.DisabledBg : th.BtnDisabled))
                 : ((st != null && st.Bg != 0) ? st.Bg : baseBg);
             int bgEnd = (st != null && !node.Disabled) ? st.BgEnd : 0;
             int hoverBg = blocked ? bg : ((st != null && st.HoverBg != 0) ? st.HoverBg : baseHover);
@@ -66,40 +66,78 @@ internal static class ButtonWidget {
             bgEnd = NodeStyle.ApplyOpacity(bgEnd, op);
             hoverBg = NodeStyle.ApplyOpacity(hoverBg, op);
             fg = NodeStyle.ApplyOpacity(fg, op);
-            bool gradient = bgEnd != 0 && bgEnd != bg;
-            if (!blocked && node.SlotId >= 0) {
+            bool glossyMaterial = th.HasGlossyFeedback();
+            int durMs = (st != null && st.TransitionMs > 0) ? st.TransitionMs : th.ResolveBtnMs();
+            bool btnSpring = th.ResolveSpring(th.AnimBtnCurve);
+            int baseShBlur = (st != null && st.ShadowBlur > 0 && st.ShadowColor != 0) ? (st.ShadowBlur * s / 100) : 0;
+            int baseShOffY = (st != null && st.ShadowBlur > 0 && st.ShadowColor != 0) ? (st.ShadowOffsetY * s / 100) : 0;
+            int baseShCol = (st != null && st.ShadowBlur > 0 && st.ShadowColor != 0) ? st.ShadowColor : 0;
+            if (baseShBlur == 0 && solid && glossyMaterial && bg != 0 && node.W > 8 && node.H > 8) {
+                baseShBlur = 5 * s / 100;
+                baseShOffY = 2 * s / 100;
+                baseShCol = NodeStyle.ApplyOpacity(bg, 56);
+            }
+            if (!blocked && node.SlotId >= 0 && st != null && st.HoverShadowBlur > 0 && st.HoverShadowColor != 0 && op == 255) {
+                int hOffY = st.HoverShadowOffsetY != 0 ? (st.HoverShadowOffsetY * s / 100) : baseShOffY;
+                ctx.HoverDropShadow(node.X, node.Y, node.W, node.H, r, baseShBlur, hOffY, baseShCol, st.HoverShadowBlur * s / 100, st.HoverShadowColor, durMs, node.SlotId, -1);
+            } else if (baseShBlur > 0 && baseShCol != 0 && !node.Disabled && op == 255) {
+                ctx.DropShadow(node.X, node.Y, node.W, node.H, r, baseShBlur, baseShOffY, baseShCol);
+            }
+            int bgMid = (st != null && !node.Disabled && st.BgMid != 0) ? NodeStyle.ApplyOpacity(st.BgMid, op) : 0;
+            bool gradient = (bgEnd != 0 && bgEnd != bg) || bgMid != 0;
+            bool complexGrad = gradient && st != null && (bgMid != 0 || (st.BgAngle >= 0 && st.BgAngle != 90 && st.BgAngle != 180));
+            if (complexGrad && st != null) {
+                int ang = st.BgAngle >= 0 ? st.BgAngle : (st.BgHorizontal ? 90 : 180);
+                ctx.LinearGradientEx(node.X, node.Y, node.W, node.H, r, bg, bgMid, bgEnd != 0 ? bgEnd : bg, ang);
+                if (!blocked && node.SlotId >= 0 && hoverBg != 0 && hoverBg != bg) {
+                    ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, r, 0, hoverBg, NodeStyle.ApplyOpacity(st.ActiveBg != 0 ? st.ActiveBg : baseActive, op), durMs, node.SlotId, -1, 10, false, 0, true, btnSpring);
+                }
+            } else if (!blocked && node.SlotId >= 0) {
                 int activeBg = (!gradient && st != null && st.Bg != 0) ? 0 : baseActive;
                 if (st != null && st.ActiveBg != 0) { activeBg = st.ActiveBg; }
                 activeBg = NodeStyle.ApplyOpacity(activeBg, op);
-                int durMs = (st != null && st.TransitionMs > 0) ? st.TransitionMs : th.ResolveBtnMs();
                 // 按钮组改变选中项时文字会立即反色，实心与普通底色需要独立的补间通道。
                 ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, r, bg, hoverBg, activeBg, durMs, node.SlotId, -1, solid ? 11 : 10,
-                    op == 255 && (st == null || st.Bg == 0), gradient ? bgEnd : 0, st == null || st.BgHorizontal);
+                    op == 255 && (st == null || st.Bg == 0), gradient ? bgEnd : 0, st == null || st.BgHorizontal, btnSpring);
             } else if (gradient) {
                 ctx.LinearGradient(node.X, node.Y, node.W, node.H, r, bg, bgEnd, st == null || st.BgHorizontal);
             } else if (bg != 0) {
                 ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
             }
+            if (solid && glossyMaterial && !node.Disabled && op == 255 && node.W > r * 2 + 4) {
+                int rimH = s > 100 ? s / 100 : 1;
+                int rimCol = th.SpecularRim != 0 ? th.SpecularRim : unchecked((int)0x28FFFFFFU);
+                ctx.FillRect(node.X + r, node.Y + 1, node.W - r * 2, rimH, rimCol);
+            }
             if (st != null && st.FlowBorderA != 0 && st.FlowBorderB != 0) {
                 ctx.FlowBorder(node.X, node.Y, node.W, node.H, r, st.FlowBorderA, st.FlowBorderB);
-            } else if (!solid || (st != null && (st.BorderColor != 0 || st.DisabledBorderColor != 0))) {
+            } else if (!solid || (st != null && (st.BorderColor != 0 || st.HoverBorderColor != 0 || st.DisabledBorderColor != 0))) {
                 int bw = (st != null && st.BorderWidth >= 0) ? st.BorderWidth : 1;
                 int bc = node.Disabled && st != null && st.DisabledBorderColor != 0
                     ? st.DisabledBorderColor
                     : ((st != null && st.BorderColor != 0) ? st.BorderColor : baseBorder);
-                if (bc != 0 && bw > 0) {
+                int hbc = (!blocked && st != null && st.HoverBorderColor != 0) ? NodeStyle.ApplyOpacity(st.HoverBorderColor, op) : 0;
+                if ((bc != 0 || hbc != 0) && bw > 0) {
                     int bCol = NodeStyle.ApplyOpacity(bc, op);
-                    ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bCol);
-                    if (bw >= 2 && node.W > 4 && node.H > 4) {
-                        ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, node.H - 2, r > 1 ? r - 1 : 0, bCol);
+                    if (hbc != 0 && node.SlotId >= 0) {
+                        ctx.HoverBorderRoundRect(node.X, node.Y, node.W, node.H, r, bCol, hbc, durMs, node.SlotId, -1);
+                        if (bw >= 2 && node.W > 4 && node.H > 4) {
+                            ctx.HoverBorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, node.H - 2, r > 1 ? r - 1 : 0, bCol, hbc, durMs, node.SlotId, -1);
+                        }
+                    } else if (bCol != 0) {
+                        ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bCol);
+                        if (bw >= 2 && node.W > 4 && node.H > 4) {
+                            ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, node.H - 2, r > 1 ? r - 1 : 0, bCol);
+                        }
                     }
                 }
             }
             if (node.Children.Count == 0) {
-                int defaultFs = node.Size == "sm" ? 12 : (node.Size == "lg" ? 15 : 13);
+                int defaultFs = th.ResolveControlFontSize(node.Size);
                 int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : (defaultFs * s / 100);
-                bool b = (st != null && st.Bold >= 0) ? (st.Bold > 0) : solid;
-                int iconSz = (node.Size == "sm" ? 12 : (node.Size == "lg" ? 15 : 13)) * s / 100;
+                bool b = NodeStyle.IsBold(st, solid);
+                int hoverFg = (!blocked && node.SlotId >= 0 && st != null && st.HoverColor != 0) ? NodeStyle.ApplyOpacity(st.HoverColor, op) : 0;
+                int iconSz = (node.Size == "xs" ? 12 : (node.Size == "sm" ? 13 : (node.Size == "lg" ? 16 : 14))) * s / 100;
                 int gapPx = 6 * s / 100;
                 int tw = node.Text != "" ? PlatformHost.MeasureTextWidth(node.Text, fs, b) : 0;
                 int room = node.W - 8 * s / 100;
@@ -126,10 +164,18 @@ internal static class ButtonWidget {
                     }
                     if (!iconOnly) {
                         int tx = atEnd ? startX : startX + iconSz + gapPx;
-                        ctx.DrawText(tx, node.Y, tw + 4 * s / 100, node.H, label, fg, fs, b, false);
+                        if (hoverFg != 0) {
+                            ctx.DrawHoverText(tx, node.Y, tw + 4 * s / 100, node.H, label, fg, hoverFg, fs, b, false, durMs, node.SlotId, -1);
+                        } else {
+                            ctx.DrawText(tx, node.Y, tw + 4 * s / 100, node.H, label, fg, fs, b, false);
+                        }
                     }
                 } else if (label != "") {
-                    ctx.DrawText(node.X, node.Y, node.W, node.H, label, fg, fs, b, true);
+                    if (hoverFg != 0) {
+                        ctx.DrawHoverText(node.X, node.Y, node.W, node.H, label, fg, hoverFg, fs, b, true, durMs, node.SlotId, -1);
+                    } else {
+                        ctx.DrawText(node.X, node.Y, node.W, node.H, label, fg, fs, b, true);
+                    }
                 }
             }
             if (node.SlotId >= 0) {

@@ -66,17 +66,25 @@ internal static class FormExtraWidget {
         int rad,
         int focusedSlot
     ) {
+        NodeStyle? st = node.Style;
+        int r = NodeStyle.ResolveRadius(st, rad, s);
+        int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.ResolveBtnMs();
+        bool stBold = NodeStyle.IsBold(st, false);
+
         if (node.Kind == NodeKind.AutoComplete) {
-            bool focused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+            bool focused = !node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot;
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
-            int bc = hasErr ? th.Danger : ((focused || node.Expanded) ? th.Accent : th.SurfaceBorder);
-            ctx.FillRoundRect(node.X, node.Y, node.W, boxH, rad, node.Disabled ? th.BtnDisabled : th.InputBg);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, bc);
+            int bg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused || node.Expanded);
+            int bc = NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused || node.Expanded, hasErr);
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, bg);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, bc);
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
             if (focused) {
-                ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, boxH - 2, rad > 1 ? rad - 1 : 0, NodeStyle.ApplyOpacity(hasErr ? th.Danger : th.Accent, 110));
+                ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, boxH - 2, r > 1 ? r - 1 : 0, NodeStyle.ApplyOpacity(hasErr ? th.Danger : th.Accent, 110));
             }
             int padX = 12 * s / 100;
             int rightReserve = 12 * s / 100;
@@ -89,18 +97,32 @@ internal static class FormExtraWidget {
                 TextInputWidget.EmitClearButton(ctx, clearX + clearW / 2, node.Y + boxH / 2, 16 * s / 100, 10 * s / 100, node.SlotId, s, th);
                 rightReserve = rightReserve + clearW + 6 * s / 100;
             }
-            int fontSize = 13 * s / 100;
+            int fontSize = NodeStyle.ResolveFontPx(st, th, 13, s);
             int textX = node.X + padX;
             int textW = node.W - padX - rightReserve;
             if (textW < 10) { textW = 10; }
-            string shown = hasText ? node.Text : (node.Placeholder != "" ? node.Placeholder : "输入搜索...");
+            bool hasPreedit = focused && !node.ReadOnly && node.ImePreedit != null && node.ImePreedit != "";
+            string shown = hasText ? node.Text : (hasPreedit ? "" : (node.Placeholder != "" ? node.Placeholder : "输入搜索..."));
+            int fg = NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasText);
             ctx.SetClip(textX - 2, node.Y + 2, textW + 4, boxH - 4);
-            ctx.DrawText(textX, node.Y, textW, boxH, shown, hasText ? th.Text : th.Muted, fontSize, false, false);
+            if (shown != "") {
+                ctx.DrawText(textX, node.Y, textW, boxH, shown, fg, fontSize, stBold, false);
+            }
             if (focused && !node.ReadOnly) {
                 int caret = hasText ? node.GetCaretPos() : 0;
                 if (caret > shown.Length) { caret = shown.Length; }
                 string pref = (hasText && caret > 0) ? shown.Substring(0, caret) : "";
-                ctx.Caret(textX, node.Y, textW, boxH, th.Accent, fontSize, pref);
+                if (hasPreedit) {
+                    int preX = textX + (pref != "" ? PlatformHost.MeasureTextWidth(pref, fontSize, stBold) : 0);
+                    int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, false) + 4 * s / 100;
+                    int preH = 20 * s / 100;
+                    int preY = node.Y + (boxH - preH) / 2;
+                    ctx.FillRoundRect(preX, preY, preW, preH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 42));
+                    ctx.DrawText(preX + 2, node.Y, preW, boxH, node.ImePreedit, th.Accent, fontSize, false, false);
+                    ctx.FillRect(preX, preY + preH - 1, preW, 2, th.Accent);
+                } else {
+                    ctx.Caret(textX, node.Y, textW, boxH, th.Accent, fontSize, pref);
+                }
             }
             ctx.ResetClip();
             if (hasErr && errH > 0) {
@@ -112,7 +134,7 @@ internal static class FormExtraWidget {
                     FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 4 * s / 100, boxH, node.SlotId, -1, false);
                 }
             }
-            if (node.Expanded && node.Items.Count > 0) {
+            if (!node.Disabled && node.Expanded && node.Items.Count > 0) {
                 string q = (node.Text != null) ? node.Text.ToLower() : "";
                 List<int> matched = new List<int>();
                 for (int i = 0; i < node.Items.Count; i = i + 1) {
@@ -121,26 +143,32 @@ internal static class FormExtraWidget {
                     }
                 }
                 if (matched.Count > 0) {
-                    int rowH = 30 * s / 100;
+                    int rowH = NodeMeasure.ThemeListRowH(30, s);
                     int visRows = matched.Count > 8 ? 8 : matched.Count;
                     int menuH = visRows * rowH + 8 * s / 100;
                     int my = node.Y + boxH + 4 * s / 100;
                     if (my + menuH > pkt.HeightPx - 8) { my = node.Y - menuH - 4 * s / 100; }
                     int minTop = pkt.TopInsetPx + 4 * s / 100;
                     if (my < minTop) { my = minTop; }
+                    int topInset = pkt.TopInsetPx;
+                    int bodyH = pkt.HeightPx - topInset;
+                    if (bodyH < 1) { bodyH = pkt.HeightPx; }
+                    if (node.SlotId >= 0) {
+                        FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+                    }
                     int panel = overlayCtx.BeginPanel(node.SlotId, 0, my < node.Y ? (th.PanelOffset * s / 200) : -(th.PanelOffset * s / 200), false);
-                    overlayCtx.DropShadow(node.X, my, node.W, menuH, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
-                    if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(node.X, my, node.W, menuH, rad, th.BackdropBlur * s / 100); }
-                    overlayCtx.FillRoundRect(node.X, my, node.W, menuH, rad, th.Surface);
-                    overlayCtx.BorderRoundRect(node.X, my, node.W, menuH, rad, th.Accent);
-                    FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, my, node.W, menuH, -1, -1, false);
+                    overlayCtx.DropShadow(node.X, my, node.W, menuH, r, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                    if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(node.X, my, node.W, menuH, r, th.BackdropBlur * s / 100); }
+                    overlayCtx.FillRoundRect(node.X, my, node.W, menuH, r, th.Surface);
+                    overlayCtx.BorderRoundRect(node.X, my, node.W, menuH, r, th.ContainerBorder());
+                    FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, my, node.W, menuH, node.SlotId, -1, false);
                     for (int m = 0; m < visRows; m = m + 1) {
                         int origIdx = matched[m];
                         int iy = my + 4 * s / 100 + m * rowH;
                         bool sel = origIdx == node.SelectedIndex;
                         overlayCtx.FillInteractiveRoundRect(node.X + 4 * s / 100, iy, node.W - 8 * s / 100, rowH - 2, 6 * s / 100,
-                            sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
-                        overlayCtx.DrawText(node.X + padX, iy, node.W - padX * 2, rowH - 2, node.Items[origIdx], sel ? th.Accent : th.Text, 13 * s / 100, sel, false);
+                            sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, origIdx);
+                        overlayCtx.DrawText(node.X + padX, iy, node.W - padX * 2, rowH - 2, node.Items[origIdx], sel ? th.Accent : th.Text, fontSize, sel, false);
                         if (node.SlotId >= 0) {
                             FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, node.X, iy, node.W, rowH, node.SlotId, origIdx, false);
                         }
@@ -152,16 +180,29 @@ internal static class FormExtraWidget {
         }
 
         if (node.Kind == NodeKind.DateRangePicker) {
+            bool focused = !node.Disabled && (node.Expanded || (node.SlotId >= 0 && node.SlotId == focusedSlot));
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
             bool hasVal = node.Value >= 19000101 || (node.Text != null && node.Text != "");
             string label = FormExtraWidget.FormatRangeDisplay(node);
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
+            int bg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused);
+            int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
+            int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
+            int bc = NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused, hasErr);
+            int fg = NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasVal);
+            int fs = NodeStyle.ResolveFontPx(st, th, 12, s);
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            if (!node.Disabled && node.SlotId >= 0) {
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, r, bg, hoverBg, activeBg, durMs, node.SlotId, -1);
+            } else {
+                ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, bg);
+            }
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, bc);
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
             int icoSz = 14 * s / 100;
-            ctx.DrawPath(node.X + 10 * s / 100, node.Y + (boxH - icoSz) / 2, icoSz, icoSz, "calendar", node.Expanded ? th.Accent : th.Muted, false, 1 * s / 100);
+            ctx.DrawPath(node.X + 10 * s / 100, node.Y + (boxH - icoSz) / 2, icoSz, icoSz, "calendar", (!node.Disabled && node.Expanded) ? th.Accent : th.Muted, false, 1 * s / 100);
             int rightReserve = 24 * s / 100;
             int clearX = -1;
             int clearW = 0;
@@ -171,9 +212,9 @@ internal static class FormExtraWidget {
                 TextInputWidget.EmitClearButton(ctx, clearX + clearW / 2, node.Y + boxH / 2, 16 * s / 100, 10 * s / 100, node.SlotId, s, th);
                 rightReserve = rightReserve + clearW + 6 * s / 100;
             }
-            ctx.DrawText(node.X + 30 * s / 100, node.Y, node.W - 30 * s / 100 - rightReserve, boxH, label, hasVal ? th.Text : th.Muted, 12 * s / 100, false, false);
+            ctx.DrawText(node.X + 30 * s / 100, node.Y, node.W - 30 * s / 100 - rightReserve, boxH, label, fg, fs, stBold, false);
             int chevSz = 13 * s / 100;
-            ctx.DrawPath(node.X + node.W - 20 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            ctx.DrawPath(node.X + node.W - 20 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", (!node.Disabled && node.Expanded) ? th.Accent : th.Muted, false, 2 * s / 100);
             if (hasErr && errH > 0) {
                 TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
             }
@@ -183,7 +224,7 @@ internal static class FormExtraWidget {
                     FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 2, boxH, node.SlotId, -1, false);
                 }
             }
-            if (node.Expanded) {
+            if (!node.Disabled && node.Expanded) {
                 int year; int month;
                 FormExtraWidget.DecodeRangeView(node, out year, out month);
                 int cell = 28 * s / 100;
@@ -197,42 +238,51 @@ internal static class FormExtraWidget {
                 int ph = pad * 2 + hdrH + wkH + rows * cell + 4 * s / 100;
                 int px = node.X;
                 if (px + pw > pkt.WidthPx - 8) { px = pkt.WidthPx - pw - 8; }
+                if (px < 8) { px = 8; }
                 int py = node.Y + boxH + 4 * s / 100;
                 if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
                 int minPy = pkt.TopInsetPx + 4 * s / 100;
                 if (py < minPy) { py = minPy; }
+                int topInset = pkt.TopInsetPx;
+                int bodyH = pkt.HeightPx - topInset;
+                if (bodyH < 1) { bodyH = pkt.HeightPx; }
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+                }
                 int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? (th.PanelOffset * s / 200) : -(th.PanelOffset * s / 200), false);
-                overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
-                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
-                overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
-                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                overlayCtx.DropShadow(px, py, pw, ph, r, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, r, th.BackdropBlur * s / 100); }
+                overlayCtx.FillRoundRect(px, py, pw, ph, r, th.Surface);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, r, th.ContainerBorder());
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
 
                 int navSz = 22 * s / 100;
                 int navIco = 12 * s / 100;
-                overlayCtx.FillInteractiveRoundRect(px + pad, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavPrev, -1));
+                overlayCtx.FillInteractiveRoundRect(px + pad, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavPrev, -1));
                 overlayCtx.DrawPath(px + pad + (navSz - navIco) / 2, py + pad + (navSz - navIco) / 2, navIco, navIco, "chevron-left", th.Text, false, 2 * s / 100);
-                overlayCtx.FillInteractiveRoundRect(px + pw - pad - navSz, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavNext, 1));
+                overlayCtx.FillInteractiveRoundRect(px + pw - pad - navSz, py + pad, navSz, navSz, 5 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.PopupNavNext, 1));
                 overlayCtx.DrawPath(px + pw - pad - navSz + (navSz - navIco) / 2, py + pad + (navSz - navIco) / 2, navIco, navIco, "chevron-right", th.Text, false, 2 * s / 100);
-                overlayCtx.DrawText(px + pad + navSz, py + pad, pw - pad * 2 - navSz * 2, navSz, year.ToString() + "年" + month.ToString() + "月", th.Text, 12 * s / 100, true, true);
+                overlayCtx.DrawText(px + pad + navSz, py + pad, pw - pad * 2 - navSz * 2, navSz, year.ToString() + "年" + month.ToString() + "月", th.Text, th.ScaleFontPx(12, s), true, true);
                 if (node.SlotId >= 0) {
-                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavPrev, px + pad, py + pad, navSz, navSz, node.SlotId, -1, false);
-                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavNext, px + pw - pad - navSz, py + pad, navSz, navSz, node.SlotId, 1, false);
+                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavPrev, px + pad, py + pad, navSz, navSz, node.SlotId, -1, node.Disabled);
+                    FramePacket.AddHitTo(overlayHits, HitKind.PopupNavNext, px + pw - pad - navSz, py + pad, navSz, navSz, node.SlotId, 1, node.Disabled);
                 }
                 string[] wks = new string[] { "日", "一", "二", "三", "四", "五", "六" };
                 int wkY = py + pad + hdrH;
+                int wkFs = th.ScaleFontPx(10, s);
                 for (int w = 0; w < 7; w = w + 1) {
-                    overlayCtx.DrawText(px + pad + w * cell, wkY, cell, wkH, wks[w], th.Muted, 10 * s / 100, false, true);
+                    overlayCtx.DrawText(px + pad + w * cell, wkY, cell, wkH, wks[w], th.Muted, wkFs, false, true);
                 }
                 int gridY = wkY + wkH + 2 * s / 100;
+                int dayFs = th.ScaleFontPx(11, s);
                 int v1 = node.Value;
                 int v2 = node.Value2;
                 for (int d = 1; d <= days; d = d + 1) {
                     int idx0 = first + d - 1;
-                    int r = idx0 / 7;
+                    int rr = idx0 / 7;
                     int c = idx0 % 7;
                     int dx = px + pad + c * cell;
-                    int dy = gridY + r * cell;
+                    int dy = gridY + rr * cell;
                     int dVal = year * 10000 + month * 100 + d;
                     bool isEndpt = (v1 > 0 && dVal == v1) || (v2 > 0 && dVal == v2);
                     bool inMid = v1 > 0 && v2 > 0 && dVal > v1 && dVal < v2;
@@ -240,8 +290,8 @@ internal static class FormExtraWidget {
                         overlayCtx.FillRect(dx, dy + 2, cell, cell - 4, th.RowSelected);
                     }
                     overlayCtx.FillInteractiveRoundRect(dx + 2, dy + 2, cell - 4, cell - 4, 6 * s / 100,
-                        isEndpt ? th.Accent : 0, isEndpt ? th.AccentHover : th.RowHover, isEndpt ? th.AccentActive : th.RowSelected, th.TransitionMs, node.SlotId, d, isEndpt ? 11 : 10);
-                    overlayCtx.DrawText(dx, dy, cell, cell, d.ToString(), isEndpt ? th.AccentText : (inMid ? th.Accent : th.Text), 11 * s / 100, isEndpt, true);
+                        isEndpt ? th.Accent : 0, isEndpt ? th.AccentHover : th.RowHover, isEndpt ? th.AccentActive : th.RowSelected, durMs, node.SlotId, d, isEndpt ? 11 : 10);
+                    overlayCtx.DrawText(dx, dy, cell, cell, d.ToString(), isEndpt ? th.AccentText : (inMid ? th.Accent : th.Text), dayFs, isEndpt, true);
                     if (node.SlotId >= 0) {
                         FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, dx, dy, cell, cell, node.SlotId, d, false);
                     }
@@ -252,14 +302,27 @@ internal static class FormExtraWidget {
         }
 
         if (node.Kind == NodeKind.TreeSelect) {
+            bool focused = !node.Disabled && (node.Expanded || (node.SlotId >= 0 && node.SlotId == focusedSlot));
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
             bool hasSel = node.SelectedIndex >= 0 && node.SelectedIndex < node.Items.Count;
             string label = hasSel ? FormExtraWidget.StripTreePrefix(node.Items[node.SelectedIndex]) : (node.Placeholder != "" ? node.Placeholder : (node.Text != "" ? node.Text : "请选择节点..."));
-            ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, rad, th.InputBg, th.BtnHover, node.SlotId, -1);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, hasErr ? th.Danger : (node.Expanded ? th.Accent : th.SurfaceBorder));
+            int bg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused);
+            int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
+            int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
+            int bc = NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused, hasErr);
+            int fg = NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasSel);
+            int fs = NodeStyle.ResolveFontPx(st, th, 13, s);
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            if (!node.Disabled && node.SlotId >= 0) {
+                ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, boxH, r, bg, hoverBg, activeBg, durMs, node.SlotId, -1);
+            } else {
+                ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, bg);
+            }
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, bc);
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
             int padX = 12 * s / 100;
             int rightReserve = 24 * s / 100;
             int clearX = -1;
@@ -270,9 +333,9 @@ internal static class FormExtraWidget {
                 TextInputWidget.EmitClearButton(ctx, clearX + clearW / 2, node.Y + boxH / 2, 16 * s / 100, 10 * s / 100, node.SlotId, s, th);
                 rightReserve = rightReserve + clearW + 6 * s / 100;
             }
-            ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, boxH, label, hasSel ? th.Text : th.Muted, 13 * s / 100, false, false);
+            ctx.DrawText(node.X + padX, node.Y, node.W - padX - rightReserve, boxH, label, fg, fs, stBold, false);
             int chevSz = 14 * s / 100;
-            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", node.Expanded ? th.Accent : th.Muted, false, 2 * s / 100);
+            ctx.DrawPath(node.X + node.W - 22 * s / 100, node.Y + (boxH - chevSz) / 2, chevSz, chevSz, "chevron-down", (!node.Disabled && node.Expanded) ? th.Accent : th.Muted, false, 2 * s / 100);
             if (hasErr && errH > 0) {
                 TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
             }
@@ -282,7 +345,7 @@ internal static class FormExtraWidget {
                     FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearX, node.Y, clearW + 2, boxH, node.SlotId, -1, false);
                 }
             }
-            if (node.Expanded && node.Items.Count > 0) {
+            if (!node.Disabled && node.Expanded && node.Items.Count > 0) {
                 List<int> visIdx = new List<int>();
                 int hiddenAbove = 99;
                 for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
@@ -294,7 +357,7 @@ internal static class FormExtraWidget {
                         hiddenAbove = tlvl;
                     }
                 }
-                int rowH = 28 * s / 100;
+                int rowH = NodeMeasure.ThemeListRowH(28, s);
                 int visRows = visIdx.Count > 10 ? 10 : visIdx.Count;
                 if (visRows < 1) { visRows = 1; }
                 int pw = node.W < 200 * s / 100 ? (200 * s / 100) : node.W;
@@ -306,13 +369,20 @@ internal static class FormExtraWidget {
                 if (py + ph > pkt.HeightPx - 8) { py = node.Y - ph - 4 * s / 100; }
                 int minPy = pkt.TopInsetPx + 4 * s / 100;
                 if (py < minPy) { py = minPy; }
+                int topInset = pkt.TopInsetPx;
+                int bodyH = pkt.HeightPx - topInset;
+                if (bodyH < 1) { bodyH = pkt.HeightPx; }
+                if (node.SlotId >= 0) {
+                    FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+                }
                 int panel = overlayCtx.BeginPanel(node.SlotId, 0, py < node.Y ? (th.PanelOffset * s / 200) : -(th.PanelOffset * s / 200), false);
-                overlayCtx.DropShadow(px, py, pw, ph, rad, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
-                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad, th.BackdropBlur * s / 100); }
-                overlayCtx.FillRoundRect(px, py, pw, ph, rad, th.Surface);
-                overlayCtx.BorderRoundRect(px, py, pw, ph, rad, th.Accent);
+                overlayCtx.DropShadow(px, py, pw, ph, r, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
+                if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, r, th.BackdropBlur * s / 100); }
+                overlayCtx.FillRoundRect(px, py, pw, ph, r, th.Surface);
+                overlayCtx.BorderRoundRect(px, py, pw, ph, r, th.ContainerBorder());
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
                 int iconSz = 12 * s / 100;
+                int rowFs = th.ScaleFontPx(12, s);
                 for (int vi = 0; vi < visRows; vi = vi + 1) {
                     int origIdx = visIdx[vi];
                     int iy = py + 4 * s / 100 + vi * rowH;
@@ -322,7 +392,7 @@ internal static class FormExtraWidget {
                     int indent = lvl * 16 * s / 100;
                     bool hasKids = origIdx + 1 < node.Items.Count && FormExtraWidget.TreeLevel(node.Items[origIdx + 1]) > lvl;
                     overlayCtx.FillInteractiveRoundRect(px + 4 * s / 100, iy, pw - 8 * s / 100, rowH - 2, 5 * s / 100,
-                        sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
+                        sel ? th.RowSelected : 0, sel ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, origIdx);
                     int icoX = px + 8 * s / 100 + indent;
                     if (hasKids) {
                         bool collapsed = origIdx < 31 && (node.Value & (1 << origIdx)) != 0;
@@ -331,7 +401,7 @@ internal static class FormExtraWidget {
                         overlayCtx.FillCircle(icoX + iconSz / 2, iy + (rowH - 2) / 2, 2 * s / 100, sel ? th.Accent : th.Muted);
                     }
                     int textStartX = icoX + iconSz + 6 * s / 100;
-                    overlayCtx.DrawText(textStartX, iy, px + pw - textStartX - 8 * s / 100, rowH - 2, lbl, sel ? th.Accent : th.Text, 12 * s / 100, sel, false);
+                    overlayCtx.DrawText(textStartX, iy, px + pw - textStartX - 8 * s / 100, rowH - 2, lbl, sel ? th.Accent : th.Text, rowFs, sel, false);
                     if (node.SlotId >= 0) {
                         FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, px + 4 * s / 100, iy, pw - 8 * s / 100, rowH - 2, node.SlotId, origIdx, false);
                         if (hasKids) {
@@ -345,16 +415,19 @@ internal static class FormExtraWidget {
         }
 
         if (node.Kind == NodeKind.TagInput) {
-            bool focused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+            bool focused = !node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot;
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = hasErr ? (18 * s / 100) : 0;
             int boxH = node.H - errH;
             if (boxH < 20 * s / 100) { boxH = node.H; errH = 0; }
-            int bc = hasErr ? th.Danger : (focused ? th.Accent : th.SurfaceBorder);
-            ctx.FillRoundRect(node.X, node.Y, node.W, boxH, rad, node.Disabled ? th.BtnDisabled : th.InputBg);
-            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, rad, bc);
+            int bg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused);
+            int bc = NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused, hasErr);
+            PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
+            ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, bg);
+            ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, bc);
+            PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
             if (focused) {
-                ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, boxH - 2, rad > 1 ? rad - 1 : 0, NodeStyle.ApplyOpacity(hasErr ? th.Danger : th.Accent, 110));
+                ctx.BorderRoundRect(node.X + 1, node.Y + 1, node.W - 2, boxH - 2, r > 1 ? r - 1 : 0, NodeStyle.ApplyOpacity(hasErr ? th.Danger : th.Accent, 110));
             }
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.Input, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
@@ -365,7 +438,7 @@ internal static class FormExtraWidget {
             int pillH = boxH - 10 * s / 100;
             if (pillH < 18 * s / 100) { pillH = 18 * s / 100; }
             int pillY = node.Y + (boxH - pillH) / 2;
-            int tagFs = 11 * s / 100;
+            int tagFs = th.ScaleFontPx(11, s);
             int clSz = 9 * s / 100;
             ctx.SetClip(node.X + 2, node.Y + 2, node.W - 4, boxH - 4);
             for (int i = 0; i < node.Items.Count; i = i + 1) {
@@ -386,16 +459,28 @@ internal static class FormExtraWidget {
             int remW = maxX - curX;
             if (remW > 12) {
                 bool hasText = node.Text != null && node.Text != "";
-                string shown = hasText ? node.Text : (node.Items.Count == 0 ? (node.Placeholder != "" ? node.Placeholder : "输入标签按回车...") : "");
-                int fs = 13 * s / 100;
+                bool hasPreedit = focused && !node.ReadOnly && node.ImePreedit != null && node.ImePreedit != "";
+                string shown = hasText ? node.Text : (hasPreedit ? "" : (node.Items.Count == 0 ? (node.Placeholder != "" ? node.Placeholder : "输入标签按回车...") : ""));
+                int fs = NodeStyle.ResolveFontPx(st, th, 13, s);
+                int fg = NodeStyle.ResolveFieldText(st, th, node.Disabled, !hasText);
                 if (shown != "") {
-                    ctx.DrawText(curX + 2, node.Y, remW - 2, boxH, shown, hasText ? th.Text : th.Muted, fs, false, false);
+                    ctx.DrawText(curX + 2, node.Y, remW - 2, boxH, shown, fg, fs, stBold, false);
                 }
                 if (focused && !node.ReadOnly) {
                     int caret = hasText ? node.GetCaretPos() : 0;
                     if (caret > shown.Length) { caret = shown.Length; }
                     string pref = (hasText && caret > 0) ? shown.Substring(0, caret) : "";
-                    ctx.Caret(curX + 2, node.Y, remW - 2, boxH, th.Accent, fs, pref);
+                    if (hasPreedit) {
+                        int preX = curX + 2 + (pref != "" ? PlatformHost.MeasureTextWidth(pref, fs, stBold) : 0);
+                        int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fs, false) + 4 * s / 100;
+                        int preH = 20 * s / 100;
+                        int preY = node.Y + (boxH - preH) / 2;
+                        ctx.FillRoundRect(preX, preY, preW, preH, 3 * s / 100, NodeStyle.ApplyOpacity(th.Accent, 42));
+                        ctx.DrawText(preX + 2, node.Y, preW, boxH, node.ImePreedit, th.Accent, fs, false, false);
+                        ctx.FillRect(preX, preY + preH - 1, preW, 2, th.Accent);
+                    } else {
+                        ctx.Caret(curX + 2, node.Y, remW - 2, boxH, th.Accent, fs, pref);
+                    }
                 }
             }
             ctx.ResetClip();
@@ -407,9 +492,12 @@ internal static class FormExtraWidget {
 
         if (node.Kind == NodeKind.CommandPalette) {
             if (!node.Expanded) { return true; }
-            overlayCtx.FillRect(0, 0, pkt.WidthPx, pkt.HeightPx, unchecked((int)0x88000000U));
+            int topInset = pkt.TopInsetPx;
+            int bodyH = pkt.HeightPx - topInset;
+            if (bodyH < 1) { bodyH = pkt.HeightPx; }
+            overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdrop);
             if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, 0, pkt.WidthPx, pkt.HeightPx, node.SlotId, -1, false);
+                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
             }
             List<MenuItem> allItems = MenuItem.ResolveItems(node);
             string q = node.FilterText != null ? node.FilterText.ToLower() : "";
@@ -425,60 +513,71 @@ internal static class FormExtraWidget {
             if (pw > pkt.WidthPx - 40 * s / 100) { pw = pkt.WidthPx - 40 * s / 100; }
             if (pw < 240 * s / 100) { pw = 240 * s / 100; }
             int searchH = 44 * s / 100;
-            int rowH = 34 * s / 100;
+            int rowH = NodeMeasure.ThemeListRowH(34, s);
             int visRows = matched.Count > 8 ? 8 : (matched.Count > 0 ? matched.Count : 1);
             int ph = searchH + visRows * rowH + 12 * s / 100;
             int px = (pkt.WidthPx - pw) / 2;
+            if (px < 8) { px = 8; }
             int py = pkt.TopInsetPx + 56 * s / 100;
             if (py + ph > pkt.HeightPx - 16 * s / 100) { py = (pkt.HeightPx - ph) / 2; }
             if (py < pkt.TopInsetPx + 8) { py = pkt.TopInsetPx + 8; }
 
+            int surfBg = (st != null && st.Bg != 0) ? st.Bg : th.Surface;
+            int surfBc = (st != null && st.BorderColor != 0) ? st.BorderColor : th.ContainerBorder();
             int panel = overlayCtx.BeginPanel(node.SlotId, 0, -(th.PanelOffset * s / 200), false);
-            overlayCtx.DropShadow(px, py, pw, ph, rad + 2, 24 * s / 100, 8 * s / 100, th.OverlayShadow);
-            if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, rad + 2, th.BackdropBlur * s / 100); }
-            overlayCtx.FillRoundRect(px, py, pw, ph, rad + 2, th.Surface);
-            overlayCtx.BorderRoundRect(px, py, pw, ph, rad + 2, th.Accent);
-            FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
+            overlayCtx.DropShadow(px, py, pw, ph, r + 2, 24 * s / 100, 8 * s / 100, th.OverlayShadow);
+            if (th.BackdropBlur > 0) { overlayCtx.BackdropBlur(px, py, pw, ph, r + 2, th.BackdropBlur * s / 100); }
+            overlayCtx.FillRoundRect(px, py, pw, ph, r + 2, surfBg);
+            overlayCtx.BorderRoundRect(px, py, pw, ph, r + 2, surfBc);
+            FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, node.SlotId, -1, false);
 
+            int searchFs = NodeStyle.ResolveFontPx(st, th, 14, s);
+            int itemFs = th.ScaleFontPx(13, s);
+            int scFs = th.ScaleFontPx(11, s);
+            int escFs = th.ScaleFontPx(10, s);
             int sIco = 15 * s / 100;
             overlayCtx.DrawPath(px + 14 * s / 100, py + (searchH - sIco) / 2, sIco, sIco, "search", th.Accent, false, 2 * s / 100);
             bool hasQ = node.FilterText != null && node.FilterText != "";
             string qShown = hasQ ? node.FilterText : (node.Placeholder != "" ? node.Placeholder : "输入命令或快捷键搜索...");
-            overlayCtx.DrawText(px + 36 * s / 100, py, pw - 86 * s / 100, searchH, qShown, hasQ ? th.Text : th.Muted, 14 * s / 100, false, false);
+            overlayCtx.DrawText(px + 36 * s / 100, py, pw - 86 * s / 100, searchH, qShown, hasQ ? NodeStyle.ResolveColor(st, th.Text) : th.Muted, searchFs, false, false);
             if (node.SlotId >= 0 && node.SlotId == focusedSlot) {
-                overlayCtx.Caret(px + 36 * s / 100, py, pw - 86 * s / 100, searchH, th.Accent, 14 * s / 100, hasQ ? node.FilterText : "");
+                overlayCtx.Caret(px + 36 * s / 100, py, pw - 86 * s / 100, searchH, th.Accent, searchFs, hasQ ? node.FilterText : "");
             }
             int escW = 36 * s / 100;
             int escH = 20 * s / 100;
             overlayCtx.FillRoundRect(px + pw - escW - 12 * s / 100, py + (searchH - escH) / 2, escW, escH, 4 * s / 100, th.TrackBg);
-            overlayCtx.DrawText(px + pw - escW - 12 * s / 100, py + (searchH - escH) / 2, escW, escH, "ESC", th.Muted, 10 * s / 100, true, true);
-            overlayCtx.FillRect(px + 1, py + searchH, pw - 2, 1, th.SurfaceBorder);
+            overlayCtx.DrawText(px + pw - escW - 12 * s / 100, py + (searchH - escH) / 2, escW, escH, "ESC", th.Muted, escFs, true, true);
+            overlayCtx.FillRect(px + 1, py + searchH, pw - 2, 1, surfBc);
 
             int listTop = py + searchH + 6 * s / 100;
             if (matched.Count == 0) {
-                overlayCtx.DrawText(px + 14 * s / 100, listTop, pw - 28 * s / 100, rowH, "未找到匹配命令", th.Muted, 13 * s / 100, false, true);
+                overlayCtx.DrawText(px + 14 * s / 100, listTop, pw - 28 * s / 100, rowH, "未找到匹配命令", th.Muted, itemFs, false, true);
             } else {
                 int actPos = node.SelectedIndex >= 0 && node.SelectedIndex < matched.Count ? node.SelectedIndex : 0;
+                int startM = actPos >= visRows ? (actPos - visRows + 1) : 0;
+                if (startM + visRows > matched.Count) { startM = matched.Count - visRows; }
+                if (startM < 0) { startM = 0; }
                 int icoSz = 14 * s / 100;
-                for (int m = 0; m < visRows; m = m + 1) {
+                for (int k = 0; k < visRows; k = k + 1) {
+                    int m = startM + k;
                     int origIdx = matched[m];
                     MenuItem it = allItems[origIdx];
-                    int iy = listTop + m * rowH;
+                    int iy = listTop + k * rowH;
                     bool active = m == actPos;
                     overlayCtx.FillInteractiveRoundRect(px + 6 * s / 100, iy, pw - 12 * s / 100, rowH - 2, 6 * s / 100,
-                        active ? th.RowSelected : 0, active ? th.RowSelected : th.RowHover, node.SlotId, origIdx);
+                        active ? th.RowSelected : 0, active ? th.RowSelected : th.RowHover, th.RowSelected, durMs, node.SlotId, origIdx);
                     int tx = px + 14 * s / 100;
                     if (it.Icon != "") {
                         overlayCtx.DrawPath(tx, iy + (rowH - 2 - icoSz) / 2, icoSz, icoSz, it.Icon, active ? th.Accent : th.Muted, false, 2 * s / 100);
                         tx = tx + icoSz + 8 * s / 100;
                     }
-                    int scW = it.Shortcut != "" ? (PlatformHost.MeasureTextWidth(it.Shortcut, 11 * s / 100, false) + 14 * s / 100) : 0;
-                    overlayCtx.DrawText(tx, iy, px + pw - tx - scW - 14 * s / 100, rowH - 2, it.Label, it.Disabled ? th.Muted : (active ? th.Accent : th.Text), 13 * s / 100, active, false);
+                    int scW = it.Shortcut != "" ? (PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false) + 14 * s / 100) : 0;
+                    overlayCtx.DrawText(tx, iy, px + pw - tx - scW - 14 * s / 100, rowH - 2, it.Label, it.Disabled ? th.Muted : (active ? th.Accent : NodeStyle.ResolveColor(st, th.Text)), itemFs, active, false);
                     if (it.Shortcut != "") {
                         int sx = px + pw - scW - 12 * s / 100;
                         int sh = 20 * s / 100;
                         overlayCtx.FillRoundRect(sx, iy + (rowH - 2 - sh) / 2, scW, sh, 4 * s / 100, th.TrackBg);
-                        overlayCtx.DrawText(sx, iy + (rowH - 2 - sh) / 2, scW, sh, it.Shortcut, th.Muted, 11 * s / 100, false, true);
+                        overlayCtx.DrawText(sx, iy + (rowH - 2 - sh) / 2, scW, sh, it.Shortcut, th.Muted, scFs, false, true);
                     }
                     if (node.SlotId >= 0 && !it.Disabled) {
                         FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, px + 6 * s / 100, iy, pw - 12 * s / 100, rowH - 2, node.SlotId, origIdx, false);

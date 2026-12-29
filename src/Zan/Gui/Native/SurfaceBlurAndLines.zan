@@ -104,12 +104,19 @@ public static class SurfaceBlurAndLines {
         int maxR = (w < h ? w : h) / 2;
         if (r > maxR) { r = maxR; }
         double fr = (double)r;
+        double r2 = fr * fr;
+        double inR = fr > 0.80 ? (fr - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR = fr + 0.80;
+        double outR2 = outR * outR;
         double cxL = (double)x + fr;
         double cxR = (double)(x + w) - fr;
         double cyT = (double)y + fr;
         double cyB = (double)(y + h) - fr;
         int topCornerEnd = y + r;
         int botCornerStart = y + h - r;
+        int leftCornerEnd = x + r;
+        int rightCornerStart = x + w - r;
         int maxSx = sw - 1;
         int maxSy = sh - 1;
         int maskShift = step - 1;
@@ -125,9 +132,7 @@ public static class SurfaceBlurAndLines {
             int sRow0 = sy0 * sw;
             int sRow1 = sy1 * sw;
             bool straightRow = r == 0 || (py >= topCornerEnd && py < botCornerStart);
-            double fy = (double)py + 0.5;
-            double dy = fy < cyT ? (cyT - fy) : (fy > cyB ? (fy - cyB) : 0.0);
-            double dy2 = dy * dy;
+            double cyC = py < topCornerEnd ? cyT : cyB;
             for (int px = x0; px < x1; px = px + 1) {
                 int dxRel = px - x0;
                 int sx0 = dxRel >> shift;
@@ -149,29 +154,67 @@ public static class SurfaceBlurAndLines {
                 int cg = (g0 * iwy + g1 * wy) >> 8;
                 int cb = (b0 * iwy + b1 * wy) >> 8;
                 int bCol = unchecked((int)0xFF000000U) | (cr << 16) | (cg << 8) | cb;
-                if (straightRow) {
+                if (straightRow || (px >= leftCornerEnd && px < rightCornerStart)) {
                     buf[rowOff + px] = bCol;
                     continue;
                 }
-                double fx = (double)px + 0.5;
-                double dx = fx < cxL ? (cxL - fx) : (fx > cxR ? (fx - cxR) : 0.0);
-                if (dx == 0.0) {
+                double cxC = px < leftCornerEnd ? cxL : cxR;
+                int cov = Surface.CircleCov8x8(px, py, cxC, cyC, fr, r2, inR2, outR2);
+                if (cov >= 255) {
                     buf[rowOff + px] = bCol;
-                } else {
-                    double dist = Math.Sqrt(dx * dx + dy2);
-                    double cov = fr + 0.5 - dist;
-                    if (cov >= 1.0) {
-                        buf[rowOff + px] = bCol;
-                    } else if (cov > 0.0) {
-                        int a = (int)(cov * 255.0 + 0.5);
-                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], bCol, a); }
-                    }
+                } else if (cov > 0) {
+                    buf[rowOff + px] = Surface.BlendPixelAA(buf[rowOff + px], bCol, cov);
                 }
             }
         }
     }
 
-    // 亚像素浮点 SDF 线段写入单通道覆盖率掩码（max 合并，彻底消除曲线/圆弧分段接点处的 Alpha 叠加发黑与毛刺）
+    // 4x4 精确胶囊面积覆盖率（边界像素无开方超采样，消除斜线与曲线描边阶梯毛刺）。
+    private static int CapsuleCov4x4(int px, int py, double x0, double y0, double dx, double dy, double len2, double halfTh, double r2, double inR2, double outR2) {
+        double fx = (double)px + 0.5;
+        double fy = (double)py + 0.5;
+        double d2 = 0.0;
+        if (len2 < 0.0001) {
+            double ex = fx - x0;
+            double ey = fy - y0;
+            d2 = ex * ex + ey * ey;
+        } else {
+            double t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
+            if (t < 0.0) { t = 0.0; }
+            if (t > 1.0) { t = 1.0; }
+            double ex = fx - (x0 + t * dx);
+            double ey = fy - (y0 + t * dy);
+            d2 = ex * ex + ey * ey;
+        }
+        if (d2 >= outR2) { return 0; }
+        if (halfTh > 0.80 && d2 <= inR2) { return 255; }
+        int hits = 0;
+        double baseX = (double)px + 0.125;
+        double baseY = (double)py + 0.125;
+        for (int sy = 0; sy < 4; sy = sy + 1) {
+            double sfy = baseY + (double)sy * 0.25;
+            for (int sx = 0; sx < 4; sx = sx + 1) {
+                double sfx = baseX + (double)sx * 0.25;
+                double sd2 = 0.0;
+                if (len2 < 0.0001) {
+                    double ex = sfx - x0;
+                    double ey = sfy - y0;
+                    sd2 = ex * ex + ey * ey;
+                } else {
+                    double t = ((sfx - x0) * dx + (sfy - y0) * dy) / len2;
+                    if (t < 0.0) { t = 0.0; }
+                    if (t > 1.0) { t = 1.0; }
+                    double ex = sfx - (x0 + t * dx);
+                    double ey = sfy - (y0 + t * dy);
+                    sd2 = ex * ex + ey * ey;
+                }
+                if (sd2 <= r2) { hits = hits + 1; }
+            }
+        }
+        return (hits * 255 + 8) >> 4;
+    }
+
+    // 4x4 精确胶囊覆盖率写入单通道掩码（max 合并，彻底消除曲线/圆弧分段接点处的 Alpha 叠加发黑与毛刺）
     public static void RasterizeLineToMask(byte[] mask, int mw, int mh, double x0, double y0, double x1, double y1, double thickness) {
         double halfTh = (thickness > 0.5 ? thickness : 0.5) * 0.5;
         int pad = (int)Math.Ceiling(halfTh) + 2;
@@ -191,27 +234,15 @@ public static class SurfaceBlurAndLines {
         double dx = x1 - x0;
         double dy = y1 - y0;
         double len2 = dx * dx + dy * dy;
+        double r2 = halfTh * halfTh;
+        double inR = halfTh > 0.80 ? (halfTh - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR2 = (halfTh + 0.80) * (halfTh + 0.80);
         for (int py = by0; py < by1; py = py + 1) {
             int rowOff = py * mw;
-            double fy = (double)py + 0.5;
             for (int px = bx0; px < bx1; px = px + 1) {
-                double fx = (double)px + 0.5;
-                double dist = 0.0;
-                if (len2 < 0.0001) {
-                    double ex = fx - x0;
-                    double ey = fy - y0;
-                    dist = Math.Sqrt(ex * ex + ey * ey);
-                } else {
-                    double t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
-                    if (t < 0.0) { t = 0.0; }
-                    if (t > 1.0) { t = 1.0; }
-                    double ex = fx - (x0 + t * dx);
-                    double ey = fy - (y0 + t * dy);
-                    dist = Math.Sqrt(ex * ex + ey * ey);
-                }
-                double cov = halfTh + 0.5 - dist;
-                if (cov > 0.0) {
-                    int c = cov >= 1.0 ? 255 : (int)(cov * 255.0 + 0.5);
+                int c = SurfaceBlurAndLines.CapsuleCov4x4(px, py, x0, y0, dx, dy, len2, halfTh, r2, inR2, outR2);
+                if (c > 0) {
                     int idx = rowOff + px;
                     if (c > (int)mask[idx]) { mask[idx] = (byte)c; }
                 }
@@ -241,29 +272,23 @@ public static class SurfaceBlurAndLines {
         double dx = x1 - x0;
         double dy = y1 - y0;
         double len2 = dx * dx + dy * dy;
+        double r2 = halfTh * halfTh;
+        double inR = halfTh > 0.80 ? (halfTh - 0.80) : 0.0;
+        double inR2 = inR * inR;
+        double outR2 = (halfTh + 0.80) * (halfTh + 0.80);
+        bool opaque = baseA == 255;
         Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
         for (int py = by0; py < by1; py = py + 1) {
             int rowOff = py * s.width;
-            double fy = (double)py + 0.5;
             for (int px = bx0; px < bx1; px = px + 1) {
-                double fx = (double)px + 0.5;
-                double dist = 0.0;
-                if (len2 < 0.0001) {
-                    double ex = fx - x0;
-                    double ey = fy - y0;
-                    dist = Math.Sqrt(ex * ex + ey * ey);
-                } else {
-                    double t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
-                    if (t < 0.0) { t = 0.0; }
-                    if (t > 1.0) { t = 1.0; }
-                    double ex = fx - (x0 + t * dx);
-                    double ey = fy - (y0 + t * dy);
-                    dist = Math.Sqrt(ex * ex + ey * ey);
-                }
-                double cov = halfTh + 0.5 - dist;
-                if (cov > 0.0) {
-                    int a = cov >= 1.0 ? baseA : (int)(cov * (double)baseA + 0.5);
-                    if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                int cov = SurfaceBlurAndLines.CapsuleCov4x4(px, py, x0, y0, dx, dy, len2, halfTh, r2, inR2, outR2);
+                if (cov > 0) {
+                    if (opaque) {
+                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                    } else {
+                        int a = (cov * (baseA + 1)) >> 8;
+                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                    }
                 }
             }
         }

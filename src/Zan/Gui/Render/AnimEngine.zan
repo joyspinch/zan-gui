@@ -12,6 +12,7 @@ public class AnimEngine {
     private Dictionary<long, int> colorTarget = new Dictionary<long, int>();
     private Dictionary<long, long> colorStartMs = new Dictionary<long, long>();
     private Dictionary<long, int> colorDurMs = new Dictionary<long, int>();
+    private Dictionary<long, long> keyframeStartMs = new Dictionary<long, long>();
     private List<RippleState> ripples = new List<RippleState>();
     internal List<PanelMotion> Panels = new List<PanelMotion>();
     private List<DrawCmd>? panelCommands;
@@ -124,6 +125,44 @@ public class AnimEngine {
         if (curve == 3) { return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t); }
         if (curve == 4) { return AnimEngine.EaseInOutCubic(t); }
         return AnimEngine.EaseOutCubic(t);
+    }
+
+    internal double EvalKeyframe(int slotId, int durationMs, int delayMs, int curve, int flags, long nowMs) {
+        if (durationMs <= 0) { return 1.0; }
+        bool infinite = (flags & 1) != 0;
+        bool alternate = (flags & 2) != 0;
+        bool reverse = (flags & 4) != 0;
+        bool forwards = (flags & 8) != 0;
+        if (infinite) {
+            long tMs = nowMs - (long)delayMs;
+            if (tMs < 0L) { tMs = 0L; }
+            long cyc = tMs / (long)durationMs;
+            double frac = (double)(tMs % (long)durationMs) / (double)durationMs;
+            if (alternate && (cyc % 2L == 1L)) { frac = 1.0 - frac; }
+            if (reverse) { frac = 1.0 - frac; }
+            this.ActiveThisFrame = true;
+            return AnimEngine.EaseCurve(frac, curve);
+        }
+        long key = AnimEngine.MakeKey(slotId, 0, 99);
+        long startMs = nowMs;
+        if (!this.keyframeStartMs.TryGetValue(key, out startMs)) {
+            startMs = nowMs;
+            this.keyframeStartMs[key] = startMs;
+        }
+        long elapsed = nowMs - startMs;
+        if (elapsed < (long)delayMs) {
+            this.ActiveThisFrame = true;
+            return reverse ? 1.0 : 0.0;
+        }
+        long run = elapsed - (long)delayMs;
+        if (run < (long)durationMs) {
+            double frac = (double)run / (double)durationMs;
+            if (reverse) { frac = 1.0 - frac; }
+            this.ActiveThisFrame = true;
+            return AnimEngine.EaseCurve(frac, curve);
+        }
+        if (forwards) { return reverse ? 0.0 : 1.0; }
+        return reverse ? 1.0 : 0.0;
     }
 
     public static int LerpColor(int c0, int c1, double t) {
@@ -283,6 +322,7 @@ public class AnimEngine {
     public void Clear() {
         this.floats.Clear();
         this.ClearColors();
+        this.keyframeStartMs.Clear();
         this.ripples.Clear();
         this.Panels.Clear();
         this.panelCommands = null;

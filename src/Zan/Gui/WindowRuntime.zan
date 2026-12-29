@@ -14,6 +14,8 @@ namespace Zan.Gui;
 public static class WindowRuntime {
     internal static object logicLock = new object();
     internal static List<LogicMsg> logicQueue = new List<LogicMsg>();
+    internal static nint logicSignal;
+    internal static bool logicSignaled;
 
     internal static object renderLock = new object();
     internal static List<RenderCmd> renderCmds = new List<RenderCmd>();
@@ -84,6 +86,8 @@ public static class WindowRuntime {
         root.ClientHeightPx = hPx;
         root.Scale = scale;
         WindowRuntime.renderSlots.Add(new RenderWindowSlot(rootId, root, hwnd, wPx, hPx, true));
+        WindowRuntime.logicSignal = Semaphore.Create(0, 1);
+        WindowRuntime.logicSignaled = false;
 
         Thread.Start(() => { LogicDispatcher.RunLoop(); });
 
@@ -150,10 +154,16 @@ public static class WindowRuntime {
         PlatformHost.OnModalTick = null;
         PlatformHost.OnLiveResize = null;
         WindowRuntime.running = false;
+        WindowRuntime.WakeLogic();
         int waitMs = 0;
         while (!WindowRuntime.logicDone && waitMs < 500) {
             Thread.Sleep(5);
             waitMs = waitMs + 5;
+        }
+        if (WindowRuntime.logicSignal != (nint)0) {
+            Semaphore.Destroy(WindowRuntime.logicSignal);
+            WindowRuntime.logicSignal = (nint)0;
+            WindowRuntime.logicSignaled = false;
         }
         for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
             RenderWindowSlot s = WindowRuntime.renderSlots[i];
@@ -192,10 +202,27 @@ public static class WindowRuntime {
         return id;
     }
 
+    internal static void WakeLogic() {
+        nint sig = (nint)0;
+        lock (WindowRuntime.logicLock) {
+            if (WindowRuntime.logicSignal != (nint)0 && !WindowRuntime.logicSignaled) {
+                WindowRuntime.logicSignaled = true;
+                sig = WindowRuntime.logicSignal;
+            }
+        }
+        if (sig != (nint)0) { Semaphore.Release(sig); }
+    }
+
     internal static void EnqueueLogic(LogicMsg msg) {
+        nint sig = (nint)0;
         lock (WindowRuntime.logicLock) {
             WindowRuntime.logicQueue.Add(msg);
+            if (WindowRuntime.logicSignal != (nint)0 && !WindowRuntime.logicSignaled) {
+                WindowRuntime.logicSignaled = true;
+                sig = WindowRuntime.logicSignal;
+            }
         }
+        if (sig != (nint)0) { Semaphore.Release(sig); }
     }
 
     internal static void PostLogic(int winId, Action cb) {
@@ -547,6 +574,17 @@ public static class WindowRuntime {
                     slot.LatestFrame = pkt;
                     slot.Dirty = true;
                     WindowRuntime.pendingFrames.Remove(slot.WindowId);
+                }
+            }
+        }
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            RenderWindowSlot slot = WindowRuntime.renderSlots[i];
+            FramePacket? pkt = slot.LatestFrame;
+            if (pkt != null && pkt.Theme != null) {
+                int darkFlag = pkt.Theme.IsDark() ? 1 : 0;
+                if (slot.LastAppearanceDark != darkFlag) {
+                    slot.LastAppearanceDark = darkFlag;
+                    PlatformHost.SetWindowAppearance(slot.Hwnd, darkFlag != 0);
                 }
             }
         }
