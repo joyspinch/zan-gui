@@ -27,12 +27,42 @@ internal static class PanelSurface {
     }
 
     internal static void EmitFieldMaterialOverlay(PaintContext ctx, int x, int y, int w, int h, int r, Theme th, int s, NodeStyle? st = null) {
-        if (th.FieldMaterial == 3 && (th.GlazeLight != 0 || th.GlazeShade != 0) && (st == null || st.Bg == 0)) {
+        if (!UsesThemeFill(st)) { return; }
+        if (th.FieldMaterial == CardTexture.Ceramic && (th.GlazeLight != 0 || th.GlazeShade != 0)) {
             ctx.Glaze(x, y, w, h, r, NodeStyle.ApplyOpacity(th.GlazeLight, 150), NodeStyle.ApplyOpacity(th.GlazeShade, 140));
-        } else if ((th.FieldMaterial == 1 || th.FieldMaterial == 2 || th.FieldMaterial == 5) && th.SpecularRim != 0 && w > r * 2 + 4) {
-            int rimH = s / 100;
-            if (rimH < 1) { rimH = 1; }
-            ctx.FillRect(x + r, y + 1, w - r * 2, rimH, NodeStyle.ApplyOpacity(th.SpecularRim, th.FieldMaterial == 2 ? 150 : 180));
+        } else if (th.FieldMaterial == CardTexture.Lacquer || (th.FieldMaterial == CardTexture.Paper && th.CardMaterial == CardTexture.Stoneware)) {
+            // 输入槽凹下，迎光面与同材质的按钮相反。
+            ctx.Glaze(x, y, w, h, r, NodeStyle.ApplyOpacity(th.GlazeShade, 195), NodeStyle.ApplyOpacity(th.SpecularRim != 0 ? th.SpecularRim : th.GlazeLight, 160));
+        } else if (th.FieldMaterial == CardTexture.Paper) {
+            ctx.Glaze(x, y, w, h, r, NodeStyle.ApplyOpacity(th.Text, 24), 0);
+        } else if ((th.FieldMaterial == 1 || th.FieldMaterial == 5) && th.SpecularRim != 0 && w > r * 2 + 4) {
+            int rimH = Math.Max(1, s / 100);
+            ctx.FillRect(x + r, y + 1, w - r * 2, rimH, NodeStyle.ApplyOpacity(th.SpecularRim, 180));
+        }
+    }
+
+    private static bool UsesThemeFill(NodeStyle? st) {
+        return st == null || (st.Opacity == 255 && st.Bg == 0 && st.BgEnd == 0 && st.BgMid == 0
+            && st.HoverBg == 0 && st.ActiveBg == 0 && st.FocusBg == 0 && st.DisabledBg == 0);
+    }
+
+    // 横向的反光叠在 CSS 底色上。釉面边缘积色，陶面两侧明暗相反，漆面嵌入一圈金线。
+    private static void EmitFinish(PaintContext ctx, int x, int y, int w, int h, int r, Theme th, int s) {
+        int mat = th.CardMaterial;
+        if (w < 48 * s / 100 || h < 32 * s / 100 || w <= 2 * r || h <= 2 * r) { return; }
+        if (mat == CardTexture.Ceramic && th.GlazeLight != 0 && th.GlazeShade != 0) {
+            int band = Math.Max(2 * r, w / 2);
+            ctx.LinearGradient(x, y, band, h, r, NodeStyle.ApplyOpacity(th.GlazeLight, 120), th.GlazeLight & 0x00FFFFFF, true);
+            ctx.LinearGradient(x + w - band, y, band, h, r, th.GlazeShade & 0x00FFFFFF, NodeStyle.ApplyOpacity(th.GlazeShade, 85), true);
+        } else if (mat == CardTexture.Stoneware && th.GlazeLight != 0 && th.GlazeShade != 0) {
+            ctx.LinearGradient(x, y, w, h, r, NodeStyle.ApplyOpacity(th.GlazeLight, 96), NodeStyle.ApplyOpacity(th.GlazeShade, 92), true);
+        } else if (mat == CardTexture.Lacquer && th.SpecularRim != 0) {
+            int d = Math.Max(3, 4 * s / 100);
+            ctx.BorderRoundRect(x + d, y + d, w - 2 * d, h - 2 * d, Math.Max(0, r - d), NodeStyle.ApplyOpacity(th.SpecularRim, 170));
+            int span = (w - 2 * r) / 2;
+            int line = Math.Max(1, s / 100);
+            ctx.LinearGradient(x + r, y + d, span, line, 0, th.SpecularRim, th.SpecularRim & 0x00FFFFFF, true);
+            ctx.LinearGradient(x + w - r - span, y + h - d - line, span, line, 0, th.SpecularRim & 0x00FFFFFF, th.SpecularRim, true);
         }
     }
 
@@ -66,16 +96,17 @@ internal static class PanelSurface {
                 ctx.FillInteractiveRoundRect(x, y, w, h, r, 0, NodeStyle.ApplyOpacity(st.HoverBg, op), 0, durMs, slotId, -1);
             }
         } else if (bgB != 0 && bgB != bgA) {
-            bool horiz = st != null ? st.BgHorizontal : th.SurfaceHorizontal;
+            bool horiz = st != null && (st.Bg != 0 || st.BgEnd != 0) ? st.BgHorizontal : th.SurfaceHorizontal;
             ctx.LinearGradient(x, y, w, h, r, bgA, bgB, horiz);
         } else if (slotId >= 0 && st != null && st.HoverBg != 0) {
             ctx.FillInteractiveRoundRect(x, y, w, h, r, bgA, NodeStyle.ApplyOpacity(st.HoverBg, op), NodeStyle.ApplyOpacity(st.ActiveBg, op), durMs, slotId, -1);
         } else if (bgA != 0) {
             ctx.FillRoundRect(x, y, w, h, r, bgA);
         }
-        if (isCard && op == 255 && CardTexture.HasGrain(th.CardMaterial)
-            && ((bgA >> 24) & 255) == 255 && (bgB == 0 || ((bgB >> 24) & 255) == 255)
-            && (st == null || (st.Bg == 0 && st.BgEnd == 0 && st.BgMid == 0))) {
+        bool finish = isCard && UsesThemeFill(st);
+        bool opaque = ((bgA >> 24) & 255) == 255 && (bgB == 0 || ((bgB >> 24) & 255) == 255);
+        if (finish && opaque) { EmitFinish(ctx, x, y, w, h, r, th, s); }
+        if (finish && opaque && CardTexture.HasGrain(th.CardMaterial)) {
             // 纹理退到圆角内接矩形，避开描边。绢丝保持物理像素对齐，避免分数缩放产生摩尔纹。
             int inset = 1 + (r + 2) / 3;
             if (w - 2 * inset >= 48 * s / 100 && h - 2 * inset >= 32 * s / 100) {
@@ -84,12 +115,12 @@ internal static class PanelSurface {
                     CardTexture.Get(th.CardMaterial), pitch);
             }
         }
-        if (isCard && th.SpotlightColor != 0 && th.SpotlightRadius > 0) {
+        if (finish && th.SpotlightColor != 0 && th.SpotlightRadius > 0) {
             ctx.Spotlight(x, y, w, h, r, th.SpotlightColor, th.SpotlightRadius * s / 100);
         }
-        if (isCard && (th.GlazeLight != 0 || th.GlazeShade != 0) && (st == null || st.Bg == 0)) {
+        if (finish && (th.GlazeLight != 0 || th.GlazeShade != 0)) {
             ctx.Glaze(x, y, w, h, r, NodeStyle.ApplyOpacity(th.GlazeLight, op), NodeStyle.ApplyOpacity(th.GlazeShade, op));
-        } else if (isCard && th.SpecularRim != 0 && !CardTexture.HasGrain(th.CardMaterial)) {
+        } else if (finish && th.SpecularRim != 0 && !CardTexture.HasGrain(th.CardMaterial)) {
             int rimW = w - r * 2;
             if (rimW > 4) {
                 int rimH = s / 100;

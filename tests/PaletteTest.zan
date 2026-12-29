@@ -26,32 +26,83 @@ internal static class PaletteTest {
             && Readable(theme.AccentText, theme.AccentHover) && Readable(theme.AccentText, theme.AccentActive);
     }
 
+    private static void Paint(RenderWindowSlot slot, FramePacket pkt, int mx, int press, long tick) {
+        slot.Surface.Clear(pkt.Theme.Bg);
+        slot.Anim.BeginFrame();
+        FrameReplayer.Replay(slot.CpuBackend, slot.Hwnd, pkt, slot.Anim, 1, -1, press, -1, mx, 20, tick, false);
+    }
+
+    // 同一按钮在左右两处悬停，按下后核对下沿。中心必须保留 CSS 所给的文字底色。
+    private static bool Reflection(Theme theme) {
+        Node button = new Node(NodeKind.Button);
+        button.SlotId = 1;
+        button.Layout(0, 0, 80, 36, 100);
+        FramePacket pkt = FramePacket.Build(button, 80, 36, 100, theme, -1);
+        RenderWindowSlot slot = new RenderWindowSlot(1, new Window(), (nint)1, 80, 36, true);
+        try {
+            Span<int> pixels = new Span<int>(slot.Surface.PixelsPtr(), 80 * 36);
+            for (int i = 0; i < 2; i = i + 1) {
+                int press = i == 0 ? -1 : 1;
+                int row = (i == 0 ? 2 : 33) * 80;
+                long tick = (long)i * 1000L;
+                Paint(slot, pkt, 16, press, tick);
+                Paint(slot, pkt, 16, press, tick + 450L);
+                int left = pixels[row + 16];
+                int right = pixels[row + 64];
+                Paint(slot, pkt, 64, press, tick + 500L);
+                if (left == right || pixels[row + 16] != right || pixels[row + 64] != left
+                    || pixels[18 * 80 + 40] != (i == 0 ? theme.BtnHover : theme.BtnActive)) { return false; }
+            }
+            return true;
+        } finally {
+            slot.Anim.Clear();
+            slot.Surface.Dispose();
+        }
+    }
+
     private static bool Texture(Theme theme, int dpi) {
         int w = 248 * dpi / 100;
         int h = 162 * dpi / 100;
         Node card = new Node(NodeKind.Card);
+        card.Style = new NodeStyle();
         card.Layout(0, 0, w, h, dpi);
         FramePacket pkt = FramePacket.Build(card, w, h, dpi, theme, -1);
         RenderWindowSlot slot = new RenderWindowSlot(1, new Window(), (nint)1, w, h, true);
         try {
+            bool grain = CardTexture.HasGrain(theme.CardMaterial);
+            bool baseGradient = false;
             int index = -1;
             for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+                if (pkt.Cmds[i].Kind == DrawCmdKind.LinearGradient && pkt.Cmds[i].Color == theme.Surface
+                    && pkt.Cmds[i].Centered == theme.SurfaceHorizontal) { baseGradient = true; }
                 if (pkt.Cmds[i].Kind == DrawCmdKind.TileImage) { index = i; }
             }
-            if (index < 0 || pkt.Cmds[index].Image != CardTexture.Get(theme.CardMaterial)) { return false; }
+            if (!baseGradient || grain != (index >= 0)) { return false; }
+            if (grain && pkt.Cmds[index].Image != CardTexture.Get(theme.CardMaterial)) { return false; }
+            Paint(slot, pkt, -w, -1, 0L);
+            Span<int> pixels = new Span<int>(slot.Surface.PixelsPtr(), w * h);
+            int middle = (h / 2) * w;
+            if (theme.CardMaterial == CardTexture.Lacquer) {
+                int d = 4 * dpi / 100;
+                if (FrameReplayer.Luminance(pixels[middle + d]) <= FrameReplayer.Luminance(pixels[middle + d + 1]) + 0.03) { return false; }
+            } else if (theme.CardMaterial == CardTexture.Ceramic || theme.CardMaterial == CardTexture.Stoneware) {
+                if (FrameReplayer.Luminance(pixels[middle + w / 8]) <= FrameReplayer.Luminance(pixels[middle + w * 7 / 8]) + 0.04) { return false; }
+            }
             NodeStyle custom = new NodeStyle();
             custom.Bg = theme.InputBg;
             card.Style = custom;
             FramePacket styled = FramePacket.Build(card, w, h, dpi, theme, -1);
             for (int i = 0; i < styled.Cmds.Count; i = i + 1) {
-                if (styled.Cmds[i].Kind == DrawCmdKind.TileImage) { return false; }
+                DrawCmdKind kind = styled.Cmds[i].Kind;
+                if (kind == DrawCmdKind.TileImage || kind == DrawCmdKind.Glaze || kind == DrawCmdKind.Spotlight
+                    || kind == DrawCmdKind.LinearGradient) { return false; }
             }
+            if (!grain) { return true; }
             // 隔离纹理层，核对真实回放后的边角和局部重绘。脏区跨过瓦片接缝。
             FramePacket layer = new FramePacket(w, h, dpi, theme);
             layer.Cmds.Add(pkt.Cmds[index]);
             slot.Surface.Clear(theme.Surface);
             FrameReplayer.Replay(slot.CpuBackend, slot.Hwnd, layer, slot.Anim, -1, -1, -1, -1, 0, 0, 0L, false);
-            Span<int> pixels = new Span<int>(slot.Surface.PixelsPtr(), w * h);
             if (pixels[0] != theme.Surface || pixels[w * h - 1] != theme.Surface) { return false; }
             int[] reference = new int[w * h];
             int count = 0;
@@ -89,8 +140,10 @@ internal static class PaletteTest {
                 Console.WriteLine("FAIL palette " + keys[i]);
                 return false;
             }
-            if (materials[i] == "ceramic" || materials[i] == "lacquer") { continue; }
-            if (!CardTexture.HasGrain(theme.CardMaterial)) { return false; }
+            if (!Reflection(theme)) {
+                Console.WriteLine("FAIL button reflection " + keys[i]);
+                return false;
+            }
             for (int j = 0; j < dpi.Length; j = j + 1) {
                 if (!Texture(theme, dpi[j])) {
                     Console.WriteLine("FAIL texture " + keys[i] + " " + dpi[j].ToString());
@@ -98,7 +151,7 @@ internal static class PaletteTest {
                 }
             }
         }
-        Console.WriteLine("PASS: PaletteTest (7 palettes, 4 textures, 4 DPI scales)");
+        Console.WriteLine("PASS: PaletteTest (7 palettes, 6 materials, 4 DPI scales, hover/press)");
         return true;
     }
 }
