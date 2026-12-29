@@ -1,0 +1,104 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Demo;
+using Zan.Gui.Render;
+using Zan.Gui.Themes;
+
+namespace Zan.Gui.Tests;
+
+internal static class PaletteTest {
+    private static bool Readable(int fg, int bg) {
+        double a = FrameReplayer.Luminance(fg) + 0.05;
+        double b = FrameReplayer.Luminance(bg) + 0.05;
+        return (a > b ? a / b : b / a) >= 4.5;
+    }
+
+    private static bool Contrast(Theme theme) {
+        int[] surfaces = new int[] { theme.Bg, theme.BgEnd, theme.Surface, theme.SurfaceEnd, theme.InputBg };
+        for (int i = 0; i < surfaces.Length; i = i + 1) {
+            if (!Readable(theme.Text, surfaces[i]) || !Readable(theme.Muted, surfaces[i])
+                || !Readable(theme.Accent, surfaces[i])) { return false; }
+        }
+        return Readable(theme.BadgeText, theme.BadgeBg) && Readable(theme.Accent, theme.RowSelected)
+            && Readable(theme.Text, theme.BtnBg) && Readable(theme.Text, theme.BtnHover)
+            && Readable(theme.Text, theme.BtnActive) && Readable(theme.AccentText, theme.Accent)
+            && Readable(theme.AccentText, theme.AccentHover) && Readable(theme.AccentText, theme.AccentActive);
+    }
+
+    private static bool Texture(Theme theme, int dpi) {
+        int w = 248 * dpi / 100;
+        int h = 162 * dpi / 100;
+        Node card = new Node(NodeKind.Card);
+        card.Layout(0, 0, w, h, dpi);
+        FramePacket pkt = FramePacket.Build(card, w, h, dpi, theme, -1);
+        RenderWindowSlot slot = new RenderWindowSlot(1, new Window(), (nint)1, w, h, true);
+        try {
+            int index = -1;
+            for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+                if (pkt.Cmds[i].Kind == DrawCmdKind.TileImage) { index = i; }
+            }
+            if (index < 0 || pkt.Cmds[index].Image != CardTexture.Get(theme.CardMaterial)) { return false; }
+            NodeStyle custom = new NodeStyle();
+            custom.Bg = theme.InputBg;
+            card.Style = custom;
+            FramePacket styled = FramePacket.Build(card, w, h, dpi, theme, -1);
+            for (int i = 0; i < styled.Cmds.Count; i = i + 1) {
+                if (styled.Cmds[i].Kind == DrawCmdKind.TileImage) { return false; }
+            }
+            // 隔离纹理层，核对真实回放后的边角和局部重绘。脏区跨过瓦片接缝。
+            FramePacket layer = new FramePacket(w, h, dpi, theme);
+            layer.Cmds.Add(pkt.Cmds[index]);
+            slot.Surface.Clear(theme.Surface);
+            FrameReplayer.Replay(slot.CpuBackend, slot.Hwnd, layer, slot.Anim, -1, -1, -1, -1, 0, 0, 0L, false);
+            Span<int> pixels = new Span<int>(slot.Surface.PixelsPtr(), w * h);
+            if (pixels[0] != theme.Surface || pixels[w * h - 1] != theme.Surface) { return false; }
+            int[] reference = new int[w * h];
+            int count = 0;
+            for (int i = 0; i < w * h; i = i + 1) {
+                reference[i] = pixels[i];
+                if (pixels[i] != theme.Surface) { count = count + 1; }
+            }
+            if (count < w * h / 100) { return false; }
+            slot.Surface.SetDirtyRect(177, 93, w - 5, h - 4);
+            slot.Surface.FillRect(177, 93, w - 182, h - 97, theme.Surface);
+            FrameReplayer.ReplayDirty(slot.CpuBackend, slot.Hwnd, layer, slot.Anim, -1, -1, -1, -1,
+                0, 0, 0L, false, true, 177, 93, w - 5, h - 4);
+            slot.Surface.ClearDirtyRect();
+            for (int i = 0; i < w * h; i = i + 1) {
+                if (reference[i] != pixels[i]) { return false; }
+            }
+            return true;
+        } finally {
+            slot.Anim.Clear();
+            slot.Surface.Dispose();
+        }
+    }
+
+    public static bool Run(MainWindow win) {
+        string[] keys = new string[] { "songyan", "zhusha", "shanmo", "xingwu", "yueteng", "jilan", "qijin" };
+        string[] materials = new string[] { "ink", "silk", "paper", "stoneware", "ceramic", "ceramic", "lacquer" };
+        int[] dpi = new int[] { 100, 125, 150, 200 };
+        for (int i = 0; i < keys.Length; i = i + 1) {
+            Theme? theme = win.ResolveThemeForKeyDirect(keys[i]);
+            Theme? builtin = BuiltinThemes.Resolve(keys[i]);
+            Theme parsed = RuntimeThemeLoader.ParseCss("--card-material: " + materials[i] + ";");
+            if (theme == null || builtin == null || theme.CardMaterial != parsed.CardMaterial
+                || theme.CardMaterial != builtin.CardMaterial || theme.Accent != builtin.Accent
+                || theme.IsDark() != (keys[i] == "qijin") || !Contrast(theme)) {
+                Console.WriteLine("FAIL palette " + keys[i]);
+                return false;
+            }
+            if (materials[i] == "ceramic" || materials[i] == "lacquer") { continue; }
+            if (!CardTexture.HasGrain(theme.CardMaterial)) { return false; }
+            for (int j = 0; j < dpi.Length; j = j + 1) {
+                if (!Texture(theme, dpi[j])) {
+                    Console.WriteLine("FAIL texture " + keys[i] + " " + dpi[j].ToString());
+                    return false;
+                }
+            }
+        }
+        Console.WriteLine("PASS: PaletteTest (7 palettes, 4 textures, 4 DPI scales)");
+        return true;
+    }
+}
