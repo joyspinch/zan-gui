@@ -36,7 +36,7 @@ public partial class Window {
     public int MaxWidth;
     public int MaxHeight;
     public bool FollowSystemTheme;
-    public string ActiveThemeKey = "";
+    public string ActiveThemeKey = "obsidian";
     public Node? TitleBarNode;
     public Action<int>? GlobalHotkeyPressed;
     internal Dictionary<int, Action> GlobalHotkeys = new Dictionary<int, Action>();
@@ -49,7 +49,7 @@ public partial class Window {
     internal Node? RootNode;
     internal Node?[] Slots = new Node?[0];
     internal const int DynamicSlotBase = 10000;
-    internal List<Node> DynamicSlots = new List<Node>();
+    internal List<Node?> DynamicSlots = new List<Node?>();
 
     internal Node? ResolveSlot(int slotId) {
         if (slotId >= 0 && slotId < this.Slots.Length) { return this.Slots[slotId]; }
@@ -102,11 +102,37 @@ public partial class Window {
             || node.Kind == NodeKind.Carousel || node.Kind == NodeKind.InputOtp || node.Kind == NodeKind.FloatButton || node.Kind == NodeKind.Custom || node.Kind == NodeKind.Split
             || (node.Kind == NodeKind.Tag && node.Closable);
         if (node.SlotId < 0 && interactive) {
-            node.SlotId = Window.DynamicSlotBase + this.DynamicSlots.Count;
-            this.DynamicSlots.Add(node);
+            int freeIdx = -1;
+            for (int fi = 0; fi < this.DynamicSlots.Count; fi = fi + 1) {
+                if (this.DynamicSlots[fi] == null) { freeIdx = fi; break; }
+            }
+            if (freeIdx >= 0) {
+                node.SlotId = Window.DynamicSlotBase + freeIdx;
+                this.DynamicSlots[freeIdx] = node;
+            } else {
+                node.SlotId = Window.DynamicSlotBase + this.DynamicSlots.Count;
+                this.DynamicSlots.Add(node);
+            }
         }
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             this.RegisterDynamicSlots(node.Children[i]);
+        }
+    }
+
+    internal void UnregisterDynamicSubtree(Node? node) {
+        if (node == null) { return; }
+        if (node.SlotId >= Window.DynamicSlotBase) {
+            int idx = node.SlotId - Window.DynamicSlotBase;
+            if (idx >= 0 && idx < this.DynamicSlots.Count && this.DynamicSlots[idx] == node) {
+                this.DynamicSlots[idx] = null;
+            }
+            node.SlotId = -1;
+        }
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            this.UnregisterDynamicSubtree(node.Children[i]);
+        }
+        while (this.DynamicSlots.Count > 0 && this.DynamicSlots[this.DynamicSlots.Count - 1] == null) {
+            this.DynamicSlots.RemoveAt(this.DynamicSlots.Count - 1);
         }
     }
     internal List<LayerEntry> ActiveLayers = new List<LayerEntry>();
@@ -138,17 +164,15 @@ public partial class Window {
         if (t != null) { return t; }
         t = WindowRuntime.ResolveRootCssTheme(key);
         if (t != null) { return t; }
+        t = BuiltinThemes.Resolve(key);
+        if (t != null) { return t; }
         return new Theme();
     }
 
     internal string[] DiscoverSkinKeys() {
         string[] baseKeys = this.GetCssThemeKeys();
         if (baseKeys.Length == 0) { baseKeys = WindowRuntime.GetRootCssThemeKeys(); }
-        if (baseKeys.Length == 0) {
-            baseKeys = new string[2];
-            baseKeys[0] = "light";
-            baseKeys[1] = "dark";
-        }
+        if (baseKeys.Length == 0) { baseKeys = BuiltinThemes.Keys(); }
         string[] regKeys = ThemeRegistry.GetKeys();
         if (regKeys.Length == 0) { return baseKeys; }
         List<string> merged = new List<string>();
@@ -174,8 +198,8 @@ public partial class Window {
             baseNames = WindowRuntime.GetRootCssThemeNames();
         }
         if (baseKeys.Length == 0) {
-            baseKeys = new string[2]; baseKeys[0] = "light"; baseKeys[1] = "dark";
-            baseNames = new string[2]; baseNames[0] = "浅色"; baseNames[1] = "深色";
+            baseKeys = BuiltinThemes.Keys();
+            baseNames = BuiltinThemes.Names();
         }
         string[] outNames = new string[keys.Length];
         for (int i = 0; i < keys.Length; i = i + 1) {
@@ -283,9 +307,9 @@ public partial class Window {
     internal void HandleClearSlot(int slotId) { InteractionRouter.HandleClearSlot(this, slotId); }
     internal void HandlePopupNav(int slotId, int delta) { InteractionRouter.HandlePopupNav(this, slotId, delta); }
     internal void HandleSelectList(int slotId, int itemIdx, int modifiers = 0) { InteractionRouter.HandleSelectList(this, slotId, itemIdx, modifiers); }
-    internal void HandleScrollList(int slotId, int deltaY) { InteractionRouter.HandleScrollList(this, slotId, deltaY); }
+    internal void HandleScrollList(int slotId, int deltaY, string fallbackChain = "") { InteractionRouter.HandleScrollList(this, slotId, deltaY, fallbackChain); }
     internal void HandleScrollbarDrag(int slotId, int mouseY, bool isPress) { InteractionRouter.HandleScrollbarDrag(this, slotId, mouseY, isPress); }
-    internal void HandleHScroll(int slotId, int deltaX) { InteractionRouter.HandleHScroll(this, slotId, deltaX); }
+    internal void HandleHScroll(int slotId, int deltaX, string fallbackChain = "") { InteractionRouter.HandleHScroll(this, slotId, deltaX, fallbackChain); }
     internal void HandleHScrollbarDrag(int slotId, int mouseX, bool isPress) { InteractionRouter.HandleHScrollbarDrag(this, slotId, mouseX, isPress); }
     internal void HandleListDragReorder(int slotId, int fromIdx, int mouseY, bool drop) { InteractionRouter.HandleListDragReorder(this, slotId, fromIdx, mouseY, drop); }
     internal void HandleTableColResize(int slotId, int colIdx, int dxPx) { InteractionRouter.HandleTableColResize(this, slotId, colIdx, dxPx); }
@@ -294,7 +318,7 @@ public partial class Window {
         AccessibilityBridge.NotifyFocus(this, slotId);
     }
     internal void HandleInputClick(int slotId, int mouseX, int mouseY) { TextEditor.HandleInputClick(this, slotId, mouseX, mouseY); }
-    internal void HandleInputMultiClick(int slotId, int mouseX, int clickCount) { TextEditor.HandleInputMultiClick(this, slotId, mouseX, clickCount); }
+    internal void HandleInputMultiClick(int slotId, int mouseX, int clickCount, int mouseY = -1) { TextEditor.HandleInputMultiClick(this, slotId, mouseX, clickCount, mouseY); }
     internal void HandleInputDrag(int slotId, int mouseX, int mouseY) { TextEditor.HandleInputDrag(this, slotId, mouseX, mouseY); }
     internal void HandleImePreedit(string preedit) { TextEditor.HandleImePreedit(this, preedit); }
     internal void HandleKeyDown(int keyCode, int modifiers) { TextEditor.HandleKeyDown(this, keyCode, modifiers); }
@@ -344,7 +368,8 @@ public partial class Window {
             this.Slots[i] = null;
         }
         for (int i = 0; i < this.DynamicSlots.Count; i = i + 1) {
-            Node dn = this.DynamicSlots[i];
+            Node? dn = this.DynamicSlots[i];
+            if (dn == null) { continue; }
             dn.OnClick = null;
             dn.OnChange = null;
             dn.OnToggle = null;
@@ -408,8 +433,8 @@ public partial class Window {
         }
         if (!anyTick) {
             for (int ti = 0; ti < this.DynamicSlots.Count; ti = ti + 1) {
-                Node tn = this.DynamicSlots[ti];
-                if (tn.Kind == NodeKind.Custom) {
+                Node? tn = this.DynamicSlots[ti];
+                if (tn != null && tn.Kind == NodeKind.Custom) {
                     CustomWidget? tcw = tn.Widget;
                     if (tcw != null && tcw.WantsTick) { anyTick = true; break; }
                 }
@@ -431,6 +456,7 @@ public partial class Window {
             PaintContext layerCtx = new PaintContext(pkt.Cmds);
             Layer.EmitAll(this, this.ActiveLayers, layerCtx, pkt.Hits, pkt, this.Theme, s, this.FocusedSlot);
         }
+        pkt.ResolveNativeChildAirspace();
         WindowRuntime.PublishFrame(this.WindowId, pkt);
     }
 
@@ -510,8 +536,8 @@ public partial class Window {
             }
         }
         for (int i = 0; i < this.DynamicSlots.Count; i = i + 1) {
-            Node n = this.DynamicSlots[i];
-            if (n.Kind == NodeKind.Custom) {
+            Node? n = this.DynamicSlots[i];
+            if (n != null && n.Kind == NodeKind.Custom) {
                 CustomWidget? cw = n.Widget;
                 if (cw != null && cw.WantsTick) {
                     try { if (cw.OnTick(nowMs, deltaMs)) { dirty = true; } }
@@ -547,6 +573,7 @@ public partial class Window {
             PaintContext layerCtx = new PaintContext(pkt.Cmds);
             Layer.EmitAll(this, this.ActiveLayers, layerCtx, pkt.Hits, pkt, this.Theme, s, this.FocusedSlot);
         }
+        pkt.ResolveNativeChildAirspace();
         WindowRuntime.PublishFrame(this.WindowId, pkt);
     }
 
@@ -608,6 +635,7 @@ public partial class Window {
         Theme? cssTheme = ThemeRegistry.Resolve(name);
         if (cssTheme == null) { cssTheme = this.ResolveCssTheme(name); }
         if (cssTheme == null) { cssTheme = WindowRuntime.ResolveRootCssTheme(name); }
+        if (cssTheme == null) { cssTheme = BuiltinThemes.Resolve(name); }
         this.Theme = cssTheme != null ? cssTheme : new Theme();
         this.ActiveThemeKey = name;
         if (!this.Closed) {

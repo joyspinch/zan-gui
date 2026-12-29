@@ -63,7 +63,7 @@ public static class GuiViewGen {
             namesList.Add(rootName);
             string assigns = GuiViewGen.EmitThemeAssignments("t", bundle.RootTokens, "            ");
             blocks.Add(
-                "        if (k == \"default\" || k == \"obsidian\" || k == \"" + GuiViewGen.ZanEscape(rootName.ToLower()) + "\") {\n" +
+                "        if (k == \"default\" || k == \"obsidian\" || k == \"dark\" || k == \"" + GuiViewGen.ZanEscape(rootName.ToLower()) + "\") {\n" +
                 "            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }"
             );
         }
@@ -82,6 +82,9 @@ public static class GuiViewGen {
                 namesList.Add(displayName);
             }
             string cond = "k == \"" + GuiViewGen.ZanEscape(key.ToLower()) + "\"";
+            if (key.ToLower() == "porcelain") {
+                cond = cond + " || k == \"light\"";
+            }
             if (displayName.ToLower() != key.ToLower()) {
                 cond = cond + " || k == \"" + GuiViewGen.ZanEscape(displayName.ToLower()) + "\"";
             }
@@ -113,6 +116,81 @@ public static class GuiViewGen {
                "        if (name == null) { return null; }\n        string k = name.ToLower();\n" +
                blocksStr.ToString() +
                "\n        return null;\n    }\n";
+    }
+
+    private static string GenerateBuiltinThemes(CssBundle bundle) {
+        List<string> blocks = new List<string>();
+        List<string> keysList = new List<string>();
+        List<string> namesList = new List<string>();
+
+        PropVal? rootNamePv = bundle.RootTokens.Get("Name");
+        string rootName = rootNamePv != null ? rootNamePv.StrVal : "极夜";
+        if (bundle.RootTokens.Count() > 0) {
+            keysList.Add("obsidian");
+            namesList.Add(rootName);
+            string assigns = GuiViewGen.EmitThemeAssignments("t", bundle.RootTokens, "            ");
+            blocks.Add(
+                "        if (k == \"default\" || k == \"obsidian\" || k == \"dark\" || k == \"" + GuiViewGen.ZanEscape(rootName.ToLower()) + "\") {\n" +
+                "            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }"
+            );
+        }
+
+        for (int i = 0; i < bundle.ThemeOrder.Count; i = i + 1) {
+            string key = bundle.ThemeOrder[i];
+            if (!bundle.NamedThemes.ContainsKey(key)) { continue; }
+            PropMap tokens = bundle.NamedThemes[key].Clone();
+            PropVal? namePv = tokens.Get("Name");
+            string displayName = namePv != null ? namePv.StrVal : key;
+            PropVal? listedPv = tokens.Get("_listed");
+            bool listed = listedPv == null || listedPv.BoolVal;
+            tokens.Remove("_listed");
+            if (listed) {
+                keysList.Add(key);
+                namesList.Add(displayName);
+            }
+            string cond = "k == \"" + GuiViewGen.ZanEscape(key.ToLower()) + "\"";
+            if (key.ToLower() == "porcelain") {
+                cond = cond + " || k == \"light\"";
+            }
+            if (displayName.ToLower() != key.ToLower()) {
+                cond = cond + " || k == \"" + GuiViewGen.ZanEscape(displayName.ToLower()) + "\"";
+            }
+            string assigns = GuiViewGen.EmitThemeAssignments("t", tokens, "            ");
+            blocks.Add("        if (" + cond + ") {\n            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }");
+        }
+
+        StringBuilder keysLit = new StringBuilder();
+        for (int i = 0; i < keysList.Count; i = i + 1) {
+            if (i > 0) { keysLit.Append(", "); }
+            keysLit.Append("\"" + GuiViewGen.ZanEscape(keysList[i]) + "\"");
+        }
+        StringBuilder namesLit = new StringBuilder();
+        for (int i = 0; i < namesList.Count; i = i + 1) {
+            if (i > 0) { namesLit.Append(", "); }
+            namesLit.Append("\"" + GuiViewGen.ZanEscape(namesList[i]) + "\"");
+        }
+        StringBuilder blocksStr = new StringBuilder();
+        for (int i = 0; i < blocks.Count; i = i + 1) {
+            if (i > 0) { blocksStr.Append("\n"); }
+            blocksStr.Append(blocks[i]);
+        }
+
+        return "// 自动生成文件（由 zan-gui-gen --builtin-themes 从 src/Zan/Gui/Themes/theme.css 编译），请勿手动修改。\n" +
+               "namespace Zan.Gui;\n\n" +
+               "public static class BuiltinThemes {\n" +
+               "    public static string[] Keys() {\n" +
+               "        return new string[] { " + keysLit.ToString() + " };\n" +
+               "    }\n\n" +
+               "    public static string[] Names() {\n" +
+               "        return new string[] { " + namesLit.ToString() + " };\n" +
+               "    }\n\n" +
+               "    public static Theme? Resolve(string name) {\n" +
+               "        if (name == null) { return null; }\n" +
+               "        string k = name.ToLower();\n" +
+               blocksStr.ToString() + "\n" +
+               "        return null;\n" +
+               "    }\n" +
+               "}\n";
     }
 
     private static void EmitNodeStyleLines(int sid, PropMap merged, List<string> bindLines) {
@@ -967,6 +1045,19 @@ public static class GuiViewGen {
         // zanc PackageGeneratorRunner protocol: --generate auto <metaPath> <genOutPath>
         if (args.Length >= 4 && args[0] == "--generate") {
             return GuiViewGen.RunAutoGenerator(args[2], args[3]);
+        }
+        if (args.Length >= 2 && args[0] == "--builtin-themes") {
+            string guiRootBt = GuiViewGen.ResolveGuiRoot();
+            CssBundle btBundle = new CssBundle();
+            if (guiRootBt.Length > 0) {
+                btBundle.LoadFile(Path.Combine(guiRootBt, "src/Zan/Gui/Themes/theme.css"));
+            }
+            string btOut = Path.GetFullPath(args[1]);
+            string? btDir = Path.GetDirectoryName(btOut);
+            if (btDir != null && btDir.Length > 0 && !Directory.Exists(btDir)) { Directory.CreateDirectory(btDir); }
+            File.WriteAllText(btOut, GuiViewGen.GenerateBuiltinThemes(btBundle));
+            Console.WriteLine("Generated " + btOut);
+            return 0;
         }
 
         List<string> posArgs = new List<string>();
