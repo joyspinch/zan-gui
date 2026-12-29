@@ -1,0 +1,236 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+
+namespace Zan.Gui.Tests;
+
+// CSS 标准语义布局与主题回归测试：
+// 1. Column Flex 无 80px 硬编码保底 + MinHeightPx/MaxHeightPx + WidthPct/HeightPct 单次计算 + padding:0 不被覆盖
+// 2. Row 按比例 flex-shrink（非均分）+ shrink-0 保宽 + AlignItems stretch(4) vs start/center/end + Margin 外盒对齐
+// 3. Overflow hidden/visible 禁止自动滚动与滚动条占位，auto/scroll 仅占 6px
+// 4. Grid 任意轨道（px/fr/repeat/minmax）、row-gap/column-gap 与 grid-column: span N
+// 5. Theme 桌面紧凑密度 Token 对齐
+internal static class CssLayoutRegressionTest {
+    private static bool TestColumnFlexAndSizing() {
+        // 1a. Flex>0 在剩余空间为 0 时不应强制 80px 保底
+        Node col = new Node(NodeKind.Column);
+        Node fixedTop = new Node(NodeKind.Column);
+        fixedTop.FixedHeight = 100;
+        Node flexBody = new Node(NodeKind.Column);
+        flexBody.Flex = 1;
+        col.Add(fixedTop);
+        col.Add(flexBody);
+        LayoutEngine.Layout(col, 0, 0, 300, 100, 100);
+        if (fixedTop.H != 100 || flexBody.H != 0) {
+            Console.WriteLine("FAIL TestColumnFlexAndSizing 1a: fixedH=" + fixedTop.H.ToString() + " flexH=" + flexBody.H.ToString());
+            return false;
+        }
+
+        // 1b. Flex>0 遵守 MinHeightPx / MaxHeightPx
+        Node col2 = new Node(NodeKind.Column);
+        Node flexClamped = new Node(NodeKind.Column);
+        flexClamped.Flex = 1;
+        NodeStyle clampSt = new NodeStyle(); clampSt.MinHeightPx = 40; clampSt.MaxHeightPx = 120;
+        flexClamped.Style = clampSt;
+        col2.Add(flexClamped);
+        LayoutEngine.Layout(col2, 0, 0, 300, 200, 100);
+        if (flexClamped.H != 120) {
+            Console.WriteLine("FAIL TestColumnFlexAndSizing 1b max: got " + flexClamped.H.ToString());
+            return false;
+        }
+        LayoutEngine.Layout(col2, 0, 0, 300, 20, 100);
+        if (flexClamped.H != 40) {
+            Console.WriteLine("FAIL TestColumnFlexAndSizing 1b min: got " + flexClamped.H.ToString());
+            return false;
+        }
+
+        // 1c. WidthPct / HeightPct 单次计算（不二次叠乘）
+        Node colPct = new Node(NodeKind.Column);
+        Node boxPct = new Node(NodeKind.Column);
+        NodeStyle pctSt = new NodeStyle(); pctSt.WidthPct = 50; pctSt.HeightPct = 50;
+        boxPct.Style = pctSt;
+        colPct.Add(boxPct);
+        LayoutEngine.Layout(colPct, 0, 0, 400, 200, 100);
+        if (boxPct.W != 200 || boxPct.H != 100) {
+            Console.WriteLine("FAIL TestColumnFlexAndSizing 1c pct: W=" + boxPct.W.ToString() + " H=" + boxPct.H.ToString());
+            return false;
+        }
+
+        // 1d. 显式 padding: 0 不被 Collapse 默认内边距覆盖
+        Node collapse = new Node(NodeKind.Collapse);
+        collapse.Expanded = true;
+        NodeStyle padZero = new NodeStyle();
+        padZero.PadTop = 0; padZero.PadRight = 0; padZero.PadBottom = 0; padZero.PadLeft = 0;
+        collapse.Style = padZero;
+        Node inner = new Node(NodeKind.Column);
+        inner.FixedHeight = 20;
+        collapse.Add(inner);
+        LayoutEngine.Layout(collapse, 0, 0, 200, 100, 100);
+        if (inner.X != 0 || inner.W != 200) {
+            Console.WriteLine("FAIL TestColumnFlexAndSizing 1d pad0: X=" + inner.X.ToString() + " W=" + inner.W.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TestRowShrinkAlignAndMargin() {
+        // 2a. Row 溢出按比例收缩 + shrink-0 保宽
+        Node row = new Node(NodeKind.Row);
+        row.Gap = 0;
+        Node a = new Node(NodeKind.Column);
+        a.FixedHeight = 30;
+        NodeStyle aSt = new NodeStyle(); aSt.WidthPx = 200; aSt.NoShrink = true; a.Style = aSt;
+        Node b = new Node(NodeKind.Column);
+        b.FixedHeight = 30;
+        NodeStyle bSt = new NodeStyle(); bSt.WidthPx = 200; b.Style = bSt;
+        row.Add(a); row.Add(b);
+        LayoutEngine.Layout(row, 0, 0, 300, 60, 100);
+        if (a.W != 200 || b.W != 100) {
+            Console.WriteLine("FAIL TestRowShrinkAlignAndMargin 2a noShrink: a.W=" + a.W.ToString() + " b.W=" + b.W.ToString());
+            return false;
+        }
+
+        // 2b. 双方都可收缩时按原宽比例收缩（200 vs 400 在 300px 中 -> 100 vs 200，非均分 150 vs 150）
+        Node row2 = new Node(NodeKind.Row);
+        row2.Gap = 0;
+        Node p = new Node(NodeKind.Column);
+        p.FixedHeight = 30;
+        NodeStyle pSt = new NodeStyle(); pSt.WidthPx = 200; p.Style = pSt;
+        Node q = new Node(NodeKind.Column);
+        q.FixedHeight = 30;
+        NodeStyle qSt = new NodeStyle(); qSt.WidthPx = 400; q.Style = qSt;
+        row2.Add(p); row2.Add(q);
+        LayoutEngine.Layout(row2, 0, 0, 300, 60, 100);
+        if (p.W != 100 || q.W != 200) {
+            Console.WriteLine("FAIL TestRowShrinkAlignAndMargin 2b propShrink: p.W=" + p.W.ToString() + " q.W=" + q.W.ToString());
+            return false;
+        }
+
+        // 2c. AlignItems = 4 (stretch) 拉伸交叉轴，AlignItems = 3 (end) 含 margin 外盒贴底
+        Node rowStretch = new Node(NodeKind.Row);
+        NodeStyle stStretch = new NodeStyle(); stStretch.AlignItems = 4; rowStretch.Style = stStretch;
+        Node sChild = new Node(NodeKind.Column);
+        NodeStyle scSt = new NodeStyle(); scSt.WidthPx = 80; sChild.Style = scSt;
+        rowStretch.Add(sChild);
+        LayoutEngine.Layout(rowStretch, 0, 0, 300, 80, 100);
+        if (sChild.H != 80) {
+            Console.WriteLine("FAIL TestRowShrinkAlignAndMargin 2c stretch: H=" + sChild.H.ToString());
+            return false;
+        }
+
+        Node rowEnd = new Node(NodeKind.Row);
+        NodeStyle stEnd = new NodeStyle(); stEnd.AlignItems = 3; rowEnd.Style = stEnd;
+        Node eChild = new Node(NodeKind.Column);
+        eChild.FixedHeight = 20;
+        NodeStyle ecSt = new NodeStyle(); ecSt.WidthPx = 80; ecSt.MarginBottom = 10; eChild.Style = ecSt;
+        rowEnd.Add(eChild);
+        LayoutEngine.Layout(rowEnd, 0, 0, 300, 80, 100);
+        // 80 - (20 + 10) = 50
+        if (eChild.Y != 50) {
+            Console.WriteLine("FAIL TestRowShrinkAlignAndMargin 2c marginEnd: Y=" + eChild.Y.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TestOverflowScrollSemantics() {
+        // 3a. overflow: hidden 不预留滚动条宽度且 ClampScroll 锁 0
+        Node colHidden = new Node(NodeKind.Column);
+        NodeStyle hidSt = new NodeStyle(); hidSt.OverflowHidden = true; hidSt.OverflowMode = 2;
+        colHidden.Style = hidSt;
+        Node tall = new Node(NodeKind.Column);
+        tall.FixedHeight = 300;
+        colHidden.Add(tall);
+        LayoutEngine.Layout(colHidden, 0, 0, 200, 100, 100);
+        colHidden.ScrollY = 50;
+        NodeMeasure.ClampScroll(colHidden, 100);
+        if (tall.W != 200 || colHidden.ScrollY != 0) {
+            Console.WriteLine("FAIL TestOverflowScrollSemantics 3a hidden: tall.W=" + tall.W.ToString() + " scrollY=" + colHidden.ScrollY.ToString());
+            return false;
+        }
+
+        // 3b. overflow: auto 溢出时仅预留 6px 滚动条且允许滚动
+        Node colAuto = new Node(NodeKind.Column);
+        NodeStyle autoSt = new NodeStyle(); autoSt.OverflowMode = 3;
+        colAuto.Style = autoSt;
+        Node tall2 = new Node(NodeKind.Column);
+        tall2.FixedHeight = 300;
+        colAuto.Add(tall2);
+        LayoutEngine.Layout(colAuto, 0, 0, 200, 100, 100);
+        colAuto.ScrollY = 50;
+        NodeMeasure.ClampScroll(colAuto, 100);
+        if (tall2.W != 194 || colAuto.ScrollY != 50) {
+            Console.WriteLine("FAIL TestOverflowScrollSemantics 3b auto: tall2.W=" + tall2.W.ToString() + " scrollY=" + colAuto.ScrollY.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TestGridTracksAndSpan() {
+        // 4a. GridTemplateCols = "100px 1fr 2fr", ColGap=10, RowGap=20
+        Node grid = new Node(NodeKind.Grid);
+        NodeStyle gSt = new NodeStyle();
+        gSt.GridTemplateCols = "100px 1fr 2fr";
+        gSt.ColGap = 10;
+        gSt.RowGap = 20;
+        gSt.OverflowMode = 1;
+        grid.Style = gSt;
+        Node c0 = new Node(NodeKind.Column); c0.FixedHeight = 30;
+        Node c1 = new Node(NodeKind.Column); c1.FixedHeight = 30;
+        Node c2 = new Node(NodeKind.Column); c2.FixedHeight = 30;
+        Node c3 = new Node(NodeKind.Column); c3.FixedHeight = 30;
+        NodeStyle s3 = new NodeStyle(); s3.GridColSpan = 2; c3.Style = s3;
+        grid.Add(c0); grid.Add(c1); grid.Add(c2); grid.Add(c3);
+        // 420 - 2*10 = 400; 400 - 100 = 300 -> 1fr=100, 2fr=200
+        LayoutEngine.Layout(grid, 0, 0, 420, 200, 100);
+        if (c0.W != 100 || c1.W != 100 || c2.W != 200 || c1.X != 110 || c2.X != 220) {
+            Console.WriteLine("FAIL TestGridTracksAndSpan 4a tracks: c0.W=" + c0.W.ToString() + " c1.W=" + c1.W.ToString() + " c2.W=" + c2.W.ToString());
+            return false;
+        }
+        // c3 spans col0 + col1 + colGap = 100 + 100 + 10 = 210, Y = 30 + 20 = 50
+        if (c3.W != 210 || c3.Y != 50) {
+            Console.WriteLine("FAIL TestGridTracksAndSpan 4a span: c3.W=" + c3.W.ToString() + " c3.Y=" + c3.Y.ToString());
+            return false;
+        }
+
+        // 4b. minmax(120px, 1fr) 1fr
+        Node gridMm = new Node(NodeKind.Grid);
+        NodeStyle mmSt = new NodeStyle();
+        mmSt.GridTemplateCols = "minmax(120px, 1fr) 1fr";
+        mmSt.ColGap = 0;
+        mmSt.OverflowMode = 1;
+        gridMm.Style = mmSt;
+        Node m0 = new Node(NodeKind.Column); m0.FixedHeight = 24;
+        Node m1 = new Node(NodeKind.Column); m1.FixedHeight = 24;
+        gridMm.Add(m0); gridMm.Add(m1);
+        LayoutEngine.Layout(gridMm, 0, 0, 200, 100, 100);
+        if (m0.W < 120) {
+            Console.WriteLine("FAIL TestGridTracksAndSpan 4b minmax: m0.W=" + m0.W.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TestThemeDensityTokens() {
+        Theme th = new Theme();
+        if (th.ControlHSm != 26 || th.ControlHMd != 32 || th.ControlHLg != 38 || th.TitleBarH != 36 || th.FontSizeMd != 13 || th.Radius != 8) {
+            Console.WriteLine("FAIL TestThemeDensityTokens theme mismatch");
+            return false;
+        }
+        if (NodeMeasure.ThemeControlH("sm") != 26 || NodeMeasure.ThemeControlH("md") != 32 || NodeMeasure.ThemeControlH("lg") != 38) {
+            Console.WriteLine("FAIL TestThemeDensityTokens NodeMeasure mismatch");
+            return false;
+        }
+        return true;
+    }
+
+    internal static bool Run() {
+        if (!TestColumnFlexAndSizing()) { return false; }
+        if (!TestRowShrinkAlignAndMargin()) { return false; }
+        if (!TestOverflowScrollSemantics()) { return false; }
+        if (!TestGridTracksAndSpan()) { return false; }
+        if (!TestThemeDensityTokens()) { return false; }
+        Console.WriteLine("PASS: CssLayoutRegressionTest (ColumnFlex+Pct+Pad0+RowShrink+Stretch+Margin+Overflow+GridTracksSpan+ThemeDensity=OK)");
+        return true;
+    }
+}

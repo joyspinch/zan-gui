@@ -11,10 +11,10 @@ internal static class NodeMeasure {
     internal static int ThemeControlH(string size) {
         Theme? th = NodeMeasure.ActiveTheme;
         if (th != null) { return th.ResolveControlH(size); }
-        if (size == "xs") { return 26; }
-        if (size == "sm") { return 30; }
-        if (size == "lg") { return 42; }
-        return 36;
+        if (size == "xs") { return 22; }
+        if (size == "sm") { return 26; }
+        if (size == "lg") { return 38; }
+        return 32;
     }
 
     internal static int ThemeControlFont(string size) {
@@ -22,7 +22,7 @@ internal static class NodeMeasure {
         if (th != null) { return th.ResolveControlFontSize(size); }
         if (size == "xs") { return 11; }
         if (size == "sm") { return 12; }
-        if (size == "lg") { return 15; }
+        if (size == "lg") { return 14; }
         return 13;
     }
 
@@ -37,7 +37,7 @@ internal static class NodeMeasure {
     internal static int ThemeListRowH(int baseLogicalPx, int scale) {
         int s = scale > 0 ? scale : 100;
         int sm = NodeMeasure.ThemeControlH("sm");
-        int h = sm > 0 ? (baseLogicalPx + sm - 30) : baseLogicalPx;
+        int h = sm > 0 ? (baseLogicalPx + sm - 26) : baseLogicalPx;
         if (h < 22) { h = 22; }
         return h * s / 100;
     }
@@ -60,8 +60,165 @@ internal static class NodeMeasure {
             if (ch >= '0' && ch <= '9') { c = c * 10 + ((int)ch - (int)'0'); }
         }
         if (c < 1) { c = 2; }
-        if (c > 8) { c = 8; }
+        if (c > 12) { c = 12; }
         return c;
+    }
+
+    private static int ParseScaledInt(string s, int mul) {
+        if (s == null) { return 0; }
+        string t = s.Trim();
+        int i = 0;
+        int intPart = 0;
+        bool hasDigit = false;
+        while (i < t.Length && t[i] >= '0' && t[i] <= '9') {
+            intPart = intPart * 10 + ((int)t[i] - (int)'0');
+            hasDigit = true;
+            i = i + 1;
+        }
+        int res = intPart * mul;
+        if (i < t.Length && t[i] == '.') {
+            i = i + 1;
+            int div = 10;
+            while (i < t.Length && t[i] >= '0' && t[i] <= '9' && div <= mul * 10) {
+                int d = (int)t[i] - (int)'0';
+                res = res + d * mul / div;
+                div = div * 10;
+                hasDigit = true;
+                i = i + 1;
+            }
+        }
+        return hasDigit ? res : 0;
+    }
+
+    private static List<string> SplitGridTracks(string raw) {
+        List<string> toks = new List<string>();
+        if (raw == null || raw == "") { return toks; }
+        int n = raw.Length;
+        int i = 0;
+        while (i < n) {
+            while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r')) { i = i + 1; }
+            if (i >= n) { break; }
+            int start = i;
+            int depth = 0;
+            while (i < n) {
+                char c = raw[i];
+                if (c == '(') { depth = depth + 1; }
+                else if (c == ')' && depth > 0) { depth = depth - 1; }
+                else if (depth == 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) { break; }
+                i = i + 1;
+            }
+            string tok = raw.Substring(start, i - start).Trim();
+            if (tok.Length == 0) { continue; }
+            string low = tok.ToLower();
+            if (low.StartsWith("repeat(") && low.EndsWith(")")) {
+                string inner = tok.Substring(7, tok.Length - 8).Trim();
+                int comma = inner.IndexOf(',');
+                if (comma > 0) {
+                    int cnt = NodeMeasure.ParseScaledInt(inner.Substring(0, comma), 1);
+                    if (cnt < 1) { cnt = 1; }
+                    if (cnt > 12) { cnt = 12; }
+                    string pat = inner.Substring(comma + 1, inner.Length - comma - 1).Trim();
+                    List<string> sub = NodeMeasure.SplitGridTracks(pat);
+                    for (int r = 0; r < cnt; r = r + 1) {
+                        for (int si = 0; si < sub.Count; si = si + 1) {
+                            toks.Add(sub[si]);
+                        }
+                    }
+                    continue;
+                }
+            }
+            toks.Add(tok);
+        }
+        return toks;
+    }
+
+    // 解析标准 CSS grid-template-columns 轨道（px / % / fr / auto / repeat() / minmax()），无模板时退回等分列数。
+    internal static List<int> ResolveGridColWidths(Node node, int gridW, int colGapPx, int scale) {
+        List<int> widths = new List<int>();
+        NodeStyle? st = node.Style;
+        string tpl = (st != null && st.GridTemplateCols != null) ? st.GridTemplateCols.Trim() : "";
+        List<string> tracks = tpl.Length > 0 ? NodeMeasure.SplitGridTracks(tpl) : new List<string>();
+        if (tracks.Count == 0) {
+            int cols = NodeMeasure.ParseGridCols(node);
+            int avail = gridW - colGapPx * (cols - 1);
+            if (avail < cols * 10) { avail = cols * 10; }
+            int cellW = avail / cols;
+            int used = 0;
+            for (int c = 0; c < cols; c = c + 1) {
+                int cw = (c + 1 == cols) ? (avail - used) : cellW;
+                widths.Add(cw);
+                used = used + cw;
+            }
+            return widths;
+        }
+        int n = tracks.Count;
+        int[] fixedPx = new int[n];
+        int[] frUnits = new int[n];
+        int[] minPx = new int[n];
+        int availW = gridW - colGapPx * (n - 1);
+        if (availW < 0) { availW = 0; }
+        int fixedSum = 0;
+        int frSum = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            string tk = tracks[i].Trim().ToLower();
+            if (tk.StartsWith("minmax(") && tk.EndsWith(")")) {
+                string inner = tk.Substring(7, tk.Length - 8);
+                int comma = inner.IndexOf(',');
+                if (comma > 0) {
+                    string lo = inner.Substring(0, comma).Trim();
+                    string hi = inner.Substring(comma + 1, inner.Length - comma - 1).Trim();
+                    if (lo.EndsWith("px")) { minPx[i] = NodeMeasure.ParseScaledInt(lo, 1) * scale / 100; }
+                    tk = hi;
+                }
+            }
+            if (tk.EndsWith("fr")) {
+                int fr = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 100);
+                if (fr <= 0) { fr = 100; }
+                frUnits[i] = fr;
+                frSum = frSum + fr;
+            } else if (tk.EndsWith("%")) {
+                int pct = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 1), 1);
+                int px = availW * pct / 100;
+                if (px < minPx[i]) { px = minPx[i]; }
+                fixedPx[i] = px;
+                fixedSum = fixedSum + px;
+            } else if (tk.EndsWith("px")) {
+                int px = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 1) * scale / 100;
+                if (px < minPx[i]) { px = minPx[i]; }
+                fixedPx[i] = px;
+                fixedSum = fixedSum + px;
+            } else if (tk == "auto") {
+                frUnits[i] = 100;
+                frSum = frSum + 100;
+            } else {
+                int px = NodeMeasure.ParseScaledInt(tk, 1) * scale / 100;
+                if (px > 0) {
+                    fixedPx[i] = px;
+                    fixedSum = fixedSum + px;
+                } else {
+                    frUnits[i] = 100;
+                    frSum = frSum + 100;
+                }
+            }
+        }
+        int rem = availW - fixedSum;
+        if (rem < 0) { rem = 0; }
+        int lastFrIdx = -1;
+        for (int i = 0; i < n; i = i + 1) {
+            if (frUnits[i] > 0) { lastFrIdx = i; }
+        }
+        int frUsed = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int cw = fixedPx[i];
+            if (frUnits[i] > 0 && frSum > 0) {
+                cw = (i == lastFrIdx) ? (rem - frUsed) : (rem * frUnits[i] / frSum);
+                if (cw < minPx[i]) { cw = minPx[i]; }
+                frUsed = frUsed + cw;
+            }
+            if (cw < 0) { cw = 0; }
+            widths.Add(cw);
+        }
+        return widths;
     }
 
     internal static int TextFontSize(Node node, int s) {
@@ -112,7 +269,10 @@ internal static class NodeMeasure {
             return w > minW ? w : minW;
         }
         NodeKind ek = node.EffectiveKind();
-        if (ek == NodeKind.Row) {
+        bool isRowDir = ek == NodeKind.Row || ((ek == NodeKind.Column || ek == NodeKind.Card) && node.Style != null && node.Style.FlexDirection == 1);
+        bool isColDir = (ek == NodeKind.Column || ek == NodeKind.Card) && !isRowDir;
+        if (ek == NodeKind.Row && node.Style != null && node.Style.FlexDirection == 2) { isRowDir = false; isColDir = true; }
+        if (isRowDir) {
             int padL = (node.Style != null && node.Style.PadLeft >= 0) ? node.Style.PadLeft : node.Padding;
             int padR = (node.Style != null && node.Style.PadRight >= 0) ? node.Style.PadRight : node.Padding;
             int sumW = (padL + padR) * s / 100;
@@ -128,7 +288,7 @@ internal static class NodeMeasure {
             if (visCount == 0 && node.IsCompositeHost) { return 64 * s / 100; }
             return sumW;
         }
-        if (ek == NodeKind.Column || ek == NodeKind.Card) {
+        if (isColDir) {
             if (node.Children.Count > 0) {
                 int padL = (node.Style != null && node.Style.PadLeft >= 0) ? node.Style.PadLeft : node.Padding;
                 int padR = (node.Style != null && node.Style.PadRight >= 0) ? node.Style.PadRight : node.Padding;
@@ -259,25 +419,53 @@ internal static class NodeMeasure {
     }
 
     internal static int MeasureGridHeight(Node node, int maxWidthPx, int scale) {
-        int cols = NodeMeasure.ParseGridCols(node);
-        int p = node.Padding * scale / 100;
-        int g = node.Gap * scale / 100;
-        int innerW = maxWidthPx - p * 2;
-        int cellW = cols > 0 ? (innerW - g * (cols - 1)) / cols : innerW;
-        if (cellW < 20) { cellW = 80 * scale / 100; }
-        int totalH = p * 2;
-        int rowCount = (node.Children.Count + cols - 1) / cols;
-        for (int r = 0; r < rowCount; r = r + 1) {
-            int maxRowH = 0;
-            for (int c = 0; c < cols; c = c + 1) {
-                int idx = r * cols + c;
-                if (idx >= node.Children.Count) { break; }
-                int ch = node.Children[idx].MeasureHeight(cellW, scale);
-                if (ch > maxRowH) { maxRowH = ch; }
+        NodeStyle? st = node.Style;
+        int padT = (st != null && st.PadTop >= 0) ? (st.PadTop * scale / 100) : (node.Padding * scale / 100);
+        int padR = (st != null && st.PadRight >= 0) ? (st.PadRight * scale / 100) : (node.Padding * scale / 100);
+        int padB = (st != null && st.PadBottom >= 0) ? (st.PadBottom * scale / 100) : (node.Padding * scale / 100);
+        int padL = (st != null && st.PadLeft >= 0) ? (st.PadLeft * scale / 100) : (node.Padding * scale / 100);
+        int rowGap = (st != null && st.RowGap >= 0) ? (st.RowGap * scale / 100) : (node.Gap * scale / 100);
+        int colGap = (st != null && st.ColGap >= 0) ? (st.ColGap * scale / 100) : (node.Gap * scale / 100);
+        int innerW = maxWidthPx - padL - padR;
+        if (innerW < 20) { innerW = 200 * scale / 100; }
+        List<int> colWs = NodeMeasure.ResolveGridColWidths(node, innerW, colGap, scale);
+        int cols = colWs.Count;
+        if (cols < 1) { return padT + padB; }
+        int totalH = padT + padB;
+        int curCol = 0;
+        int curRowH = 0;
+        int rowCount = 0;
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            Node ch = node.Children[i];
+            if (!ch.Visible || (ch.Style != null && ch.Style.Hidden)) { continue; }
+            int span = (ch.Style != null && ch.Style.GridColSpan > 1) ? ch.Style.GridColSpan : 1;
+            if (span > cols) { span = cols; }
+            if (curCol > 0 && curCol + span > cols) {
+                totalH = totalH + curRowH;
+                rowCount = rowCount + 1;
+                curCol = 0;
+                curRowH = 0;
             }
-            totalH = totalH + maxRowH;
-            if (r + 1 < rowCount) { totalH = totalH + g; }
+            int spanW = 0;
+            for (int k = 0; k < span && curCol + k < cols; k = k + 1) {
+                spanW = spanW + colWs[curCol + k];
+                if (k > 0) { spanW = spanW + colGap; }
+            }
+            int itemH = ch.MeasureHeight(spanW, scale);
+            if (itemH > curRowH) { curRowH = itemH; }
+            curCol = curCol + span;
+            if (curCol >= cols) {
+                totalH = totalH + curRowH;
+                rowCount = rowCount + 1;
+                curCol = 0;
+                curRowH = 0;
+            }
         }
+        if (curCol > 0) {
+            totalH = totalH + curRowH;
+            rowCount = rowCount + 1;
+        }
+        if (rowCount > 1) { totalH = totalH + rowGap * (rowCount - 1); }
         return totalH;
     }
 
@@ -337,10 +525,16 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Collapse) {
             int hdrH = NodeMeasure.ThemeControlH("sm") * scale / 100;
             if (!node.Expanded) { return hdrH; }
-            int pad = (node.Padding > 0 ? node.Padding : 10) * scale / 100;
+            NodeStyle? cst = node.Style;
+            bool hasExplicitPad = cst != null && (cst.PadTop >= 0 || cst.PadRight >= 0 || cst.PadBottom >= 0 || cst.PadLeft >= 0);
+            int defPad = (node.Padding > 0 || hasExplicitPad) ? node.Padding : 10;
+            int padT = (cst != null && cst.PadTop >= 0 ? cst.PadTop : defPad) * scale / 100;
+            int padR = (cst != null && cst.PadRight >= 0 ? cst.PadRight : defPad) * scale / 100;
+            int padB = (cst != null && cst.PadBottom >= 0 ? cst.PadBottom : defPad) * scale / 100;
+            int padL = (cst != null && cst.PadLeft >= 0 ? cst.PadLeft : defPad) * scale / 100;
             int g = node.Gap * scale / 100;
-            int total = hdrH + pad * 2;
-            int innerW = maxWidthPx - pad * 2;
+            int total = hdrH + padT + padB;
+            int innerW = maxWidthPx - padL - padR;
             int visC = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
                 Node ch = node.Children[i];
@@ -399,7 +593,9 @@ internal static class NodeMeasure {
             CustomWidget? cw = node.Widget;
             return cw != null ? cw.MeasureHeight(maxWidthPx, scale) : (68 * scale / 100);
         }
-        if (ek == NodeKind.Row || ek == NodeKind.Split) {
+        bool isRowH = ek == NodeKind.Row || ek == NodeKind.Split || ((ek == NodeKind.Column || ek == NodeKind.Card) && node.Style != null && node.Style.FlexDirection == 1);
+        if (ek == NodeKind.Row && node.Style != null && node.Style.FlexDirection == 2) { isRowH = false; }
+        if (isRowH) {
             int maxH = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
                 Node chNode = node.Children[i];
@@ -479,7 +675,12 @@ internal static class NodeMeasure {
             maxScroll = lineCount * lineH - viewH;
         } else if (node.Kind == NodeKind.Scroll || node.Kind == NodeKind.Wrap || node.Kind == NodeKind.Grid
             || node.Kind == NodeKind.Column || node.Kind == NodeKind.Card) {
-            maxScroll = node.ContentHeightPx - node.H;
+            NodeStyle? cst = node.Style;
+            if (node.Kind != NodeKind.Scroll && cst != null && (cst.OverflowHidden || cst.OverflowMode == 1 || cst.OverflowMode == 2)) {
+                maxScroll = 0;
+            } else {
+                maxScroll = node.ContentHeightPx - node.H;
+            }
         } else {
             return;
         }
