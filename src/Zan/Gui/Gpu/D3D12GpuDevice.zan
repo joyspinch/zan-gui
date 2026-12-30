@@ -21,20 +21,14 @@ public class D3D12GpuDevice : IGpuDevice {
     private long fenceValue;
     private nint rootSig;
     private nint pso;
-    private nint rtvHeap;
     private int rtvDescSize;
     private nint srvHeap;
     private nint atlasTex;
     private nint atlasUploadRes;
     private nint atlasUploadMapped;
     private bool atlasNeedsUpload;
-    private nint swapChain;
-    private nint backBuf0;
-    private nint backBuf1;
-    private int swapW;
-    private int swapH;
-    private int curBackIdx;
-    private nint attachedHwnd;
+    private Dictionary<nint, D3D12WindowSurface> windowSurfaces = new Dictionary<nint, D3D12WindowSurface>();
+    private D3D12WindowSurface? activeSurface;
     private nint quadUploadRes;
     private nint quadMappedPtr;
     private long quadGpuVa;
@@ -268,26 +262,18 @@ public class D3D12GpuDevice : IGpuDevice {
                 if (fnCA != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCA, this.d3dDevice, 0, iid, outPtr) == 0) {
                     this.cmdAlloc = Marshal.ReadIntPtr(outPtr, 0);
                 }
+                nint fnInc = D3D12GpuDevice.VtableFn(this.d3dDevice, 15);
+                if (fnInc != (nint)0) { this.rtvDescSize = NativeMemory.InvokeWithCC<int>("c", fnInc, this.d3dDevice, 2); }
                 nint hd = NativeMemory.Alloc(16);
                 if (hd != (nint)0) {
-                    // RTV heap (2 swapchain buffers)
-                    NativeMemory.Fill(hd, 0, 16);
-                    Marshal.WriteInt32(hd, 0, 2); // D3D12_DESCRIPTOR_HEAP_TYPE_RTV
-                    Marshal.WriteInt32(hd, 4, 2);
-                    D3D12GpuDevice.WriteGuid(iid, 0x8EFB471D, 0x616C, 0x4F49, 0x90, 0xF7, 0x12, 0x7B, 0xB7, 0x63, 0xFA, 0x51);
-                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                    nint fnHeap = D3D12GpuDevice.VtableFn(this.d3dDevice, 14);
-                    if (fnHeap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHeap, this.d3dDevice, hd, iid, outPtr) == 0) {
-                        this.rtvHeap = Marshal.ReadIntPtr(outPtr, 0);
-                        nint fnInc = D3D12GpuDevice.VtableFn(this.d3dDevice, 15);
-                        if (fnInc != (nint)0) { this.rtvDescSize = NativeMemory.InvokeWithCC<int>("c", fnInc, this.d3dDevice, 2); }
-                    }
                     // Shader-visible CBV_SRV_UAV heap (1 descriptor for 1024x1024 atlas texture at t1)
                     NativeMemory.Fill(hd, 0, 16);
                     Marshal.WriteInt32(hd, 0, 0); // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
                     Marshal.WriteInt32(hd, 4, 1);
                     Marshal.WriteInt32(hd, 8, 1); // D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                    D3D12GpuDevice.WriteGuid(iid, 0x8EFB471D, 0x616C, 0x4F49, 0x90, 0xF7, 0x12, 0x7B, 0xB7, 0x63, 0xFA, 0x51);
                     Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                    nint fnHeap = D3D12GpuDevice.VtableFn(this.d3dDevice, 14);
                     if (fnHeap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHeap, this.d3dDevice, hd, iid, outPtr) == 0) {
                         this.srvHeap = Marshal.ReadIntPtr(outPtr, 0);
                     }
@@ -575,22 +561,50 @@ public class D3D12GpuDevice : IGpuDevice {
         if (outRes != (nint)0) { NativeMemory.Free(outRes); }
     }
 
-    private void RebindSwapChainRtvs(nint iid, nint outSc) {
-        if (this.swapChain == (nint)0 || this.rtvHeap == (nint)0 || this.d3dDevice == (nint)0) { return; }
+    private nint CreateWindowRtvHeap(nint iid, nint outPtr) {
+        if (this.d3dDevice == (nint)0) { return (nint)0; }
+        nint hd = NativeMemory.Alloc(16);
+        if (hd == (nint)0) { return (nint)0; }
+        nint heap = (nint)0;
+        NativeMemory.Fill(hd, 0, 16);
+        Marshal.WriteInt32(hd, 0, 2); // D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+        Marshal.WriteInt32(hd, 4, 2); // 2 swapchain buffers
+        D3D12GpuDevice.WriteGuid(iid, 0x8EFB471D, 0x616C, 0x4F49, 0x90, 0xF7, 0x12, 0x7B, 0xB7, 0x63, 0xFA, 0x51);
+        Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+        nint fnHeap = D3D12GpuDevice.VtableFn(this.d3dDevice, 14);
+        if (fnHeap != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHeap, this.d3dDevice, hd, iid, outPtr) == 0) {
+            heap = Marshal.ReadIntPtr(outPtr, 0);
+        }
+        NativeMemory.Free(hd);
+        return heap;
+    }
+
+    private static void ReleaseSurface(D3D12WindowSurface ws) {
+        D3D12GpuDevice.ComRelease(ws.BackBuf0); ws.BackBuf0 = (nint)0;
+        D3D12GpuDevice.ComRelease(ws.BackBuf1); ws.BackBuf1 = (nint)0;
+        D3D12GpuDevice.ComRelease(ws.SwapChain); ws.SwapChain = (nint)0;
+        D3D12GpuDevice.ComRelease(ws.RtvHeap); ws.RtvHeap = (nint)0;
+        ws.Width = 0;
+        ws.Height = 0;
+        ws.CurBackIdx = 0;
+    }
+
+    private void RebindSwapChainRtvs(D3D12WindowSurface ws, nint iid, nint outSc) {
+        if (ws.SwapChain == (nint)0 || ws.RtvHeap == (nint)0 || this.d3dDevice == (nint)0) { return; }
         D3D12GpuDevice.WriteGuid(iid, 0x696442BE, 0xA72E, 0x4059, 0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD);
-        nint fnGetBuf = D3D12GpuDevice.VtableFn(this.swapChain, 9);
+        nint fnGetBuf = D3D12GpuDevice.VtableFn(ws.SwapChain, 9);
         nint fnRtv = D3D12GpuDevice.VtableFn(this.d3dDevice, 20);
         if (fnGetBuf == (nint)0 || fnRtv == (nint)0) { return; }
-        nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(this.rtvHeap);
+        nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(ws.RtvHeap);
         Marshal.WriteIntPtr(outSc, 0, (nint)0);
-        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, this.swapChain, 0, iid, outSc) == 0) {
-            this.backBuf0 = Marshal.ReadIntPtr(outSc, 0);
-            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, this.backBuf0, (nint)0, cpuStart);
+        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, ws.SwapChain, 0, iid, outSc) == 0) {
+            ws.BackBuf0 = Marshal.ReadIntPtr(outSc, 0);
+            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, ws.BackBuf0, (nint)0, cpuStart);
         }
         Marshal.WriteIntPtr(outSc, 0, (nint)0);
-        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, this.swapChain, 1, iid, outSc) == 0) {
-            this.backBuf1 = Marshal.ReadIntPtr(outSc, 0);
-            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, this.backBuf1, (nint)0, (nint)((long)cpuStart + (long)this.rtvDescSize));
+        if (NativeMemory.InvokeWithCC<int>("c", fnGetBuf, ws.SwapChain, 1, iid, outSc) == 0) {
+            ws.BackBuf1 = Marshal.ReadIntPtr(outSc, 0);
+            NativeMemory.InvokeWithCC<int>("c", fnRtv, this.d3dDevice, ws.BackBuf1, (nint)0, (nint)((long)cpuStart + (long)this.rtvDescSize));
         }
     }
 
@@ -598,49 +612,66 @@ public class D3D12GpuDevice : IGpuDevice {
         if ((long)hwnd < 4096L || this.dxgiFactory == (nint)0 || this.cmdQueue == (nint)0) { return; }
         int tw = widthPx > 0 ? widthPx : 800;
         int th = heightPx > 0 ? heightPx : 600;
-        if (this.attachedHwnd == hwnd && this.swapChain != (nint)0) {
-            if (tw != this.swapW || th != this.swapH) {
-                this.WaitGpuIdle();
-                D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
-                D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
-                nint fnResize = D3D12GpuDevice.VtableFn(this.swapChain, 13);
-                if (fnResize != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnResize, this.swapChain, 2, (uint)tw, (uint)th, 87, 0) == 0) {
-                    this.swapW = tw;
-                    this.swapH = th;
-                    this.curBackIdx = 0;
-                    nint iid = NativeMemory.Alloc(16);
-                    nint outSc = NativeMemory.Alloc(8);
-                    if (iid != (nint)0 && outSc != (nint)0) { this.RebindSwapChainRtvs(iid, outSc); }
-                    if (iid != (nint)0) { NativeMemory.Free(iid); }
-                    if (outSc != (nint)0) { NativeMemory.Free(outSc); }
+        if (this.windowSurfaces.ContainsKey(hwnd)) {
+            D3D12WindowSurface existing = this.windowSurfaces[hwnd];
+            this.activeSurface = existing;
+            if (existing.SwapChain != (nint)0) {
+                if (tw != existing.Width || th != existing.Height) {
+                    this.WaitGpuIdle();
+                    D3D12GpuDevice.ComRelease(existing.BackBuf0); existing.BackBuf0 = (nint)0;
+                    D3D12GpuDevice.ComRelease(existing.BackBuf1); existing.BackBuf1 = (nint)0;
+                    nint fnResize = D3D12GpuDevice.VtableFn(existing.SwapChain, 13);
+                    if (fnResize != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnResize, existing.SwapChain, 2, (uint)tw, (uint)th, 87, 0) == 0) {
+                        existing.Width = tw;
+                        existing.Height = th;
+                        existing.CurBackIdx = 0;
+                        nint iid = NativeMemory.Alloc(16);
+                        nint outSc = NativeMemory.Alloc(8);
+                        if (iid != (nint)0 && outSc != (nint)0) { this.RebindSwapChainRtvs(existing, iid, outSc); }
+                        if (iid != (nint)0) { NativeMemory.Free(iid); }
+                        if (outSc != (nint)0) { NativeMemory.Free(outSc); }
+                    }
                 }
+                return;
             }
-            return;
+            D3D12GpuDevice.ReleaseSurface(existing);
+            this.windowSurfaces.Remove(hwnd);
+            this.activeSurface = null;
         }
-        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
         nint desc = NativeMemory.Alloc(48);
         nint outSc2 = NativeMemory.Alloc(8);
         nint iid2 = NativeMemory.Alloc(16);
         if (desc != (nint)0 && outSc2 != (nint)0 && iid2 != (nint)0) {
-            NativeMemory.Fill(desc, 0, 48);
-            Marshal.WriteInt32(desc, 0, tw);
-            Marshal.WriteInt32(desc, 4, th);
-            Marshal.WriteInt32(desc, 8, 87);   // DXGI_FORMAT_B8G8R8A8_UNORM
-            Marshal.WriteInt32(desc, 16, 1);   // SampleDesc.Count = 1
-            Marshal.WriteInt32(desc, 24, 32);  // DXGI_USAGE_RENDER_TARGET_OUTPUT
-            Marshal.WriteInt32(desc, 28, 2);   // BufferCount = 2
-            Marshal.WriteInt32(desc, 36, 4);   // DXGI_SWAP_EFFECT_FLIP_DISCARD
-            Marshal.WriteIntPtr(outSc2, 0, (nint)0);
-            nint fnCreateSc = D3D12GpuDevice.VtableFn(this.dxgiFactory, 15);
-            if (fnCreateSc != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCreateSc, this.dxgiFactory, this.cmdQueue, hwnd, desc, (nint)0, (nint)0, outSc2) == 0) {
-                this.swapChain = Marshal.ReadIntPtr(outSc2, 0);
-                this.attachedHwnd = hwnd;
-                this.swapW = tw;
-                this.swapH = th;
-                this.curBackIdx = 0;
-                this.RebindSwapChainRtvs(iid2, outSc2);
+            nint rtvHeap = this.CreateWindowRtvHeap(iid2, outSc2);
+            if (rtvHeap != (nint)0) {
+                NativeMemory.Fill(desc, 0, 48);
+                Marshal.WriteInt32(desc, 0, tw);
+                Marshal.WriteInt32(desc, 4, th);
+                Marshal.WriteInt32(desc, 8, 87);   // DXGI_FORMAT_B8G8R8A8_UNORM
+                Marshal.WriteInt32(desc, 16, 1);   // SampleDesc.Count = 1
+                Marshal.WriteInt32(desc, 24, 32);  // DXGI_USAGE_RENDER_TARGET_OUTPUT
+                Marshal.WriteInt32(desc, 28, 2);   // BufferCount = 2
+                Marshal.WriteInt32(desc, 36, 4);   // DXGI_SWAP_EFFECT_FLIP_DISCARD
+                Marshal.WriteIntPtr(outSc2, 0, (nint)0);
+                nint fnCreateSc = D3D12GpuDevice.VtableFn(this.dxgiFactory, 15);
+                if (fnCreateSc != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnCreateSc, this.dxgiFactory, this.cmdQueue, hwnd, desc, (nint)0, (nint)0, outSc2) == 0) {
+                    nint sc = Marshal.ReadIntPtr(outSc2, 0);
+                    if (sc != (nint)0) {
+                        D3D12WindowSurface ws = new D3D12WindowSurface();
+                        ws.SwapChain = sc;
+                        ws.RtvHeap = rtvHeap;
+                        ws.Width = tw;
+                        ws.Height = th;
+                        ws.CurBackIdx = 0;
+                        this.RebindSwapChainRtvs(ws, iid2, outSc2);
+                        this.windowSurfaces[hwnd] = ws;
+                        this.activeSurface = ws;
+                    } else {
+                        D3D12GpuDevice.ComRelease(rtvHeap);
+                    }
+                } else {
+                    D3D12GpuDevice.ComRelease(rtvHeap);
+                }
             }
         }
         if (desc != (nint)0) { NativeMemory.Free(desc); }
@@ -659,6 +690,7 @@ public class D3D12GpuDevice : IGpuDevice {
     public bool PipelineReady() { return this.IsHardwareReady() && this.rootSig != (nint)0 && this.pso != (nint)0 && this.cmdList != (nint)0; }
 
     public void BeginFrame(nint hwnd, int widthPx, int heightPx) {
+        this.activeSurface = null;
         if (!this.initialized) { this.Init(); }
         if (this.IsHardwareReady() && (long)hwnd >= 4096L) {
             this.EnsureSwapChain(hwnd, widthPx, heightPx);
@@ -702,12 +734,13 @@ public class D3D12GpuDevice : IGpuDevice {
                 dst[o + 12] = q.ClipW; dst[o + 13] = q.ClipH; dst[o + 14] = widthPx; dst[o + 15] = heightPx;
             }
         }
-        if (this.PipelineReady() && this.swapChain != (nint)0 && this.rtvHeap != (nint)0) {
+        D3D12WindowSurface? ws = this.activeSurface;
+        if (this.PipelineReady() && ws != null && ws.SwapChain != (nint)0 && ws.RtvHeap != (nint)0) {
             this.EnsureQuadUploadBuffer(needBytes);
             if (this.quadMappedPtr != (nint)0 && this.stagingBuf != (nint)0) {
                 NativeMemory.Copy(this.quadMappedPtr, this.stagingBuf, needBytes);
             }
-            nint backRes = this.curBackIdx == 0 ? this.backBuf0 : this.backBuf1;
+            nint backRes = ws.CurBackIdx == 0 ? ws.BackBuf0 : ws.BackBuf1;
             nint fnAllocReset = D3D12GpuDevice.VtableFn(this.cmdAlloc, 8);
             nint fnListReset = D3D12GpuDevice.VtableFn(this.cmdList, 10);
             nint fnCopyTex = D3D12GpuDevice.VtableFn(this.cmdList, 16);
@@ -724,7 +757,7 @@ public class D3D12GpuDevice : IGpuDevice {
             nint fnDraw = D3D12GpuDevice.VtableFn(this.cmdList, 12);
             nint fnClose = D3D12GpuDevice.VtableFn(this.cmdList, 9);
             nint fnExec = D3D12GpuDevice.VtableFn(this.cmdQueue, 10);
-            nint fnHeapStart = D3D12GpuDevice.VtableFn(this.rtvHeap, 9);
+            nint fnHeapStart = D3D12GpuDevice.VtableFn(ws.RtvHeap, 9);
             if (backRes != (nint)0 && fnAllocReset != (nint)0 && fnListReset != (nint)0 && fnDraw != (nint)0 && fnExec != (nint)0 && fnHeapStart != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", fnAllocReset, this.cmdAlloc);
                 NativeMemory.InvokeWithCC<int>("c", fnListReset, this.cmdList, this.cmdAlloc, this.pso);
@@ -775,8 +808,8 @@ public class D3D12GpuDevice : IGpuDevice {
                     Marshal.WriteInt32(bar, 24, 4);
                     if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
 
-                    nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(this.rtvHeap);
-                    Marshal.WriteIntPtr(rtHandle, 0, (nint)((long)cpuStart + (long)(this.curBackIdx * this.rtvDescSize)));
+                    nint cpuStart = D3D12GpuDevice.GetCpuHeapStart(ws.RtvHeap);
+                    Marshal.WriteIntPtr(rtHandle, 0, (nint)((long)cpuStart + (long)(ws.CurBackIdx * this.rtvDescSize)));
                     if (fnSetRt != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSetRt, this.cmdList, 1, rtHandle, 0, (nint)0); }
 
                     NativeMemory.Fill(vp, 0, 24);
@@ -812,10 +845,10 @@ public class D3D12GpuDevice : IGpuDevice {
                 }
             }
         }
-        if (this.swapChain != (nint)0) {
-            nint fnPresent = D3D12GpuDevice.VtableFn(this.swapChain, 8);
-            if (fnPresent != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnPresent, this.swapChain, 1, 0); }
-            this.curBackIdx = 1 - this.curBackIdx;
+        if (ws != null && ws.SwapChain != (nint)0) {
+            nint fnPresent = D3D12GpuDevice.VtableFn(ws.SwapChain, 8);
+            if (fnPresent != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnPresent, ws.SwapChain, 1, 0); }
+            ws.CurBackIdx = 1 - ws.CurBackIdx;
             this.WaitGpuIdle();
         }
     }
@@ -825,29 +858,28 @@ public class D3D12GpuDevice : IGpuDevice {
     }
 
     public void ReleaseWindow(nint hwnd) {
-        if (hwnd == (nint)0 || this.attachedHwnd != hwnd) { return; }
+        if (hwnd == (nint)0 || !this.windowSurfaces.ContainsKey(hwnd)) { return; }
+        D3D12WindowSurface ws = this.windowSurfaces[hwnd];
         this.WaitGpuIdle();
-        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
-        this.attachedHwnd = (nint)0;
-        this.swapW = 0;
-        this.swapH = 0;
-        this.curBackIdx = 0;
+        D3D12GpuDevice.ReleaseSurface(ws);
+        this.windowSurfaces.Remove(hwnd);
+        if (this.activeSurface == ws) { this.activeSurface = null; }
     }
 
     public void Dispose() {
+        this.WaitGpuIdle();
+        foreach (nint hwnd in this.windowSurfaces) {
+            D3D12GpuDevice.ReleaseSurface(this.windowSurfaces[hwnd]);
+        }
+        this.windowSurfaces.Clear();
+        this.activeSurface = null;
         D3D12GpuDevice.ComRelease(this.quadUploadRes); this.quadUploadRes = (nint)0; this.quadMappedPtr = (nint)0; this.quadGpuVa = 0L; this.quadCapBytes = 0;
         D3D12GpuDevice.ComRelease(this.atlasUploadRes); this.atlasUploadRes = (nint)0; this.atlasUploadMapped = (nint)0; this.atlasNeedsUpload = false;
         D3D12GpuDevice.ComRelease(this.atlasTex); this.atlasTex = (nint)0;
         D3D12GpuDevice.ComRelease(this.srvHeap); this.srvHeap = (nint)0;
-        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
-        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
         D3D12GpuDevice.ComRelease(this.cmdList); this.cmdList = (nint)0;
         D3D12GpuDevice.ComRelease(this.pso); this.pso = (nint)0;
         D3D12GpuDevice.ComRelease(this.rootSig); this.rootSig = (nint)0;
-        D3D12GpuDevice.ComRelease(this.rtvHeap); this.rtvHeap = (nint)0;
         D3D12GpuDevice.ComRelease(this.psBlob); this.psBlob = (nint)0;
         D3D12GpuDevice.ComRelease(this.vsBlob); this.vsBlob = (nint)0;
         D3D12GpuDevice.ComRelease(this.fence); this.fence = (nint)0;
@@ -858,9 +890,6 @@ public class D3D12GpuDevice : IGpuDevice {
         if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); this.stagingBuf = (nint)0; this.stagingBytes = 0; }
         if (this.atlasStagingBuf != (nint)0) { NativeMemory.Free(this.atlasStagingBuf); this.atlasStagingBuf = (nint)0; }
         if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
-        this.attachedHwnd = (nint)0;
-        this.swapW = 0;
-        this.swapH = 0;
         this.initialized = false;
     }
 }

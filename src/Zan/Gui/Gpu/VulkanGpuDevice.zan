@@ -45,16 +45,11 @@ public class VulkanGpuDevice : IGpuDevice {
     private bool atlasNeedsUpload;
     private bool atlasLayoutInitialized;
 
-    // Xlib Surface & Swapchain 资源
+    // Xlib Surface & Swapchain 按窗口缓存
     private nint x11Display;
     private nint fnCloseDisplay;
-    private nint vkSurface;
-    private nint vkSwapchain;
-    private nint attachedHwnd;
-    private int swapW;
-    private int swapH;
-    private List<nint> swapImageViews = new List<nint>();
-    private List<nint> swapFramebuffers = new List<nint>();
+    private Dictionary<nint, VulkanWindowSurface> windowSurfaces = new Dictionary<nint, VulkanWindowSurface>();
+    private VulkanWindowSurface? activeSurface;
 
     private nint fnGetInstProc;
     private nint fnGetDevProc;
@@ -707,39 +702,44 @@ public class VulkanGpuDevice : IGpuDevice {
         if (writes != (nint)0) { NativeMemory.Free(writes); }
     }
 
-    private void ReleaseSwapchainResources() {
+    private void ReleaseSwapchainResources(VulkanWindowSurface ws) {
         if (this.vkDevice != (nint)0) {
-            for (int i = 0; i < this.swapFramebuffers.Count; i = i + 1) {
-                if (this.swapFramebuffers[i] != (nint)0 && this.fnDestroyFramebuffer != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyFramebuffer, this.vkDevice, this.swapFramebuffers[i], (nint)0);
+            for (int i = 0; i < ws.Framebuffers.Count; i = i + 1) {
+                if (ws.Framebuffers[i] != (nint)0 && this.fnDestroyFramebuffer != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyFramebuffer, this.vkDevice, ws.Framebuffers[i], (nint)0);
                 }
             }
-            for (int i = 0; i < this.swapImageViews.Count; i = i + 1) {
-                if (this.swapImageViews[i] != (nint)0 && this.fnDestroyImageView != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyImageView, this.vkDevice, this.swapImageViews[i], (nint)0);
+            for (int i = 0; i < ws.ImageViews.Count; i = i + 1) {
+                if (ws.ImageViews[i] != (nint)0 && this.fnDestroyImageView != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroyImageView, this.vkDevice, ws.ImageViews[i], (nint)0);
                 }
             }
-            if (this.vkSwapchain != (nint)0 && this.fnDestroySwapchain != (nint)0) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnDestroySwapchain, this.vkDevice, this.vkSwapchain, (nint)0);
+            if (ws.VkSwapchain != (nint)0 && this.fnDestroySwapchain != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnDestroySwapchain, this.vkDevice, ws.VkSwapchain, (nint)0);
             }
         }
-        this.swapFramebuffers.Clear();
-        this.swapImageViews.Clear();
-        this.vkSwapchain = (nint)0;
+        ws.Framebuffers.Clear();
+        ws.ImageViews.Clear();
+        ws.VkSwapchain = (nint)0;
     }
 
     private void EnsureSwapchain(nint hwnd, int widthPx, int heightPx) {
         if ((long)hwnd < 4096L || this.vkDevice == (nint)0 || this.renderPass == (nint)0 || this.fnCreateXlibSurface == (nint)0 || this.fnCreateSwapchain == (nint)0) { return; }
         int tw = widthPx > 0 ? widthPx : 800;
         int th = heightPx > 0 ? heightPx : 600;
-        if (this.attachedHwnd == hwnd && this.vkSwapchain != (nint)0 && this.swapW == tw && this.swapH == th) { return; }
-        if (this.graphicsQueue != (nint)0 && this.fnQueueWaitIdle != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnQueueWaitIdle, this.graphicsQueue);
-        }
-        this.ReleaseSwapchainResources();
-        if (this.attachedHwnd != hwnd && this.vkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, this.vkSurface, (nint)0);
-            this.vkSurface = (nint)0;
+        VulkanWindowSurface ws;
+        if (this.windowSurfaces.ContainsKey(hwnd)) {
+            ws = this.windowSurfaces[hwnd];
+            if (ws.VkSwapchain != (nint)0 && ws.Width == tw && ws.Height == th) {
+                this.activeSurface = ws;
+                return;
+            }
+            if (this.graphicsQueue != (nint)0 && this.fnQueueWaitIdle != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnQueueWaitIdle, this.graphicsQueue);
+            }
+            this.ReleaseSwapchainResources(ws);
+        } else {
+            ws = new VulkanWindowSurface();
         }
         if (this.x11Display == (nint)0) {
             nint x11 = Interop.Load("libX11.so.6");
@@ -751,7 +751,7 @@ public class VulkanGpuDevice : IGpuDevice {
         if (this.x11Display == (nint)0) { return; }
 
         nint outPtr = NativeMemory.Alloc(8);
-        if (this.vkSurface == (nint)0 && outPtr != (nint)0) {
+        if (ws.VkSurface == (nint)0 && outPtr != (nint)0) {
             nint xsci = NativeMemory.Alloc(40);
             if (xsci != (nint)0) {
                 NativeMemory.Fill(xsci, 0, 40);
@@ -760,18 +760,17 @@ public class VulkanGpuDevice : IGpuDevice {
                 Marshal.WriteIntPtr(xsci, 32, hwnd);
                 Marshal.WriteIntPtr(outPtr, 0, (nint)0);
                 if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateXlibSurface, this.vkInstance, xsci, (nint)0, outPtr) == 0) {
-                    this.vkSurface = Marshal.ReadIntPtr(outPtr, 0);
-                    this.attachedHwnd = hwnd;
+                    ws.VkSurface = Marshal.ReadIntPtr(outPtr, 0);
                 }
                 NativeMemory.Free(xsci);
             }
         }
-        if (this.vkSurface != (nint)0 && outPtr != (nint)0) {
+        if (ws.VkSurface != (nint)0 && outPtr != (nint)0) {
             nint sci = NativeMemory.Alloc(104);
             if (sci != (nint)0) {
                 NativeMemory.Fill(sci, 0, 104);
                 Marshal.WriteInt32(sci, 0, 1000001000); // VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR
-                Marshal.WriteIntPtr(sci, 24, this.vkSurface);
+                Marshal.WriteIntPtr(sci, 24, ws.VkSurface);
                 Marshal.WriteInt32(sci, 32, 2);  // minImageCount
                 Marshal.WriteInt32(sci, 36, 44); // VK_FORMAT_B8G8R8A8_UNORM
                 Marshal.WriteInt32(sci, 40, 0);  // SRGB_NONLINEAR
@@ -781,22 +780,22 @@ public class VulkanGpuDevice : IGpuDevice {
                 Marshal.WriteInt32(sci, 56, 0x10); // COLOR_ATTACHMENT_BIT
                 Marshal.WriteInt32(sci, 76, 1);  // IDENTITY transform
                 Marshal.WriteInt32(sci, 80, 1);  // OPAQUE composite alpha
-                Marshal.WriteInt32(sci, 84, VulkanPresentMode.Select(this.vkInstance, this.fnGetInstProc, this.physDevice, this.vkSurface));
+                Marshal.WriteInt32(sci, 84, VulkanPresentMode.Select(this.vkInstance, this.fnGetInstProc, this.physDevice, ws.VkSurface));
                 Marshal.WriteInt32(sci, 88, 1);  // clipped
                 Marshal.WriteIntPtr(outPtr, 0, (nint)0);
                 if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateSwapchain, this.vkDevice, sci, (nint)0, outPtr) == 0) {
-                    this.vkSwapchain = Marshal.ReadIntPtr(outPtr, 0);
-                    this.swapW = tw;
-                    this.swapH = th;
+                    ws.VkSwapchain = Marshal.ReadIntPtr(outPtr, 0);
+                    ws.Width = tw;
+                    ws.Height = th;
                 }
                 NativeMemory.Free(sci);
             }
         }
-        if (this.vkSwapchain != (nint)0 && this.fnGetSwapchainImages != (nint)0 && this.fnCreateImageView != (nint)0 && this.fnCreateFramebuffer != (nint)0 && outPtr != (nint)0) {
+        if (ws.VkSwapchain != (nint)0 && this.fnGetSwapchainImages != (nint)0 && this.fnCreateImageView != (nint)0 && this.fnCreateFramebuffer != (nint)0 && outPtr != (nint)0) {
             nint cntBuf = NativeMemory.Alloc(4);
             if (cntBuf != (nint)0) {
                 Marshal.WriteInt32(cntBuf, 0, 0);
-                NativeMemory.InvokeWithCC<int>("c", this.fnGetSwapchainImages, this.vkDevice, this.vkSwapchain, cntBuf, (nint)0);
+                NativeMemory.InvokeWithCC<int>("c", this.fnGetSwapchainImages, this.vkDevice, ws.VkSwapchain, cntBuf, (nint)0);
                 int imgCnt = Marshal.ReadInt32(cntBuf, 0);
                 if (imgCnt > 0 && imgCnt <= 8) {
                     nint imgs = NativeMemory.Alloc(imgCnt * 8);
@@ -804,7 +803,7 @@ public class VulkanGpuDevice : IGpuDevice {
                     nint fbci = NativeMemory.Alloc(64);
                     nint attArr = NativeMemory.Alloc(8);
                     if (imgs != (nint)0 && ivci != (nint)0 && fbci != (nint)0 && attArr != (nint)0) {
-                        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetSwapchainImages, this.vkDevice, this.vkSwapchain, cntBuf, imgs) == 0) {
+                        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetSwapchainImages, this.vkDevice, ws.VkSwapchain, cntBuf, imgs) == 0) {
                             for (int i = 0; i < imgCnt; i = i + 1) {
                                 nint img = Marshal.ReadIntPtr(imgs, i * 8);
                                 NativeMemory.Fill(ivci, 0, 80);
@@ -820,7 +819,7 @@ public class VulkanGpuDevice : IGpuDevice {
                                 if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateImageView, this.vkDevice, ivci, (nint)0, outPtr) == 0) {
                                     view = Marshal.ReadIntPtr(outPtr, 0);
                                 }
-                                this.swapImageViews.Add(view);
+                                ws.ImageViews.Add(view);
                                 nint fb = (nint)0;
                                 if (view != (nint)0) {
                                     Marshal.WriteIntPtr(attArr, 0, view);
@@ -837,7 +836,7 @@ public class VulkanGpuDevice : IGpuDevice {
                                         fb = Marshal.ReadIntPtr(outPtr, 0);
                                     }
                                 }
-                                this.swapFramebuffers.Add(fb);
+                                ws.Framebuffers.Add(fb);
                             }
                         }
                     }
@@ -850,6 +849,10 @@ public class VulkanGpuDevice : IGpuDevice {
             }
         }
         if (outPtr != (nint)0) { NativeMemory.Free(outPtr); }
+        if (ws.VkSurface != (nint)0) {
+            this.windowSurfaces[hwnd] = ws;
+            this.activeSurface = ws;
+        }
     }
 
     private void EnsureQuadVkBuffer(int needBytes) {
@@ -1224,6 +1227,7 @@ public class VulkanGpuDevice : IGpuDevice {
     public bool PipelineReady() { return this.IsHardwareReady() && this.cmdBuffer != (nint)0 && this.renderPass != (nint)0 && this.pipelineLayout != (nint)0; }
 
     public void BeginFrame(nint hwnd, int widthPx, int heightPx) {
+        this.activeSurface = null;
         if (!this.initialized) { this.Init(); }
         if (this.IsHardwareReady() && (long)hwnd >= 4096L) {
             this.EnsureSwapchain(hwnd, widthPx, heightPx);
@@ -1290,11 +1294,12 @@ public class VulkanGpuDevice : IGpuDevice {
                     nint pi = this.frameScratch + (nint)384;
                     nint scArr = this.frameScratch + (nint)448;
                     nint idxPtr = this.frameScratch + (nint)456;
+                    VulkanWindowSurface? ws = this.activeSurface;
 
                     int imgIdx = -1;
-                    if (this.vkSwapchain != (nint)0 && this.fnAcquireNextImage != (nint)0 && this.swapFramebuffers.Count > 0) {
+                    if (ws != null && ws.VkSwapchain != (nint)0 && this.fnAcquireNextImage != (nint)0 && ws.Framebuffers.Count > 0) {
                         Marshal.WriteInt32(idxBuf, 0, 0);
-                        int acq = NativeMemory.InvokeWithCC<int>("c", this.fnAcquireNextImage, this.vkDevice, this.vkSwapchain, 100000000L, (nint)0, (nint)0, idxBuf);
+                        int acq = NativeMemory.InvokeWithCC<int>("c", this.fnAcquireNextImage, this.vkDevice, ws.VkSwapchain, 100000000L, (nint)0, (nint)0, idxBuf);
                         if (acq == 0 || acq == 1000001003) { imgIdx = Marshal.ReadInt32(idxBuf, 0); }
                     }
 
@@ -1335,15 +1340,15 @@ public class VulkanGpuDevice : IGpuDevice {
                         }
 
                         // 若 Swapchain 与 SPIR-V GraphicsPipeline 就绪，录制完整 RenderPass + Draw
-                        if (imgIdx >= 0 && imgIdx < this.swapFramebuffers.Count && this.swapFramebuffers[imgIdx] != (nint)0
+                        if (ws != null && imgIdx >= 0 && imgIdx < ws.Framebuffers.Count && ws.Framebuffers[imgIdx] != (nint)0
                             && this.graphicsPipeline != (nint)0 && this.fnCmdBeginRenderPass != (nint)0 && this.fnCmdEndRenderPass != (nint)0 && this.fnCmdDraw != (nint)0) {
                             NativeMemory.Fill(clearCol, 0, 16);
                             NativeMemory.Fill(rpbi, 0, 64);
                             Marshal.WriteInt32(rpbi, 0, 43); // VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
                             Marshal.WriteIntPtr(rpbi, 16, this.renderPass);
-                            Marshal.WriteIntPtr(rpbi, 24, this.swapFramebuffers[imgIdx]);
-                            Marshal.WriteInt32(rpbi, 40, this.swapW);
-                            Marshal.WriteInt32(rpbi, 44, this.swapH);
+                            Marshal.WriteIntPtr(rpbi, 24, ws.Framebuffers[imgIdx]);
+                            Marshal.WriteInt32(rpbi, 40, ws.Width);
+                            Marshal.WriteInt32(rpbi, 44, ws.Height);
                             Marshal.WriteInt32(rpbi, 48, 1);
                             Marshal.WriteIntPtr(rpbi, 56, clearCol);
                             NativeMemory.InvokeWithCC<int>("c", this.fnCmdBeginRenderPass, this.cmdBuffer, rpbi, 0);
@@ -1355,9 +1360,9 @@ public class VulkanGpuDevice : IGpuDevice {
                                 NativeMemory.InvokeWithCC<int>("c", this.fnCmdBindDescSets, this.cmdBuffer, 0, this.pipelineLayout, 0, 1, dsArr, 0, (nint)0);
                             }
                             Span<float> vpf = new Span<float>(vp, 6);
-                            vpf[0] = 0.0f; vpf[1] = 0.0f; vpf[2] = (float)this.swapW; vpf[3] = (float)this.swapH; vpf[4] = 0.0f; vpf[5] = 1.0f;
+                            vpf[0] = 0.0f; vpf[1] = 0.0f; vpf[2] = (float)ws.Width; vpf[3] = (float)ws.Height; vpf[4] = 0.0f; vpf[5] = 1.0f;
                             if (this.fnCmdSetViewport != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetViewport, this.cmdBuffer, 0, 1, vp); }
-                            Marshal.WriteInt32(sc, 0, 0); Marshal.WriteInt32(sc, 4, 0); Marshal.WriteInt32(sc, 8, this.swapW); Marshal.WriteInt32(sc, 12, this.swapH);
+                            Marshal.WriteInt32(sc, 0, 0); Marshal.WriteInt32(sc, 4, 0); Marshal.WriteInt32(sc, 8, ws.Width); Marshal.WriteInt32(sc, 12, ws.Height);
                             if (this.fnCmdSetScissor != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetScissor, this.cmdBuffer, 0, 1, sc); }
                             NativeMemory.InvokeWithCC<int>("c", this.fnCmdDraw, this.cmdBuffer, 6, count, 0, 0);
                             NativeMemory.InvokeWithCC<int>("c", this.fnCmdEndRenderPass, this.cmdBuffer);
@@ -1375,8 +1380,8 @@ public class VulkanGpuDevice : IGpuDevice {
                             NativeMemory.InvokeWithCC<int>("c", this.fnWaitForFences, this.vkDevice, 1, fArr, 1, 100000000L);
                             NativeMemory.InvokeWithCC<int>("c", this.fnResetFences, this.vkDevice, 1, fArr);
                         }
-                        if (imgIdx >= 0 && this.vkSwapchain != (nint)0 && this.fnQueuePresent != (nint)0) {
-                            Marshal.WriteIntPtr(scArr, 0, this.vkSwapchain);
+                        if (ws != null && imgIdx >= 0 && ws.VkSwapchain != (nint)0 && this.fnQueuePresent != (nint)0) {
+                            Marshal.WriteIntPtr(scArr, 0, ws.VkSwapchain);
                             Marshal.WriteInt32(idxPtr, 0, imgIdx);
                             NativeMemory.Fill(pi, 0, 64);
                             Marshal.WriteInt32(pi, 0, 1000001001); // VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
@@ -1400,22 +1405,27 @@ public class VulkanGpuDevice : IGpuDevice {
     }
 
     public void ReleaseWindow(nint hwnd) {
-        if (hwnd == (nint)0 || this.attachedHwnd != hwnd) { return; }
+        if (hwnd == (nint)0 || !this.windowSurfaces.ContainsKey(hwnd)) { return; }
+        VulkanWindowSurface ws = this.windowSurfaces[hwnd];
         if (this.graphicsQueue != (nint)0 && this.fnQueueWaitIdle != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnQueueWaitIdle, this.graphicsQueue);
         }
-        this.ReleaseSwapchainResources();
-        if (this.vkInstance != (nint)0 && this.vkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, this.vkSurface, (nint)0);
-            this.vkSurface = (nint)0;
+        this.ReleaseSwapchainResources(ws);
+        if (this.vkInstance != (nint)0 && ws.VkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, ws.VkSurface, (nint)0);
+            ws.VkSurface = (nint)0;
         }
-        this.attachedHwnd = (nint)0;
-        this.swapW = 0;
-        this.swapH = 0;
+        this.windowSurfaces.Remove(hwnd);
+        if (this.activeSurface == ws) { this.activeSurface = null; }
     }
 
     public void Dispose() {
-        this.ReleaseSwapchainResources();
+        if (this.graphicsQueue != (nint)0 && this.fnQueueWaitIdle != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnQueueWaitIdle, this.graphicsQueue);
+        }
+        foreach (nint hwnd in this.windowSurfaces) {
+            this.ReleaseSwapchainResources(this.windowSurfaces[hwnd]);
+        }
         this.ReleaseQuadVkBuffer();
         if (this.vkDevice != (nint)0) {
             if (this.atlasStageMapped != (nint)0 && this.atlasStageMem != (nint)0 && this.fnUnmapMem != (nint)0) {
@@ -1488,15 +1498,20 @@ public class VulkanGpuDevice : IGpuDevice {
             }
         }
         if (this.vkInstance != (nint)0) {
-            if (this.vkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, this.vkSurface, (nint)0);
-                this.vkSurface = (nint)0;
+            foreach (nint hwnd in this.windowSurfaces) {
+                VulkanWindowSurface ws = this.windowSurfaces[hwnd];
+                if (ws.VkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, ws.VkSurface, (nint)0);
+                    ws.VkSurface = (nint)0;
+                }
             }
             if (this.fnDestroyInstance != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", this.fnDestroyInstance, this.vkInstance, (nint)0);
                 this.vkInstance = (nint)0;
             }
         }
+        this.windowSurfaces.Clear();
+        this.activeSurface = null;
         if (this.x11Display != (nint)0) {
             if (this.fnCloseDisplay != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", this.fnCloseDisplay, this.x11Display);
@@ -1511,9 +1526,6 @@ public class VulkanGpuDevice : IGpuDevice {
         this.physDevice = (nint)0;
         this.graphicsQueue = (nint)0;
         this.graphicsQueueFamily = -1;
-        this.attachedHwnd = (nint)0;
-        this.swapW = 0;
-        this.swapH = 0;
         this.atlasNeedsUpload = false;
         this.atlasLayoutInitialized = false;
         this.loaderReady = false;
