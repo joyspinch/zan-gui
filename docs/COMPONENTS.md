@@ -168,6 +168,7 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 - `PaletteTest` 对六套可选皮肤检查正文、辅助文字、徽标和按钮常用状态的前景与背景色。文字对比度至少 4.5∶1，进度条和滑块的渐变两端与轨道对比度至少 3∶1。
 - **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
 - 材质与尺寸分开配置。松烟竹影使用纵向墨纹，绢白朱砂使用经纬纹，岩灰使用横向拉丝。玄漆描金在卡片内侧保留静态金线，主按钮有上下明暗反射。卡片与主按钮外缘使用 `--flow-border: #C38739 #FFF2BF 6200ms`。省略周期时为 3600ms，局部 `--flow-border: none` 可关闭。显式背景或边框优先于主题流光。禁用与加载中的按钮不播放流光。CSS 八位色写作 `#RRGGBBAA`，Zan 颜色整数为 `0xAARRGGBB`。
+- `win.OpenSkinDrawer()` 打开换肤抽屉。标题与关闭按钮固定，正文包含动效开关和皮肤列表。可用宽度不足时双列变单列，超高时滚动。Tab 和 Shift+Tab 在关闭、开关与列表间循环，方向键、Home、End、PageUp 和 PageDown 移动焦点，回车或空格确认，Esc 关闭。焦点边框和当前选中标记分开显示。标题和动效文案可在 `GuiLocale` 配置。
 - 调用 `win.SetAnimatedBackdrop(false)` 会冻结装饰流光，保留静态高光。加载器和骨架屏仍指示操作状态。
 - **运行时动态加载第三方 CSS 皮肤**：
   ```zan

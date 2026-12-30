@@ -1,0 +1,189 @@
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Overlay;
+
+// 标题固定，开关与色板共享滚动视口。只在键盘导航后追踪焦点，避免滚轮被拉回。
+internal static class SkinPicker {
+    internal static int RowStride(int s) {
+        return 56 * s / 100 + 8 * s / 100;
+    }
+
+    internal static void Emit(Window win, LayerEntry entry, PaintContext ctx, List<HitRegion> hits,
+        FramePacket pkt, Theme th, int s, int x, int y, int w, int h, int slot) {
+        int pad = 16 * s / 100;
+        int gap = 8 * s / 100;
+        int header = 40 * s / 100;
+        if (header > h) { header = h; }
+        int close = 24 * s / 100;
+        if (close > header) { close = header; }
+        if (w < close + 2 * pad) { pad = 0; }
+        if (close > w) { close = w; }
+        if (close <= 0) { return; }
+        int closeX = x + w - pad - close;
+        int closeY = y + (header - close) / 2;
+        int titleW = closeX - x - pad - gap;
+        int fs = th.ResolveFontSize("md") * s / 100;
+        if (titleW >= fs && header >= fs) {
+            ctx.DrawText(x + pad, y, titleW, header, TypographyWidget.Ellipsize(entry.Title, titleW, fs, true), th.Text, fs, true, false);
+        }
+        ctx.FillRect(x, y + header - 1, w, 1, th.ContainerBorder());
+        PanelSurface.EmitClose(ctx, hits, closeX, closeY, close, slot, th, s);
+        if (win.FocusedSlot == slot) { ctx.BorderRoundRect(closeX, closeY, close, close, 6 * s / 100, th.Accent); }
+
+        int top = y + header;
+        int viewH = h - header;
+        Node scroll = entry.BodyScroll ?? new Node(NodeKind.Scroll);
+        entry.BodyScroll = scroll;
+        scroll.SlotId = slot + 2;
+        bool resized = scroll.H != viewH || scroll.W != w;
+        scroll.H = viewH;
+        scroll.W = w;
+        string[] keys = win.DiscoverSkinKeys();
+        string[] names = win.DiscoverSkinNames(keys);
+        int space = 12 * s / 100;
+        int toggleH = 52 * s / 100;
+        int cardH = RowStride(s) - gap;
+        int gridTop = space + toggleH + space;
+        int room = w - pad * 2;
+        int minPair = 2 * (120 * s / 100) + gap;
+        int cols = room >= minPair ? 2 : 1;
+        int rows = (keys.Length + cols - 1) / cols;
+        int contentH = gridTop + rows * (cardH + gap);
+        if (contentH > viewH) {
+            room = room - NodeMeasure.ScrollbarHitExtent(s);
+            if (cols == 2 && room < minPair) {
+                cols = 1;
+                rows = keys.Length;
+                contentH = gridTop + rows * (cardH + gap);
+            }
+        }
+        entry.SkinColumns = cols;
+        scroll.ContentHeightPx = contentH;
+        if (viewH <= 0 || room <= 0) {
+            scroll.ScrollY = 0;
+            scroll.ScrollMaxY = 0;
+            return;
+        }
+        if (scroll.SelectedIndex < 0 || scroll.SelectedIndex >= keys.Length) {
+            scroll.SelectedIndex = 0;
+            for (int k = 0; k < keys.Length; k++) {
+                if (keys[k] == win.ActiveThemeKey) { scroll.SelectedIndex = k; }
+            }
+        }
+        if (entry.RevealSkinFocus || resized) {
+            if (win.FocusedSlot == slot + 1) { scroll.ScrollY = 0; }
+            if (win.FocusedSlot == slot + 3) {
+                int target = gridTop + scroll.SelectedIndex / cols * (cardH + gap);
+                if (target + cardH + gap > scroll.ScrollY + viewH) { scroll.ScrollY = target + cardH + gap - viewH; }
+                if (target < scroll.ScrollY) { scroll.ScrollY = target; }
+            }
+            entry.RevealSkinFocus = false;
+        }
+        scroll.ClampScroll(s);
+        if (contentH > viewH) {
+            FramePacket.AddHitTo(hits, HitKind.ScrollArea, x, top, w, viewH, scroll.SlotId, -1, false);
+        }
+        int first = hits.Count;
+        ctx.SetClip(x + pad, top, room, viewH);
+        int origin = top - scroll.ScrollY;
+        if (origin + space + toggleH > top) {
+            EmitMotion(win, ctx, hits, pkt, th, s, x + pad, origin + space, room, toggleH, slot + 1);
+        }
+        int colW = (room - (cols - 1) * gap) / cols;
+        int firstRow = scroll.ScrollY > gridTop ? (scroll.ScrollY - gridTop) / (cardH + gap) : 0;
+        for (int k = firstRow * cols; k < keys.Length; k++) {
+            int cy = origin + gridTop + k / cols * (cardH + gap);
+            if (cy >= top + viewH) { break; }
+            if (cy + cardH <= top) { continue; }
+            int cx = x + pad + k % cols * (colW + gap);
+            int cw = k % cols == cols - 1 ? x + pad + room - cx : colW;
+            string label = k < names.Length ? names[k] : keys[k];
+            bool active = win.ActiveThemeKey == keys[k];
+            bool focus = win.FocusedSlot == slot + 3 && scroll.SelectedIndex == k;
+            ctx.FillInteractiveRoundRect(cx, cy, cw, cardH, gap, active ? th.RowSelected : th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, slot + 3, k);
+            ctx.BorderRoundRect(cx, cy, cw, cardH, gap, active ? th.Accent : th.ContainerBorder());
+            if (focus) {
+                int inset = 3 * s / 100;
+                ctx.BorderRoundRect(cx + inset, cy + inset, cw - 2 * inset, cardH - 2 * inset, gap - inset, th.Accent);
+            }
+            int sx = cx + space;
+            int sy = cy + 10 * s / 100;
+            int swDot = 12 * s / 100;
+            int width = cw - 2 * space - swDot - gap;
+            EmitPalette(ctx, win.ResolveThemeForKey(keys[k]), sx, sy, width, swDot, s);
+            if (active && width > 0) {
+                ctx.DrawPath(cx + cw - space - swDot, sy, swDot, swDot, "check", th.Accent, false, 2 * s / 100);
+            }
+            int labelW = cw - 2 * space;
+            int labelFs = th.ResolveFontSize("sm") * s / 100;
+            if (labelW >= labelFs) {
+                string shown = TypographyWidget.Ellipsize(label, labelW, labelFs, active);
+                ctx.DrawText(sx, cy + 28 * s / 100, labelW, 20 * s / 100, shown, th.Text, labelFs, active, false);
+            }
+            FramePacket.AddHitTo(hits, HitKind.SelectOption, cx, cy, cw, cardH, slot + 3, k, false);
+        }
+        ctx.ResetClip();
+        FramePacket.ClipHitsRange(hits, first, x + pad, top, room, viewH);
+        PanelSurface.EmitScrollbar(ctx, hits, scroll, x + w - pad, top, viewH, contentH, scroll.ScrollY, th, s);
+        scroll.ScrollMaxY = contentH > viewH ? contentH - viewH : 0;
+    }
+
+    private static void EmitPalette(PaintContext ctx, Theme? pv, int sx, int sy, int width, int swDot, int s) {
+        if (pv != null) {
+            int[]? palette = pv.PreviewColors;
+            int count = palette != null && palette.Length > 0 ? palette.Length : 3;
+            for (int j = 0; j < count && width >= count; j = j + 1) {
+                int color = palette != null && palette.Length > 0 ? palette[j] : (j == 0 ? pv.Bg : (j == 1 ? pv.Surface : pv.Accent));
+                int left = sx + width * j / count;
+                int right = sx + width * (j + 1) / count;
+                int radius = 3 * s / 100;
+                if (right - left < radius * 2 || count == 1) {
+                    ctx.FillRect(left, sy, right - left, swDot, color);
+                } else if (j == 0 || j == count - 1) {
+                    ctx.FillRoundRect(left, sy, right - left, swDot, radius, color);
+                    ctx.FillRect(j == 0 ? right - radius : left, sy, radius, swDot, color);
+                } else {
+                    ctx.FillRect(left, sy, right - left, swDot, color);
+                }
+            }
+        }
+    }
+
+    private static void EmitMotion(Window win, PaintContext ctx, List<HitRegion> hits, FramePacket pkt, Theme th,
+        int s, int x, int y, int w, int h, int slot) {
+        int pad = 12 * s / 100;
+        int radius = 8 * s / 100;
+        ctx.FillRoundRect(x, y, w, h, radius, th.BtnBg);
+        ctx.BorderRoundRect(x, y, w, h, radius, th.ContainerBorder());
+        Node toggle = new Node(NodeKind.Switch);
+        toggle.LayoutTheme = th;
+        toggle.SlotId = slot;
+        toggle.Checked = win.AnimatedBackdrop;
+        int switchW = ControlMetrics.MarkWidth(toggle, s);
+        int room = w - pad * 3 - switchW;
+        int fs = th.ResolveFontSize("sm") * s / 100;
+        int hintFs = th.ResolveFontSize("xs") * s / 100;
+        if (room >= fs) {
+            string title = TypographyWidget.Ellipsize(win.Locale.DecorativeMotion, room, fs, true);
+            string hint = win.AnimatedBackdrop ? win.Locale.MotionEnabled : win.Locale.MotionDisabled;
+            ctx.DrawText(x + pad, y + 8 * s / 100, room, 20 * s / 100, title, th.Text, fs, true, false);
+            ctx.DrawText(x + pad, y + 28 * s / 100, room, 16 * s / 100, TypographyWidget.Ellipsize(hint, room, hintFs, false), th.Muted, hintFs, false, false);
+        }
+        if (w < switchW + pad) { return; }
+        toggle.Layout(x + w - pad - switchW, y, switchW, h, s);
+        int start = hits.Count;
+        WidgetPainter.EmitNode(toggle, ctx, hits, ctx, hits, pkt, th, s, win.FocusedSlot);
+        // 扩大开关原有热区，整行只保留一个操作。
+        for (int i = start; i < hits.Count; i++) {
+            HitRegion hit = hits[i];
+            if (hit.Kind == HitKind.Click && hit.SlotId == slot) {
+                hit.X = x;
+                hit.W = w;
+                hits[i] = hit;
+            }
+        }
+    }
+}

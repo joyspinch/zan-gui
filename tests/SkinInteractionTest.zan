@@ -244,6 +244,78 @@ internal static class SkinInteractionTest {
         return cards == count;
     }
 
+    private static FramePacket PickerFrame(Window win, int w, int h, int s) {
+        FramePacket pkt = new FramePacket(w * s / 100, h * s / 100, s, win.Theme);
+        pkt.TopInsetPx = win.Theme.TitleBarH * s / 100;
+        Layer.EmitAll(win, win.ActiveLayers, new PaintContext(pkt.Cmds), pkt.Hits, pkt, win.Theme, s, win.FocusedSlot);
+        return pkt;
+    }
+
+    private static bool ShortDrawer(int s) {
+        Window win = new Window();
+        win.Scale = s;
+        win.Locale = GuiLocale.English();
+        Node editor = new Node(NodeKind.Input);
+        editor.SlotId = 0;
+        editor.Text = "draft";
+        win.Slots = new Node?[] { editor };
+        win.FocusedSlot = 0;
+        int id = Layer.SkinDrawer(win);
+        int slot = Layer.SlotBase + id * 4;
+        FramePacket first = PickerFrame(win, 240, 208, s);
+        LayerEntry? entry = win.FindLayerById(id);
+        if (entry == null || entry.SkinColumns != 1 || entry.Title != win.Locale.Themes) { return false; }
+        Node? scroll = entry.BodyScroll;
+        if (scroll == null || scroll.ScrollMaxY <= 0) { return false; }
+        List<int> targets = first.HitScrollAreas(80 * s / 100, 150 * s / 100);
+        if (targets.Count != 1 || targets[0] != scroll.SlotId) { return false; }
+        win.HandleScrollList(targets[0], -scroll.ScrollMaxY);
+        FramePacket last = PickerFrame(win, 240, 208, s);
+        if (scroll.ScrollY != scroll.ScrollMaxY) { return false; }
+        string[] keys = win.DiscoverSkinKeys();
+        bool foundLast = false;
+        bool closeVisible = false;
+        int top = last.TopInsetPx + 40 * s / 100;
+        for (int i = 0; i < last.Hits.Count; i++) {
+            HitRegion hit = last.Hits[i];
+            if (hit.Kind == HitKind.Click && hit.SlotId == slot && hit.Y + hit.H <= top) { closeVisible = true; }
+            if (hit.Kind != HitKind.SelectOption) { continue; }
+            if (hit.Y < top || hit.Y + hit.H > last.HeightPx || hit.H <= 0 || hit.X + hit.W > last.WidthPx) { return false; }
+            if (hit.ItemIndex == keys.Length - 1) {
+                HitRegion actual;
+                foundLast = hit.H == 56 * s / 100 && last.HitTest(hit.X + 1, hit.Y + 1, out actual)
+                    && actual.ItemIndex == hit.ItemIndex && actual.SlotId == slot + 3;
+            }
+        }
+        if (!foundLast || !closeVisible) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyTab, 0);
+        win.HandleKeyDown(NativeEvent.KeyTab, 0);
+        PickerFrame(win, 240, 208, s);
+        if (win.FocusedSlot != slot + 1 || scroll.ScrollY != 0) { return false; }
+        win.HandleKeyDown(NativeEvent.KeySpace, 0);
+        if (win.AnimatedBackdrop) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyTab, 0);
+        win.HandleKeyDown(NativeEvent.KeyPageDown, 0);
+        PickerFrame(win, 240, 208, s);
+        if (scroll.ScrollY <= 0 || scroll.SelectedIndex != 2) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        PickerFrame(win, 240, 208, s);
+        if (win.FocusedSlot != slot + 3 || scroll.ScrollY != scroll.ScrollMaxY || win.ActiveThemeKey != keys[0]) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (win.ActiveThemeKey != keys[keys.Length - 1]) { return false; }
+        PickerFrame(win, 640, 580, s);
+        if (entry.SkinColumns != 2 || scroll.ScrollY != 0 || scroll.ScrollMaxY != 0) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyHome, 0);
+        win.HandleKeyDown(NativeEvent.KeyDown, 0);
+        if (scroll.SelectedIndex != 2) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyTab, NativeEvent.ModShift);
+        if (win.FocusedSlot != slot + 1) { return false; }
+        win.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        bool restored = !Layer.IsOpen(win, id) && win.FocusedSlot == 0 && editor.Text == "draft";
+        win.ReleaseTree();
+        return restored;
+    }
+
     private static bool MessageFits(int scale, int width, bool withAction) {
         Window w = new Window();
         string text = "链接已复制，请使用迅雷等ED2K工具下载";
@@ -384,6 +456,10 @@ internal static class SkinInteractionTest {
             }
         }
         for (int i = 0; i < scales.Length; i = i + 1) {
+            if (!ShortDrawer(scales[i])) {
+                Console.WriteLine("FAIL narrow drawer input " + scales[i].ToString());
+                ok = false;
+            }
             if (!Drawer(win, keys.Length, scales[i])) {
                 Console.WriteLine("FAIL skin drawer " + scales[i].ToString());
                 ok = false;
