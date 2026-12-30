@@ -263,7 +263,7 @@ public class WindowHost : IWindowHost {
         if (xid == (nint)0) { return (nint)0; }
         nint gc = NativeMemory.InvokeWithCC<nint>("c", this.fnXCreateGC, this.dpy, xid, 0L, (nint)0);
         if (this.fnXSelectInput != (nint)0) {
-            long mask = 0x1 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000;
+            long mask = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000;
             NativeMemory.InvokeWithCC<int>("c", this.fnXSelectInput, this.dpy, xid, mask);
         }
         if (this.atomWmDelete != 0L && this.fnXSetWMProtocols != (nint)0) {
@@ -347,7 +347,23 @@ public class WindowHost : IWindowHost {
             this.dpy, visual, (uint)depth, 2, 0, px, (uint)sw, (uint)sh, 32, 0);
         if (img == (nint)0) { return; }
         Marshal.WriteInt32(img, 28, 0);
-        NativeMemory.InvokeWithCC<int>("c", this.fnXPutImage, this.dpy, hwnd, this.gcs[idx], img, 0, 0, 0, 0, (uint)sw, (uint)sh);
+        if (surface.HasDirtyRect()) {
+            int dx0 = surface.DirtyX0();
+            int dy0 = surface.DirtyY0();
+            int dx1 = surface.DirtyX1();
+            int dy1 = surface.DirtyY1();
+            if (dx0 < 0) { dx0 = 0; }
+            if (dy0 < 0) { dy0 = 0; }
+            if (dx1 > sw) { dx1 = sw; }
+            if (dy1 > sh) { dy1 = sh; }
+            int dw = dx1 - dx0;
+            int dh = dy1 - dy0;
+            if (dw > 0 && dh > 0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnXPutImage, this.dpy, hwnd, this.gcs[idx], img, dx0, dy0, dx0, dy0, (uint)dw, (uint)dh);
+            }
+        } else {
+            NativeMemory.InvokeWithCC<int>("c", this.fnXPutImage, this.dpy, hwnd, this.gcs[idx], img, 0, 0, 0, 0, (uint)sw, (uint)sh);
+        }
         Marshal.WriteIntPtr(img, 16, (nint)0);
         nint fnDestroy = Marshal.ReadIntPtr(img, 88);
         if (fnDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDestroy, img); }
@@ -475,7 +491,27 @@ public class WindowHost : IWindowHost {
                     }
                 }
             } else if (evType == 6) {
-                this.events.Add(NativeEvent.Of(NativeEvent.KindMove, Marshal.ReadInt32(this.evBuf, 64), Marshal.ReadInt32(this.evBuf, 68), win));
+                int state = Marshal.ReadInt32(this.evBuf, 80);
+                int mods = 0;
+                if ((state & 4) != 0) { mods = mods | NativeEvent.ModCmdCtrl; }
+                if ((state & 1) != 0) { mods = mods | NativeEvent.ModShift; }
+                if ((state & 8) != 0) { mods = mods | NativeEvent.ModAlt; }
+                NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, Marshal.ReadInt32(this.evBuf, 64), Marshal.ReadInt32(this.evBuf, 68), win);
+                mvEv.Modifiers = mods;
+                int cnt = this.events.Count;
+                if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == win) {
+                    this.events[cnt - 1] = mvEv;
+                } else {
+                    this.events.Add(mvEv);
+                }
+            } else if (evType == 8 && isHostWin) {
+                NativeEvent lvEv = NativeEvent.Of(NativeEvent.KindMove, -1, -1, win);
+                int cnt = this.events.Count;
+                if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == win) {
+                    this.events[cnt - 1] = lvEv;
+                } else {
+                    this.events.Add(lvEv);
+                }
             } else if (evType == 10 && isHostWin) {
                 this.events.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, win));
             } else if (evType == 4 || evType == 5) {
@@ -494,9 +530,16 @@ public class WindowHost : IWindowHost {
                         hw.Modifiers = mods;
                         this.events.Add(hw);
                     } else {
-                        NativeEvent vw = NativeEvent.Of(NativeEvent.KindWheel, 0, delta, win);
-                        vw.Modifiers = mods;
-                        this.events.Add(vw);
+                        int cnt = this.events.Count;
+                        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindWheel && this.events[cnt - 1].Hwnd == win && this.events[cnt - 1].Modifiers == mods) {
+                            NativeEvent vw = NativeEvent.Of(NativeEvent.KindWheel, 0, this.events[cnt - 1].Y + delta, win);
+                            vw.Modifiers = mods;
+                            this.events[cnt - 1] = vw;
+                        } else {
+                            NativeEvent vw = NativeEvent.Of(NativeEvent.KindWheel, 0, delta, win);
+                            vw.Modifiers = mods;
+                            this.events.Add(vw);
+                        }
                     }
                 } else if (evType == 4 && (btn == 6 || btn == 7)) {
                     NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, btn == 6 ? 30 : -30, 0, win);
@@ -543,7 +586,13 @@ public class WindowHost : IWindowHost {
                 if (idx >= 0 && nw > 0 && nh > 0 && (nw != this.widths[idx] || nh != this.heights[idx])) {
                     this.widths[idx] = nw;
                     this.heights[idx] = nh;
-                    this.events.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, win));
+                    NativeEvent rsEv = NativeEvent.Of(NativeEvent.KindResize, nw, nh, win);
+                    int cnt = this.events.Count;
+                    if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindResize && this.events[cnt - 1].Hwnd == win) {
+                        this.events[cnt - 1] = rsEv;
+                    } else {
+                        this.events.Add(rsEv);
+                    }
                 }
             } else if (evType == 30) {
                 this.HandleSelectionRequest(this.evBuf);

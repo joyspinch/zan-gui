@@ -1,0 +1,176 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+using Zan.Gui.Runtime;
+
+namespace Zan.Gui.Tests;
+
+internal class GateTickOverlayWidget : CustomWidget {
+    public int LeaveCount;
+    public int OverlayCalls;
+
+    public GateTickOverlayWidget(int tickMs) {
+        this.WantsTick = true;
+        this.TickIntervalMs = tickMs;
+    }
+
+    public override void Paint(PaintContext ctx, Theme theme, int x, int y, int w, int h, int scale) {
+        ctx.DrawText(x + 4, y + 4, w, 20, "GATE_BASE_CMD", theme.Text, 12, false, false);
+    }
+
+    public override void PaintOverlay(PaintContext overlayCtx, Theme theme, int x, int y, int w, int h, int winW, int winH, int scale) {
+        this.OverlayCalls = this.OverlayCalls + 1;
+        overlayCtx.DrawText(x + 4, y + 4, 160, 24, "GATE_OVERLAY_TIP", theme.Text, 12, false, false);
+    }
+
+    public override void OnMouseLeave() {
+        this.LeaveCount = this.LeaveCount + 1;
+    }
+}
+
+// Wave 1 交互性能与浮层回归门禁：
+// 1) LogicDispatcher 定时休眠间隔门禁（250ms 不得塌缩回 16ms 忙等）
+// 2) DirtyTracker 悬停/静止局部脏区收窄门禁（局部脏区 < 10% 全窗，静止返回 0 零重绘）
+// 3) CustomWidget.PaintOverlay 全局顶层 Z-Order 门禁（必须位于同级卡片之后）
+// 4) Surface 局部脏区跨平台状态门禁（供 Mac IOSurface / Win BitBlt / Linux X11+Wayland 共用）
+internal static class InteractionPerfGateTest {
+    private static bool CheckTickIntervalGate() {
+        Window win = new Window();
+        win.Closed = true;
+        win.HasTickingWidgets = true;
+        win.MinTickIntervalMs = 250;
+        int probeId = 999901;
+        WindowRuntime.logicWindows[probeId] = win;
+        int minIv250 = LogicDispatcher.ComputeMinTickIntervalMs();
+        int idle250 = LogicDispatcher.ComputeIdleWaitMs(1000L, 1000L);
+        win.MinTickIntervalMs = 33;
+        int minIv33 = LogicDispatcher.ComputeMinTickIntervalMs();
+        int idle33 = LogicDispatcher.ComputeIdleWaitMs(1000L, 1000L);
+        win.HasTickingWidgets = false;
+        int minIvOff = LogicDispatcher.ComputeMinTickIntervalMs();
+        WindowRuntime.logicWindows.Remove(probeId);
+        if (minIv250 != 250 || idle250 != 250) {
+            Console.WriteLine("FAIL: TickIntervalGate 250ms collapsed: minIv=" + minIv250.ToString() + " idle=" + idle250.ToString());
+            return false;
+        }
+        if (minIv33 != 33 || idle33 != 33) {
+            Console.WriteLine("FAIL: TickIntervalGate 33ms mismatch: minIv=" + minIv33.ToString() + " idle=" + idle33.ToString());
+            return false;
+        }
+        if (minIvOff != 250) {
+            Console.WriteLine("FAIL: TickIntervalGate off mismatch: minIv=" + minIvOff.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool CheckDirtyTrackerGate() {
+        Theme theme = new Theme();
+        Window win = new Window();
+        win.Closed = true;
+        FramePacket pkt = new FramePacket(1200, 800, 200, theme);
+        PaintContext ctx = new PaintContext(pkt.Cmds);
+        ctx.FillRoundRect(40, 40, 120, 44, 8, theme.Surface);
+        ctx.FillRoundRect(220, 40, 120, 44, 8, theme.Surface);
+        DrawCmd c0 = pkt.Cmds[0];
+        c0.SlotId = 10;
+        c0.ItemIndex = -1;
+        c0.Hoverable = true;
+        pkt.Cmds[0] = c0;
+        DrawCmd c1 = pkt.Cmds[1];
+        c1.SlotId = 11;
+        c1.ItemIndex = -1;
+        c1.Hoverable = true;
+        pkt.Cmds[1] = c1;
+
+        RenderWindowSlot slot = new RenderWindowSlot(1, win, (nint)1, 1200, 800, true);
+        slot.PrevFrame = pkt;
+        slot.PrevHoverSlot = 10;
+        slot.HoverSlot = 10;
+
+        int dx0; int dy0; int dx1; int dy1;
+        int idleMode = DirtyTracker.Compute(slot, pkt, 1000L, out dx0, out dy0, out dx1, out dy1);
+        if (idleMode != 0) {
+            Console.WriteLine("FAIL: DirtyTracker idle frame should return 0, got " + idleMode.ToString());
+            return false;
+        }
+
+        slot.HoverSlot = 11;
+        int hoverMode = DirtyTracker.Compute(slot, pkt, 1000L, out dx0, out dy0, out dx1, out dy1);
+        long dirtyArea = (long)(dx1 - dx0) * (long)(dy1 - dy0);
+        long totalArea = 1200L * 800L;
+        if (hoverMode != 1 || dirtyArea <= 0L || dirtyArea * 10L > totalArea) {
+            Console.WriteLine("FAIL: DirtyTracker hover switch not narrowed: mode=" + hoverMode.ToString()
+                + " rect=(" + dx0.ToString() + "," + dy0.ToString() + "," + dx1.ToString() + "," + dy1.ToString() + ")");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool CheckOverlayZOrderGate() {
+        Theme theme = new Theme();
+        GateTickOverlayWidget cw = new GateTickOverlayWidget(250);
+        Node root = new Node(NodeKind.Row);
+        Node customNode = new Node(NodeKind.Custom);
+        customNode.Widget = cw;
+        NodeStyle cs = new NodeStyle();
+        cs.WidthPx = 220;
+        cs.MinHeightPx = 160;
+        customNode.Style = cs;
+        Node siblingCard = new Node(NodeKind.Card);
+        NodeStyle scs = new NodeStyle();
+        scs.WidthPx = 220;
+        scs.MinHeightPx = 160;
+        siblingCard.Style = scs;
+        Node siblingTxt = new Node(NodeKind.Text);
+        siblingTxt.Text = "GATE_SIBLING_CARD";
+        siblingCard.Add(siblingTxt);
+        root.Add(customNode);
+        root.Add(siblingCard);
+
+        FramePacket pkt = FrameBuilder.Build(root, 640, 320, 100, theme, -1, 0);
+        int baseIdx = -1;
+        int siblingIdx = -1;
+        int overlayIdx = -1;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            if (pkt.Cmds[i].Kind == DrawCmdKind.DrawText) {
+                if (pkt.Cmds[i].Text == "GATE_BASE_CMD") { baseIdx = i; }
+                else if (pkt.Cmds[i].Text == "GATE_SIBLING_CARD") { siblingIdx = i; }
+                else if (pkt.Cmds[i].Text == "GATE_OVERLAY_TIP") { overlayIdx = i; }
+            }
+        }
+        if (baseIdx < 0 || siblingIdx < 0 || overlayIdx < 0 || !(baseIdx < siblingIdx && siblingIdx < overlayIdx)) {
+            Console.WriteLine("FAIL: PaintOverlay Z-order mismatch: base=" + baseIdx.ToString()
+                + " sibling=" + siblingIdx.ToString() + " overlay=" + overlayIdx.ToString());
+            return false;
+        }
+        return cw.OverlayCalls == 1;
+    }
+
+    private static bool CheckSurfaceDirtyRectGate() {
+        Surface surf = new Surface(400, 300);
+        bool ok = !surf.HasDirtyRect();
+        surf.SetDirtyRect(40, 50, 180, 140);
+        ok = ok && surf.HasDirtyRect() && surf.DirtyX0() == 40 && surf.DirtyY0() == 50 && surf.DirtyX1() == 180 && surf.DirtyY1() == 140;
+        surf.SetDirtyRect(-10, -20, 500, 400);
+        ok = ok && !surf.HasDirtyRect();
+        surf.SetDirtyRect(10, 10, 20, 20);
+        surf.ClearDirtyRect();
+        ok = ok && !surf.HasDirtyRect();
+        surf.Dispose();
+        if (!ok) { Console.WriteLine("FAIL: Surface dirty rect contract"); }
+        return ok;
+    }
+
+    public static bool Run() {
+        if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
+        if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
+        if (!InteractionPerfGateTest.CheckOverlayZOrderGate()) { return false; }
+        if (!InteractionPerfGateTest.CheckSurfaceDirtyRectGate()) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract)");
+        return true;
+    }
+}

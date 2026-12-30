@@ -34,6 +34,8 @@ public class WaylandHost : IWindowHost {
     private List<int> shmFds = new List<int>();
     private List<nint> shmPtrs = new List<nint>();
     private List<int> shmSizes = new List<int>();
+    private List<int> shmWidths = new List<int>();
+    private List<int> shmHeights = new List<int>();
     private List<NativeEvent> events = new List<NativeEvent>();
     private string clipBuf = "";
 
@@ -114,31 +116,44 @@ public class WaylandHost : IWindowHost {
         this.shmPtrs[idx] = (nint)0;
         this.shmSizes[idx] = 0;
         this.shmFds[idx] = -1;
+        this.shmWidths[idx] = 0;
+        this.shmHeights[idx] = 0;
     }
 
-    private void EnsureShmBuffer(int idx, int w, int h) {
+    private bool EnsureShmBuffer(int idx, int w, int h) {
         int need = w * h * 4;
-        if (need <= 0 || this.shmSizes[idx] >= need) { return; }
+        if (need <= 0) { return false; }
+        if (this.shmPtrs[idx] != (nint)0 && this.shmSizes[idx] >= need && this.shmWidths[idx] == w && this.shmHeights[idx] == h) {
+            return false;
+        }
+        if (this.shmPtrs[idx] != (nint)0 && this.shmSizes[idx] >= need) {
+            this.shmWidths[idx] = w;
+            this.shmHeights[idx] = h;
+            return true;
+        }
         this.ReleaseShmAt(idx);
-        if (this.fnMemfdCreate == (nint)0 || this.fnFtruncate == (nint)0 || this.fnMmap == (nint)0) { return; }
+        if (this.fnMemfdCreate == (nint)0 || this.fnFtruncate == (nint)0 || this.fnMmap == (nint)0) { return true; }
         nint pName = Marshal.StringToHGlobalUtf8("zan-gui-wl-shm");
-        if (pName == (nint)0) { return; }
+        if (pName == (nint)0) { return true; }
         int fd = NativeMemory.InvokeWithCC<int>("c", this.fnMemfdCreate, pName, 1U);
         Marshal.FreeHGlobal(pName);
-        if (fd < 0) { return; }
+        if (fd < 0) { return true; }
         if (NativeMemory.InvokeWithCC<int>("c", this.fnFtruncate, fd, (long)need) != 0) {
             if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
-            return;
+            return true;
         }
         // PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1
         nint ptr = NativeMemory.InvokeWithCC<nint>("c", this.fnMmap, (nint)0, (long)need, 3, 1, fd, 0L);
         if ((long)ptr == -1L || ptr == (nint)0) {
             if (this.fnClose != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnClose, fd); }
-            return;
+            return true;
         }
         this.shmFds[idx] = fd;
         this.shmPtrs[idx] = ptr;
         this.shmSizes[idx] = need;
+        this.shmWidths[idx] = w;
+        this.shmHeights[idx] = h;
+        return true;
     }
 
     public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
@@ -153,6 +168,8 @@ public class WaylandHost : IWindowHost {
         this.shmFds.Add(-1);
         this.shmPtrs.Add((nint)0);
         this.shmSizes.Add(0);
+        this.shmWidths.Add(0);
+        this.shmHeights.Add(0);
         this.EnsureShmBuffer(this.wins.Count - 1, w, h);
         if (showNow) { this.ShowWindow(handle); }
         return handle;
@@ -171,6 +188,8 @@ public class WaylandHost : IWindowHost {
             this.shmFds.RemoveAt(idx);
             this.shmPtrs.RemoveAt(idx);
             this.shmSizes.RemoveAt(idx);
+            this.shmWidths.RemoveAt(idx);
+            this.shmHeights.RemoveAt(idx);
         }
     }
 
@@ -203,11 +222,32 @@ public class WaylandHost : IWindowHost {
         int sh = surface.Height();
         nint src = surface.PixelsPtr();
         if (sw <= 0 || sh <= 0 || src == (nint)0) { return; }
-        this.EnsureShmBuffer(idx, sw, sh);
+        bool fullCopy = this.EnsureShmBuffer(idx, sw, sh);
         nint dst = this.shmPtrs[idx];
         int bytes = sw * sh * 4;
         if (dst != (nint)0 && this.shmSizes[idx] >= bytes) {
-            NativeMemory.Copy(dst, src, bytes);
+            if (!fullCopy && surface.HasDirtyRect()) {
+                int dx0 = surface.DirtyX0();
+                int dy0 = surface.DirtyY0();
+                int dx1 = surface.DirtyX1();
+                int dy1 = surface.DirtyY1();
+                if (dx0 < 0) { dx0 = 0; }
+                if (dy0 < 0) { dy0 = 0; }
+                if (dx1 > sw) { dx1 = sw; }
+                if (dy1 > sh) { dy1 = sh; }
+                int dw = dx1 - dx0;
+                int dh = dy1 - dy0;
+                if (dw > 0 && dh > 0) {
+                    int rowBytes = dw * 4;
+                    int strideBytes = sw * 4;
+                    for (int py = dy0; py < dy1; py = py + 1) {
+                        long off = (long)(py * strideBytes + dx0 * 4);
+                        NativeMemory.Copy((nint)((long)dst + off), (nint)((long)src + off), rowBytes);
+                    }
+                }
+            } else {
+                NativeMemory.Copy(dst, src, bytes);
+            }
         }
         this.Wake();
     }

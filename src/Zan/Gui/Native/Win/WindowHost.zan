@@ -25,6 +25,7 @@ public class WindowHost : IWindowHost {
     private nint fnIsZoomed;
     private nint fnIsIconic;
     private nint fnPeekMessageW;
+    private nint fnTrackMouseEvent;
     private nint fnMsgWaitForMultipleObjects;
     private nint fnTranslateMessage;
     private nint fnDispatchMessageW;
@@ -92,6 +93,8 @@ public class WindowHost : IWindowHost {
     private nint charBuf;
     private nint paintBuf;
     private nint dwmBuf;
+    private nint tmeBuf;
+    private nint trackedHoverHwnd;
     private List<nint> hwnds = new List<nint>();
     private List<Surface?> lastSurfaces = new List<Surface?>();
     private List<nint> backDcs = new List<nint>();
@@ -142,6 +145,7 @@ public class WindowHost : IWindowHost {
         this.fnIsZoomed = Interop.Symbol(user32, "IsZoomed");
         this.fnIsIconic = Interop.Symbol(user32, "IsIconic");
         this.fnPeekMessageW = Interop.Symbol(user32, "PeekMessageW");
+        this.fnTrackMouseEvent = Interop.Symbol(user32, "TrackMouseEvent");
         this.fnMsgWaitForMultipleObjects = Interop.Symbol(user32, "MsgWaitForMultipleObjects");
         this.fnTranslateMessage = Interop.Symbol(user32, "TranslateMessage");
         this.fnDispatchMessageW = Interop.Symbol(user32, "DispatchMessageW");
@@ -238,6 +242,7 @@ public class WindowHost : IWindowHost {
         this.charBuf = NativeMemory.Alloc(8);
         this.paintBuf = NativeMemory.Alloc(72);
         this.dwmBuf = NativeMemory.Alloc(16);
+        this.tmeBuf = NativeMemory.Alloc(24);
 
         // 注册自定义无背景刷窗口类（hbrBackground = 0），彻底杜绝缩放与拖出屏回拉时的白底/灰底闪烁
         this.classNamePtr = WindowHost.ToUtf16("ZanGuiWnd");
@@ -274,6 +279,8 @@ public class WindowHost : IWindowHost {
         if (this.charBuf != (nint)0) { NativeMemory.Free(this.charBuf); this.charBuf = (nint)0; }
         if (this.paintBuf != (nint)0) { NativeMemory.Free(this.paintBuf); this.paintBuf = (nint)0; }
         if (this.dwmBuf != (nint)0) { NativeMemory.Free(this.dwmBuf); this.dwmBuf = (nint)0; }
+        if (this.tmeBuf != (nint)0) { NativeMemory.Free(this.tmeBuf); this.tmeBuf = (nint)0; }
+        this.trackedHoverHwnd = (nint)0;
         if (this.classNamePtr != (nint)0) { NativeMemory.Free(this.classNamePtr); this.classNamePtr = (nint)0; }
         if (WindowHost.activeInstance == this) { WindowHost.activeInstance = null; }
     }
@@ -763,6 +770,7 @@ public class WindowHost : IWindowHost {
         if (this.fnDestroyWindow != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDestroyWindow, hwnd);
         }
+        if (this.trackedHoverHwnd == hwnd) { this.trackedHoverHwnd = (nint)0; }
         if (this.primaryHwnd == hwnd) {
             this.primaryHwnd = this.hwnds.Count > 0 ? this.hwnds[0] : (nint)0;
         }
@@ -871,6 +879,15 @@ public class WindowHost : IWindowHost {
             } else if (!isHostWin) {
                 // 属于嵌入子 HWND（WebView2/视频/外部窗口）的消息原样交给 Translate/Dispatch，不劫持为宿主 UI 事件
             } else if (msg == 0x0200) {
+                if (this.trackedHoverHwnd != h && this.fnTrackMouseEvent != (nint)0 && this.tmeBuf != (nint)0) {
+                    Marshal.WriteInt32(this.tmeBuf, 0, 24);
+                    Marshal.WriteInt32(this.tmeBuf, 4, 2);
+                    Marshal.WriteIntPtr(this.tmeBuf, 8, h);
+                    Marshal.WriteInt32(this.tmeBuf, 16, 0);
+                    if (NativeMemory.InvokeWithCC<int>("c", this.fnTrackMouseEvent, this.tmeBuf) != 0) {
+                        this.trackedHoverHwnd = h;
+                    }
+                }
                 NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, x, y, h);
                 mvEv.Modifiers = this.ReadModifiers();
                 int cnt = this.events.Count;
@@ -878,6 +895,15 @@ public class WindowHost : IWindowHost {
                     this.events[cnt - 1] = mvEv;
                 } else {
                     this.events.Add(mvEv);
+                }
+            } else if (msg == 0x02A3) {
+                if (this.trackedHoverHwnd == h) { this.trackedHoverHwnd = (nint)0; }
+                NativeEvent lvEv = NativeEvent.Of(NativeEvent.KindMove, -1, -1, h);
+                int cnt = this.events.Count;
+                if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == h) {
+                    this.events[cnt - 1] = lvEv;
+                } else {
+                    this.events.Add(lvEv);
                 }
             } else if (msg == 0x0201 || msg == 0x0203) {
                 if (this.fnSetFocus != (nint)0 && h != (nint)0) {
