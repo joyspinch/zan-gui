@@ -12,34 +12,30 @@ internal static class MenuWidget {
     internal const int SubmenuIndexBase = 10000;
     internal const int MenuBarHeaderBase = 20000;
 
-    private static int MeasurePanelWidth(List<MenuItem> items, int s, Theme? th = null) {
-        int minW = 168 * s / 100;
-        int maxW = 320 * s / 100;
-        int fs = NodeMeasure.ThemeFontPx(13, s, null, th);
-        int scFs = NodeMeasure.ThemeFontPx(11, s, null, th);
-        int w = minW;
-        for (int i = 0; i < items.Count; i = i + 1) {
-            MenuItem it = items[i];
-            if (it.Divider) { continue; }
-            int lw = PlatformHost.MeasureTextWidth(it.Label, fs, false);
-            int sw = it.Shortcut != "" ? (PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false) + 20 * s / 100) : 0;
-            int subW = it.Children.Count > 0 ? (18 * s / 100) : 0;
-            int total = 44 * s / 100 + lw + sw + subW;
-            if (total > w) { w = total; }
+    private static bool HasIcons(List<MenuItem> items) {
+        for (int i = 0; i < items.Count; i++) {
+            if (items[i].Checked || items[i].Icon != "") { return true; }
         }
-        if (w > maxW) { w = maxW; }
-        return w;
+        return false;
     }
 
-    private static int MeasurePanelHeight(List<MenuItem> items, int s, Theme th) {
-        int pad = 6 * s / 100;
-        int itemH = NodeMeasure.ThemeListRowH(30, s, th);
-        int divH = 9 * s / 100;
-        int h = pad * 2;
-        for (int i = 0; i < items.Count; i = i + 1) {
-            h = h + (items[i].Divider ? divH : itemH);
+    private static int MeasurePanelWidth(Node node, List<MenuItem> items, int s, Theme th) {
+        int w = 168 * s / 100;
+        int fs = ControlMetrics.Font(node, th, s);
+        int scFs = th.ScaleFontPx(12, s);
+        int inset = 2 * (4 * s / 100 + 8 * s / 100);
+        if (HasIcons(items)) { inset = inset + ControlMetrics.Icon(node, s) + 8 * s / 100; }
+        for (int i = 0; i < items.Count; i++) {
+            MenuItem it = items[i];
+            if (it.Divider) { continue; }
+            int total = inset + PlatformHost.MeasureTextWidth(it.Label, fs, false);
+            if (it.Children.Count > 0) { total = total + 12 * s / 100 + 8 * s / 100; }
+            else if (it.Shortcut != "") {
+                total = total + PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false) + 12 * s / 100;
+            }
+            if (total > w) { w = total; }
         }
-        return h;
+        return w > 320 * s / 100 ? 320 * s / 100 : w;
     }
 
     internal static void EmitMenuPanel(
@@ -58,68 +54,98 @@ internal static class MenuWidget {
     ) {
         if (items.Count == 0) { return; }
         int topInset = pkt.TopInsetPx;
-        int menuW = ControlMetrics.PopupWidth(MenuWidget.MeasurePanelWidth(items, s, th), pkt.WidthPx, s);
-        int menuH = MenuWidget.MeasurePanelHeight(items, s, th);
+        int menuW = ControlMetrics.PopupWidth(MeasurePanelWidth(node, items, s, th), pkt.WidthPx, s);
+        int pad = 4 * s / 100;
+        int itemH = NodeMeasure.DataRowHeight(node, s, th);
+        int divH = 8 * s / 100;
+        int menuH = pad * 2;
+        for (int i = 0; i < items.Count; i++) {
+            menuH = menuH + (items[i].Divider ? divH : itemH);
+        }
         int edge = 8 * s / 100;
-        if (menuW <= 0) { return; }
+        int minTop = topInset + pad;
+        if (indexOffset == 0 && node.Kind == NodeKind.MenuBar && anchorY > minTop) { minTop = anchorY; }
+        int contentH = menuH - pad * 2;
+        int maxH = pkt.HeightPx - edge - minTop;
+        if (menuH > maxH) { menuH = maxH; }
+        int viewH = menuH - pad * 2;
+        int maxScroll = contentH - viewH;
+        bool active = openSubIdx < 0 || openSubIdx >= items.Count || items[openSubIdx].Children.Count == 0;
+        int scroll = active ? node.ScrollY : node.ParentMenuScrollY;
+        if (scroll < 0) { scroll = 0; }
+        if (scroll > maxScroll) { scroll = maxScroll; }
+        int gutter = maxScroll > 0 ? NodeMeasure.ScrollbarHitExtent(s) : 0;
+        if (menuW <= pad * 2 + gutter || viewH <= 0 || node.Disabled) { return; }
+        if (active) { node.ScrollY = scroll; }
         int mx = ControlMetrics.PopupX(anchorX, menuW, pkt.WidthPx, s);
         int my = anchorY;
         if (my + menuH > pkt.HeightPx - edge) { my = pkt.HeightPx - menuH - edge; }
-        int minTop = topInset + 4 * s / 100;
         if (my < minTop) { my = minTop; }
 
         int panel = overlayCtx.BeginPanel(node.SlotId, 0, -th.PanelOffset * s / 200, false);
         PanelSurface.EmitCssPanel(overlayCtx, mx, my, menuW, menuH, rad, th, s, 6, node.Style);
         FramePacket.AddHitTo(overlayHits, HitKind.Blocker, mx, my, menuW, menuH, -1, -1, false);
 
-        int pad = 6 * s / 100;
-        int itemH = NodeMeasure.ThemeListRowH(30, s, th);
-        int divH = 9 * s / 100;
-        int icoSz = 14 * s / 100;
+        int inset = 8 * s / 100;
+        bool icons = HasIcons(items) && menuW >= 72 * s / 100;
+        int icoSz = ControlMetrics.Icon(node, s);
         NodeStyle? mst = node.Style;
-        int fs = NodeStyle.ResolveFontPx(mst, th, 13, s);
-        int scFs = th.ScaleFontPx(11, s);
+        int fs = ControlMetrics.Font(node, th, s);
+        int scFs = th.ScaleFontPx(12, s);
         int durMs = (mst != null && mst.TransitionMs >= 0) ? mst.TransitionMs : th.TransitionMs;
-        int curY = my + pad;
+        int top = my + pad;
+        int curY = top - scroll;
+        if (maxScroll > 0 && active && node.SlotId >= 0) {
+            FramePacket.AddHitTo(overlayHits, HitKind.ScrollArea, mx, my, menuW, menuH, node.SlotId, -1, false);
+        }
+        int firstHit = overlayHits.Count;
+        if (maxScroll > 0) { overlayCtx.SetClip(mx, top, menuW, viewH); }
 
         int subOpenY = -1;
         List<MenuItem>? subChildren = null;
 
         for (int i = 0; i < items.Count; i = i + 1) {
             MenuItem it = items[i];
+            if (curY >= top + viewH) { break; }
+            int height = it.Divider ? divH : itemH;
+            if (curY + height <= top) { curY = curY + height; continue; }
             if (it.Divider) {
-                overlayCtx.FillRect(mx + pad + 6 * s / 100, curY + divH / 2, menuW - pad * 2 - 12 * s / 100, 1, th.ContainerBorder());
+                overlayCtx.FillRect(mx + pad + inset, curY + divH / 2, menuW - 2 * (pad + inset) - gutter, 1, th.ContainerBorder());
                 curY = curY + divH;
                 continue;
             }
             bool hasSub = it.Children.Count > 0;
             bool isSubOpen = indexOffset == 0 && openSubIdx == i && hasSub;
             int rowX = mx + pad;
-            int rowW = menuW - pad * 2;
-            int rowH = itemH - 2;
+            int rowW = menuW - pad * 2 - gutter;
+            int rowH = itemH;
             if (!it.Disabled) {
                 int baseBg = isSubOpen ? th.RowSelected : 0;
                 int hoverBg = isSubOpen ? th.RowSelected : th.RowHover;
                 overlayCtx.FillInteractiveRoundRect(rowX, curY, rowW, rowH, 6 * s / 100, baseBg, hoverBg, th.RowSelected, durMs, node.SlotId, indexOffset + i);
             }
             int textColor = it.Disabled ? th.Muted : th.Text;
-            int textX = rowX + 10 * s / 100;
-            if (it.Checked) {
-                overlayCtx.DrawPath(textX, curY + (rowH - icoSz) / 2, icoSz, icoSz, "check", it.Disabled ? th.Muted : th.Accent, false, 2 * s / 100);
-                textX = textX + icoSz + 6 * s / 100;
-            } else if (it.Icon != "") {
-                overlayCtx.DrawPath(textX, curY + (rowH - icoSz) / 2, icoSz, icoSz, it.Icon, textColor, false, 2 * s / 100);
-                textX = textX + icoSz + 6 * s / 100;
+            int textX = rowX + inset;
+            if (icons) {
+                if (it.Checked || it.Icon != "") {
+                    overlayCtx.DrawPath(textX, curY + (rowH - icoSz) / 2, icoSz, icoSz,
+                        it.Checked ? "check" : it.Icon, it.Checked && !it.Disabled ? th.Accent : textColor, false, 2 * s / 100);
+                }
+                textX = textX + icoSz + inset;
             }
-            int rightPad = 10 * s / 100;
-            if (hasSub) {
-                int chevSz = 11 * s / 100;
+            int rightPad = inset;
+            int room = rowX + rowW - rightPad - textX;
+            if (hasSub && room >= 12 * s / 100) {
+                int chevSz = 12 * s / 100;
                 overlayCtx.DrawPath(rowX + rowW - rightPad - chevSz, curY + (rowH - chevSz) / 2, chevSz, chevSz, "chevron-right", textColor, false, 2 * s / 100);
-                rightPad = rightPad + chevSz + 6 * s / 100;
-            } else if (it.Shortcut != "") {
-                int scW = PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false) + 4 * s / 100;
-                overlayCtx.DrawText(rowX + rowW - rightPad - scW, curY, scW, rowH, it.Shortcut, th.Muted, scFs, false, false);
-                rightPad = rightPad + scW + 8 * s / 100;
+                rightPad = rightPad + chevSz + inset;
+            } else if (!hasSub && it.Shortcut != "" && room >= 64 * s / 100) {
+                int gap = 12 * s / 100;
+                int scW = PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false);
+                if (scW > (room - gap) / 2) { scW = (room - gap) / 2; }
+                string shortcut = TypographyWidget.Ellipsize(it.Shortcut, scW, scFs, false);
+                overlayCtx.DrawText(rowX + rowW - rightPad - scW, curY, scW, rowH, shortcut, th.Muted, scFs, false, false);
+                rightPad = rightPad + scW + gap;
             }
             int labelW = (rowX + rowW - rightPad) - textX;
             if (labelW > 0) {
@@ -136,11 +162,19 @@ internal static class MenuWidget {
             }
             curY = curY + itemH;
         }
+        if (maxScroll > 0) {
+            FramePacket.ClipHitsRange(overlayHits, firstHit, mx, top, menuW, viewH);
+            overlayCtx.ResetClip();
+        }
+        if (active) {
+            PanelSurface.EmitScrollbar(overlayCtx, overlayHits, node, mx + menuW, top, viewH, contentH, scroll, th, s);
+            node.ScrollMaxY = maxScroll;
+        }
         overlayCtx.EndPanel(panel);
 
         // 级联子菜单弹层（紧贴父项右侧，空间不足时自动翻向左侧）
         if (subChildren != null && subChildren.Count > 0) {
-            int subW = MenuWidget.MeasurePanelWidth(subChildren, s, th);
+            int subW = MeasurePanelWidth(node, subChildren, s, th);
             int subX = mx + menuW + 4 * s / 100;
             if (subX + subW > pkt.WidthPx - edge) {
                 subX = mx - subW - 4 * s / 100;
@@ -229,24 +263,38 @@ internal static class MenuWidget {
 
             int curX = node.X + pad;
             int itemH = node.H - pad * 2;
-            int fs = NodeStyle.ResolveFontPx(st, th, 13, s);
+            int fs = ControlMetrics.Font(node, th, s);
+            int gap = 4 * s / 100;
+            int available = node.W - pad * 2 - gap * (count - 1);
+            if (available < count || itemH < 1) { return true; }
+            int[] widths = new int[count];
+            int total = 0;
+            for (int i = 0; i < count; i++) {
+                string text = hasStructured ? node.MenuItems[i].Label : node.Items[i];
+                int natural = PlatformHost.MeasureTextWidth(text, fs, true) + 24 * s / 100;
+                widths[i] = natural < 48 * s / 100 ? 48 * s / 100 : natural;
+                total = total + widths[i];
+            }
+            int headerStart = hits.Count;
             int openAnchorX = curX;
             List<MenuItem>? openChildren = null;
 
             for (int i = 0; i < count; i = i + 1) {
                 string label = hasStructured ? node.MenuItems[i].Label : node.Items[i];
-                bool disabled = hasStructured && node.MenuItems[i].Disabled;
-                int itemW = PlatformHost.MeasureTextWidth(label, fs, false) + 24 * s / 100;
-                if (itemW < 54 * s / 100) { itemW = 54 * s / 100; }
-                if (curX + itemW > node.X + node.W - pad) { break; }
-                bool isOpen = node.Expanded && node.SelectedIndex == i;
+                bool disabled = node.Disabled || (hasStructured && node.MenuItems[i].Disabled);
+                int itemW = total <= available ? widths[i] : available / count + (i < available % count ? 1 : 0);
+                bool isOpen = !disabled && node.Expanded && node.SelectedIndex == i;
                 bool isSel = !node.Expanded && node.SelectedIndex == i;
                 if (!disabled) {
                     int baseBg = (isOpen || isSel) ? th.RowSelected : 0;
                     int hoverBg = isOpen ? th.RowSelected : th.RowHover;
                     ctx.FillInteractiveRoundRect(curX, node.Y + pad, itemW, itemH, 6 * s / 100, baseBg, hoverBg, th.RowSelected, durMs, node.SlotId, MenuWidget.MenuBarHeaderBase + i);
                 }
-                ctx.DrawText(curX, node.Y + pad, itemW, itemH, label, disabled ? th.Muted : th.Text, fs, isOpen || isSel, true);
+                int room = itemW - pad * 2;
+                if (room > 0) {
+                    string shown = TypographyWidget.Ellipsize(label, room, fs, isOpen || isSel);
+                    ctx.DrawText(curX, node.Y + pad, itemW, itemH, shown, disabled ? th.Muted : th.Text, fs, isOpen || isSel, true);
+                }
                 if (node.SlotId >= 0 && !disabled) {
                     FramePacket.AddHitTo(hits, HitKind.TabItem, curX, node.Y + pad, itemW, itemH, node.SlotId, MenuWidget.MenuBarHeaderBase + i, false);
                 }
@@ -254,7 +302,7 @@ internal static class MenuWidget {
                     openAnchorX = curX;
                     openChildren = node.MenuItems[i].Children;
                 }
-                curX = curX + itemW + 2 * s / 100;
+                curX = curX + itemW + gap;
             }
 
             if (openChildren != null && openChildren.Count > 0) {
@@ -264,18 +312,7 @@ internal static class MenuWidget {
                 if (node.SlotId >= 0) {
                     FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
                     // 菜单栏顶层项保持在遮罩之上，支持单击直接切换到相邻菜单
-                    int hdrX = node.X + pad;
-                    for (int i = 0; i < count; i = i + 1) {
-                        string hLabel = hasStructured ? node.MenuItems[i].Label : node.Items[i];
-                        bool hDis = hasStructured && node.MenuItems[i].Disabled;
-                        int hW = PlatformHost.MeasureTextWidth(hLabel, fs, false) + 24 * s / 100;
-                        if (hW < 54 * s / 100) { hW = 54 * s / 100; }
-                        if (hdrX + hW > node.X + node.W - pad) { break; }
-                        if (!hDis) {
-                            FramePacket.AddHitTo(overlayHits, HitKind.TabItem, hdrX, node.Y + pad, hW, itemH, node.SlotId, MenuWidget.MenuBarHeaderBase + i, false);
-                        }
-                        hdrX = hdrX + hW + 2 * s / 100;
-                    }
+                    for (int i = headerStart; i < hits.Count; i++) { overlayHits.Add(hits[i]); }
                 }
                 MenuWidget.EmitMenuPanel(node, openChildren, openAnchorX, node.Y + node.H + 4 * s / 100, 0, node.OpenSubmenuIndex, overlayCtx, overlayHits, pkt, th, s, rad);
             }
@@ -283,7 +320,7 @@ internal static class MenuWidget {
         }
 
         if (node.Kind == NodeKind.ContextMenu) {
-            if (!node.Visible) { return true; }
+            if (!node.Visible || node.Disabled) { return true; }
             List<MenuItem> items = MenuItem.ResolveItems(node);
             if (items.Count == 0) { return true; }
             int topInset = pkt.TopInsetPx;

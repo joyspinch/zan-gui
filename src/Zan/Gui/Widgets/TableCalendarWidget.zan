@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 using Zan.Gui.Native;
 
 namespace Zan.Gui.Widgets;
@@ -21,6 +22,16 @@ internal static class TableCalendarWidget {
     }
 
 
+
+    internal static int ColumnWidth(Node node, int index, int count, int scale) {
+        int inner = node.W - 2 * (12 * scale / 100);
+        int width = inner / count + (index < inner % count ? 1 : 0);
+        if (index < node.ColumnWidths.Count && node.ColumnWidths[index] > 0) {
+            width = node.ColumnWidths[index] * scale / 100;
+        }
+        int minW = 40 * scale / 100;
+        return width < minW ? minW : width;
+    }
 
     public static bool TryEmit(
         Node node,
@@ -43,7 +54,7 @@ internal static class TableCalendarWidget {
             int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.RowHover;
             int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.RowSelected;
             int hdrFs = th.ScaleFontPx(12, s);
-            int cellFs = NodeStyle.ResolveFontPx(st, th, 12, s);
+            int cellFs = ControlMetrics.Font(node, th, s);
             int cellFg = NodeStyle.ResolveColor(st, th.Text);
             bool baseBold = NodeStyle.IsBold(st, false);
             ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
@@ -51,63 +62,68 @@ internal static class TableCalendarWidget {
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
             }
-            int headerH = NodeMeasure.ThemeListRowH(30, s, th);
-            int rowH = NodeMeasure.ThemeListRowH(28, s, th);
+            int headerH = NodeMeasure.TableHeaderHeight(s, th);
+            int rowH = NodeMeasure.DataRowHeight(node, s, th);
             int padX = 12 * s / 100;
             List<string> cols = TableCalendarWidget.SplitPipe(node.Columns);
             int colCount = cols.Count > 0 ? cols.Count : 1;
-            int defaultColW = (node.W - padX * 2) / colCount;
-            int remainder = (node.W - padX * 2) % colCount;
-            if (node.ColumnWidths.Count > 0 || defaultColW < 40 * s / 100) { remainder = 0; }
-            if (defaultColW < 40 * s / 100) { defaultColW = 40 * s / 100; }
             int[] colWs = new int[colCount];
             int[] colXs = new int[colCount];
             int totalColsW = 0;
             for (int c = 0; c < colCount; c = c + 1) {
-                int cw = (c < node.ColumnWidths.Count && node.ColumnWidths[c] > 0)
-                    ? (node.ColumnWidths[c] * s / 100)
-                    : defaultColW + (c < remainder ? 1 : 0);
-                if (cw < 40 * s / 100) { cw = 40 * s / 100; }
+                int cw = ColumnWidth(node, c, colCount, s);
                 colWs[c] = cw;
                 colXs[c] = totalColsW;
                 totalColsW = totalColsW + cw;
             }
             int contentW = totalColsW + padX * 2;
+            bool hadBar = node.ContentWidthPx > node.W;
             node.ContentWidthPx = contentW;
+            if (hadBar != (contentW > node.W)) { node.ClampScroll(s); }
             int maxSX = contentW > node.W ? (contentW - node.W) : 0;
             if (node.ScrollX < 0) { node.ScrollX = 0; }
             if (node.ScrollX > maxSX) { node.ScrollX = maxSX; }
             int sx = node.ScrollX;
-            ctx.FillRoundRect(node.X + 1, node.Y + 1, node.W - 2, headerH, r > 1 ? r - 1 : 0, th.RowHover);
-            ctx.FillRect(node.X + 1, node.Y + headerH, node.W - 2, 1, bc);
-            int sortIco = 11 * s / 100;
-            int resizeHalf = 4 * s / 100;
+            if (node.H <= 2 || node.W <= 2) { return true; }
+            int headerClip = headerH < node.H - 2 ? headerH : node.H - 2;
+            ctx.FillRoundRect(node.X + 1, node.Y + 1, node.W - 2, headerClip, r > 1 ? r - 1 : 0, th.RowHover);
+            ctx.FillRect(node.X + 1, node.Y + headerClip, node.W - 2, 1, bc);
+            int sortIco = 12 * s / 100;
+            int inset = 4 * s / 100;
+            int resizeHalf = inset;
             if (resizeHalf < 4) { resizeHalf = 4; }
-            ctx.SetClip(node.X + 2, node.Y + 1, node.W - 4, headerH);
+            ctx.SetClip(node.X + 1, node.Y + 1, node.W - 2, headerClip);
             int hdrHitStart = hits.Count;
             for (int c = 0; c < cols.Count; c = c + 1) {
                 int cx = node.X + padX + colXs[c] - sx;
                 int cw = colWs[c];
-                if (c > 0) { ctx.FillRect(cx - 4 * s / 100, node.Y + 6 * s / 100, 1, headerH - 12 * s / 100, bc); }
+                int boundary = cx + cw - inset;
+                int sortX = cx - inset + (c > 0 ? resizeHalf : 0);
+                int sortW = boundary - resizeHalf - sortX;
+                if (c > 0) { ctx.FillRect(cx - inset, node.Y + 6 * s / 100, 1, headerH - 12 * s / 100, bc); }
                 bool isSorted = node.SortCol == c;
                 if (!node.Disabled) {
-                    ctx.FillInteractiveRoundRect(cx - 2, node.Y + 2, cw - 4, headerH - 4, 4 * s / 100, 0, hoverBg, activeBg, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.TableSort, c));
+                    ctx.FillInteractiveRoundRect(sortX, node.Y + 1, sortW, headerH - 1, 4 * s / 100, 0, hoverBg, activeBg, durMs, node.SlotId, HitRegion.FeedbackIndex(HitKind.TableSort, c));
                 }
-                int room = cw - 18 * s / 100;
+                int room = boundary - resizeHalf - cx - (isSorted ? sortIco + inset : 0);
+                int visible = node.X + node.W - padX - cx;
+                if (room > visible) { room = visible; }
                 string heading = TypographyWidget.Ellipsize(cols[c], room, hdrFs, true);
-                ctx.DrawText(cx, node.Y, room, headerH, heading, isSorted ? th.Accent : th.Muted, hdrFs, true, false);
-                if (isSorted) {
-                    ctx.DrawPath(cx + cw - 16 * s / 100, node.Y + (headerH - sortIco) / 2, sortIco, sortIco, node.SortAsc ? "chevron-up" : "chevron-down", th.Accent, false, 2 * s / 100);
+                if (room > 0) {
+                    ctx.DrawText(cx, node.Y, room, headerH, heading, isSorted ? th.Accent : th.Muted, hdrFs, true, false);
+                }
+                if (isSorted && boundary - resizeHalf <= node.X + node.W - inset) {
+                    ctx.DrawPath(boundary - resizeHalf - sortIco, node.Y + (headerH - sortIco) / 2, sortIco, sortIco, node.SortAsc ? "chevron-up" : "chevron-down", th.Accent, false, 2 * s / 100);
                 }
                 if (node.SlotId >= 0) {
-                    FramePacket.AddHitTo(hits, HitKind.TableSort, cx - 2, node.Y, cw - resizeHalf, headerH, node.SlotId, c, node.Disabled);
-                    FramePacket.AddHitTo(hits, HitKind.TableColResize, cx + cw - resizeHalf, node.Y, resizeHalf * 2, headerH, node.SlotId, c, node.Disabled);
+                    FramePacket.AddHitTo(hits, HitKind.TableSort, sortX, node.Y, sortW, headerH, node.SlotId, c, node.Disabled);
+                    FramePacket.AddHitTo(hits, HitKind.TableColResize, boundary - resizeHalf, node.Y, resizeHalf * 2, headerH, node.SlotId, c, node.Disabled);
                 }
             }
-            FramePacket.ClipHitsRange(hits, hdrHitStart, node.X + 2, node.Y + 1, node.W - 4, headerH);
+            FramePacket.ClipHitsRange(hits, hdrHitStart, node.X + 1, node.Y + 1, node.W - 2, headerClip);
             ctx.ResetClip();
             int bodyY = node.Y + headerH + 1;
-            int bodyH = node.H - headerH - 5;
+            int bodyH = NodeMeasure.DataViewHeight(node, s, th);
             if (bodyH > 0) {
                 ctx.SetClip(node.X + 2, bodyY, node.W - 4, bodyH);
                 int first = node.ScrollY / rowH;
@@ -121,20 +137,23 @@ internal static class TableCalendarWidget {
                     bool sel = node.IsItemSelected(i);
                     int baseBg = sel ? activeBg : ((i % 2 == 1) ? stripeCol : 0);
                     if (!node.Disabled) {
-                        ctx.FillInteractiveRoundRect(node.X + 4, iy, node.W - 8, rowH - 1, 4 * s / 100,
+                        ctx.FillInteractiveRoundRect(node.X + inset, iy, node.W - inset * 2, rowH, inset,
                             baseBg, sel ? activeBg : hoverBg, activeBg, durMs, node.SlotId, i);
                     } else if (baseBg != 0) {
-                        ctx.FillRoundRect(node.X + 4, iy, node.W - 8, rowH - 1, 4 * s / 100, baseBg);
+                        ctx.FillRoundRect(node.X + inset, iy, node.W - inset * 2, rowH, inset, baseBg);
                     }
                     if (sel) {
                         int pillW = 3 * s / 100; if (pillW < 2) { pillW = 2; }
-                        int pillH = (rowH - 1) * 56 / 100;
-                        ctx.FillRoundRect(node.X + 6, iy + (rowH - 1 - pillH) / 2, pillW, pillH, pillW / 2, th.Accent);
+                        int pillH = rowH * 56 / 100;
+                        ctx.FillRoundRect(node.X + 6 * s / 100, iy + (rowH - pillH) / 2, pillW, pillH, pillW / 2, th.Accent);
                     }
                     List<string> cells = TableCalendarWidget.SplitPipe(node.Items[i]);
                     for (int c = 0; c < cells.Count && c < colCount; c = c + 1) {
                         int cx = node.X + padX + colXs[c] - sx;
                         int room = colWs[c] - 8 * s / 100;
+                        int visible = node.X + node.W - padX - cx;
+                        if (room > visible) { room = visible; }
+                        if (room <= 0 || cx + room <= node.X) { continue; }
                         string value = TypographyWidget.Ellipsize(cells[c], room, cellFs, sel || baseBold);
                         ctx.DrawText(cx, iy, room, rowH, value, cellFg, cellFs, sel || baseBold, false);
                     }
@@ -142,14 +161,14 @@ internal static class TableCalendarWidget {
                         int y0 = iy < bodyY ? bodyY : iy;
                         int y1 = iy + rowH > bodyY + bodyH ? bodyY + bodyH : iy + rowH;
                         if (y1 > y0) {
-                            FramePacket.AddHitTo(hits, HitKind.ListItem, node.X + 4, y0, node.W - 8, y1 - y0, node.SlotId, i, node.Disabled);
+                            FramePacket.AddHitTo(hits, HitKind.ListItem, node.X + inset, y0, node.W - inset * 2, y1 - y0, node.SlotId, i, node.Disabled);
                         }
                     }
                 }
                 int tblContentH = node.Items.Count * rowH;
                 PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, bodyY, bodyH, tblContentH, node.ScrollY, th, s);
-                PanelSurface.EmitHScrollbar(ctx, hits, node, node.X, bodyY + bodyH, node.W, contentW, node.ScrollX, th, s);
                 ctx.ResetClip();
+                PanelSurface.EmitHScrollbar(ctx, hits, node, node.X, node.Y + node.H, node.W, contentW, node.ScrollX, th, s);
             }
             return true;
         }

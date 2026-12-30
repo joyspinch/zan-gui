@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 using Zan.Gui.Native;
 
 namespace Zan.Gui.Widgets;
@@ -28,7 +29,7 @@ internal static class ListTreeWidget {
             int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.TransitionMs;
             int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.RowHover;
             int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.RowSelected;
-            int fs = NodeStyle.ResolveFontPx(st, th, 13, s);
+            int fs = ControlMetrics.Font(node, th, s);
             int fg = NodeStyle.ResolveColor(st, th.Text);
             bool baseBold = NodeStyle.IsBold(st, false);
             ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
@@ -36,114 +37,88 @@ internal static class ListTreeWidget {
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
             }
-            int pad = 8 * s / 100;
-            int rowH = NodeMeasure.ThemeListRowH(30, s, th);
-            int clipX = node.X + pad;
-            int clipY = node.Y + pad;
-            int clipW = node.W - pad * 2;
-            int clipH = node.H - pad * 2;
+            BoxInsets edges = BoxInsets.Resolve(node, s);
+            int rowH = NodeMeasure.DataRowHeight(node, s, th);
+            int clipX = node.X + edges.Left;
+            int clipY = node.Y + edges.Top;
+            int clipW = node.W - edges.Left - edges.Right;
+            int clipH = NodeMeasure.DataViewHeight(node, s, th);
             if (clipW > 0 && clipH > 0) {
                 ctx.SetClip(clipX, clipY, clipW, clipH);
                 int padX = 8 * s / 100;
                 int iconSz = 12 * s / 100;
-                if (node.Kind == NodeKind.Tree) {
-                    List<int> visIdx = new List<int>();
-                    int hiddenAbove = 99;
-                    for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
-                        int tlvl = node.TreeLevel(ti);
-                        if (tlvl > hiddenAbove) { continue; }
-                        hiddenAbove = 99;
-                        visIdx.Add(ti);
-                        if (ti < 31 && (node.Value & (1 << ti)) != 0) {
-                            hiddenAbove = tlvl;
-                        }
-                    }
-                    int first = node.ScrollY / rowH;
-                    if (first < 0) { first = 0; }
-                    int last = (node.ScrollY + clipH) / rowH + 1;
-                    if (last >= visIdx.Count) { last = visIdx.Count - 1; }
-                    for (int vi = first; vi <= last; vi = vi + 1) {
-                        int origIdx = visIdx[vi];
-                        int iy = clipY + vi * rowH - node.ScrollY;
-                        if (iy + rowH < clipY || iy > clipY + clipH) { continue; }
-                        bool selected = origIdx == node.SelectedIndex;
-                        ctx.FillInteractiveRoundRect(clipX, iy, clipW, rowH - 2, 6 * s / 100,
-                            selected ? activeBg : 0, selected ? activeBg : hoverBg, activeBg, durMs, node.SlotId, origIdx);
-                        if (selected) {
-                            int pillW = 3 * s / 100; if (pillW < 2) { pillW = 2; }
-                            int pillH = (rowH - 2) * 56 / 100;
-                            ctx.FillRoundRect(clipX + 2 * s / 100, iy + (rowH - 2 - pillH) / 2, pillW, pillH, pillW / 2, th.Accent);
-                        }
-                        string raw = node.Items[origIdx];
-                        int lvl = (raw.Length >= 2 && raw[1] == ':' && raw[0] >= '0' && raw[0] <= '6') ? ((int)raw[0] - (int)'0') : 0;
-                        string label = (raw.Length >= 2 && raw[1] == ':' && raw[0] >= '0' && raw[0] <= '6') ? raw.Substring(2, raw.Length - 2) : raw;
-                        int indent = lvl * 18 * s / 100;
-                        if (lvl > 0) {
-                            int guideX = clipX + padX + (lvl - 1) * 18 * s / 100 + 5 * s / 100;
-                            ctx.FillRect(guideX, iy, 1, rowH, bc);
-                        }
-                        bool hasKids = false;
-                        if (origIdx + 1 < node.Items.Count) {
-                            string nxt = node.Items[origIdx + 1];
-                            int nlvl = (nxt.Length >= 2 && nxt[1] == ':' && nxt[0] >= '0' && nxt[0] <= '6') ? ((int)nxt[0] - (int)'0') : 0;
-                            hasKids = nlvl > lvl;
-                        }
-                        if (hasKids) {
-                            bool collapsed = origIdx < 31 && (node.Value & (1 << origIdx)) != 0;
-                            string iconName = collapsed ? "chevron-right" : "chevron-down";
-                            ctx.DrawPath(clipX + padX + indent, iy + (rowH - 2 - iconSz) / 2, iconSz, iconSz, iconName, selected ? th.Accent : th.Muted, false, 2 * s / 100);
-                        } else {
-                            ctx.FillCircle(clipX + padX + indent + iconSz / 2, iy + (rowH - 2) / 2, 2 * s / 100, selected ? th.Accent : th.Muted);
-                        }
-                        indent = indent + iconSz + 6 * s / 100;
-                        ctx.DrawText(clipX + padX + indent, iy, clipW - padX * 2 - indent, rowH - 2, label, fg, fs, selected || baseBold, false);
-                        if (node.SlotId >= 0) {
-                            int hitY0 = iy < clipY ? clipY : iy;
-                            int hitY1 = iy + rowH - 2 > clipY + clipH ? clipY + clipH : iy + rowH - 2;
-                            if (hitY1 > hitY0) {
-                                FramePacket.AddHitTo(hits, HitKind.ListItem, clipX, hitY0, clipW, hitY1 - hitY0, node.SlotId, origIdx, node.Disabled);
-                            }
-                        }
-                    }
-                    PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, visIdx.Count * rowH, node.ScrollY, th, s);
-                } else {
-                    int first = node.ScrollY / rowH;
-                    if (first < 0) { first = 0; }
-                    int last = (node.ScrollY + clipH) / rowH + 1;
-                    if (last >= node.Items.Count) { last = node.Items.Count - 1; }
-                    for (int i = first; i <= last; i = i + 1) {
-                        int iy = clipY + i * rowH - node.ScrollY;
-                        if (iy + rowH < clipY || iy > clipY + clipH) { continue; }
-                        bool selected = node.IsItemSelected(i);
-                        ctx.FillInteractiveRoundRect(clipX, iy, clipW, rowH - 2, 6 * s / 100,
+                int step = 16 * s / 100;
+                int mark = 2 * s / 100;
+                bool tree = node.Kind == NodeKind.Tree;
+                int count = tree ? node.VisibleTreeRows() : node.Items.Count;
+                int first = node.ScrollY / rowH;
+                if (first < 0) { first = 0; }
+                int end = (node.ScrollY + clipH + rowH - 1) / rowH;
+                if (end > count) { end = count; }
+                int i = tree ? node.TreeIndex(first) : first;
+                for (int row = first; row < end; row++) {
+                    int iy = clipY + row * rowH - node.ScrollY;
+                    bool selected = tree ? i == node.SelectedIndex : node.IsItemSelected(i);
+                    if (!node.Disabled) {
+                        ctx.FillInteractiveRoundRect(clipX, iy, clipW, rowH, 6 * s / 100,
                             selected ? activeBg : 0, selected ? activeBg : hoverBg, activeBg, durMs, node.SlotId, i);
-                        if (selected) {
-                            int pillW = 3 * s / 100; if (pillW < 2) { pillW = 2; }
-                            int pillH = (rowH - 2) * 56 / 100;
-                            ctx.FillRoundRect(clipX + 2 * s / 100, iy + (rowH - 2 - pillH) / 2, pillW, pillH, pillW / 2, th.Accent);
+                    } else if (selected) {
+                        ctx.FillRoundRect(clipX, iy, clipW, rowH, 6 * s / 100, activeBg);
+                    }
+                    if (selected) {
+                        int pillW = 3 * s / 100; if (pillW < 2) { pillW = 2; }
+                        int pillH = rowH * 56 / 100;
+                        ctx.FillRoundRect(clipX + mark, iy + (rowH - pillH) / 2, pillW, pillH, pillW / 2, th.Accent);
+                    }
+                    string label = node.Items[i];
+                    int textX = clipX + padX;
+                    bool folded = false;
+                    int level = 0;
+                    if (tree) {
+                        level = node.TreeLevel(i);
+                        if (label.Length >= 2 && label[1] == ':' && (level > 0 || label[0] == '0')) {
+                            label = label.Substring(2, label.Length - 2);
                         }
-                        ctx.DrawText(clipX + padX - node.ScrollX, iy, clipW - padX * 2 + node.ScrollX, rowH - 2, node.Items[i], fg, fs, selected || baseBold, false);
+                        textX = textX + level * step;
+                        if (level > 0) { ctx.FillRect(textX - step + iconSz / 2, iy, 1, rowH, bc); }
+                        int iconColor = selected ? th.Accent : th.Muted;
+                        if (node.TreeBranch(i)) {
+                            folded = node.TreeCollapsed(i);
+                            ctx.DrawPath(textX, iy + (rowH - iconSz) / 2, iconSz, iconSz,
+                                folded ? "chevron-right" : "chevron-down", iconColor, false, mark);
+                        } else {
+                            ctx.FillCircle(textX + iconSz / 2, iy + rowH / 2, mark, iconColor);
+                        }
+                        textX = textX + step;
+                    } else {
+                        textX = textX - node.ScrollX;
                         if (node.DragFromIndex >= 0 && node.DragOverIndex == i) {
-                            ctx.FillRect(clipX + 2, iy - 1, clipW - 4, 2 * s / 100 > 1 ? 2 * s / 100 : 2, th.Accent);
-                        }
-                        if (node.SlotId >= 0) {
-                            int hitY0 = iy < clipY ? clipY : iy;
-                            int hitY1 = iy + rowH - 2 > clipY + clipH ? clipY + clipH : iy + rowH - 2;
-                            if (hitY1 > hitY0) {
-                                FramePacket.AddHitTo(hits, HitKind.ListItem, clipX, hitY0, clipW, hitY1 - hitY0, node.SlotId, i, node.Disabled);
-                            }
+                            ctx.FillRect(clipX + mark, iy - mark / 2, clipW - mark * 2, mark, th.Accent);
                         }
                     }
-                    if (node.DragFromIndex >= 0 && node.DragOverIndex >= node.Items.Count && node.Items.Count > 0) {
-                        int endY = clipY + node.Items.Count * rowH - node.ScrollY - 1;
-                        if (endY >= clipY && endY <= clipY + clipH) {
-                            ctx.FillRect(clipX + 2, endY, clipW - 4, 2 * s / 100 > 1 ? 2 * s / 100 : 2, th.Accent);
-                        }
+                    int room = clipX + clipW - padX - textX;
+                    if (room > 0) {
+                        string shown = TypographyWidget.Ellipsize(label, room, fs, selected || baseBold);
+                        ctx.DrawText(textX, iy, room, rowH, shown, fg, fs, selected || baseBold, false);
                     }
-                    int listContentH = node.Items.Count * rowH;
-                    PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, listContentH, node.ScrollY, th, s);
+                    if (node.SlotId >= 0) {
+                        int y0 = iy < clipY ? clipY : iy;
+                        int y1 = iy + rowH > clipY + clipH ? clipY + clipH : iy + rowH;
+                        FramePacket.AddHitTo(hits, HitKind.ListItem, clipX, y0, clipW, y1 - y0, node.SlotId, i, node.Disabled);
+                    }
+                    i++;
+                    if (folded) {
+                        while (i < node.Items.Count && node.TreeLevel(i) > level) { i++; }
+                    }
+                }
+                if (!tree && node.DragFromIndex >= 0 && node.DragOverIndex >= count && count > 0) {
+                    int endY = clipY + count * rowH - node.ScrollY - mark / 2;
+                    if (endY >= clipY && endY <= clipY + clipH) {
+                        ctx.FillRect(clipX + mark, endY, clipW - mark * 2, mark, th.Accent);
+                    }
                 }
                 ctx.ResetClip();
+                PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, count * rowH, node.ScrollY, th, s);
             }
             return true;
         }

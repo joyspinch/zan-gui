@@ -1,0 +1,275 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Components;
+using Zan.Gui.Native;
+using Zan.Gui.Runtime;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+internal static class DataNavigationTest {
+    internal static Node Sample(NodeKind kind, Theme theme) {
+        Node n = new Node(kind);
+        n.LayoutTheme = theme;
+        n.SlotId = 0;
+        n.SelectedIndex = 1;
+        if (kind == NodeKind.MenuBar) {
+            MenuItem file = new MenuItem("文件");
+            file.Children.Add(new MenuItem("新建文档", "plus", "Ctrl+N"));
+            file.Children.Add(new MenuItem("打开项目", "folder", "Ctrl+O"));
+            file.Children.Add(MenuItem.Separator());
+            file.Children.Add(new MenuItem("保存为团队共享模板", "", "Ctrl+Shift+Alt+S"));
+            n.MenuItems.Add(file);
+            n.MenuItems.Add(new MenuItem("编辑"));
+            n.MenuItems.Add(new MenuItem("视图"));
+            n.MenuItems.Add(new MenuItem("帮助"));
+            n.SelectedIndex = 0;
+        } else if (kind == NodeKind.Tabs) {
+            n.Variant = "pill";
+            n.Items.Add("项目概览"); n.Items.Add("工作清单"); n.Items.Add("版本记录"); n.Items.Add("成员管理");
+        } else if (kind == NodeKind.Tree) {
+            n.Items.Add("0:设计系统"); n.Items.Add("1:基础组件"); n.Items.Add("1:交互规范");
+            n.Items.Add("0:产品研发"); n.Items.Add("1:版本计划"); n.Items.Add("1:测试记录");
+        } else if (kind == NodeKind.List) {
+            n.Items.Add("工作台"); n.Items.Add("分配给我"); n.Items.Add("最近更新");
+            n.Items.Add("团队共享"); n.Items.Add("已归档项目与历史版本记录");
+        } else if (kind == NodeKind.Table) {
+            n.Columns = "任务名称|负责人|状态|更新时间";
+            n.SortCol = 3; n.SortAsc = false;
+            n.Items.Add("移动端导航|林静|已完成|12 月 28 日");
+            n.Items.Add("数据表格|周然|评审中|12 月 27 日");
+            n.Items.Add("搜索与筛选|赵明|进行中|12 月 26 日");
+            n.Items.Add("项目权限|陈晨|待排期|12 月 25 日");
+            n.Items.Add("消息中心|林静|已完成|12 月 24 日");
+        } else if (kind == NodeKind.Pagination) {
+            n.MaxValue = 120; n.Value = 42;
+            CompositeExpander.ExpandTree(n);
+        }
+        return n;
+    }
+
+    private static bool Density(Theme theme, int s) {
+        foreach (string size in new string[] { "xs", "sm", "md", "lg" }) {
+            int h = theme.ResolveControlH(size) * s / 100;
+            int fs = theme.ResolveControlFontSize(size) * s / 100;
+            foreach (NodeKind kind in new NodeKind[] { NodeKind.List, NodeKind.Tree, NodeKind.Table, NodeKind.Tabs, NodeKind.MenuBar, NodeKind.Pagination }) {
+                Node n = Sample(kind, theme);
+                n.Size = size;
+                if (kind == NodeKind.Pagination) { CompositeExpander.ExpandTree(n); }
+                int width = 720 * s / 100;
+                int height = n.MeasureHeight(width, s);
+                if ((kind == NodeKind.Tabs || kind == NodeKind.MenuBar || kind == NodeKind.Pagination) && height != h) { return false; }
+                n.Layout(0, 0, width, height, s);
+                FramePacket pkt = FrameBuilder.Build(n, width, height, s, theme, -1);
+                bool label = false;
+                for (int i = 0; i < pkt.Cmds.Count; i++) {
+                    DrawCmd cmd = pkt.Cmds[i];
+                    if (cmd.Kind == DrawCmdKind.DrawText && cmd.Text != "" && cmd.FontSize == fs) { label = true; }
+                }
+                if (!label) { Console.WriteLine("FAIL font " + ((int)kind).ToString() + size); return false; }
+                if (kind == NodeKind.List || kind == NodeKind.Tree || kind == NodeKind.Table) {
+                    bool found = false;
+                    for (int i = 0; i < pkt.Hits.Count; i++) {
+                        HitRegion hit = pkt.Hits[i];
+                        if (hit.Kind == HitKind.ListItem && hit.ItemIndex == 0 && hit.H == h) { found = true; }
+                    }
+                    if (!found) { return false; }
+                }
+                if (kind == NodeKind.Pagination && n.Children[0].H != h) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static bool Rows(Theme theme, int s) {
+        foreach (NodeKind kind in new NodeKind[] { NodeKind.List, NodeKind.Tree, NodeKind.Table }) {
+            Node n = Sample(kind, theme);
+            NodeStyle st = new NodeStyle();
+            st.LineHeight = 36; st.PadTop = 0; st.PadLeft = 12; st.PadBottom = 4;
+            n.Style = st;
+            if (kind == NodeKind.Tree) { n.Value = 1; }
+            if (kind == NodeKind.Table) { n.ColumnWidths.Add(148); }
+            int width = 236 * s / 100;
+            int height = 126 * s / 100;
+            n.Layout(0, 0, width, height, s);
+            FramePacket pkt = FrameBuilder.Build(n, width, height, s, theme, -1);
+            int top = kind == NodeKind.Table ? theme.ResolveControlH("md") * s / 100 + 1 : 0;
+            int rowH = 36 * s / 100;
+            int second = kind == NodeKind.Tree ? 3 : 1;
+            HitRegion hit;
+            if (!pkt.HitTest(width / 2, top + rowH - 1, out hit) || hit.Kind != HitKind.ListItem || hit.ItemIndex != 0) { return false; }
+            if (!pkt.HitTest(width / 2, top + rowH, out hit) || hit.Kind != HitKind.ListItem || hit.ItemIndex != second) { return false; }
+            if (kind != NodeKind.Table && hit.X != 12 * s / 100) { return false; }
+            if (kind == NodeKind.Table) {
+                int half = 4 * s / 100;
+                int boundary = 12 * s / 100 + 148 * s / 100 - half;
+                for (int x = boundary - half; x < boundary + half; x++) {
+                    if (!pkt.HitTest(x, top / 2, out hit) || hit.Kind != HitKind.TableColResize || hit.ItemIndex != 0) { return false; }
+                }
+                if (!pkt.HitTest(boundary + half, top / 2, out hit) || hit.Kind != HitKind.TableSort || hit.ItemIndex != 1) { return false; }
+                if (HitRegion.FeedbackIndex(HitKind.TableSort, 0) == -2) { return false; }
+            }
+            n.ScrollY = 99999;
+            n.ClampScroll(s);
+            pkt = FrameBuilder.Build(n, width, height, s, theme, -1);
+            int bottom = height - (kind == NodeKind.Table ? 14 : 4) * s / 100;
+            if (n.ScrollY != n.ScrollMaxY || !pkt.HitTest(width / 2, bottom - 1, out hit)
+                || hit.ItemIndex != n.Items.Count - 1 || hit.Y + hit.H != bottom || hit.H != rowH) { return false; }
+            if (kind == NodeKind.Table && (!pkt.HitTest(width / 2, bottom, out hit) || hit.Kind != HitKind.HScrollbarTrack)) { return false; }
+            n.Disabled = true;
+            FramePacket disabled = FrameBuilder.Build(n, width, height, s, theme, -1);
+            for (int i = 0; i < disabled.Cmds.Count; i++) {
+                if (disabled.Cmds[i].Hoverable) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static bool Tabs(Theme theme, int s) {
+        Node n = Sample(NodeKind.Tabs, theme);
+        int w = 507 * s / 100;
+        int h = 32 * s / 100;
+        n.Layout(0, 0, w, h, s);
+        FramePacket pkt = FrameBuilder.Build(n, w, h, s, theme, -1);
+        int minW = w;
+        int maxW = 0;
+        int count = 0;
+        for (int i = 0; i < pkt.Hits.Count; i++) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind != HitKind.TabItem) { continue; }
+            if (hit.W < minW) { minW = hit.W; }
+            if (hit.W > maxW) { maxW = hit.W; }
+            count++;
+            if (NavWidget.HitTestTabIndex(n, hit.X, h / 2, s) != hit.ItemIndex
+                || NavWidget.HitTestTabIndex(n, hit.X + hit.W - 1, h / 2, s) != hit.ItemIndex) { return false; }
+        }
+        if (count != 4 || maxW - minW > 1) { return false; }
+        n.Variant = "line";
+        n.Closable = true;
+        n.Layout(0, 0, 220 * s / 100, h, s);
+        pkt = FrameBuilder.Build(n, n.W, h, s, theme, -1);
+        int before = n.ScrollMaxX;
+        n.SelectedIndex = 3;
+        NavWidget.RevealTab(n, 3, s, theme);
+        pkt = FrameBuilder.Build(n, n.W, h, s, theme, -1);
+        if (before <= 0 || n.ScrollX != before || n.ScrollMaxX != before) { return false; }
+        n.Vertical = true; n.Addable = true;
+        n.Layout(0, 0, 144 * s / 100, 102 * s / 100, s);
+        NavWidget.RevealTab(n, 3, s, theme);
+        pkt = FrameBuilder.Build(n, n.W, n.H, s, theme, -1);
+        return n.ScrollY > 0 && n.ScrollY == n.ScrollMaxY
+            && NavWidget.HitTestTabIndex(n, n.W / 2, n.H - 12 * s / 100, s) == -1;
+    }
+
+    private static bool Menu(Theme theme, int s) {
+        Node n = Sample(NodeKind.MenuBar, theme);
+        int w = 168 * s / 100;
+        int h = 208 * s / 100;
+        n.Layout(0, 0, w, 32 * s / 100, s);
+        FramePacket closed = FrameBuilder.Build(n, w, h, s, theme, -1);
+        n.Expanded = true;
+        FramePacket open = FrameBuilder.Build(n, w, h, s, theme, -1);
+        int count = 0;
+        for (int i = 0; i < closed.Hits.Count; i++) {
+            HitRegion header = closed.Hits[i];
+            if (header.Kind != HitKind.TabItem) { continue; }
+            HitRegion hit;
+            if (!open.HitTest(header.X + header.W / 2, header.Y + header.H / 2, out hit)
+                || hit.ItemIndex != header.ItemIndex || hit.X != header.X || hit.W != header.W) { return false; }
+            count++;
+        }
+        int options = 0;
+        for (int i = 0; i < open.Hits.Count; i++) {
+            HitRegion hit = open.Hits[i];
+            if (hit.Kind != HitKind.SelectOption) { continue; }
+            if (hit.X < 0 || hit.X + hit.W > w || hit.Y + hit.H > h) { return false; }
+            options++;
+        }
+        for (int i = 0; i < open.Cmds.Count; i++) {
+            DrawCmd cmd = open.Cmds[i];
+            if (cmd.Kind == DrawCmdKind.DrawText && (cmd.X < 0 || cmd.X + cmd.W > w)) { return false; }
+        }
+        if (count != 4 || options != 3) { return false; }
+        for (int i = 0; i < 24; i++) { n.MenuItems[0].Children.Add(new MenuItem("更多操作")); }
+        n.ScrollY = 99999;
+        FramePacket longMenu = FrameBuilder.Build(n, w, h, s, theme, -1);
+        if (n.ScrollMaxY <= 0 || n.ScrollY != n.ScrollMaxY || longMenu.HitScrollArea(w / 2, h / 2) != n.SlotId) { return false; }
+        bool last = false;
+        for (int i = 0; i < longMenu.Hits.Count; i++) {
+            HitRegion hit = longMenu.Hits[i];
+            if (hit.Kind != HitKind.SelectOption) { continue; }
+            if (hit.Y < n.H || hit.Y + hit.H > h - 8 * s / 100) { return false; }
+            if (hit.ItemIndex == 27) { last = true; }
+        }
+        return last;
+    }
+
+    private static bool Pages(Theme theme, int s) {
+        Node n = Sample(NodeKind.Pagination, theme);
+        n.MaxValue = 2147483647; n.Value = n.MaxValue; n.Size = "lg";
+        CompositeExpander.ExpandTree(n, GuiLocale.English());
+        if (n.Children.Count != 10 || !n.Children[9].Disabled || n.Children[8].Text != "2147483647"
+            || n.Children[8].Kind != NodeKind.PrimaryButton || n.Children[0].Tooltip != "Previous page") { return false; }
+        n.Layout(0, 0, 252 * s / 100, 40 * s / 100, s);
+        if (!n.Children[8].Visible || n.Children[1].Visible || !n.Children[9].Visible || n.Children[0].Size != "lg") { return false; }
+        n.Layout(0, 0, 1800 * s / 100, 40 * s / 100, s);
+        if (!n.Children[1].Visible) { return false; }
+        n.Disabled = true; n.MaxValue = 0;
+        CompositeExpander.ExpandTree(n);
+        return n.Children.Count == 3 && n.Children[1].Text == "1" && n.Children[1].Disabled;
+    }
+
+    private static bool Interaction() {
+        Window w = new Window();
+        w.CustomTitleBar = false; w.Width = 320; w.Height = 96; w.Scale = 100;
+        Node pages = Sample(NodeKind.Pagination, w.Theme);
+        int selected = 0;
+        pages.OnSelect = (value) => { selected = value; };
+        w.RootNode = pages;
+        w.Slots = new Node?[1]; w.Slots[0] = pages;
+        w.SyncAndPublish();
+        for (int i = 0; i < 24; i++) {
+            w.HandleClickSlot(pages.Children[9].SlotId);
+            if (pages.Value != 43 + i || selected != pages.Value || w.DynamicSlots.Count != 10) { return false; }
+        }
+        w.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        if (pages.Value != 120 || !pages.Children[9].Disabled) { return false; }
+        w.HandleKeyDown(NativeEvent.KeyHome, 0);
+        if (pages.Value != 1 || !pages.Children[0].Disabled) { return false; }
+        Node tree = Sample(NodeKind.Tree, w.Theme);
+        tree.SelectedIndex = 0; tree.Value = 1;
+        w.Slots[0] = tree; w.RootNode = tree;
+        w.Height = 76; w.SyncAndPublish();
+        w.FocusedSlot = 0;
+        w.HandleKeyDown(NativeEvent.KeyDown, 0);
+        if (tree.SelectedIndex != 3 || tree.Value != 1) { return false; }
+        w.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        if (tree.SelectedIndex != 5 || tree.ScrollY != tree.ScrollMaxY || tree.ScrollY <= 0) { return false; }
+        while (tree.Items.Count < 40) { tree.Items.Add("0:项目"); }
+        tree.Items.Add("0:归档"); tree.Items.Add("1:文件夹"); tree.Items.Add("2:文档"); tree.Items.Add("0:回收站");
+        tree.SetTreeCollapsed(41, true);
+        w.HandleSelectList(0, 40);
+        if (!tree.TreeCollapsed(40) || tree.VisibleTreeRows() != 40 || tree.TreeIndex(39) != 43) { return false; }
+        w.HandleKeyDown(NativeEvent.KeyRight, 0);
+        return !tree.TreeCollapsed(40) && tree.TreeCollapsed(41) && tree.VisibleTreeRows() == 41 && tree.TreeIndex(43, true) == 40;
+    }
+
+    public static bool Run() {
+        if (!Interaction()) { Console.WriteLine("FAIL pagination or folded tree interaction"); return false; }
+        foreach (string key in BuiltinThemes.Keys()) {
+            Theme? theme = BuiltinThemes.Resolve(key);
+            if (theme == null) { return false; }
+            foreach (int s in new int[] { 100, 125, 150, 200 }) {
+                string where = key + " " + s.ToString();
+                if (!Density(theme, s)) { Console.WriteLine("FAIL density " + where); return false; }
+                if (!Rows(theme, s)) { Console.WriteLine("FAIL row geometry " + where); return false; }
+                if (!Tabs(theme, s)) { Console.WriteLine("FAIL tabs " + where); return false; }
+                if (!Menu(theme, s)) { Console.WriteLine("FAIL menu " + where); return false; }
+                if (!Pages(theme, s)) { Console.WriteLine("FAIL pages " + where); return false; }
+            }
+        }
+        Console.WriteLine("PASS data and navigation (6 controls, 2 themes, 4 scales, keyboard and repeated paging)");
+        return true;
+    }
+}

@@ -137,7 +137,7 @@ internal static class TextEditor {
     }
 
     internal static bool IsKeyboardFocusable(Node n) {
-        if (n.Disabled || !n.Visible) { return false; }
+        if (n.Disabled || !n.Visible || n.PageOwnerSlot >= 0) { return false; }
         NodeKind k = n.Kind;
         if (k == NodeKind.Custom) {
             CustomWidget? cw = n.Widget;
@@ -326,8 +326,8 @@ internal static class TextEditor {
             return;
         }
         if (k == NodeKind.Pagination) {
-            int maxPages = node.MaxValue > 0 ? node.MaxValue : 10;
-            int cur = node.Value < 1 ? 1 : (node.Value > maxPages ? maxPages : node.Value);
+            int maxPages = node.PageCount();
+            int cur = node.CurrentPage();
             int next = cur;
             if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyDown || keyCode == NativeEvent.KeyPageUp) { next = cur > 1 ? cur - 1 : 1; }
             else if (keyCode == NativeEvent.KeyRight || keyCode == NativeEvent.KeyUp || keyCode == NativeEvent.KeyPageDown) { next = cur < maxPages ? cur + 1 : maxPages; }
@@ -409,51 +409,18 @@ internal static class TextEditor {
             int cnt = node.Items.Count;
             if (cnt > 0) {
                 int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
-                if (k == NodeKind.Tree && (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyRight) && cur >= 0 && cur < 31 && cur + 1 < cnt) {
-                    string curT = node.Items[cur];
-                    string nxtT = node.Items[cur + 1];
-                    int curLvl = (curT.Length >= 2 && curT[1] == ':' && curT[0] >= '0' && curT[0] <= '6') ? ((int)curT[0] - (int)'0') : 0;
-                    int nxtLvl = (nxtT.Length >= 2 && nxtT[1] == ':' && nxtT[0] >= '0' && nxtT[0] <= '6') ? ((int)nxtT[0] - (int)'0') : 0;
-                    if (nxtLvl > curLvl) {
-                        int bit = 1 << cur;
-                        if (keyCode == NativeEvent.KeyLeft) {
-                            node.Value = node.Value | bit;
-                        } else {
-                            node.Value = node.Value & (~bit);
-                        }
-                        w.SyncAndPublish();
-                    }
-                    return;
-                }
                 if (k == NodeKind.Tree) {
-                    List<int> visIdx = new List<int>();
-                    int hiddenAbove = 99;
-                    for (int ti = 0; ti < cnt; ti = ti + 1) {
-                        string tr = node.Items[ti];
-                        int tlvl = (tr.Length >= 2 && tr[1] == ':' && tr[0] >= '0' && tr[0] <= '6') ? ((int)tr[0] - (int)'0') : 0;
-                        if (tlvl > hiddenAbove) { continue; }
-                        hiddenAbove = 99;
-                        visIdx.Add(ti);
-                        if (ti < 31 && (node.Value & (1 << ti)) != 0) { hiddenAbove = tlvl; }
+                    cnt = node.VisibleTreeRows();
+                    cur = node.TreeIndex(cur, true);
+                    if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyRight) {
+                        int index = node.TreeIndex(cur);
+                        if (node.TreeBranch(index)) {
+                            node.SetTreeCollapsed(index, keyCode == NativeEvent.KeyLeft);
+                            node.ClampScroll(w.EffectiveScale());
+                            w.SyncAndPublish();
+                        }
+                        return;
                     }
-                    if (visIdx.Count == 0) { return; }
-                    int visCur = 0;
-                    for (int vi = 0; vi < visIdx.Count; vi = vi + 1) {
-                        if (visIdx[vi] == cur) { visCur = vi; break; }
-                        if (visIdx[vi] < cur) { visCur = vi; }
-                    }
-                    int visNext = -1;
-                    if (keyCode == NativeEvent.KeyUp && visCur > 0) { visNext = visCur - 1; }
-                    else if (keyCode == NativeEvent.KeyDown && visCur + 1 < visIdx.Count) { visNext = visCur + 1; }
-                    else if (keyCode == NativeEvent.KeyPageUp) { visNext = visCur - 5; if (visNext < 0) { visNext = 0; } }
-                    else if (keyCode == NativeEvent.KeyPageDown) { visNext = visCur + 5; if (visNext >= visIdx.Count) { visNext = visIdx.Count - 1; } }
-                    else if (keyCode == NativeEvent.KeyHome) { visNext = 0; }
-                    else if (keyCode == NativeEvent.KeyEnd) { visNext = visIdx.Count - 1; }
-                    if (visNext >= 0) {
-                        InteractionRouter.EnsureRowVisible(w, node, visNext);
-                        InteractionRouter.HandleSelectList(w, w.FocusedSlot, visIdx[visNext]);
-                    }
-                    return;
                 }
                 int nextRow = -1;
                 if (keyCode == NativeEvent.KeyUp && cur > 0) {
@@ -472,8 +439,9 @@ internal static class TextEditor {
                     nextRow = cnt - 1;
                 }
                 if (nextRow >= 0) {
-                    InteractionRouter.EnsureRowVisible(w, node, nextRow);
-                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, nextRow);
+                    int item = k == NodeKind.Tree ? node.TreeIndex(nextRow) : nextRow;
+                    InteractionRouter.EnsureRowVisible(w, node, item);
+                    InteractionRouter.HandleSelectList(w, w.FocusedSlot, item, 0, false);
                 }
             }
         }

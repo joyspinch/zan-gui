@@ -4,6 +4,7 @@ using Zan.Gui.Overlay;
 using Zan.Gui.Widgets;
 
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 
 namespace Zan.Gui.Runtime;
 
@@ -79,6 +80,13 @@ internal static class InteractionRouter {
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled) { return; }
         if ((node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton) && node.Loading) { return; }
+        if (node.PageOwnerSlot >= 0) {
+            if (node.Visible) {
+                w.FocusedSlot = node.PageOwnerSlot;
+                HandleSelectList(w, node.PageOwnerSlot, node.Value);
+            }
+            return;
+        }
         if (node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch) {
             node.Checked = !node.Checked;
             Action<bool>? onToggle = node.OnToggle;
@@ -469,7 +477,7 @@ internal static class InteractionRouter {
         }
     }
 
-    public static void HandleSelectList(Window w, int slotId, int itemIdx, int modifiers = 0) {
+    public static void HandleSelectList(Window w, int slotId, int itemIdx, int modifiers = 0, bool toggleTree = true) {
         if (w.Closed) { return; }
         if (slotId >= Layer.SlotBase) {
             int id = (slotId - Layer.SlotBase) / 4;
@@ -583,7 +591,7 @@ internal static class InteractionRouter {
             if (node.Kind == NodeKind.MenuBar && itemIdx >= MenuWidget.MenuBarHeaderBase) {
                 int hdr = itemIdx - MenuWidget.MenuBarHeaderBase;
                 int hdrCount = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
-                if (hdr < 0 || hdr >= hdrCount) { return; }
+                if (hdr < 0 || hdr >= hdrCount || (node.MenuItems.Count > 0 && node.MenuItems[hdr].Disabled)) { return; }
                 bool hasDrop = node.MenuItems.Count > 0 && node.MenuItems[hdr].Children.Count > 0;
                 if (hasDrop) {
                     if (node.Expanded && node.SelectedIndex == hdr) {
@@ -592,6 +600,7 @@ internal static class InteractionRouter {
                     } else {
                         InteractionRouter.CollapseAllSelects(w, slotId);
                         node.SelectedIndex = hdr;
+                        node.ScrollY = 0;
                         node.Expanded = true;
                         node.OpenSubmenuIndex = -1;
                     }
@@ -635,7 +644,9 @@ internal static class InteractionRouter {
                 MenuItem cand = activeList[itemIdx];
                 if (cand.Divider || cand.Disabled) { return; }
                 if (cand.Children.Count > 0) {
+                    if (node.OpenSubmenuIndex < 0) { node.ParentMenuScrollY = node.ScrollY; }
                     node.OpenSubmenuIndex = node.OpenSubmenuIndex == itemIdx ? -1 : itemIdx;
+                    node.ScrollY = node.OpenSubmenuIndex < 0 ? node.ParentMenuScrollY : 0;
                     if (!w.Closed) { w.SyncAndPublish(); }
                     return;
                 }
@@ -693,26 +704,7 @@ internal static class InteractionRouter {
             if (itemIdx < 0 || itemIdx >= tabCount || NavWidget.IsTabDisabled(node, itemIdx)) { return; }
             node.SelectedIndex = itemIdx;
             node.Value = itemIdx;
-            if (node.ScrollMaxX > 0 && !node.Vertical) {
-                System.Collections.Generic.List<MenuItem> tItems = NavWidget.ResolveTabItems(node);
-                int sc = w.EffectiveScale();
-                int xOff = 0;
-                int selW = 0;
-                for (int ti = 0; ti < tItems.Count; ti = ti + 1) {
-                    int tw = NavWidget.MeasureTabWidth(tItems[ti], sc, node.Closable, ti == itemIdx);
-                    if (ti == itemIdx) { selW = tw; break; }
-                    xOff = xOff + tw;
-                }
-                int navW = 24 * sc / 100;
-                int addW = node.Addable ? (32 * sc / 100) : 0;
-                int stripW = node.W - 6 * sc / 100 - addW - (navW * 2 + 4 * sc / 100);
-                if (stripW > 20) {
-                    if (xOff < node.ScrollX) { node.ScrollX = xOff; }
-                    else if (xOff + selW > node.ScrollX + stripW) { node.ScrollX = xOff + selW - stripW; }
-                    if (node.ScrollX < 0) { node.ScrollX = 0; }
-                    if (node.ScrollX > node.ScrollMaxX) { node.ScrollX = node.ScrollMaxX; }
-                }
-            }
+            NavWidget.RevealTab(node, itemIdx, w.EffectiveScale(), w.Theme);
             if (node.MenuItems.Count > 0 && itemIdx < node.MenuItems.Count) {
                 Action? tabClick = node.MenuItems[itemIdx].OnClick;
                 if (tabClick != null) {
@@ -728,10 +720,10 @@ internal static class InteractionRouter {
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        HandleSelectListCore(w, itemIdx, modifiers, node);
+        HandleSelectListCore(w, itemIdx, modifiers, node, toggleTree);
     }
 
-    private static void HandleSelectListCore(Window w, int itemIdx, int modifiers, Node node) {
+    private static void HandleSelectListCore(Window w, int itemIdx, int modifiers, Node node, bool toggleTree) {
         if (node.Kind == NodeKind.Select && node.MultiSelect) {
             if (itemIdx >= SelectWidget.RemoveBase) {
                 if (node.ReadOnly) { return; }
@@ -907,16 +899,8 @@ internal static class InteractionRouter {
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
-        if (node.Kind == NodeKind.Tree && itemIdx >= 0 && itemIdx < node.Items.Count) {
-            string curT = node.Items[itemIdx];
-            int curLvl = (curT.Length >= 2 && curT[1] == ':' && curT[0] >= '0' && curT[0] <= '6') ? ((int)curT[0] - (int)'0') : 0;
-            if (itemIdx + 1 < node.Items.Count && itemIdx < 31) {
-                string nxtT = node.Items[itemIdx + 1];
-                int nxtLvl = (nxtT.Length >= 2 && nxtT[1] == ':' && nxtT[0] >= '0' && nxtT[0] <= '6') ? ((int)nxtT[0] - (int)'0') : 0;
-                if (nxtLvl > curLvl) {
-                    node.Value = node.Value ^ (1 << itemIdx);
-                }
-            }
+        if (toggleTree && node.Kind == NodeKind.Tree) {
+            node.SetTreeCollapsed(itemIdx, !node.TreeCollapsed(itemIdx));
         }
         bool valueIndexed = node.Kind == NodeKind.Pagination || node.Kind == NodeKind.Rating;
         if (!valueIndexed && (itemIdx < 0 || itemIdx >= node.Items.Count)) { return; }
@@ -965,51 +949,15 @@ internal static class InteractionRouter {
         if (rowIdx < 0 || node.H <= 0) { return false; }
         int s = w.EffectiveScale();
         int prev = node.ScrollY;
-        if (node.Kind == NodeKind.List) {
-            int pad = 8 * s / 100;
-            int rowH = NodeMeasure.ThemeListRowH(30, s, w.Theme);
-            int viewH = node.H - pad * 2;
+        if (node.Kind == NodeKind.List || node.Kind == NodeKind.Table || node.Kind == NodeKind.Tree) {
+            int rowH = NodeMeasure.DataRowHeight(node, s, w.Theme);
+            int viewH = NodeMeasure.DataViewHeight(node, s, w.Theme);
             if (viewH < rowH) { viewH = rowH; }
-            int topY = rowIdx * rowH;
-            int botY = topY + rowH;
-            if (topY < node.ScrollY) { node.ScrollY = topY; }
-            else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
+            int row = node.Kind == NodeKind.Tree ? node.TreeIndex(rowIdx, true) : rowIdx;
+            int topY = row * rowH;
+            if (topY < prev) { node.ScrollY = topY; }
+            else if (topY + rowH > prev + viewH) { node.ScrollY = topY + rowH - viewH; }
             node.ClampScroll(s);
-        } else if (node.Kind == NodeKind.Table) {
-            int headerH = NodeMeasure.ThemeListRowH(30, s, w.Theme);
-            int rowH = NodeMeasure.ThemeListRowH(28, s, w.Theme);
-            int viewH = node.H - headerH - 5;
-            if (viewH < rowH) { viewH = rowH; }
-            int topY = rowIdx * rowH;
-            int botY = topY + rowH;
-            if (topY < node.ScrollY) { node.ScrollY = topY; }
-            else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
-            node.ClampScroll(s);
-        } else if (node.Kind == NodeKind.Tree) {
-            int pad = 8 * s / 100;
-            int rowH = NodeMeasure.ThemeListRowH(30, s, w.Theme);
-            int viewH = node.H - pad * 2;
-            if (viewH < rowH) { viewH = rowH; }
-            int visRow = -1;
-            int visCount = 0;
-            int hiddenAbove = 99;
-            for (int ti = 0; ti < node.Items.Count; ti = ti + 1) {
-                int tlvl = node.TreeLevel(ti);
-                if (tlvl > hiddenAbove) { continue; }
-                hiddenAbove = 99;
-                if (ti == rowIdx) { visRow = visCount; break; }
-                visCount = visCount + 1;
-                if (ti < 31 && (node.Value & (1 << ti)) != 0) {
-                    hiddenAbove = tlvl;
-                }
-            }
-            if (visRow >= 0) {
-                int topY = visRow * rowH;
-                int botY = topY + rowH;
-                if (topY < node.ScrollY) { node.ScrollY = topY; }
-                else if (botY > node.ScrollY + viewH) { node.ScrollY = botY - viewH; }
-                node.ClampScroll(s);
-            }
         }
         return node.ScrollY != prev;
     }
@@ -1133,9 +1081,9 @@ internal static class InteractionRouter {
         if (node == null || node.Disabled || !node.Draggable || node.Kind != NodeKind.List) { return; }
         if (fromIdx < 0 || fromIdx >= node.Items.Count) { return; }
         int s = w.EffectiveScale();
-        int pad = 8 * s / 100;
-        int rowH = NodeMeasure.ThemeListRowH(30, s, w.Theme);
-        if (rowH < 1) { rowH = 1; }
+        BoxInsets edges = BoxInsets.Resolve(node, s);
+        int pad = edges.Top;
+        int rowH = NodeMeasure.DataRowHeight(node, s, w.Theme);
         int targetIdx = (mouseY - (node.Y + pad) + node.ScrollY + rowH / 2) / rowH;
         if (targetIdx < 0) { targetIdx = 0; }
         if (targetIdx > node.Items.Count) { targetIdx = node.Items.Count; }
@@ -1166,25 +1114,23 @@ internal static class InteractionRouter {
         if (!w.Closed) { w.SyncAndPublish(); }
     }
 
-    public static void HandleTableColResize(Window w, int slotId, int colIdx, int dxPx) {
-        if (w.Closed || dxPx == 0) { return; }
+    public static void HandleTableColResize(Window w, int slotId, int colIdx, int deltaLogical) {
+        if (w.Closed || deltaLogical == 0) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled || node.Kind != NodeKind.Table) { return; }
         int s = w.EffectiveScale();
         if (s < 50) { s = 100; }
         int colCount = TableCalendarWidget.SplitPipe(node.Columns).Count;
         if (colCount <= 0 || colIdx < 0 || colIdx >= colCount) { return; }
-        int padX = 12 * s / 100;
-        int defW = (node.W - padX * 2) * 100 / (colCount * s);
-        if (defW < 40) { defW = 40; }
-        while (node.ColumnWidths.Count < colCount) {
-            node.ColumnWidths.Add(defW);
-        }
-        int curW = node.ColumnWidths[colIdx] > 0 ? node.ColumnWidths[colIdx] : defW;
-        int nextW = curW + (dxPx * 100 / s);
+        int widthPx = TableCalendarWidget.ColumnWidth(node, colIdx, colCount, s);
+        int curW = colIdx < node.ColumnWidths.Count && node.ColumnWidths[colIdx] >= 40
+            ? node.ColumnWidths[colIdx] : (widthPx * 100 + s / 2) / s;
+        int nextW = curW + deltaLogical;
         if (nextW < 40) { nextW = 40; }
         if (nextW > 1200) { nextW = 1200; }
         if (nextW != curW) {
+            // 未拖动的列继续按可用宽度分配，保留余数像素。
+            while (node.ColumnWidths.Count <= colIdx) { node.ColumnWidths.Add(0); }
             node.ColumnWidths[colIdx] = nextW;
             w.PublishScrollOnly(node);
         }

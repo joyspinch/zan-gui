@@ -41,6 +41,63 @@ internal static class NodeMeasure {
         return h * s / 100;
     }
 
+    internal static int DataRowHeight(Node node, int scale, Theme? theme) {
+        NodeStyle? style = node.Style;
+        int h = style != null && style.LineHeight > 0
+            ? style.LineHeight * scale / 100
+            : ThemeControlH(node.Size, theme) * scale / 100;
+        int minH = ControlMetrics.Font(node, theme, scale) + 4 * scale / 100;
+        return h < minH ? minH : h;
+    }
+
+    internal static List<MenuItem> ResolveTabItems(Node node) {
+        if (node.MenuItems.Count > 0) { return node.MenuItems; }
+        List<MenuItem> res = new List<MenuItem>();
+        for (int i = 0; i < node.Items.Count; i = i + 1) {
+            string raw = node.Items[i];
+            if (raw != null && (raw.StartsWith("!") || raw.StartsWith("icon:") || raw.IndexOf("|") >= 0)) {
+                res.Add(MenuItem.ParseShorthand(raw, i));
+            } else {
+                MenuItem m = new MenuItem(raw != null ? raw : "");
+                m.ActionId = i;
+                res.Add(m);
+            }
+        }
+        return res;
+    }
+
+    internal static int TabWidth(Node node, MenuItem item, int s, Theme? theme) {
+        // 按选中时的字重预留空间，切换不改变相邻项的位置。
+        int width = PlatformHost.MeasureTextWidth(item.Label, ControlMetrics.Font(node, theme, s), true) + 24 * s / 100;
+        if (item.Icon != "") { width = width + ControlMetrics.Icon(node, s) + 4 * s / 100; }
+        if (item.Shortcut != "") {
+            width = width + PlatformHost.MeasureTextWidth(item.Shortcut, ThemeFontPx(12, s, null, theme), true) + 16 * s / 100;
+        }
+        if (node.Closable) { width = width + 20 * s / 100; }
+        if (width < 56 * s / 100) { width = 56 * s / 100; }
+        return width > 220 * s / 100 ? 220 * s / 100 : width;
+    }
+
+    internal static int TableHeaderHeight(int scale, Theme? theme) {
+        return ThemeControlH("md", theme) * scale / 100;
+    }
+
+    internal static int ScrollbarHitExtent(int scale) {
+        int bar = 5 * scale / 100;
+        int min = (bar < 4 ? 4 : bar) + 2 * (3 * scale / 100);
+        int hit = 14 * scale / 100;
+        return hit > min ? hit : min;
+    }
+
+    internal static int DataViewHeight(Node node, int scale, Theme? theme) {
+        if (node.Kind == NodeKind.Table) {
+            int reserve = node.ContentWidthPx > node.W ? ScrollbarHitExtent(scale) : 4 * scale / 100;
+            return node.H - TableHeaderHeight(scale, theme) - 1 - reserve;
+        }
+        BoxInsets edges = BoxInsets.Resolve(node, scale);
+        return node.H - edges.Top - edges.Bottom;
+    }
+
     internal static int OtpDigits(Node node) {
         return node.MaxValue >= 2 && node.MaxValue <= 8 ? node.MaxValue : 6;
     }
@@ -322,11 +379,10 @@ internal static class NodeMeasure {
             if (node.Vertical) { return 148 * s / 100; }
             int cnt = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
             if (cnt > 0) {
-                int sumW = 8 * s / 100;
-                int tfs = NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme);
-                for (int i = 0; i < cnt; i = i + 1) {
-                    string lbl = node.MenuItems.Count > 0 ? node.MenuItems[i].Label : node.Items[i];
-                    sumW = sumW + PlatformHost.MeasureTextWidth(lbl, tfs, false) + 28 * s / 100;
+                List<MenuItem> items = ResolveTabItems(node);
+                int sumW = 8 * s / 100 + (node.Addable ? 32 * s / 100 : 0);
+                for (int i = 0; i < cnt; i++) {
+                    sumW = sumW + TabWidth(node, items[i], s, node.LayoutTheme);
                 }
                 return sumW;
             }
@@ -548,9 +604,10 @@ internal static class NodeMeasure {
         if (ek == NodeKind.RichText) { return 64 * scale / 100; }
         if (ek == NodeKind.Tabs) {
             int cnt = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
-            int tabRowH = NodeMeasure.ThemeControlH("sm", node.LayoutTheme) * scale / 100;
+            int tabRowH = DataRowHeight(node, scale, node.LayoutTheme);
             if (node.Vertical) {
-                int barH = (cnt > 0 ? cnt : 1) * tabRowH + 8 * scale / 100;
+                int barH = (cnt > 0 ? cnt : 1) * tabRowH + 2 * (4 * scale / 100);
+                if (node.Addable) { barH = barH + 30 * scale / 100 + 4 * scale / 100; }
                 if (node.Children.Count > 0) {
                     int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
                     int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
@@ -569,7 +626,8 @@ internal static class NodeMeasure {
             }
             return topH;
         }
-        if (ek == NodeKind.Popover || ek == NodeKind.MenuBar) { return NodeMeasure.ThemeControlH("sm", node.LayoutTheme) * scale / 100; }
+        if (ek == NodeKind.MenuBar) { return DataRowHeight(node, scale, node.LayoutTheme); }
+        if (ek == NodeKind.Popover) { return NodeMeasure.ThemeControlH("sm", node.LayoutTheme) * scale / 100; }
         if (ek == NodeKind.Ribbon) {
             int bar = ThemeControlH("md", node.LayoutTheme) * scale / 100;
             return node.Expanded ? bar + 68 * scale / 100 : bar;
@@ -631,23 +689,18 @@ internal static class NodeMeasure {
 
     public static void ClampScroll(Node node, int scale) {
         int maxScroll = 0;
-        if (node.Kind == NodeKind.List || node.Kind == NodeKind.Tree) {
-            int rowH = NodeMeasure.ThemeListRowH(30, scale, node.LayoutTheme);
-            int pad = 8 * scale / 100;
+        if (node.Kind == NodeKind.List || node.Kind == NodeKind.Tree || node.Kind == NodeKind.Table) {
+            int rowH = DataRowHeight(node, scale, node.LayoutTheme);
             int count = node.Kind == NodeKind.Tree ? node.VisibleTreeRows() : node.Items.Count;
-            int contentH = count * rowH + pad * 2;
-            maxScroll = contentH - node.H;
+            int viewH = DataViewHeight(node, scale, node.LayoutTheme);
+            maxScroll = count * rowH - (viewH > 0 ? viewH : 0);
         } else if (node.Kind == NodeKind.Timeline) {
             int rowH = NodeMeasure.ThemeListRowH(38, scale, node.LayoutTheme);
             int pad = 8 * scale / 100;
             int contentH = node.Items.Count * rowH + pad * 2;
             maxScroll = contentH - node.H;
-        } else if (node.Kind == NodeKind.Table) {
-            int headerH = NodeMeasure.ThemeListRowH(30, scale, node.LayoutTheme);
-            int rowH = NodeMeasure.ThemeListRowH(28, scale, node.LayoutTheme);
-            int contentH = headerH + 5 + node.Items.Count * rowH;
-            maxScroll = contentH - node.H;
-        } else if (node.Kind == NodeKind.Select || node.Kind == NodeKind.Tabs) {
+        } else if (node.Kind == NodeKind.Select || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.MenuBar
+            || node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.ContextMenu) {
             maxScroll = node.ScrollMaxY;
         } else if (node.Kind == NodeKind.Drawer) {
             BoxInsets edges = BoxInsets.Resolve(node, scale);

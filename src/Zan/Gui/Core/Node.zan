@@ -12,18 +12,79 @@ public class Node {
     public NodeKind CompositeLayoutKind = NodeKind.Column;
     public int SlotId = -1;
     internal bool PointerFocused;
+    internal int PageOwnerSlot = -1;
+
+    // 前 31 项兼容 Value 位图，之后只为实际折叠的分支保存有序下标。
+    private List<int>? extraFolds;
+
+    public bool TreeCollapsed(int index) {
+        if (this.Kind != NodeKind.Tree || index < 0 || index >= this.Items.Count) { return false; }
+        if (index < 31) { return (this.Value & (1 << index)) != 0; }
+        List<int>? folds = this.extraFolds;
+        return folds != null && folds.Contains(index);
+    }
+
+    public void SetTreeCollapsed(int index, bool collapsed) {
+        if (this.Kind != NodeKind.Tree || !this.TreeBranch(index)) { return; }
+        if (index < 31) {
+            int mask = 1 << index;
+            this.Value = collapsed ? this.Value | mask : this.Value & (~mask);
+            return;
+        }
+        List<int>? folds = this.extraFolds;
+        if (folds == null) {
+            if (!collapsed) { return; }
+            folds = new List<int>();
+            this.extraFolds = folds;
+        }
+        int pos = 0;
+        while (pos < folds.Count && folds[pos] < index) { pos++; }
+        if (pos < folds.Count && folds[pos] == index) {
+            if (!collapsed) { folds.RemoveAt(pos); }
+        } else if (collapsed) { folds.Insert(pos, index); }
+    }
+
+    // 原始下标与可见行号互换，跳过折叠子树，不构造全量行号数组。
+    internal int TreeIndex(int row, bool toVisible = false) {
+        List<int>? folds = this.extraFolds;
+        if (this.Value == 0 && (folds == null || folds.Count == 0)) { return row; }
+        int hidden = 0;
+        int i = 0;
+        int pos = 0;
+        while (i < this.Items.Count && i < (toVisible ? row : row + hidden)) {
+            if (i < 31) {
+                if ((this.Value & (1 << i)) == 0) { i++; continue; }
+            } else {
+                if (folds == null) { break; }
+                while (pos < folds.Count && folds[pos] < i) { pos++; }
+                if (pos >= folds.Count) { break; }
+                i = folds[pos];
+                if (i >= this.Items.Count || i >= (toVisible ? row : row + hidden)) { break; }
+            }
+            int level = this.TreeLevel(i);
+            i++;
+            while (i < this.Items.Count && this.TreeLevel(i) > level) {
+                if (toVisible && i == row) { return i - hidden - 1; }
+                hidden++;
+                i++;
+            }
+        }
+        return toVisible ? row - hidden : row + hidden;
+    }
 
     internal int VisibleTreeRows() {
-        if (this.Value == 0) { return this.Items.Count; }
-        int count = 0;
-        int hiddenAbove = 99;
-        for (int i = 0; i < this.Items.Count; i = i + 1) {
-            int level = this.TreeLevel(i);
-            if (level > hiddenAbove) { continue; }
-            count++;
-            hiddenAbove = i < 31 && (this.Value & (1 << i)) != 0 ? level : 99;
-        }
-        return count;
+        return this.TreeIndex(this.Items.Count, true);
+    }
+
+    internal bool TreeBranch(int index) {
+        return index >= 0 && index < this.Items.Count - 1
+            && this.TreeLevel(index + 1) > this.TreeLevel(index);
+    }
+
+    internal int PageCount() { return this.MaxValue > 0 ? this.MaxValue : 1; }
+
+    internal int CurrentPage() {
+        return this.Value < 1 ? 1 : (this.Value > this.PageCount() ? this.PageCount() : this.Value);
     }
 
     internal int TreeLevel(int index) {
@@ -73,6 +134,7 @@ public class Node {
     public List<string> Items = new List<string>();
     public List<MenuItem> MenuItems = new List<MenuItem>();
     internal int OpenSubmenuIndex = -1;
+    internal int ParentMenuScrollY;
     public string ErrorText = "";
     public int SelectedIndex = -1;
     public bool MultiSelect;
@@ -157,6 +219,11 @@ public class Node {
         this.Kind = kind;
         if (kind == NodeKind.Select || kind == NodeKind.ColorPicker || kind == NodeKind.DatePicker || kind == NodeKind.Popover || kind == NodeKind.TimePicker || kind == NodeKind.Cascader || kind == NodeKind.Dropdown || kind == NodeKind.MenuBar || kind == NodeKind.AutoComplete || kind == NodeKind.DateRangePicker || kind == NodeKind.TreeSelect || kind == NodeKind.CommandPalette) {
             this.Expanded = false;
+        }
+        if (kind == NodeKind.Table || kind == NodeKind.Tabs) { this.Size = "sm"; }
+        if (kind == NodeKind.Pagination) {
+            this.Size = "sm";
+            this.Gap = 4;
         }
         if (kind == NodeKind.InputOtp) {
             this.MaxValue = 6;
