@@ -30,6 +30,7 @@ internal static class NativeEventRouter {
         slot.DragColResize = false;
         slot.DragColIndex = -1;
         slot.DragInput = false;
+        slot.MultiClickInput = false;
         slot.DragCustom = false;
         slot.DragReorderSlot = -1;
         slot.DragReorderFrom = -1;
@@ -187,72 +188,11 @@ internal static class NativeEventRouter {
             return;
         }
         if (ev.Kind == NativeEvent.KindDoubleClick) {
-            HitRegion dhr;
-            if (frame.HitTest(ev.X, ev.Y, out dhr) && !dhr.Disabled) {
-                if (dhr.Kind == HitKind.Input) {
-                    slot.DragInput = false;
-                    slot.DragSlot = -1;
-                    LogicMsg mc = new LogicMsg();
-                    mc.Kind = 32;
-                    mc.WindowId = slot.WindowId;
-                    mc.A = dhr.SlotId;
-                    mc.B = ev.X;
-                    mc.C = ev.KeyCode >= 2 ? ev.KeyCode : 2;
-                    mc.D = ev.Y;
-                    WindowRuntime.EnqueueLogic(mc);
-                } else if (dhr.Kind == HitKind.Custom) {
-                    LogicMsg cd = new LogicMsg();
-                    cd.Kind = 37;
-                    cd.WindowId = slot.WindowId;
-                    cd.A = dhr.SlotId;
-                    cd.B = ev.X;
-                    cd.C = ev.Y;
-                    cd.D = ev.Modifiers;
-                    WindowRuntime.EnqueueLogic(cd);
-                }
-            }
+            NativeEventRouter.HandleDoubleClick(ev, slot, frame);
             return;
         }
         if (ev.Kind == NativeEvent.KindRightDown) {
-            HitRegion rhr;
-            int targetSlot = -1;
-            if (frame.HitTest(ev.X, ev.Y, out rhr, true)) {
-                if (rhr.Disabled) { return; }
-                targetSlot = rhr.SlotId;
-                if (rhr.Kind == HitKind.ModalBackdrop) {
-                    if (slot.HoverSlot >= 0 || slot.PressSlot >= 0) {
-                        slot.HoverSlot = -1;
-                        slot.HoverItem = -1;
-                        slot.PressSlot = -1;
-                        slot.PressItem = -1;
-                        slot.Dirty = true;
-                    }
-                    LogicMsg bd = new LogicMsg();
-                    bd.Kind = 40;
-                    bd.WindowId = slot.WindowId;
-                    bd.A = rhr.SlotId;
-                    WindowRuntime.EnqueueLogic(bd);
-                    return;
-                }
-                if (rhr.Kind == HitKind.Blocker || rhr.Kind == HitKind.LayerDrag || rhr.Kind == HitKind.WindowDrag || rhr.SlotId >= Layer.SlotBase) {
-                    if (rhr.Kind == HitKind.Blocker && rhr.SlotId >= Layer.SlotBase && rhr.ItemIndex > 0) {
-                        LogicMsg raiseMsg = new LogicMsg();
-                        raiseMsg.Kind = 16;
-                        raiseMsg.WindowId = slot.WindowId;
-                        raiseMsg.A = rhr.ItemIndex;
-                        WindowRuntime.EnqueueLogic(raiseMsg);
-                    }
-                    return;
-                }
-            }
-            LogicMsg rm = new LogicMsg();
-            rm.Kind = 13;
-            rm.WindowId = slot.WindowId;
-            rm.A = ev.X;
-            rm.B = ev.Y;
-            rm.C = targetSlot;
-            rm.D = ev.Modifiers;
-            WindowRuntime.EnqueueLogic(rm);
+            NativeEventRouter.HandleRightDown(ev, slot, frame);
             return;
         }
         HandlePointerMove(ev, slot, frame);
@@ -451,367 +391,420 @@ internal static class NativeEventRouter {
         WindowRuntime.EnqueueLogic(msg);
     }
 
-    private static void HandlePointerAction(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
-        // POINTER_ACTION_SPLIT
-        if (ev.Kind == NativeEvent.KindDown) {
-            HitRegion hr;
-            if (frame.HitTest(ev.X, ev.Y, out hr) && !hr.Disabled) {
-                if (hr.Kind == HitKind.Blocker) {
-                    if (hr.SlotId >= Layer.SlotBase && hr.ItemIndex > 0) {
-                        LogicMsg raiseMsg = new LogicMsg();
-                        raiseMsg.Kind = 16;
-                        raiseMsg.WindowId = slot.WindowId;
-                        raiseMsg.A = hr.ItemIndex;
-                        WindowRuntime.EnqueueLogic(raiseMsg);
-                    }
-                    return;
+    private static void HandlePointerDown(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        HitRegion hr;
+        if (frame.HitTest(ev.X, ev.Y, out hr) && !hr.Disabled) {
+            if (hr.Kind == HitKind.Blocker) {
+                if (hr.SlotId >= Layer.SlotBase && hr.ItemIndex > 0) {
+                    LogicMsg raiseMsg = new LogicMsg();
+                    raiseMsg.Kind = 16;
+                    raiseMsg.WindowId = slot.WindowId;
+                    raiseMsg.A = hr.ItemIndex;
+                    WindowRuntime.EnqueueLogic(raiseMsg);
                 }
-                if (hr.Kind == HitKind.ModalBackdrop) {
-                    if (slot.HoverSlot >= 0 || slot.HoverItem >= 0 || slot.PressSlot >= 0 || slot.PressItem >= 0) {
-                        slot.HoverSlot = -1;
-                        slot.HoverItem = -1;
-                        slot.PressSlot = -1;
-                        slot.PressItem = -1;
-                        slot.Dirty = true;
-                    }
-                    LogicMsg bd = new LogicMsg();
-                    bd.Kind = 40;
-                    bd.WindowId = slot.WindowId;
-                    bd.A = hr.SlotId;
-                    WindowRuntime.EnqueueLogic(bd);
-                    return;
-                }
-                if (hr.Kind == HitKind.WindowDrag) {
-                    LogicMsg blur = new LogicMsg();
-                    blur.Kind = 6;
-                    blur.WindowId = slot.WindowId;
-                    blur.A = -1;
-                    WindowRuntime.EnqueueLogic(blur);
-                    long nowMs = Stopwatch.GetMilliseconds();
-                    int cdx = ev.X - slot.LastTitleClickX;
-                    int cdy = ev.Y - slot.LastTitleClickY;
-                    if (cdx < 0) { cdx = -cdx; }
-                    if (cdy < 0) { cdy = -cdy; }
-                    if (slot.LastTitleClickMs > 0 && (nowMs - slot.LastTitleClickMs) <= 420L && cdx <= 12 && cdy <= 12) {
-                        slot.LastTitleClickMs = 0;
-                        slot.DraggingWindow = false;
-                        PlatformHost.ToggleMaximizeWindow(slot.Hwnd);
-                        return;
-                    }
-                    slot.LastTitleClickMs = nowMs;
-                    slot.LastTitleClickX = ev.X;
-                    slot.LastTitleClickY = ev.Y;
-                    slot.DraggingWindow = true;
-                    slot.DragLastX = ev.X;
-                    slot.DragLastY = ev.Y;
-                    return;
-                }
-                slot.HoverSlot = hr.SlotId;
-                slot.HoverItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
-                slot.PressSlot = hr.SlotId;
-                slot.PressItem = slot.HoverItem;
-                slot.Dirty = true;
-                if (hr.Kind == HitKind.LayerDrag) {
-                    slot.DragLayerId = hr.ItemIndex;
-                    slot.DragLastX = ev.X;
-                    slot.DragLastY = ev.Y;
-                    LogicMsg rm = new LogicMsg();
-                    rm.Kind = 16;
-                    rm.WindowId = slot.WindowId;
-                    rm.A = hr.ItemIndex;
-                    WindowRuntime.EnqueueLogic(rm);
-                } else if (hr.Kind == HitKind.ScrollbarTrack) {
-                    slot.DragSlot = hr.SlotId;
-                    slot.DragScrollbar = true;
-                    LogicMsg sb = new LogicMsg();
-                    sb.Kind = 22;
-                    sb.WindowId = slot.WindowId;
-                    sb.A = hr.SlotId;
-                    sb.B = ev.Y;
-                    sb.C = 1;
-                    WindowRuntime.EnqueueLogic(sb);
-                } else if (hr.Kind == HitKind.HScrollbarTrack) {
-                    slot.DragSlot = hr.SlotId;
-                    slot.DragHScrollbar = true;
-                    LogicMsg hsb = new LogicMsg();
-                    hsb.Kind = 29;
-                    hsb.WindowId = slot.WindowId;
-                    hsb.A = hr.SlotId;
-                    hsb.B = ev.X;
-                    hsb.C = 1;
-                    WindowRuntime.EnqueueLogic(hsb);
-                } else if (hr.Kind == HitKind.TableColResize) {
-                    slot.DragSlot = hr.SlotId;
-                    slot.DragColResize = true;
-                    slot.DragColIndex = hr.ItemIndex;
-                    slot.DragLastX = ev.X;
-                } else if (hr.Kind == HitKind.Custom) {
-                    slot.DragSlot = hr.SlotId;
-                    slot.DragCustom = true;
-                    LogicMsg cmd = new LogicMsg();
-                    cmd.Kind = 34;
-                    cmd.WindowId = slot.WindowId;
-                    cmd.A = hr.SlotId;
-                    cmd.B = ev.X;
-                    cmd.C = ev.Y;
-                    cmd.D = ev.Modifiers;
-                    cmd.Text = "left";
-                    WindowRuntime.EnqueueLogic(cmd);
-                } else if (hr.Kind == HitKind.Slider || hr.Kind == HitKind.SplitDrag) {
-                    slot.DragSlot = hr.SlotId;
-                    LogicMsg dc = new LogicMsg();
-                    dc.Kind = 11;
-                    dc.WindowId = slot.WindowId;
-                    dc.A = hr.SlotId;
-                    dc.B = ev.X;
-                    dc.C = ev.Y;
-                    WindowRuntime.EnqueueLogic(dc);
-                } else if (hr.Kind == HitKind.Input) {
-                    slot.DragSlot = hr.SlotId;
-                    slot.DragInput = true;
-                    LogicMsg ic = new LogicMsg();
-                    ic.Kind = 14;
-                    ic.WindowId = slot.WindowId;
-                    ic.A = hr.SlotId;
-                    ic.B = ev.X;
-                    ic.C = ev.Y;
-                    WindowRuntime.EnqueueLogic(ic);
-                } else if (hr.Kind == HitKind.ListItem) {
-                    slot.DragReorderSlot = hr.SlotId;
-                    slot.DragReorderFrom = hr.ItemIndex;
-                    slot.DragReorderStartY = ev.Y;
-                    slot.DragReorderActive = false;
-                }
-            }
-        } else if (ev.Kind == NativeEvent.KindWheel) {
-            if (slot.Anim.BlocksPointer(slot.LastMouseX, slot.LastMouseY)) { return; }
-            HitRegion whr;
-            if (frame.HitTest(slot.LastMouseX, slot.LastMouseY, out whr) && !whr.Disabled && whr.Kind == HitKind.Custom && (whr.ItemIndex & 2) != 0) {
-                LogicMsg cw = new LogicMsg();
-                cw.Kind = 38;
-                cw.WindowId = slot.WindowId;
-                cw.A = whr.SlotId;
-                cw.B = slot.LastMouseX;
-                cw.C = slot.LastMouseY;
-                cw.D = ev.Y;
-                cw.Text = "v:" + ev.Modifiers.ToString();
-                WindowRuntime.EnqueueLogic(cw);
                 return;
             }
-            List<int> scrollSlots = frame.HitScrollAreas(slot.LastMouseX, slot.LastMouseY);
-            if (scrollSlots.Count > 0) {
-                LogicMsg sm = new LogicMsg();
-                sm.Kind = 10;
-                sm.WindowId = slot.WindowId;
-                sm.A = scrollSlots[0];
-                sm.B = ev.Y;
-                if (scrollSlots.Count > 1) {
-                    string chain = "";
-                    for (int si = 1; si < scrollSlots.Count; si = si + 1) {
-                        if (si > 1) { chain = chain + ","; }
-                        chain = chain + scrollSlots[si].ToString();
-                    }
-                    sm.Text = chain;
+            if (hr.Kind == HitKind.ModalBackdrop) {
+                if (slot.HoverSlot >= 0 || slot.HoverItem >= 0 || slot.PressSlot >= 0 || slot.PressItem >= 0) {
+                    slot.HoverSlot = -1;
+                    slot.HoverItem = -1;
+                    slot.PressSlot = -1;
+                    slot.PressItem = -1;
+                    slot.Dirty = true;
                 }
-                WindowRuntime.EnqueueLogic(sm);
-            }
-        } else if (ev.Kind == NativeEvent.KindHWheel) {
-            if (slot.Anim.BlocksPointer(slot.LastMouseX, slot.LastMouseY)) { return; }
-            HitRegion whr;
-            if (frame.HitTest(slot.LastMouseX, slot.LastMouseY, out whr) && !whr.Disabled && whr.Kind == HitKind.Custom && (whr.ItemIndex & 2) != 0) {
-                LogicMsg cw = new LogicMsg();
-                cw.Kind = 38;
-                cw.WindowId = slot.WindowId;
-                cw.A = whr.SlotId;
-                cw.B = slot.LastMouseX;
-                cw.C = slot.LastMouseY;
-                cw.D = ev.X;
-                cw.Text = "h:" + ev.Modifiers.ToString();
-                WindowRuntime.EnqueueLogic(cw);
+                LogicMsg bd = new LogicMsg();
+                bd.Kind = 40;
+                bd.WindowId = slot.WindowId;
+                bd.A = hr.SlotId;
+                WindowRuntime.EnqueueLogic(bd);
                 return;
             }
-            List<int> scrollSlots = frame.HitScrollAreas(slot.LastMouseX, slot.LastMouseY);
-            if (scrollSlots.Count > 0) {
-                LogicMsg hsm = new LogicMsg();
-                hsm.Kind = 28;
-                hsm.WindowId = slot.WindowId;
-                hsm.A = scrollSlots[0];
-                hsm.B = ev.X;
-                if (scrollSlots.Count > 1) {
-                    string chain = "";
-                    for (int si = 1; si < scrollSlots.Count; si = si + 1) {
-                        if (si > 1) { chain = chain + ","; }
-                        chain = chain + scrollSlots[si].ToString();
-                    }
-                    hsm.Text = chain;
+            if (hr.Kind == HitKind.WindowDrag) {
+                LogicMsg blur = new LogicMsg();
+                blur.Kind = 6;
+                blur.WindowId = slot.WindowId;
+                blur.A = -1;
+                WindowRuntime.EnqueueLogic(blur);
+                long nowMs = Stopwatch.GetMilliseconds();
+                int cdx = ev.X - slot.LastTitleClickX;
+                int cdy = ev.Y - slot.LastTitleClickY;
+                if (cdx < 0) { cdx = -cdx; }
+                if (cdy < 0) { cdy = -cdy; }
+                if (slot.LastTitleClickMs > 0 && (nowMs - slot.LastTitleClickMs) <= 420L && cdx <= 12 && cdy <= 12) {
+                    slot.LastTitleClickMs = 0;
+                    slot.DraggingWindow = false;
+                    PlatformHost.ToggleMaximizeWindow(slot.Hwnd);
+                    return;
                 }
-                WindowRuntime.EnqueueLogic(hsm);
+                slot.LastTitleClickMs = nowMs;
+                slot.LastTitleClickX = ev.X;
+                slot.LastTitleClickY = ev.Y;
+                slot.DraggingWindow = true;
+                slot.DragLastX = ev.X;
+                slot.DragLastY = ev.Y;
+                return;
             }
-        } else if (ev.Kind == NativeEvent.KindUp) {
-            bool wasWinDrag = slot.DraggingWindow;
-            slot.DraggingWindow = false;
-            bool wasLayerDrag = slot.DragLayerId >= 0;
-            slot.DragLayerId = -1;
-            bool wasScrollbarDrag = slot.DragScrollbar || slot.DragHScrollbar;
-            slot.DragScrollbar = false;
-            slot.DragHScrollbar = false;
-            bool wasColResize = slot.DragColResize;
-            slot.DragColResize = false;
-            slot.DragColIndex = -1;
-            bool wasInputDrag = slot.DragInput;
+            slot.HoverSlot = hr.SlotId;
+            slot.HoverItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
+            slot.PressSlot = hr.SlotId;
+            slot.PressItem = slot.HoverItem;
+            slot.Dirty = true;
+            if (hr.Kind == HitKind.LayerDrag) {
+                slot.DragLayerId = hr.ItemIndex;
+                slot.DragLastX = ev.X;
+                slot.DragLastY = ev.Y;
+                LogicMsg rm = new LogicMsg();
+                rm.Kind = 16;
+                rm.WindowId = slot.WindowId;
+                rm.A = hr.ItemIndex;
+                WindowRuntime.EnqueueLogic(rm);
+            } else if (hr.Kind == HitKind.ScrollbarTrack) {
+                slot.DragSlot = hr.SlotId;
+                slot.DragScrollbar = true;
+                LogicMsg sb = new LogicMsg();
+                sb.Kind = 22;
+                sb.WindowId = slot.WindowId;
+                sb.A = hr.SlotId;
+                sb.B = ev.Y;
+                sb.C = 1;
+                WindowRuntime.EnqueueLogic(sb);
+            } else if (hr.Kind == HitKind.HScrollbarTrack) {
+                slot.DragSlot = hr.SlotId;
+                slot.DragHScrollbar = true;
+                LogicMsg hsb = new LogicMsg();
+                hsb.Kind = 29;
+                hsb.WindowId = slot.WindowId;
+                hsb.A = hr.SlotId;
+                hsb.B = ev.X;
+                hsb.C = 1;
+                WindowRuntime.EnqueueLogic(hsb);
+            } else if (hr.Kind == HitKind.TableColResize) {
+                slot.DragSlot = hr.SlotId;
+                slot.DragColResize = true;
+                slot.DragColIndex = hr.ItemIndex;
+                slot.DragLastX = ev.X;
+            } else if (hr.Kind == HitKind.Custom) {
+                slot.DragSlot = hr.SlotId;
+                slot.DragCustom = true;
+                LogicMsg cmd = new LogicMsg();
+                cmd.Kind = 34;
+                cmd.WindowId = slot.WindowId;
+                cmd.A = hr.SlotId;
+                cmd.B = ev.X;
+                cmd.C = ev.Y;
+                cmd.D = ev.Modifiers;
+                cmd.Text = "left";
+                WindowRuntime.EnqueueLogic(cmd);
+            } else if (hr.Kind == HitKind.Slider || hr.Kind == HitKind.SplitDrag) {
+                slot.DragSlot = hr.SlotId;
+                LogicMsg dc = new LogicMsg();
+                dc.Kind = 11;
+                dc.WindowId = slot.WindowId;
+                dc.A = hr.SlotId;
+                dc.B = ev.X;
+                dc.C = ev.Y;
+                WindowRuntime.EnqueueLogic(dc);
+            } else if (hr.Kind == HitKind.Input) {
+                slot.DragSlot = hr.SlotId;
+                slot.DragInput = true;
+                LogicMsg ic = new LogicMsg();
+                ic.Kind = 14;
+                ic.WindowId = slot.WindowId;
+                ic.A = hr.SlotId;
+                ic.B = ev.X;
+                ic.C = ev.Y;
+                WindowRuntime.EnqueueLogic(ic);
+            } else if (hr.Kind == HitKind.ListItem) {
+                slot.DragReorderSlot = hr.SlotId;
+                slot.DragReorderFrom = hr.ItemIndex;
+                slot.DragReorderStartY = ev.Y;
+                slot.DragReorderActive = false;
+            }
+        }
+    }
+
+    private static void HandleDoubleClick(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        HitRegion dhr;
+        if (!frame.HitTest(ev.X, ev.Y, out dhr) || dhr.Disabled) { return; }
+        if (dhr.Kind == HitKind.Input) {
             slot.DragInput = false;
-            bool wasCustomDrag = slot.DragCustom;
-            int customDragSlot = slot.DragSlot;
-            slot.DragCustom = false;
-            bool wasReorderDrag = slot.DragReorderActive;
-            int roSlot = slot.DragReorderSlot;
-            int roFrom = slot.DragReorderFrom;
-            slot.DragReorderSlot = -1;
-            slot.DragReorderFrom = -1;
-            slot.DragReorderActive = false;
             slot.DragSlot = -1;
-            int downSlot = slot.PressSlot;
-            int downItem = slot.PressItem;
-            if (slot.PressSlot >= 0) {
-                slot.PressSlot = -1;
-                slot.PressItem = -1;
-                slot.Dirty = true;
-            }
-            if (wasReorderDrag && roSlot >= 0 && roFrom >= 0) {
-                LogicMsg ro = new LogicMsg();
-                ro.Kind = 30;
-                ro.WindowId = slot.WindowId;
-                ro.A = roSlot;
-                ro.B = roFrom;
-                ro.C = ev.Y;
-                ro.Text = "drop";
-                WindowRuntime.EnqueueLogic(ro);
-                return;
-            }
-            if (wasWinDrag || wasLayerDrag || wasScrollbarDrag || wasColResize || wasInputDrag || slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
-            if (wasCustomDrag && customDragSlot >= 0) {
-                HitRegion chr;
-                bool chit = frame.HitTest(ev.X, ev.Y, out chr);
-                bool sameCustom = chit && !chr.Disabled && chr.Kind == HitKind.Custom && chr.SlotId == customDragSlot;
-                if (sameCustom) {
-                    LogicMsg cfm = new LogicMsg();
-                    cfm.Kind = 6;
-                    cfm.WindowId = slot.WindowId;
-                    cfm.A = customDragSlot;
-                    WindowRuntime.EnqueueLogic(cfm);
+            slot.MultiClickInput = true;
+            LogicMsg mc = new LogicMsg();
+            mc.Kind = LogicMsg.KindInputMultiClick;
+            mc.WindowId = slot.WindowId;
+            mc.A = dhr.SlotId;
+            mc.B = ev.X;
+            mc.C = ev.KeyCode >= 2 ? ev.KeyCode : 2;
+            mc.D = ev.Y;
+            WindowRuntime.EnqueueLogic(mc);
+        } else if (dhr.Kind == HitKind.Custom) {
+            LogicMsg cd = new LogicMsg();
+            cd.Kind = LogicMsg.KindCustomDoubleClick;
+            cd.WindowId = slot.WindowId;
+            cd.A = dhr.SlotId;
+            cd.B = ev.X;
+            cd.C = ev.Y;
+            cd.D = ev.Modifiers;
+            WindowRuntime.EnqueueLogic(cd);
+        }
+    }
+
+    private static void HandleRightDown(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        HitRegion rhr;
+        int targetSlot = -1;
+        if (frame.HitTest(ev.X, ev.Y, out rhr, true)) {
+            if (rhr.Disabled) { return; }
+            targetSlot = rhr.SlotId;
+            if (rhr.Kind == HitKind.ModalBackdrop) {
+                if (slot.HoverSlot >= 0 || slot.PressSlot >= 0) {
+                    slot.HoverSlot = -1;
+                    slot.HoverItem = -1;
+                    slot.PressSlot = -1;
+                    slot.PressItem = -1;
+                    slot.Dirty = true;
                 }
-                LogicMsg cu = new LogicMsg();
-                cu.Kind = 36;
-                cu.WindowId = slot.WindowId;
-                cu.A = customDragSlot;
-                cu.B = ev.X;
-                cu.C = ev.Y;
-                cu.D = ev.Modifiers;
-                cu.Text = (sameCustom && downSlot == customDragSlot) ? "click" : "";
-                WindowRuntime.EnqueueLogic(cu);
+                LogicMsg bd = new LogicMsg();
+                bd.Kind = LogicMsg.KindBackdropDismiss;
+                bd.WindowId = slot.WindowId;
+                bd.A = rhr.SlotId;
+                WindowRuntime.EnqueueLogic(bd);
                 return;
             }
-            HitRegion hr;
-            bool hit = frame.HitTest(ev.X, ev.Y, out hr);
-            if (hit && hr.Kind == HitKind.ModalBackdrop) {
-                return;
-            }
-            if (hit && hr.Kind == HitKind.Blocker) {
-                if (hr.SlotId < 0) {
-                    LogicMsg fm = new LogicMsg();
-                    fm.Kind = 6;
-                    fm.WindowId = slot.WindowId;
-                    fm.A = -1;
-                    WindowRuntime.EnqueueLogic(fm);
+            if (rhr.Kind == HitKind.Blocker || rhr.Kind == HitKind.LayerDrag || rhr.Kind == HitKind.WindowDrag || rhr.SlotId >= Layer.SlotBase) {
+                if (rhr.Kind == HitKind.Blocker && rhr.SlotId >= Layer.SlotBase && rhr.ItemIndex > 0) {
+                    LogicMsg raiseMsg = new LogicMsg();
+                    raiseMsg.Kind = LogicMsg.KindLayerRaise;
+                    raiseMsg.WindowId = slot.WindowId;
+                    raiseMsg.A = rhr.ItemIndex;
+                    WindowRuntime.EnqueueLogic(raiseMsg);
                 }
                 return;
             }
-            int focusSlot = (hit && !hr.Disabled && (hr.Kind == HitKind.Input || hr.Kind == HitKind.Custom)) ? hr.SlotId : -1;
-            bool keepPopup = hit && (hr.Kind == HitKind.SelectToggle || hr.Kind == HitKind.SelectOption || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext || hr.Kind == HitKind.ClearBtn);
-            if (!keepPopup && (!hit || hr.Kind != HitKind.Input)) {
+        }
+        LogicMsg rm = new LogicMsg();
+        rm.Kind = LogicMsg.KindRightClick;
+        rm.WindowId = slot.WindowId;
+        rm.A = ev.X;
+        rm.B = ev.Y;
+        rm.C = targetSlot;
+        rm.D = ev.Modifiers;
+        WindowRuntime.EnqueueLogic(rm);
+    }
+
+    private static void HandleWheelEvent(NativeEvent ev, RenderWindowSlot slot, FramePacket frame, bool horizontal) {
+        if (slot.Anim.BlocksPointer(slot.LastMouseX, slot.LastMouseY)) { return; }
+        int delta = horizontal ? ev.X : ev.Y;
+        HitRegion whr;
+        if (frame.HitTest(slot.LastMouseX, slot.LastMouseY, out whr) && !whr.Disabled && whr.Kind == HitKind.Custom && (whr.ItemIndex & 2) != 0) {
+            LogicMsg cw = new LogicMsg();
+            cw.Kind = LogicMsg.KindCustomWheel;
+            cw.WindowId = slot.WindowId;
+            cw.A = whr.SlotId;
+            cw.B = slot.LastMouseX;
+            cw.C = slot.LastMouseY;
+            cw.D = delta;
+            cw.Text = (horizontal ? "h:" : "v:") + ev.Modifiers.ToString();
+            WindowRuntime.EnqueueLogic(cw);
+            return;
+        }
+        List<int> scrollSlots = frame.HitScrollAreas(slot.LastMouseX, slot.LastMouseY);
+        if (scrollSlots.Count <= 0) { return; }
+        LogicMsg sm = new LogicMsg();
+        sm.Kind = horizontal ? LogicMsg.KindHScroll : LogicMsg.KindScrollList;
+        sm.WindowId = slot.WindowId;
+        sm.A = scrollSlots[0];
+        sm.B = delta;
+        if (scrollSlots.Count > 1) {
+            StringBuilder sb = new StringBuilder();
+            for (int si = 1; si < scrollSlots.Count; si = si + 1) {
+                if (si > 1) { sb.Append(","); }
+                sb.Append(scrollSlots[si].ToString());
+            }
+            sm.Text = sb.ToString();
+        }
+        WindowRuntime.EnqueueLogic(sm);
+    }
+
+    private static void DispatchPointerUpHit(NativeEvent ev, RenderWindowSlot slot, HitRegion hr, int downSlot, int downItem) {
+        int upItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
+        if (hr.Kind == HitKind.Click || hr.Kind == HitKind.SelectToggle) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg cm = new LogicMsg();
+                cm.Kind = LogicMsg.KindClick;
+                cm.WindowId = slot.WindowId;
+                cm.A = hr.SlotId;
+                WindowRuntime.EnqueueLogic(cm);
+            }
+        } else if (hr.Kind == HitKind.ListItem || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.SelectOption || hr.Kind == HitKind.RadioItem) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg sel = new LogicMsg();
+                sel.Kind = LogicMsg.KindSelectList;
+                sel.WindowId = slot.WindowId;
+                sel.A = hr.SlotId;
+                sel.B = hr.ItemIndex;
+                sel.C = ev.Modifiers;
+                WindowRuntime.EnqueueLogic(sel);
+            }
+        } else if (hr.Kind == HitKind.Custom) {
+            LogicMsg cu = new LogicMsg();
+            cu.Kind = LogicMsg.KindCustomMouseUp;
+            cu.WindowId = slot.WindowId;
+            cu.A = hr.SlotId;
+            cu.B = ev.X;
+            cu.C = ev.Y;
+            cu.D = ev.Modifiers;
+            cu.Text = (downSlot == hr.SlotId) ? "click" : "";
+            WindowRuntime.EnqueueLogic(cu);
+        } else if (hr.Kind == HitKind.Slider) {
+            if (downSlot == hr.SlotId) {
+                LogicMsg cc = new LogicMsg();
+                cc.Kind = LogicMsg.KindCustomClick;
+                cc.WindowId = slot.WindowId;
+                cc.A = hr.SlotId;
+                cc.B = ev.X;
+                cc.C = ev.Y;
+                WindowRuntime.EnqueueLogic(cc);
+            }
+        } else if (hr.Kind == HitKind.StepDec || hr.Kind == HitKind.StepInc) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg st = new LogicMsg();
+                st.Kind = LogicMsg.KindStepDelta;
+                st.WindowId = slot.WindowId;
+                st.A = hr.SlotId;
+                st.B = hr.Kind == HitKind.StepInc ? 1 : -1;
+                WindowRuntime.EnqueueLogic(st);
+            }
+        } else if (hr.Kind == HitKind.ClearBtn) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg cl = new LogicMsg();
+                cl.Kind = LogicMsg.KindClearSlot;
+                cl.WindowId = slot.WindowId;
+                cl.A = hr.SlotId;
+                WindowRuntime.EnqueueLogic(cl);
+            }
+        } else if (hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg nv = new LogicMsg();
+                nv.Kind = LogicMsg.KindPopupNav;
+                nv.WindowId = slot.WindowId;
+                nv.A = hr.SlotId;
+                nv.B = hr.Kind == HitKind.PopupNavNext ? 1 : -1;
+                WindowRuntime.EnqueueLogic(nv);
+            }
+        } else if (hr.Kind == HitKind.TableSort) {
+            if (downSlot == hr.SlotId && downItem == upItem) {
+                LogicMsg ts = new LogicMsg();
+                ts.Kind = LogicMsg.KindTableSort;
+                ts.WindowId = slot.WindowId;
+                ts.A = hr.SlotId;
+                ts.B = hr.ItemIndex;
+                WindowRuntime.EnqueueLogic(ts);
+            }
+        }
+    }
+
+    private static void HandlePointerUp(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        bool wasWinDrag = slot.DraggingWindow;
+        slot.DraggingWindow = false;
+        bool wasLayerDrag = slot.DragLayerId >= 0;
+        slot.DragLayerId = -1;
+        bool wasScrollbarDrag = slot.DragScrollbar || slot.DragHScrollbar;
+        slot.DragScrollbar = false;
+        slot.DragHScrollbar = false;
+        bool wasColResize = slot.DragColResize;
+        slot.DragColResize = false;
+        slot.DragColIndex = -1;
+        bool wasInputDrag = slot.DragInput;
+        slot.DragInput = false;
+        bool wasMultiClickInput = slot.MultiClickInput;
+        slot.MultiClickInput = false;
+        bool wasCustomDrag = slot.DragCustom;
+        int customDragSlot = slot.DragSlot;
+        slot.DragCustom = false;
+        bool wasReorderDrag = slot.DragReorderActive;
+        int roSlot = slot.DragReorderSlot;
+        int roFrom = slot.DragReorderFrom;
+        slot.DragReorderSlot = -1;
+        slot.DragReorderFrom = -1;
+        slot.DragReorderActive = false;
+        slot.DragSlot = -1;
+        int downSlot = slot.PressSlot;
+        int downItem = slot.PressItem;
+        if (slot.PressSlot >= 0) {
+            slot.PressSlot = -1;
+            slot.PressItem = -1;
+            slot.Dirty = true;
+        }
+        if (wasReorderDrag && roSlot >= 0 && roFrom >= 0) {
+            LogicMsg ro = new LogicMsg();
+            ro.Kind = LogicMsg.KindListDragReorder;
+            ro.WindowId = slot.WindowId;
+            ro.A = roSlot;
+            ro.B = roFrom;
+            ro.C = ev.Y;
+            ro.Text = "drop";
+            WindowRuntime.EnqueueLogic(ro);
+            return;
+        }
+        if (wasWinDrag || wasLayerDrag || wasScrollbarDrag || wasColResize || wasInputDrag || wasMultiClickInput || slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
+        if (wasCustomDrag && customDragSlot >= 0) {
+            HitRegion chr;
+            bool chit = frame.HitTest(ev.X, ev.Y, out chr);
+            bool sameCustom = chit && !chr.Disabled && chr.Kind == HitKind.Custom && chr.SlotId == customDragSlot;
+            if (sameCustom) {
+                LogicMsg cfm = new LogicMsg();
+                cfm.Kind = LogicMsg.KindFocus;
+                cfm.WindowId = slot.WindowId;
+                cfm.A = customDragSlot;
+                WindowRuntime.EnqueueLogic(cfm);
+            }
+            LogicMsg cu = new LogicMsg();
+            cu.Kind = LogicMsg.KindCustomMouseUp;
+            cu.WindowId = slot.WindowId;
+            cu.A = customDragSlot;
+            cu.B = ev.X;
+            cu.C = ev.Y;
+            cu.D = ev.Modifiers;
+            cu.Text = (sameCustom && downSlot == customDragSlot) ? "click" : "";
+            WindowRuntime.EnqueueLogic(cu);
+            return;
+        }
+        HitRegion hr;
+        bool hit = frame.HitTest(ev.X, ev.Y, out hr);
+        if (hit && hr.Kind == HitKind.ModalBackdrop) { return; }
+        if (hit && hr.Kind == HitKind.Blocker) {
+            if (hr.SlotId < 0) {
                 LogicMsg fm = new LogicMsg();
-                fm.Kind = 6;
+                fm.Kind = LogicMsg.KindFocus;
                 fm.WindowId = slot.WindowId;
-                fm.A = focusSlot;
+                fm.A = -1;
                 WindowRuntime.EnqueueLogic(fm);
             }
+            return;
+        }
+        int focusSlot = (hit && !hr.Disabled && (hr.Kind == HitKind.Input || hr.Kind == HitKind.Custom)) ? hr.SlotId : -1;
+        bool keepPopup = hit && (hr.Kind == HitKind.SelectToggle || hr.Kind == HitKind.SelectOption || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext || hr.Kind == HitKind.ClearBtn);
+        if (!keepPopup && (!hit || hr.Kind != HitKind.Input)) {
+            LogicMsg fm = new LogicMsg();
+            fm.Kind = LogicMsg.KindFocus;
+            fm.WindowId = slot.WindowId;
+            fm.A = focusSlot;
+            WindowRuntime.EnqueueLogic(fm);
+        }
+        if (!hit || hr.Disabled) { return; }
+        NativeEventRouter.DispatchPointerUpHit(ev, slot, hr, downSlot, downItem);
+    }
 
-            if (!hit || hr.Disabled) { return; }
-            int upItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
-            if (hr.Kind == HitKind.Click || hr.Kind == HitKind.SelectToggle) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg cm = new LogicMsg();
-                    cm.Kind = 2;
-                    cm.WindowId = slot.WindowId;
-                    cm.A = hr.SlotId;
-                    WindowRuntime.EnqueueLogic(cm);
-                }
-            } else if (hr.Kind == HitKind.ListItem || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.SelectOption || hr.Kind == HitKind.RadioItem) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg sel = new LogicMsg();
-                    sel.Kind = 9;
-                    sel.WindowId = slot.WindowId;
-                    sel.A = hr.SlotId;
-                    sel.B = hr.ItemIndex;
-                    sel.C = ev.Modifiers;
-                    WindowRuntime.EnqueueLogic(sel);
-                }
-            } else if (hr.Kind == HitKind.Custom) {
-                LogicMsg cu = new LogicMsg();
-                cu.Kind = 36;
-                cu.WindowId = slot.WindowId;
-                cu.A = hr.SlotId;
-                cu.B = ev.X;
-                cu.C = ev.Y;
-                cu.D = ev.Modifiers;
-                cu.Text = (downSlot == hr.SlotId) ? "click" : "";
-                WindowRuntime.EnqueueLogic(cu);
-            } else if (hr.Kind == HitKind.Slider) {
-                if (downSlot == hr.SlotId) {
-                    LogicMsg cc = new LogicMsg();
-                    cc.Kind = 11;
-                    cc.WindowId = slot.WindowId;
-                    cc.A = hr.SlotId;
-                    cc.B = ev.X;
-                    cc.C = ev.Y;
-                    WindowRuntime.EnqueueLogic(cc);
-                }
-            } else if (hr.Kind == HitKind.StepDec || hr.Kind == HitKind.StepInc) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg st = new LogicMsg();
-                    st.Kind = 12;
-                    st.WindowId = slot.WindowId;
-                    st.A = hr.SlotId;
-                    st.B = hr.Kind == HitKind.StepInc ? 1 : -1;
-                    WindowRuntime.EnqueueLogic(st);
-                }
-            } else if (hr.Kind == HitKind.ClearBtn) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg cl = new LogicMsg();
-                    cl.Kind = 17;
-                    cl.WindowId = slot.WindowId;
-                    cl.A = hr.SlotId;
-                    WindowRuntime.EnqueueLogic(cl);
-                }
-            } else if (hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg nv = new LogicMsg();
-                    nv.Kind = 18;
-                    nv.WindowId = slot.WindowId;
-                    nv.A = hr.SlotId;
-                    nv.B = hr.Kind == HitKind.PopupNavNext ? 1 : -1;
-                    WindowRuntime.EnqueueLogic(nv);
-                }
-            } else if (hr.Kind == HitKind.TableSort) {
-                if (downSlot == hr.SlotId && downItem == upItem) {
-                    LogicMsg ts = new LogicMsg();
-                    ts.Kind = 21;
-                    ts.WindowId = slot.WindowId;
-                    ts.A = hr.SlotId;
-                    ts.B = hr.ItemIndex;
-                    WindowRuntime.EnqueueLogic(ts);
-                }
-            }
+    private static void HandlePointerAction(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        if (ev.Kind == NativeEvent.KindDown) {
+            NativeEventRouter.HandlePointerDown(ev, slot, frame);
+        } else if (ev.Kind == NativeEvent.KindWheel) {
+            NativeEventRouter.HandleWheelEvent(ev, slot, frame, false);
+        } else if (ev.Kind == NativeEvent.KindHWheel) {
+            NativeEventRouter.HandleWheelEvent(ev, slot, frame, true);
+        } else if (ev.Kind == NativeEvent.KindUp) {
+            NativeEventRouter.HandlePointerUp(ev, slot, frame);
         }
     }
 

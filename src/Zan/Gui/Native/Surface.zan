@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 
 namespace Zan.Gui.Native;
 
@@ -18,7 +17,9 @@ public class Surface : IDisposable {
     private int[] clipStackX1 = new int[32];
     private int[] clipStackY1 = new int[32];
     private int clipDepth;
-    private List<ScaledImage> scaledImages = new List<ScaledImage>();
+    private ScaledImage?[] scaledImages = new ScaledImage?[16];
+    private int scaledHead;
+    private int scaledCount;
     private int scaledPixels;
     private nint backdropCache;
     private int backdropCacheW;
@@ -201,7 +202,9 @@ public class Surface : IDisposable {
         this.blurTmp = null;
         this.pathCov = null;
         this.shadowLut = null;
-        this.scaledImages.Clear();
+        for (int i = 0; i < 16; i = i + 1) { this.scaledImages[i] = null; }
+        this.scaledHead = 0;
+        this.scaledCount = 0;
         this.scaledPixels = 0;
     }
 
@@ -557,19 +560,23 @@ public class Surface : IDisposable {
         }
     }
 
-    // 每张画布最多 16 个缩放快照、16 MiB。超大图只计算可见区域。
+    // 每张画布最多 16 个缩放快照、16 MiB（O(1) 环形缓冲淘汰，零搬移）。超大图只计算可见区域。
     private int[]? ScaledPixels(ImageData img, int w, int h) {
         if (!img.CacheScale || (long)w * h > 4194304L) { return null; }
-        for (int i = 0; i < this.scaledImages.Count; i = i + 1) {
-            ScaledImage entry = this.scaledImages[i];
-            if (entry.Id == img.Id && entry.Width == w && entry.Height == h) { return entry.Pixels; }
+        for (int i = 0; i < this.scaledCount; i = i + 1) {
+            ScaledImage? entry = this.scaledImages[(this.scaledHead + i) & 15];
+            if (entry != null && entry.Id == img.Id && entry.Width == w && entry.Height == h) { return entry.Pixels; }
         }
-        while (this.scaledImages.Count >= 16 || this.scaledPixels + w * h > 4194304) {
-            this.scaledPixels -= this.scaledImages[0].Pixels.Length;
-            this.scaledImages.RemoveAt(0);
+        while (this.scaledCount > 0 && (this.scaledCount >= 16 || this.scaledPixels + w * h > 4194304)) {
+            ScaledImage? old = this.scaledImages[this.scaledHead];
+            if (old != null) { this.scaledPixels -= old.Pixels.Length; }
+            this.scaledImages[this.scaledHead] = null;
+            this.scaledHead = (this.scaledHead + 1) & 15;
+            this.scaledCount = this.scaledCount - 1;
         }
         ScaledImage scaled = new ScaledImage(img, w, h);
-        this.scaledImages.Add(scaled);
+        this.scaledImages[(this.scaledHead + this.scaledCount) & 15] = scaled;
+        this.scaledCount = this.scaledCount + 1;
         this.scaledPixels += w * h;
         return scaled.Pixels;
     }

@@ -1,18 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 
 namespace Zan.Gui.Gen;
-
-public class KindEntry {
-    public int Id;
-    public string ConstName = "";
-
-    public KindEntry(int id, string constName) {
-        this.Id = id;
-        this.ConstName = constName;
-    }
-}
 
 public class ViewHtmlParser {
     public string WinTitle = "Zan Window";
@@ -24,11 +13,15 @@ public class ViewHtmlParser {
     public List<ViewNode> Nodes = new List<ViewNode>();
     public List<int> Stack = new List<int>();
     public List<string> LinkedCss = new List<string>();
+    public List<int> LinkedCssLines = new List<int>();
     public List<string> InlineStyles = new List<string>();
+    public List<string> UnknownTags = new List<string>();
+    public List<int> UnknownTagLines = new List<int>();
     public int TitleBarNodeIdx = -1;
     public int TitleBarEndIdx = -1;
     public bool TitleBarHidePills = false;
 
+    private int _curLine = 1;
     private bool _inStyle = false;
     private bool _inTitle = false;
     private string _titleBuf = "";
@@ -197,6 +190,7 @@ public class ViewHtmlParser {
         KindEntry ke = km.ContainsKey(fullKey) ? km[fullKey] : new KindEntry(1, "NodeKind.Column");
         int idx = this.Nodes.Count;
         ViewNode n = new ViewNode(tag, ke.Id, ke.ConstName, parentIdx, attrs);
+        n.Line = this._curLine;
         if (text.Length > 0) { n.TextParts.Add(text); }
         this.Nodes.Add(n);
         return idx;
@@ -247,6 +241,7 @@ public class ViewHtmlParser {
             string href = ViewHtmlParser.GetMapVal(attrs, "href").Trim();
             if (href.Length > 0) {
                 this.LinkedCss.Add(href);
+                this.LinkedCssLines.Add(this._curLine);
                 return;
             }
         }
@@ -408,7 +403,8 @@ public class ViewHtmlParser {
             }
         }
         if (matched == null) {
-            Console.WriteLine("Unsupported tag/class: <" + tag + " class='" + ViewHtmlParser.GetMapVal(attrs, "class") + "'>");
+            this.UnknownTags.Add("<" + tag + (ViewHtmlParser.GetMapVal(attrs, "class").Length > 0 ? (" class='" + ViewHtmlParser.GetMapVal(attrs, "class") + "'") : "") + ">");
+            this.UnknownTagLines.Add(this._curLine);
             return;
         }
 
@@ -420,7 +416,9 @@ public class ViewHtmlParser {
                 this.TitleBarHidePills = true;
             }
         }
-        this.Nodes.Add(new ViewNode(tag, matched.Id, matched.ConstName, parentIdx, attrs));
+        ViewNode added = new ViewNode(tag, matched.Id, matched.ConstName, parentIdx, attrs);
+        added.Line = this._curLine;
+        this.Nodes.Add(added);
         if (!ViewHtmlParser.IsVoidTag(tag) && !selfClosing) {
             this.Stack.Add(idx);
         } else if (tag == "titlebar") {
@@ -500,7 +498,9 @@ public class ViewHtmlParser {
                     tabAttrs["_tab_host"] = Convert.ToString(i);
 
                     ViewNode wrapper = new ViewNode("div", 1, "NodeKind.Column", nd.ParentIdx, wrapAttrs);
+                    wrapper.Line = nd.Line;
                     ViewNode tabBar = new ViewNode(nd.Tag, 15, "NodeKind.Tabs", i, tabAttrs);
+                    tabBar.Line = nd.Line;
                     this.Nodes[i] = wrapper;
 
                     // Insert tabBar at i + 1 and shift all ParentIdx > i by +1
@@ -526,9 +526,18 @@ public class ViewHtmlParser {
         return s.Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&#39;", "'").Replace("&nbsp;", " ");
     }
 
+    private static int CountNewlines(string s, int from, int to) {
+        int cnt = 0;
+        for (int k = from; k < to; k = k + 1) {
+            if (s[k] == '\n') { cnt = cnt + 1; }
+        }
+        return cnt;
+    }
+
     public void Parse(string html) {
         int n = html.Length;
         int i = 0;
+        this._curLine = 1;
         while (i < n) {
             if (this._inStyle) {
                 int endStyle = html.IndexOf("</style", i);
@@ -541,7 +550,9 @@ public class ViewHtmlParser {
                 if (css.Length > 0) { this.InlineStyles.Add(css); }
                 int gt = html.IndexOf('>', endStyle);
                 this._inStyle = false;
-                i = gt >= 0 ? (gt + 1) : n;
+                int nextI = gt >= 0 ? (gt + 1) : n;
+                this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, i, nextI);
+                i = nextI;
                 continue;
             }
 
@@ -562,18 +573,23 @@ public class ViewHtmlParser {
                 else if (this.Stack.Count > 0 && txt.Trim().Length > 0) {
                     this.Nodes[this.Stack[this.Stack.Count - 1]].TextParts.Add(txt);
                 }
+                this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, i, lt);
             }
 
             // HTML comment <!-- ... -->
             if (lt + 3 < n && html[lt + 1] == '!' && html[lt + 2] == '-' && html[lt + 3] == '-') {
                 int endC = html.IndexOf("-->", lt + 4);
-                i = endC >= 0 ? (endC + 3) : n;
+                int nextI = endC >= 0 ? (endC + 3) : n;
+                this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, lt, nextI);
+                i = nextI;
                 continue;
             }
             // DOCTYPE or processing instruction
             if (lt + 1 < n && (html[lt + 1] == '!' || html[lt + 1] == '?')) {
                 int gt = html.IndexOf('>', lt + 2);
-                i = gt >= 0 ? (gt + 1) : n;
+                int nextI = gt >= 0 ? (gt + 1) : n;
+                this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, lt, nextI);
+                i = nextI;
                 continue;
             }
 
@@ -586,7 +602,9 @@ public class ViewHtmlParser {
                 string endTag = html.Substring(nameStart, j - nameStart).ToLower();
                 int gt = html.IndexOf('>', j);
                 this.HandleEndTag(endTag);
-                i = gt >= 0 ? (gt + 1) : n;
+                int nextI = gt >= 0 ? (gt + 1) : n;
+                this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, lt, nextI);
+                i = nextI;
                 continue;
             }
 
@@ -639,6 +657,7 @@ public class ViewHtmlParser {
             if (tagName.Length > 0) {
                 this.HandleStartTag(tagName, attrs, selfClosing);
             }
+            this._curLine = this._curLine + ViewHtmlParser.CountNewlines(html, lt, p);
             i = p;
         }
         this.ExpandTabPanels();

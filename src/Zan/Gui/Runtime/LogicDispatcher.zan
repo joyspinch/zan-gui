@@ -11,7 +11,8 @@ internal static class LogicDispatcher {
     internal static int ComputeMinTickIntervalMs() {
         int minTick = 250;
         bool anyTick = false;
-        foreach (Window w in WindowRuntime.logicWindows.Values) {
+        foreach (int winId in WindowRuntime.logicWindows) {
+            Window w = WindowRuntime.logicWindows[winId];
             if (w.HasTickingWidgets) {
                 anyTick = true;
                 int iv = w.MinTickIntervalMs > 16 ? w.MinTickIntervalMs : 16;
@@ -25,7 +26,8 @@ internal static class LogicDispatcher {
         bool anyTick = false;
         int minTickMs = 250;
         long minExpireDelay = 250;
-        foreach (Window w in WindowRuntime.logicWindows.Values) {
+        foreach (int winId in WindowRuntime.logicWindows) {
+            Window w = WindowRuntime.logicWindows[winId];
             if (w.HasTickingWidgets) {
                 anyTick = true;
                 int iv = w.MinTickIntervalMs > 16 ? w.MinTickIntervalMs : 16;
@@ -57,16 +59,16 @@ internal static class LogicDispatcher {
             long nowMs = Stopwatch.GetMilliseconds();
             if (nowMs - lastExpireCheckMs >= 100) {
                 lastExpireCheckMs = nowMs;
-                foreach (Window w in WindowRuntime.logicWindows.Values) {
-                    w.PruneExpiredLayers(nowMs);
+                foreach (int winId in WindowRuntime.logicWindows) {
+                    WindowRuntime.logicWindows[winId].PruneExpiredLayers(nowMs);
                 }
             }
             int minTickMs = LogicDispatcher.ComputeMinTickIntervalMs();
             if (nowMs - lastTickMs >= (long)minTickMs) {
                 int deltaMs = lastTickMs > 0 ? (int)(nowMs - lastTickMs) : minTickMs;
                 lastTickMs = nowMs;
-                foreach (Window w in WindowRuntime.logicWindows.Values) {
-                    w.TickCustomWidgets(nowMs, deltaMs);
+                foreach (int winId in WindowRuntime.logicWindows) {
+                    WindowRuntime.logicWindows[winId].TickCustomWidgets(nowMs, deltaMs);
                 }
             }
             List<LogicMsg>? batch = null;
@@ -80,306 +82,205 @@ internal static class LogicDispatcher {
                 }
             }
             if (batch == null) {
-                // 事件驱动阻塞等待：无动画与定时弹层时按 250ms 深度休眠，有新事件通过信号量 <0.1ms 瞬时唤醒
-                int waitMs = LogicDispatcher.ComputeIdleWaitMs(nowMs, lastTickMs);
-                if (sig != (nint)0) {
-                    if (Semaphore.WaitFor(sig, waitMs)) {
-                        lock (WindowRuntime.logicLock) {
-                            WindowRuntime.logicSignaled = false;
-                        }
-                    }
-                } else {
-                    Thread.Sleep(waitMs);
-                }
+                LogicDispatcher.WaitIdle(sig, LogicDispatcher.ComputeIdleWaitMs(nowMs, lastTickMs));
                 continue;
             }
-            for (int i = 0; i < batch.Count; i = i + 1) {
-                LogicMsg m = batch[i];
-                // 合并同批次连续滚轮/缩放/拖拽/滚动条拖动事件，避免重复重排与重绘
-                if (m.Kind == 10) {
-                    int totalDelta = m.B;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 10 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
-                        i = i + 1;
-                        totalDelta = totalDelta + batch[i].B;
-                    }
-                    m.B = totalDelta;
-                } else if (m.Kind == 3 || m.Kind == 11 || m.Kind == 35) {
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == m.Kind && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
-                        i = i + 1;
-                        m = batch[i];
-                    }
-                } else if (m.Kind == 28) {
-                    int totalDx = m.B;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 28 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
-                        i = i + 1;
-                        totalDx = totalDx + batch[i].B;
-                    }
-                    m.B = totalDx;
-                } else if ((m.Kind == 22 || m.Kind == 29) && m.C == 0) {
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == m.Kind && batch[i + 1].C == 0 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
-                        i = i + 1;
-                        m = batch[i];
-                    }
-                } else if (m.Kind == 31) {
-                    int totalColDx = m.C;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 31 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].B == m.B) {
-                        i = i + 1;
-                        totalColDx = totalColDx + batch[i].C;
-                    }
-                    m.C = totalColDx;
-                } else if (m.Kind == 33) {
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 33 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
-                        i = i + 1;
-                        m = batch[i];
-                    }
-                } else if (m.Kind == 15) {
-                    int sumDx = m.B;
-                    int sumDy = m.C;
-                    while (i + 1 < batch.Count && batch[i + 1].Kind == 15 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
-                        i = i + 1;
-                        sumDx = sumDx + batch[i].B;
-                        sumDy = sumDy + batch[i].C;
-                    }
-                    m.B = sumDx;
-                    m.C = sumDy;
-                }
-                if (m.Kind == 1) {
-                    Window? mw = m.Win;
-                    if (mw != null) {
-                        WindowRuntime.logicWindows[m.WindowId] = mw;
-                        mw.MountOnLogicThread();
-                    }
-                } else if (m.Kind == 2) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleClickSlot(m.A);
-                    }
-                } else if (m.Kind == 3) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleResize(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 4) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleClosedOnLogic();
-                        WindowRuntime.logicWindows.Remove(m.WindowId);
-                    }
-                } else if (m.Kind == 5) {
-                    Action? cb = m.Callback;
-                    if (cb != null) { cb(); }
-                } else if (m.Kind == 6) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleFocusSlot(m.A);
-                    }
-                } else if (m.Kind == 7) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleKeyDown(m.A, m.B);
-                    }
-                } else if (m.Kind == 8) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleTextInput(m.Text);
-                    }
-                } else if (m.Kind == 9) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleSelectList(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 10) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleScrollList(m.A, m.B, m.Text);
-                    }
-                } else if (m.Kind == 11) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleCustomClick(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 12) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleStepDelta(m.A, m.B);
-                    }
-                } else if (m.Kind == 13) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleRightClick(m.A, m.B, m.C, m.D);
-                    }
-                } else if (m.Kind == 14) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleInputClick(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 15) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleLayerDrag(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 16) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleLayerRaise(m.A);
-                    }
-                } else if (m.Kind == 17) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleClearSlot(m.A);
-                    }
-                } else if (m.Kind == 18) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandlePopupNav(m.A, m.B);
-                    }
-                } else if (m.Kind == 19) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleImePreedit(m.Text);
-                    }
-                } else if (m.Kind == 20) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleFileDrop(m.Text);
-                    }
-                } else if (m.Kind == 21) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleTableSort(m.A, m.B);
-                    }
-                } else if (m.Kind == 22) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleScrollbarDrag(m.A, m.B, m.C != 0);
-                    }
-                } else if (m.Kind == 23) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleCloseRequest();
-                    }
-                } else if (m.Kind == 24) {
-                    TrayIcon? tray = TrayIcon.FindById(m.A);
-                    if (tray != null) {
-                        if (m.B == 2) {
-                            Action? dc = tray.OnDoubleClick;
-                            if (dc != null) { dc(); }
-                        } else {
-                            Action? oc = tray.OnClick;
-                            if (oc != null) { oc(); }
-                        }
-                    }
-                } else if (m.Kind == 25) {
-                    TrayIcon? tray = TrayIcon.FindById(m.A);
-                    if (tray != null) {
-                        Action<int>? mc = tray.OnMenuClick;
-                        if (mc != null) { mc(m.B); }
-                    }
-                } else if (m.Kind == 26) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleGlobalHotkey(m.A);
-                    }
-                } else if (m.Kind == 27) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleSystemThemeChanged(m.A != 0);
-                    }
-                } else if (m.Kind == 28) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleHScroll(m.A, m.B, m.Text);
-                    }
-                } else if (m.Kind == 29) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleHScrollbarDrag(m.A, m.B, m.C != 0);
-                    }
-                } else if (m.Kind == 30) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleListDragReorder(m.A, m.B, m.C, m.Text == "drop");
-                    }
-                } else if (m.Kind == 31) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleTableColResize(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 32) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleInputMultiClick(m.A, m.B, m.C, m.D);
-                    }
-                } else if (m.Kind == 33) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleInputDrag(m.A, m.B, m.C);
-                    }
-                } else if (m.Kind == 34) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleCustomMouseDown(m.A, m.B, m.C, 0, m.D);
-                    }
-                } else if (m.Kind == 35) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        if (m.Text == "leave") {
-                            w.HandleCustomMouseLeave(m.A);
-                        } else {
-                            w.HandleCustomMouseMove(m.A, m.B, m.C, m.Text == "drag", m.D);
-                        }
-                    }
-                } else if (m.Kind == 36) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleCustomMouseUp(m.A, m.B, m.C, 0, m.D, m.Text == "click");
-                    }
-                } else if (m.Kind == 37) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleCustomDoubleClick(m.A, m.B, m.C, m.D);
-                    }
-                } else if (m.Kind == 39) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w) && !w.Closed) {
-                        Node? prev = m.A >= 0 ? w.ResolveSlot(m.A) : null;
-                        Node? next = m.B >= 0 ? w.ResolveSlot(m.B) : null;
-                        Action<bool>? leave = prev != null ? prev.OnHoverChanged : null;
-                        Action<bool>? enter = next != null ? next.OnHoverChanged : null;
-                        try {
-                            if (leave != null) { leave(false); }
-                            if (enter != null && !w.Closed) { enter(true); }
-                        } catch (Exception ex) { w.NotifyError(ex); }
-                        if (!w.Closed) { w.SyncAndPublish(); }
-                    }
-                } else if (m.Kind == 38) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        bool isH = m.Text.StartsWith("h:");
-                        int mods = 0;
-                        if (m.Text.Length > 2) {
-                            int.TryParse(m.Text.Substring(2), out mods);
-                        }
-                        w.HandleCustomWheel(m.A, m.B, m.C, isH ? m.D : 0, isH ? 0 : m.D, mods);
-                    }
-                } else if (m.Kind == 41) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        MenuNavigation.Hover(w, m.A, m.B);
-                    }
-                } else if (m.Kind == 40) {
-                    Window w;
-                    if (WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) {
-                        w.HandleBackdropDismiss(m.A);
-                    }
-                }
-            }
+            LogicDispatcher.ProcessBatch(batch);
         }
-        foreach (Window w in WindowRuntime.logicWindows.Values) {
-            w.HandleClosedOnLogic();
+        foreach (int winId in WindowRuntime.logicWindows) {
+            WindowRuntime.logicWindows[winId].HandleClosedOnLogic();
         }
         WindowRuntime.logicWindows.Clear();
         WindowRuntime.logicDone = true;
     }
 
+    // 事件驱动阻塞等待：无动画与定时弹层时按 250ms 深度休眠，有新事件通过信号量 <0.1ms 瞬时唤醒
+    private static void WaitIdle(nint sig, int waitMs) {
+        if (sig != (nint)0) {
+            if (Semaphore.WaitFor(sig, waitMs)) {
+                lock (WindowRuntime.logicLock) {
+                    WindowRuntime.logicSignaled = false;
+                }
+            }
+        } else {
+            Thread.Sleep(waitMs);
+        }
+    }
+
+    private static void ProcessBatch(List<LogicMsg> batch) {
+        for (int i = 0; i < batch.Count; i = i + 1) {
+            int nextIdx;
+            LogicMsg m = LogicDispatcher.CoalesceAt(batch, i, out nextIdx);
+            i = nextIdx;
+            LogicDispatcher.DispatchOne(m);
+        }
+    }
+
+    // 合并同批次连续滚轮/缩放/拖拽/滚动条拖动事件，避免重复重排与重绘
+    private static LogicMsg CoalesceAt(List<LogicMsg> batch, int i, out int nextIdx) {
+        LogicMsg m = batch[i];
+        int k = m.Kind;
+        if (k == LogicMsg.KindScrollList || k == LogicMsg.KindHScroll) {
+            int totalDelta = m.B;
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
+                i = i + 1;
+                totalDelta = totalDelta + batch[i].B;
+            }
+            m.B = totalDelta;
+        } else if (k == LogicMsg.KindResize || k == LogicMsg.KindCustomClick || k == LogicMsg.KindCustomMouseMove) {
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].Text == m.Text) {
+                i = i + 1;
+                m = batch[i];
+            }
+        } else if ((k == LogicMsg.KindScrollbarDrag || k == LogicMsg.KindHScrollbarDrag) && m.C == 0) {
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].C == 0 && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                i = i + 1;
+                m = batch[i];
+            }
+        } else if (k == LogicMsg.KindTableColResize) {
+            int totalColDx = m.C;
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A && batch[i + 1].B == m.B) {
+                i = i + 1;
+                totalColDx = totalColDx + batch[i].C;
+            }
+            m.C = totalColDx;
+        } else if (k == LogicMsg.KindInputDrag) {
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                i = i + 1;
+                m = batch[i];
+            }
+        } else if (k == LogicMsg.KindLayerDrag) {
+            int sumDx = m.B;
+            int sumDy = m.C;
+            while (i + 1 < batch.Count && batch[i + 1].Kind == k && batch[i + 1].WindowId == m.WindowId && batch[i + 1].A == m.A) {
+                i = i + 1;
+                sumDx = sumDx + batch[i].B;
+                sumDy = sumDy + batch[i].C;
+            }
+            m.B = sumDx;
+            m.C = sumDy;
+        }
+        nextIdx = i;
+        return m;
+    }
+
+    private static void DispatchOne(LogicMsg m) {
+        int k = m.Kind;
+        if (k == LogicMsg.KindMount) {
+            Window? mw = m.Win;
+            if (mw != null) {
+                WindowRuntime.logicWindows[m.WindowId] = mw;
+                mw.MountOnLogicThread();
+            }
+            return;
+        }
+        if (k == LogicMsg.KindAction) {
+            Action? cb = m.Callback;
+            if (cb != null) { cb(); }
+            return;
+        }
+        if (k == LogicMsg.KindTrayClick || k == LogicMsg.KindTrayMenuClick) {
+            LogicDispatcher.DispatchTray(m);
+            return;
+        }
+        Window w;
+        if (!WindowRuntime.logicWindows.TryGetValue(m.WindowId, out w)) { return; }
+        if (k == LogicMsg.KindClosed) {
+            w.HandleClosedOnLogic();
+            WindowRuntime.logicWindows.Remove(m.WindowId);
+            return;
+        }
+        if (LogicDispatcher.DispatchBasicInput(w, m)) { return; }
+        if (LogicDispatcher.DispatchScrollAndData(w, m)) { return; }
+        LogicDispatcher.DispatchCustomAndOverlay(w, m);
+    }
+
+    private static void DispatchTray(LogicMsg m) {
+        TrayIcon? tray = TrayIcon.FindById(m.A);
+        if (tray == null) { return; }
+        if (m.Kind == LogicMsg.KindTrayClick) {
+            if (m.B == 2) {
+                Action? dc = tray.OnDoubleClick;
+                if (dc != null) { dc(); }
+            } else {
+                Action? oc = tray.OnClick;
+                if (oc != null) { oc(); }
+            }
+        } else {
+            Action<int>? mc = tray.OnMenuClick;
+            if (mc != null) { mc(m.B); }
+        }
+    }
+
+    private static bool DispatchBasicInput(Window w, LogicMsg m) {
+        int k = m.Kind;
+        if (k == LogicMsg.KindClick) { w.HandleClickSlot(m.A); return true; }
+        if (k == LogicMsg.KindResize) { w.HandleResize(m.A, m.B, m.C); return true; }
+        if (k == LogicMsg.KindFocus) { w.HandleFocusSlot(m.A); return true; }
+        if (k == LogicMsg.KindKeyDown) { w.HandleKeyDown(m.A, m.B); return true; }
+        if (k == LogicMsg.KindTextInput) { w.HandleTextInput(m.Text); return true; }
+        if (k == LogicMsg.KindStepDelta) { w.HandleStepDelta(m.A, m.B); return true; }
+        if (k == LogicMsg.KindRightClick) { w.HandleRightClick(m.A, m.B, m.C, m.D); return true; }
+        if (k == LogicMsg.KindInputClick) { w.HandleInputClick(m.A, m.B, m.C); return true; }
+        if (k == LogicMsg.KindInputMultiClick) { w.HandleInputMultiClick(m.A, m.B, m.C, m.D); return true; }
+        if (k == LogicMsg.KindInputDrag) { w.HandleInputDrag(m.A, m.B, m.C); return true; }
+        if (k == LogicMsg.KindClearSlot) { w.HandleClearSlot(m.A); return true; }
+        if (k == LogicMsg.KindImePreedit) { w.HandleImePreedit(m.Text); return true; }
+        if (k == LogicMsg.KindFileDrop) { w.HandleFileDrop(m.Text); return true; }
+        if (k == LogicMsg.KindCloseRequest) { w.HandleCloseRequest(); return true; }
+        if (k == LogicMsg.KindGlobalHotkey) { w.HandleGlobalHotkey(m.A); return true; }
+        if (k == LogicMsg.KindSystemThemeChanged) { w.HandleSystemThemeChanged(m.A != 0); return true; }
+        return false;
+    }
+
+    private static bool DispatchScrollAndData(Window w, LogicMsg m) {
+        int k = m.Kind;
+        if (k == LogicMsg.KindSelectList) { w.HandleSelectList(m.A, m.B, m.C); return true; }
+        if (k == LogicMsg.KindScrollList) { w.HandleScrollList(m.A, m.B, m.Text); return true; }
+        if (k == LogicMsg.KindScrollbarDrag) { w.HandleScrollbarDrag(m.A, m.B, m.C != 0); return true; }
+        if (k == LogicMsg.KindHScroll) { w.HandleHScroll(m.A, m.B, m.Text); return true; }
+        if (k == LogicMsg.KindHScrollbarDrag) { w.HandleHScrollbarDrag(m.A, m.B, m.C != 0); return true; }
+        if (k == LogicMsg.KindTableSort) { w.HandleTableSort(m.A, m.B); return true; }
+        if (k == LogicMsg.KindListDragReorder) { w.HandleListDragReorder(m.A, m.B, m.C, m.Text == "drop"); return true; }
+        if (k == LogicMsg.KindTableColResize) { w.HandleTableColResize(m.A, m.B, m.C); return true; }
+        return false;
+    }
+
+    private static void DispatchCustomAndOverlay(Window w, LogicMsg m) {
+        int k = m.Kind;
+        if (k == LogicMsg.KindCustomClick) { w.HandleCustomClick(m.A, m.B, m.C); return; }
+        if (k == LogicMsg.KindLayerDrag) { w.HandleLayerDrag(m.A, m.B, m.C); return; }
+        if (k == LogicMsg.KindLayerRaise) { w.HandleLayerRaise(m.A); return; }
+        if (k == LogicMsg.KindPopupNav) { w.HandlePopupNav(m.A, m.B); return; }
+        if (k == LogicMsg.KindCustomMouseDown) { w.HandleCustomMouseDown(m.A, m.B, m.C, 0, m.D); return; }
+        if (k == LogicMsg.KindCustomMouseMove) {
+            if (m.Text == "leave") { w.HandleCustomMouseLeave(m.A); }
+            else { w.HandleCustomMouseMove(m.A, m.B, m.C, m.Text == "drag", m.D); }
+            return;
+        }
+        if (k == LogicMsg.KindCustomMouseUp) { w.HandleCustomMouseUp(m.A, m.B, m.C, 0, m.D, m.Text == "click"); return; }
+        if (k == LogicMsg.KindCustomDoubleClick) { w.HandleCustomDoubleClick(m.A, m.B, m.C, m.D); return; }
+        if (k == LogicMsg.KindCustomWheel) {
+            bool isH = m.Text.StartsWith("h:");
+            int mods = 0;
+            if (m.Text.Length > 2) { int.TryParse(m.Text.Substring(2), out mods); }
+            w.HandleCustomWheel(m.A, m.B, m.C, isH ? m.D : 0, isH ? 0 : m.D, mods);
+            return;
+        }
+        if (k == LogicMsg.KindHoverArea) {
+            if (w.Closed) { return; }
+            Node? prev = m.A >= 0 ? w.ResolveSlot(m.A) : null;
+            Node? next = m.B >= 0 ? w.ResolveSlot(m.B) : null;
+            Action<bool>? leave = prev != null ? prev.OnHoverChanged : null;
+            Action<bool>? enter = next != null ? next.OnHoverChanged : null;
+            try {
+                if (leave != null) { leave(false); }
+                if (enter != null && !w.Closed) { enter(true); }
+            } catch (Exception ex) { w.NotifyError(ex); }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (k == LogicMsg.KindBackdropDismiss) { w.HandleBackdropDismiss(m.A); return; }
+        if (k == LogicMsg.KindMenuHover) { MenuNavigation.Hover(w, m.A, m.B); }
+    }
 }

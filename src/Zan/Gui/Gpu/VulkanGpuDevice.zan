@@ -915,22 +915,11 @@ public class VulkanGpuDevice : IGpuDevice {
         this.quadVkCap = 0;
     }
 
-    public bool Init() {
-        if (this.initialized) { return this.vkDevice != (nint)0; }
-        this.initialized = true;
-        nint vk = Interop.Load("libvulkan.so.1");
-        if (vk == (nint)0) { vk = Interop.Load("libvulkan.so"); }
-        if (vk == (nint)0) { return false; }
-        nint fnCreateInst = Interop.Symbol(vk, "vkCreateInstance");
+    private void LoadCoreSymbols(nint vk) {
         this.fnGetInstProc = Interop.Symbol(vk, "vkGetInstanceProcAddr");
         this.fnGetDevProc = Interop.Symbol(vk, "vkGetDeviceProcAddr");
         this.fnDestroyInstance = Interop.Symbol(vk, "vkDestroyInstance");
-        nint fnEnumPhys = Interop.Symbol(vk, "vkEnumeratePhysicalDevices");
-        nint fnGetQProps = Interop.Symbol(vk, "vkGetPhysicalDeviceQueueFamilyProperties");
-        nint fnCreateDev = Interop.Symbol(vk, "vkCreateDevice");
         this.fnDestroyDevice = Interop.Symbol(vk, "vkDestroyDevice");
-        nint fnGetQueue = Interop.Symbol(vk, "vkGetDeviceQueue");
-        nint fnCreatePool = Interop.Symbol(vk, "vkCreateCommandPool");
         this.fnDestroyCmdPool = Interop.Symbol(vk, "vkDestroyCommandPool");
         this.fnAllocCmdBufs = Interop.Symbol(vk, "vkAllocateCommandBuffers");
         this.fnBeginCmdBuf = Interop.Symbol(vk, "vkBeginCommandBuffer");
@@ -984,11 +973,10 @@ public class VulkanGpuDevice : IGpuDevice {
         this.fnCmdSetViewport = Interop.Symbol(vk, "vkCmdSetViewport");
         this.fnCmdSetScissor = Interop.Symbol(vk, "vkCmdSetScissor");
         this.fnCmdDraw = Interop.Symbol(vk, "vkCmdDraw");
-        if (fnCreateInst == (nint)0) { return false; }
-        this.loaderReady = true;
+    }
 
+    private void CreateVulkanInstance(nint fnCreateInst, nint outPtr) {
         nint ci = NativeMemory.Alloc(64);
-        nint outPtr = NativeMemory.Alloc(8);
         nint extArr = NativeMemory.Alloc(16);
         nint ext0 = Marshal.StringToHGlobalUtf8("VK_KHR_surface");
         nint ext1 = Marshal.StringToHGlobalUtf8("VK_KHR_xlib_surface");
@@ -1015,173 +1003,201 @@ public class VulkanGpuDevice : IGpuDevice {
         if (ext1 != (nint)0) { Marshal.FreeHGlobal(ext1); }
         if (extArr != (nint)0) { NativeMemory.Free(extArr); }
         if (ci != (nint)0) { NativeMemory.Free(ci); }
-
         if (this.vkInstance != (nint)0) {
             this.fnCreateXlibSurface = this.InstProc("vkCreateXlibSurfaceKHR");
             this.fnDestroySurface = this.InstProc("vkDestroySurfaceKHR");
         }
+    }
 
-        if (this.vkInstance != (nint)0 && fnEnumPhys != (nint)0 && fnGetQProps != (nint)0 && fnCreateDev != (nint)0 && outPtr != (nint)0) {
-            nint cntBuf = NativeMemory.Alloc(4);
-            if (cntBuf != (nint)0) {
-                Marshal.WriteInt32(cntBuf, 0, 0);
-                NativeMemory.InvokeWithCC<int>("c", fnEnumPhys, this.vkInstance, cntBuf, (nint)0);
-                int devCount = Marshal.ReadInt32(cntBuf, 0);
-                if (devCount > 0) {
-                    nint devs = NativeMemory.Alloc(devCount * 8);
-                    if (devs != (nint)0) {
-                        if (NativeMemory.InvokeWithCC<int>("c", fnEnumPhys, this.vkInstance, cntBuf, devs) == 0) {
-                            this.physDevice = Marshal.ReadIntPtr(devs, 0);
-                        }
-                        NativeMemory.Free(devs);
-                    }
+    private void SelectPhysicalDeviceAndQueue(nint fnEnumPhys, nint fnGetQProps) {
+        nint cntBuf = NativeMemory.Alloc(4);
+        if (cntBuf == (nint)0) { return; }
+        Marshal.WriteInt32(cntBuf, 0, 0);
+        NativeMemory.InvokeWithCC<int>("c", fnEnumPhys, this.vkInstance, cntBuf, (nint)0);
+        int devCount = Marshal.ReadInt32(cntBuf, 0);
+        if (devCount > 0) {
+            nint devs = NativeMemory.Alloc(devCount * 8);
+            if (devs != (nint)0) {
+                if (NativeMemory.InvokeWithCC<int>("c", fnEnumPhys, this.vkInstance, cntBuf, devs) == 0) {
+                    this.physDevice = Marshal.ReadIntPtr(devs, 0);
                 }
-                if (this.physDevice != (nint)0) {
-                    Marshal.WriteInt32(cntBuf, 0, 0);
-                    NativeMemory.InvokeWithCC<int>("c", fnGetQProps, this.physDevice, cntBuf, (nint)0);
-                    int qCount = Marshal.ReadInt32(cntBuf, 0);
-                    if (qCount > 0) {
-                        nint qProps = NativeMemory.Alloc(qCount * 24);
-                        if (qProps != (nint)0) {
-                            NativeMemory.InvokeWithCC<int>("c", fnGetQProps, this.physDevice, cntBuf, qProps);
-                            for (int i = 0; i < qCount; i = i + 1) {
-                                int flags = Marshal.ReadInt32(qProps, i * 24);
-                                if ((flags & 1) != 0) { this.graphicsQueueFamily = i; break; }
-                            }
-                            NativeMemory.Free(qProps);
-                        }
-                    }
-                }
-                NativeMemory.Free(cntBuf);
+                NativeMemory.Free(devs);
             }
+        }
+        if (this.physDevice != (nint)0) {
+            Marshal.WriteInt32(cntBuf, 0, 0);
+            NativeMemory.InvokeWithCC<int>("c", fnGetQProps, this.physDevice, cntBuf, (nint)0);
+            int qCount = Marshal.ReadInt32(cntBuf, 0);
+            if (qCount > 0) {
+                nint qProps = NativeMemory.Alloc(qCount * 24);
+                if (qProps != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", fnGetQProps, this.physDevice, cntBuf, qProps);
+                    for (int i = 0; i < qCount; i = i + 1) {
+                        int flags = Marshal.ReadInt32(qProps, i * 24);
+                        if ((flags & 1) != 0) { this.graphicsQueueFamily = i; break; }
+                    }
+                    NativeMemory.Free(qProps);
+                }
+            }
+        }
+        NativeMemory.Free(cntBuf);
+    }
 
+    private void CreateLogicalDevice(nint fnCreateDev, nint fnGetQueue, nint outPtr) {
+        nint prioBuf = NativeMemory.Alloc(4);
+        nint qci = NativeMemory.Alloc(40);
+        nint dci = NativeMemory.Alloc(72);
+        nint dExtArr = NativeMemory.Alloc(8);
+        nint dExt0 = Marshal.StringToHGlobalUtf8("VK_KHR_swapchain");
+        if (prioBuf != (nint)0 && qci != (nint)0 && dci != (nint)0 && dExtArr != (nint)0) {
+            Marshal.WriteInt32(prioBuf, 0, 0x3F800000);
+            NativeMemory.Fill(qci, 0, 40);
+            Marshal.WriteInt32(qci, 0, 2);
+            Marshal.WriteInt32(qci, 20, this.graphicsQueueFamily);
+            Marshal.WriteInt32(qci, 24, 1);
+            Marshal.WriteIntPtr(qci, 32, prioBuf);
+
+            Marshal.WriteIntPtr(dExtArr, 0, dExt0);
+            NativeMemory.Fill(dci, 0, 72);
+            Marshal.WriteInt32(dci, 0, 3);
+            Marshal.WriteInt32(dci, 20, 1);
+            Marshal.WriteIntPtr(dci, 24, qci);
+            Marshal.WriteInt32(dci, 48, 1);
+            Marshal.WriteIntPtr(dci, 56, dExtArr);
+            Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnCreateDev, this.physDevice, dci, (nint)0, outPtr) == 0) {
+                this.vkDevice = Marshal.ReadIntPtr(outPtr, 0);
+            } else {
+                Marshal.WriteInt32(dci, 48, 0);
+                Marshal.WriteIntPtr(dci, 56, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCreateDev, this.physDevice, dci, (nint)0, outPtr) == 0) {
+                    this.vkDevice = Marshal.ReadIntPtr(outPtr, 0);
+                }
+            }
+        }
+        if (dExt0 != (nint)0) { Marshal.FreeHGlobal(dExt0); }
+        if (dExtArr != (nint)0) { NativeMemory.Free(dExtArr); }
+        if (prioBuf != (nint)0) { NativeMemory.Free(prioBuf); }
+        if (qci != (nint)0) { NativeMemory.Free(qci); }
+        if (dci != (nint)0) { NativeMemory.Free(dci); }
+
+        if (this.vkDevice != (nint)0) {
+            this.fnCreateSwapchain = this.DevProc("vkCreateSwapchainKHR");
+            this.fnDestroySwapchain = this.DevProc("vkDestroySwapchainKHR");
+            this.fnGetSwapchainImages = this.DevProc("vkGetSwapchainImagesKHR");
+            this.fnAcquireNextImage = this.DevProc("vkAcquireNextImageKHR");
+            this.fnQueuePresent = this.DevProc("vkQueuePresentKHR");
+        }
+        if (this.vkDevice != (nint)0 && fnGetQueue != (nint)0) {
+            Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+            NativeMemory.InvokeWithCC<int>("c", fnGetQueue, this.vkDevice, this.graphicsQueueFamily, 0, outPtr);
+            this.graphicsQueue = Marshal.ReadIntPtr(outPtr, 0);
+        }
+    }
+
+    private void CreateCommandResourcesAndRenderPass(nint fnCreatePool, nint outPtr) {
+        if (this.vkDevice != (nint)0 && fnCreatePool != (nint)0) {
+            nint pci = NativeMemory.Alloc(24);
+            if (pci != (nint)0) {
+                NativeMemory.Fill(pci, 0, 24);
+                Marshal.WriteInt32(pci, 0, 39);
+                Marshal.WriteInt32(pci, 16, 2);
+                Marshal.WriteInt32(pci, 20, this.graphicsQueueFamily);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", fnCreatePool, this.vkDevice, pci, (nint)0, outPtr) == 0) {
+                    this.cmdPool = Marshal.ReadIntPtr(outPtr, 0);
+                }
+                NativeMemory.Free(pci);
+            }
+        }
+        if (this.vkDevice != (nint)0 && this.cmdPool != (nint)0 && this.fnAllocCmdBufs != (nint)0) {
+            nint ai = NativeMemory.Alloc(32);
+            if (ai != (nint)0) {
+                NativeMemory.Fill(ai, 0, 32);
+                Marshal.WriteInt32(ai, 0, 40);
+                Marshal.WriteIntPtr(ai, 16, this.cmdPool);
+                Marshal.WriteInt32(ai, 24, 0);
+                Marshal.WriteInt32(ai, 28, 1);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnAllocCmdBufs, this.vkDevice, ai, outPtr) == 0) {
+                    this.cmdBuffer = Marshal.ReadIntPtr(outPtr, 0);
+                }
+                NativeMemory.Free(ai);
+            }
+        }
+        if (this.vkDevice != (nint)0 && this.fnCreateFence != (nint)0) {
+            nint fci = NativeMemory.Alloc(24);
+            if (fci != (nint)0) {
+                NativeMemory.Fill(fci, 0, 24);
+                Marshal.WriteInt32(fci, 0, 8);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateFence, this.vkDevice, fci, (nint)0, outPtr) == 0) {
+                    this.frameFence = Marshal.ReadIntPtr(outPtr, 0);
+                }
+                NativeMemory.Free(fci);
+            }
+        }
+        if (this.vkDevice != (nint)0 && this.fnCreateRenderPass != (nint)0) {
+            nint att = NativeMemory.Alloc(36);
+            nint attRef = NativeMemory.Alloc(8);
+            nint subpass = NativeMemory.Alloc(72);
+            nint rpci = NativeMemory.Alloc(64);
+            if (att != (nint)0 && attRef != (nint)0 && subpass != (nint)0 && rpci != (nint)0) {
+                NativeMemory.Fill(att, 0, 36);
+                Marshal.WriteInt32(att, 4, 44);
+                Marshal.WriteInt32(att, 8, 1);
+                Marshal.WriteInt32(att, 12, 1);
+                Marshal.WriteInt32(att, 16, 0);
+                Marshal.WriteInt32(att, 32, 1000001002); // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
+                Marshal.WriteInt32(attRef, 0, 0);
+                Marshal.WriteInt32(attRef, 4, 2);
+
+                NativeMemory.Fill(subpass, 0, 72);
+                Marshal.WriteInt32(subpass, 24, 1);
+                Marshal.WriteIntPtr(subpass, 32, attRef);
+
+                NativeMemory.Fill(rpci, 0, 64);
+                Marshal.WriteInt32(rpci, 0, 38);
+                Marshal.WriteInt32(rpci, 20, 1);
+                Marshal.WriteIntPtr(rpci, 24, att);
+                Marshal.WriteInt32(rpci, 32, 1);
+                Marshal.WriteIntPtr(rpci, 40, subpass);
+                Marshal.WriteIntPtr(outPtr, 0, (nint)0);
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateRenderPass, this.vkDevice, rpci, (nint)0, outPtr) == 0) {
+                    this.renderPass = Marshal.ReadIntPtr(outPtr, 0);
+                }
+            }
+            if (att != (nint)0) { NativeMemory.Free(att); }
+            if (attRef != (nint)0) { NativeMemory.Free(attRef); }
+            if (subpass != (nint)0) { NativeMemory.Free(subpass); }
+            if (rpci != (nint)0) { NativeMemory.Free(rpci); }
+        }
+    }
+
+    public bool Init() {
+        if (this.initialized) { return this.vkDevice != (nint)0; }
+        this.initialized = true;
+        nint vk = Interop.Load("libvulkan.so.1");
+        if (vk == (nint)0) { vk = Interop.Load("libvulkan.so"); }
+        if (vk == (nint)0) { return false; }
+        nint fnCreateInst = Interop.Symbol(vk, "vkCreateInstance");
+        nint fnEnumPhys = Interop.Symbol(vk, "vkEnumeratePhysicalDevices");
+        nint fnGetQProps = Interop.Symbol(vk, "vkGetPhysicalDeviceQueueFamilyProperties");
+        nint fnCreateDev = Interop.Symbol(vk, "vkCreateDevice");
+        nint fnGetQueue = Interop.Symbol(vk, "vkGetDeviceQueue");
+        nint fnCreatePool = Interop.Symbol(vk, "vkCreateCommandPool");
+        this.LoadCoreSymbols(vk);
+        if (fnCreateInst == (nint)0) { return false; }
+        this.loaderReady = true;
+
+        nint outPtr = NativeMemory.Alloc(8);
+        this.CreateVulkanInstance(fnCreateInst, outPtr);
+        if (this.vkInstance != (nint)0 && fnEnumPhys != (nint)0 && fnGetQProps != (nint)0 && fnCreateDev != (nint)0 && outPtr != (nint)0) {
+            this.SelectPhysicalDeviceAndQueue(fnEnumPhys, fnGetQProps);
             if (this.physDevice != (nint)0 && this.graphicsQueueFamily >= 0) {
-                nint prioBuf = NativeMemory.Alloc(4);
-                nint qci = NativeMemory.Alloc(40);
-                nint dci = NativeMemory.Alloc(72);
-                nint dExtArr = NativeMemory.Alloc(8);
-                nint dExt0 = Marshal.StringToHGlobalUtf8("VK_KHR_swapchain");
-                if (prioBuf != (nint)0 && qci != (nint)0 && dci != (nint)0 && dExtArr != (nint)0) {
-                    Marshal.WriteInt32(prioBuf, 0, 0x3F800000);
-                    NativeMemory.Fill(qci, 0, 40);
-                    Marshal.WriteInt32(qci, 0, 2);
-                    Marshal.WriteInt32(qci, 20, this.graphicsQueueFamily);
-                    Marshal.WriteInt32(qci, 24, 1);
-                    Marshal.WriteIntPtr(qci, 32, prioBuf);
-
-                    Marshal.WriteIntPtr(dExtArr, 0, dExt0);
-                    NativeMemory.Fill(dci, 0, 72);
-                    Marshal.WriteInt32(dci, 0, 3);
-                    Marshal.WriteInt32(dci, 20, 1);
-                    Marshal.WriteIntPtr(dci, 24, qci);
-                    Marshal.WriteInt32(dci, 48, 1);
-                    Marshal.WriteIntPtr(dci, 56, dExtArr);
-                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                    if (NativeMemory.InvokeWithCC<int>("c", fnCreateDev, this.physDevice, dci, (nint)0, outPtr) == 0) {
-                        this.vkDevice = Marshal.ReadIntPtr(outPtr, 0);
-                    } else {
-                        Marshal.WriteInt32(dci, 48, 0);
-                        Marshal.WriteIntPtr(dci, 56, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", fnCreateDev, this.physDevice, dci, (nint)0, outPtr) == 0) {
-                            this.vkDevice = Marshal.ReadIntPtr(outPtr, 0);
-                        }
-                    }
-                }
-                if (dExt0 != (nint)0) { Marshal.FreeHGlobal(dExt0); }
-                if (dExtArr != (nint)0) { NativeMemory.Free(dExtArr); }
-                if (prioBuf != (nint)0) { NativeMemory.Free(prioBuf); }
-                if (qci != (nint)0) { NativeMemory.Free(qci); }
-                if (dci != (nint)0) { NativeMemory.Free(dci); }
-
-                if (this.vkDevice != (nint)0) {
-                    this.fnCreateSwapchain = this.DevProc("vkCreateSwapchainKHR");
-                    this.fnDestroySwapchain = this.DevProc("vkDestroySwapchainKHR");
-                    this.fnGetSwapchainImages = this.DevProc("vkGetSwapchainImagesKHR");
-                    this.fnAcquireNextImage = this.DevProc("vkAcquireNextImageKHR");
-                    this.fnQueuePresent = this.DevProc("vkQueuePresentKHR");
-                }
-                if (this.vkDevice != (nint)0 && fnGetQueue != (nint)0) {
-                    Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                    NativeMemory.InvokeWithCC<int>("c", fnGetQueue, this.vkDevice, this.graphicsQueueFamily, 0, outPtr);
-                    this.graphicsQueue = Marshal.ReadIntPtr(outPtr, 0);
-                }
-                if (this.vkDevice != (nint)0 && fnCreatePool != (nint)0) {
-                    nint pci = NativeMemory.Alloc(24);
-                    if (pci != (nint)0) {
-                        NativeMemory.Fill(pci, 0, 24);
-                        Marshal.WriteInt32(pci, 0, 39);
-                        Marshal.WriteInt32(pci, 16, 2);
-                        Marshal.WriteInt32(pci, 20, this.graphicsQueueFamily);
-                        Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", fnCreatePool, this.vkDevice, pci, (nint)0, outPtr) == 0) {
-                            this.cmdPool = Marshal.ReadIntPtr(outPtr, 0);
-                        }
-                        NativeMemory.Free(pci);
-                    }
-                }
-                if (this.vkDevice != (nint)0 && this.cmdPool != (nint)0 && this.fnAllocCmdBufs != (nint)0) {
-                    nint ai = NativeMemory.Alloc(32);
-                    if (ai != (nint)0) {
-                        NativeMemory.Fill(ai, 0, 32);
-                        Marshal.WriteInt32(ai, 0, 40);
-                        Marshal.WriteIntPtr(ai, 16, this.cmdPool);
-                        Marshal.WriteInt32(ai, 24, 0);
-                        Marshal.WriteInt32(ai, 28, 1);
-                        Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", this.fnAllocCmdBufs, this.vkDevice, ai, outPtr) == 0) {
-                            this.cmdBuffer = Marshal.ReadIntPtr(outPtr, 0);
-                        }
-                        NativeMemory.Free(ai);
-                    }
-                }
-                if (this.vkDevice != (nint)0 && this.fnCreateFence != (nint)0) {
-                    nint fci = NativeMemory.Alloc(24);
-                    if (fci != (nint)0) {
-                        NativeMemory.Fill(fci, 0, 24);
-                        Marshal.WriteInt32(fci, 0, 8);
-                        Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateFence, this.vkDevice, fci, (nint)0, outPtr) == 0) {
-                            this.frameFence = Marshal.ReadIntPtr(outPtr, 0);
-                        }
-                        NativeMemory.Free(fci);
-                    }
-                }
-                if (this.vkDevice != (nint)0 && this.fnCreateRenderPass != (nint)0) {
-                    nint att = NativeMemory.Alloc(36);
-                    nint attRef = NativeMemory.Alloc(8);
-                    nint subpass = NativeMemory.Alloc(72);
-                    nint rpci = NativeMemory.Alloc(64);
-                    if (att != (nint)0 && attRef != (nint)0 && subpass != (nint)0 && rpci != (nint)0) {
-                        NativeMemory.Fill(att, 0, 36);
-                        Marshal.WriteInt32(att, 4, 44);
-                        Marshal.WriteInt32(att, 8, 1);
-                        Marshal.WriteInt32(att, 12, 1);
-                        Marshal.WriteInt32(att, 16, 0);
-                        Marshal.WriteInt32(att, 32, 1000001002); // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-
-                        Marshal.WriteInt32(attRef, 0, 0);
-                        Marshal.WriteInt32(attRef, 4, 2);
-
-                        NativeMemory.Fill(subpass, 0, 72);
-                        Marshal.WriteInt32(subpass, 24, 1);
-                        Marshal.WriteIntPtr(subpass, 32, attRef);
-
-                        NativeMemory.Fill(rpci, 0, 64);
-                        Marshal.WriteInt32(rpci, 0, 38);
-                        Marshal.WriteInt32(rpci, 20, 1);
-                        Marshal.WriteIntPtr(rpci, 24, att);
-                        Marshal.WriteInt32(rpci, 32, 1);
-                        Marshal.WriteIntPtr(rpci, 40, subpass);
-                        Marshal.WriteIntPtr(outPtr, 0, (nint)0);
-                        if (NativeMemory.InvokeWithCC<int>("c", this.fnCreateRenderPass, this.vkDevice, rpci, (nint)0, outPtr) == 0) {
-                            this.renderPass = Marshal.ReadIntPtr(outPtr, 0);
-                        }
-                    }
-                    if (att != (nint)0) { NativeMemory.Free(att); }
-                    if (attRef != (nint)0) { NativeMemory.Free(attRef); }
-                    if (subpass != (nint)0) { NativeMemory.Free(subpass); }
-                    if (rpci != (nint)0) { NativeMemory.Free(rpci); }
-                }
+                this.CreateLogicalDevice(fnCreateDev, fnGetQueue, outPtr);
+                this.CreateCommandResourcesAndRenderPass(fnCreatePool, outPtr);
                 this.CreateAtlasResources();
                 this.CreateDescriptorsAndPipeline(outPtr);
             }

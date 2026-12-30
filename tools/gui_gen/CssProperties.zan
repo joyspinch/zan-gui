@@ -3,57 +3,6 @@ using System.Collections.Generic;
 
 namespace Zan.Gui.Gen;
 
-public class PropMap {
-    public List<string> Keys = new List<string>();
-    public Dictionary<string, PropVal> Map = new Dictionary<string, PropVal>();
-
-    public int Count() { return this.Keys.Count; }
-
-    public bool ContainsKey(string k) { return this.Map.ContainsKey(k); }
-
-    public PropVal? Get(string k) {
-        if (this.Map.ContainsKey(k)) { return this.Map[k]; }
-        return null;
-    }
-
-    public void Set(string k, PropVal v) {
-        if (!this.Map.ContainsKey(k)) { this.Keys.Add(k); }
-        this.Map[k] = v;
-    }
-
-    public void Remove(string k) {
-        if (!this.Map.ContainsKey(k)) { return; }
-        this.Map.Remove(k);
-        for (int i = 0; i < this.Keys.Count; i = i + 1) {
-            if (this.Keys[i] == k) { this.Keys.RemoveAt(i); break; }
-        }
-    }
-
-    public void UpdateFrom(PropMap other) {
-        for (int i = 0; i < other.Keys.Count; i = i + 1) {
-            string k = other.Keys[i];
-            PropVal? v = other.Get(k);
-            if (v != null) { this.Set(k, v); }
-        }
-    }
-
-    public PropMap Clone() {
-        PropMap c = new PropMap();
-        c.UpdateFrom(this);
-        return c;
-    }
-}
-
-public class DeclPair {
-    public string Key = "";
-    public string Value = "";
-
-    public DeclPair(string key, string value) {
-        this.Key = key;
-        this.Value = value;
-    }
-}
-
 public static class CssProperties {
     public static List<DeclPair> ParseDecls(string body) {
         List<DeclPair> res = new List<DeclPair>();
@@ -375,6 +324,406 @@ public static class CssProperties {
         return result;
     }
 
+    private static void ApplyPseudoDecl(PropMap st, string pseudo, string prefix, string key, string raw, string val, string low, Dictionary<string, string> cssVars) {
+        if (key == "background" || key == "background-color") {
+            int c1 = 0; int c2 = 0; bool h = false;
+            if (CssValues.ParseCssGradientOrColor(val, out c1, out c2, out h)) {
+                st.Set(prefix + "Bg", CssProperties.NodeColor(c1, raw, cssVars));
+            }
+        } else if (key == "color" && (pseudo == "hover" || pseudo == "disabled" || pseudo == "checked")) {
+            int c = 0;
+            if (CssValues.ParseCssColor(val, out c)) { st.Set(prefix + "Color", CssProperties.NodeColor(c, raw, cssVars)); }
+        } else if ((key == "border-color" || key == "border" || key == "outline-color" || key == "outline") &&
+                   (pseudo == "hover" || pseudo == "focus" || pseudo == "disabled" || pseudo == "checked")) {
+            bool hw = false; int bw = 0; bool hc = false; int col = 0;
+            CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
+            if (hc) { st.Set(prefix + "BorderColor", CssProperties.NodeColor(col, raw, cssVars)); }
+        } else if (pseudo == "hover" && (key == "box-shadow" || key == "--box-shadow")) {
+            if (low == "none") {
+                st.Set("HoverShadowBlur", PropVal.OfInt(0));
+                st.Set("HoverShadowOffsetY", PropVal.OfInt(0));
+                st.Set("HoverShadowColor", PropVal.OfColor(0));
+            } else {
+                List<int> nums = CssValues.FindPxInts(val);
+                List<int> cols = CssValues.FindColorTokens(val);
+                if (nums.Count >= 3) {
+                    st.Set("HoverShadowOffsetY", PropVal.OfInt(nums[1]));
+                    st.Set("HoverShadowBlur", PropVal.OfInt(nums[2]));
+                } else if (nums.Count == 2) {
+                    st.Set("HoverShadowOffsetY", PropVal.OfInt(nums[0]));
+                    st.Set("HoverShadowBlur", PropVal.OfInt(nums[1]));
+                }
+                if (cols.Count > 0) { st.Set("HoverShadowColor", PropVal.OfColor(cols[0])); }
+            }
+        }
+    }
+
+    private static bool ApplyColorAndBorderDecl(PropMap st, string key, string raw, string val, Dictionary<string, string> cssVars) {
+        if (key == "background" || key == "background-color") {
+            int c1 = 0; int cMid = 0; int c2 = 0; int ang = -1; bool h = false;
+            if (CssValues.ParseCssGradientFull(val, out c1, out cMid, out c2, out ang, out h)) {
+                st.Set("Bg", CssProperties.NodeColor(c1, raw, cssVars));
+                if (c2 != c1 || cMid != 0) {
+                    if (cMid != 0) { st.Set("BgMid", PropVal.OfColor(cMid)); }
+                    st.Set("BgEnd", PropVal.OfColor(c2));
+                    st.Set("BgHorizontal", PropVal.OfBool(h));
+                    if (ang >= 0) { st.Set("BgAngle", PropVal.OfInt(ang)); }
+                }
+            }
+            return true;
+        }
+        if (key == "color") {
+            int c = 0;
+            if (CssValues.ParseCssColor(val, out c)) { st.Set("Color", CssProperties.NodeColor(c, raw, cssVars)); }
+            return true;
+        }
+        if (key == "border" || key == "border-left" || key == "border-right" || key == "border-top" || key == "border-bottom") {
+            bool hw = false; int bw = 0; bool hc = false; int col = 0;
+            CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
+            if (key == "border") {
+                if (hw) { st.Set("BorderWidth", PropVal.OfInt(bw)); }
+                if (hc) { st.Set("BorderColor", CssProperties.NodeColor(col, raw, cssVars)); }
+            } else if (key == "border-left") {
+                if (hw) { st.Set("BorderLeftWidth", PropVal.OfInt(bw)); }
+                if (hc) { st.Set("BorderLeftColor", CssProperties.NodeColor(col, raw, cssVars)); }
+            } else if (key == "border-right" && hc) {
+                st.Set("BorderRightColor", CssProperties.NodeColor(col, raw, cssVars));
+            } else if (key == "border-top" && hc) {
+                st.Set("BorderTopColor", CssProperties.NodeColor(col, raw, cssVars));
+            } else if (key == "border-bottom" && hc) {
+                st.Set("BorderBottomColor", CssProperties.NodeColor(col, raw, cssVars));
+            }
+            return true;
+        }
+        if (key == "border-width") {
+            int px = 0;
+            if (CssValues.ParsePx(val, out px)) { st.Set("BorderWidth", PropVal.OfInt(px)); }
+            return true;
+        }
+        if (key == "border-color" || key == "outline-color") {
+            int c = 0;
+            if (CssValues.ParseCssColor(val, out c)) { st.Set("BorderColor", CssProperties.NodeColor(c, raw, cssVars)); }
+            return true;
+        }
+        if (key == "border-radius") {
+            int px = 0;
+            if (CssValues.ParsePx(val, out px)) { st.Set("Radius", PropVal.OfInt(px > 64 ? 64 : px)); }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool ApplyTypographyDecl(PropMap st, string key, string val, string low) {
+        if (key == "font-size") {
+            int px = 0;
+            if (CssValues.ParsePx(val, out px)) { st.Set("FontSize", PropVal.OfInt(px)); }
+            return true;
+        }
+        if (key == "font-weight") {
+            int w = 400;
+            if (low == "bold") { w = 700; }
+            else if (low == "semibold" || low == "semi-bold") { w = 600; }
+            else if (low == "medium") { w = 500; }
+            else if (low == "normal") { w = 400; }
+            else if (low == "light") { w = 300; }
+            else { int parsed = 0; if (CssValues.TryParseInt(val, out parsed) && parsed > 0) { w = parsed; } }
+            st.Set("FontWeight", PropVal.OfInt(w));
+            st.Set("Bold", PropVal.OfInt(w >= 600 ? 1 : 0));
+            return true;
+        }
+        if (key == "text-align") {
+            st.Set("TextAlign", PropVal.OfInt(low == "center" ? 1 : (low == "right" ? 2 : 0)));
+            return true;
+        }
+        if (key == "line-height") {
+            double lh = 0.0;
+            if (CssValues.TryParseDouble(val, out lh)) {
+                st.Set("LineHeight", PropVal.OfInt(CssValues.RoundDouble(lh * 14.0)));
+            } else {
+                int px = 0;
+                if (CssValues.ParsePx(val, out px)) { st.Set("LineHeight", PropVal.OfInt(px)); }
+            }
+            return true;
+        }
+        if (key == "text-decoration") {
+            st.Set("TextDecoration", PropVal.OfInt(low.Contains("underline") ? 1 : (low.Contains("line-through") ? 2 : 0)));
+            return true;
+        }
+        if (key == "white-space") {
+            st.Set("NoWrap", PropVal.OfBool(low.Contains("nowrap")));
+            return true;
+        }
+        if (key == "text-overflow") {
+            st.Set("TextOverflowEllipsis", PropVal.OfBool(low.Contains("ellipsis")));
+            return true;
+        }
+        if (key == "opacity") {
+            double op = 0.0;
+            if (CssValues.TryParseDouble(val, out op)) {
+                if (op < 0.0) { op = 0.0; }
+                if (op > 1.0) { op = 1.0; }
+                st.Set("Opacity", PropVal.OfInt(CssValues.RoundDouble(op * 255.0)));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool ApplyLayoutAndBoxDecl(PropMap st, string key, string val, string low) {
+        if (key == "display") {
+            st.Set("Hidden", PropVal.OfBool(low == "none"));
+            if (low == "grid" || low == "inline-grid") {
+                st.Set("_NodeGrid", PropVal.OfBool(true));
+            } else if ((low == "flex" || low == "inline-flex") && st.Get("FlexDirection") == null) {
+                st.Set("FlexDirection", PropVal.OfInt(1));
+            }
+            return true;
+        }
+        if (key == "visibility") { st.Set("Invisible", PropVal.OfBool(low == "hidden")); return true; }
+        if (key == "overflow" || key == "overflow-y" || key == "overflow-x") {
+            if (low == "hidden") { st.Set("OverflowHidden", PropVal.OfBool(true)); st.Set("OverflowMode", PropVal.OfInt(2)); }
+            else if (low == "visible") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(1)); }
+            else if (low == "auto" || low == "scroll") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(3)); st.Set("_NodeScroll", PropVal.OfBool(true)); }
+            return true;
+        }
+        if (key == "flex-wrap") {
+            if (low == "wrap" || low == "wrap-reverse") { st.Set("_NodeWrap", PropVal.OfBool(true)); }
+            return true;
+        }
+        if (key == "flex-direction") {
+            st.Set("FlexDirection", PropVal.OfInt(low.StartsWith("row") ? 1 : (low.StartsWith("column") ? 2 : 0)));
+            return true;
+        }
+        if (key == "width") {
+            int pct = 0;
+            if (CssValues.ParsePct(val, out pct)) { st.Set("WidthPct", PropVal.OfInt(pct)); }
+            else { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("WidthPx", PropVal.OfInt(px)); } }
+            return true;
+        }
+        if (key == "min-width") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MinWidthPx", PropVal.OfInt(px)); } return true; }
+        if (key == "max-width") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MaxWidthPx", PropVal.OfInt(px)); } return true; }
+        if (key == "height") {
+            int pct = 0;
+            if (CssValues.ParsePct(val, out pct)) { st.Set("HeightPct", PropVal.OfInt(pct)); }
+            else { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("_NodeFixedHeight", PropVal.OfInt(px)); } }
+            return true;
+        }
+        if (key == "min-height") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MinHeightPx", PropVal.OfInt(px)); } return true; }
+        if (key == "max-height") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MaxHeightPx", PropVal.OfInt(px)); } return true; }
+        if (key == "padding") {
+            int t = 0; int r = 0; int b = 0; int l = 0;
+            if (CssValues.ParseBox4(val, out t, out r, out b, out l)) {
+                st.Set("PadTop", PropVal.OfInt(t));
+                st.Set("PadRight", PropVal.OfInt(r));
+                st.Set("PadBottom", PropVal.OfInt(b));
+                st.Set("PadLeft", PropVal.OfInt(l));
+                int mx = t; if (r > mx) { mx = r; } if (b > mx) { mx = b; } if (l > mx) { mx = l; }
+                st.Set("_NodePadding", PropVal.OfInt(mx));
+            }
+            return true;
+        }
+        if (key == "padding-top") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadTop", PropVal.OfInt(px)); } return true; }
+        if (key == "padding-right") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadRight", PropVal.OfInt(px)); } return true; }
+        if (key == "padding-bottom") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadBottom", PropVal.OfInt(px)); } return true; }
+        if (key == "padding-left") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadLeft", PropVal.OfInt(px)); } return true; }
+        if (key == "margin") {
+            int t = 0; int r = 0; int b = 0; int l = 0;
+            if (CssValues.ParseBox4(val, out t, out r, out b, out l)) {
+                st.Set("MarginTop", PropVal.OfInt(t));
+                st.Set("MarginRight", PropVal.OfInt(r));
+                st.Set("MarginBottom", PropVal.OfInt(b));
+                st.Set("MarginLeft", PropVal.OfInt(l));
+            }
+            return true;
+        }
+        if (key == "margin-top") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginTop", PropVal.OfInt(px)); } return true; }
+        if (key == "margin-right") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginRight", PropVal.OfInt(px)); } return true; }
+        if (key == "margin-bottom") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginBottom", PropVal.OfInt(px)); } return true; }
+        if (key == "margin-left") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginLeft", PropVal.OfInt(px)); } return true; }
+        if (key == "gap") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("_NodeGap", PropVal.OfInt(px)); } return true; }
+        if (key == "row-gap") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("RowGap", PropVal.OfInt(px)); } return true; }
+        if (key == "column-gap") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("ColGap", PropVal.OfInt(px)); } return true; }
+        return false;
+    }
+
+    private static bool ApplyFlexGridPosDecl(PropMap st, string key, string val, string low) {
+        if (key == "flex") {
+            if (low == "none") { st.Set("_NodeFlex", PropVal.OfInt(0)); st.Set("NoShrink", PropVal.OfBool(true)); }
+            else if (low == "auto") { st.Set("_NodeFlex", PropVal.OfInt(1)); }
+            else if (low == "initial") { st.Set("_NodeFlex", PropVal.OfInt(0)); st.Set("NoShrink", PropVal.OfBool(false)); }
+            else {
+                List<string> ftoks = CssValues.SplitWhitespace(val);
+                if (ftoks.Count >= 1) { int fg = 0; if (CssValues.ParsePx(ftoks[0], out fg)) { st.Set("_NodeFlex", PropVal.OfInt(fg)); } }
+                if (ftoks.Count >= 2) { int fs = 1; if (CssValues.TryParseInt(ftoks[1], out fs)) { st.Set("NoShrink", PropVal.OfBool(fs == 0)); } }
+                if (ftoks.Count >= 3) {
+                    int bpct = 0; int bpx = 0;
+                    if (CssValues.ParsePct(ftoks[2], out bpct) && bpct > 0) { st.Set("WidthPct", PropVal.OfInt(bpct)); }
+                    else if (CssValues.ParsePx(ftoks[2], out bpx) && bpx > 0) { st.Set("WidthPx", PropVal.OfInt(bpx)); }
+                }
+            }
+            return true;
+        }
+        if (key == "flex-grow") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("_NodeFlex", PropVal.OfInt(px)); } return true; }
+        if (key == "flex-shrink") { int sh = 1; if (CssValues.TryParseInt(val, out sh)) { st.Set("NoShrink", PropVal.OfBool(sh == 0)); } return true; }
+        if (key == "flex-basis") {
+            int bpct = 0; int bpx = 0;
+            if (CssValues.ParsePct(val, out bpct) && bpct > 0) { st.Set("WidthPct", PropVal.OfInt(bpct)); }
+            else if (CssValues.ParsePx(val, out bpx) && bpx > 0) { st.Set("WidthPx", PropVal.OfInt(bpx)); }
+            return true;
+        }
+        if (key == "grid-template-columns") {
+            st.Set("GridTemplateCols", PropVal.OfString(val.Trim()));
+            int rIdx = low.IndexOf("repeat(");
+            if (rIdx >= 0) {
+                int px = 0;
+                if (CssValues.ParsePx(val.Substring(rIdx + 7, val.Length - rIdx - 7), out px)) {
+                    st.Set("_NodeColumns", PropVal.OfString(Convert.ToString(px)));
+                }
+            } else {
+                List<string> ws = CssValues.SplitWhitespace(val);
+                if (ws.Count > 0) { st.Set("_NodeColumns", PropVal.OfString(Convert.ToString(ws.Count))); }
+            }
+            return true;
+        }
+        if (key == "grid-column") {
+            int spIdx = low.IndexOf("span");
+            if (spIdx >= 0) {
+                int spN = 1;
+                if (CssValues.ParsePx(low.Substring(spIdx + 4, low.Length - spIdx - 4), out spN) && spN > 1) {
+                    st.Set("GridColSpan", PropVal.OfInt(spN));
+                }
+            }
+            return true;
+        }
+        if (key == "justify-content") {
+            int jv = low.Contains("center") ? 1 : (low.Contains("end") ? 2 : (low.Contains("between") ? 3 : (low.Contains("around") ? 4 : 0)));
+            st.Set("JustifyContent", PropVal.OfInt(jv));
+            return true;
+        }
+        if (key == "align-items") {
+            int av = low.Contains("stretch") ? 4 : (low.Contains("start") ? 1 : (low.Contains("center") ? 2 : (low.Contains("end") ? 3 : 0)));
+            st.Set("AlignItems", PropVal.OfInt(av));
+            return true;
+        }
+        if (key == "position") { st.Set("PosMode", PropVal.OfInt(low == "relative" ? 1 : ((low == "absolute" || low == "fixed") ? 2 : 0))); return true; }
+        if (key == "top") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosTop", PropVal.OfInt(px)); } return true; }
+        if (key == "right") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosRight", PropVal.OfInt(px)); st.Set("HasPosRight", PropVal.OfBool(true)); } return true; }
+        if (key == "bottom") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosBottom", PropVal.OfInt(px)); st.Set("HasPosBottom", PropVal.OfBool(true)); } return true; }
+        if (key == "left") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosLeft", PropVal.OfInt(px)); } return true; }
+        if (key == "z-index") { int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("ZIndex", PropVal.OfInt(px)); } return true; }
+        return false;
+    }
+
+    private static void ApplyEffectAndAnimDecl(PropMap st, string key, string val, string low) {
+        if (key == "transform") {
+            int tr = val.IndexOf("translate(");
+            if (tr >= 0) {
+                int rp = val.IndexOf(')', tr + 10);
+                if (rp > tr) {
+                    string inner = val.Substring(tr + 10, rp - tr - 10);
+                    int comma = inner.IndexOf(',');
+                    int ox = 0; int oy = 0;
+                    if (comma >= 0) {
+                        if (CssValues.ParsePx(inner.Substring(0, comma), out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
+                        if (CssValues.ParsePx(inner.Substring(comma + 1, inner.Length - comma - 1), out oy)) { st.Set("OffsetY", PropVal.OfInt(oy)); }
+                    } else {
+                        if (CssValues.ParsePx(inner, out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
+                        st.Set("OffsetY", PropVal.OfInt(0));
+                    }
+                }
+            }
+            int tx = val.IndexOf("translateX(");
+            if (tx >= 0) {
+                int rp = val.IndexOf(')', tx + 11);
+                int ox = 0;
+                if (rp > tx && CssValues.ParsePx(val.Substring(tx + 11, rp - tx - 11), out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
+            }
+            int ty = val.IndexOf("translateY(");
+            if (ty >= 0) {
+                int rp = val.IndexOf(')', ty + 11);
+                int oy = 0;
+                if (rp > ty && CssValues.ParsePx(val.Substring(ty + 11, rp - ty - 11), out oy)) { st.Set("OffsetY", PropVal.OfInt(oy)); }
+            }
+        } else if (key == "backdrop-filter" || key == "--backdrop-blur") {
+            int px = 0;
+            if (low != "none") { CssValues.ParsePx(val, out px); }
+            st.Set("BackdropBlur", PropVal.OfInt(px));
+        } else if (key == "box-shadow" || key == "--box-shadow") {
+            if (low == "none") {
+                st.Set("ShadowBlur", PropVal.OfInt(0));
+                st.Set("ShadowOffsetY", PropVal.OfInt(0));
+                st.Set("ShadowColor", PropVal.OfColor(0));
+            } else {
+                List<int> nums = CssValues.FindPxInts(val);
+                List<int> cols = CssValues.FindColorTokens(val);
+                if (nums.Count >= 3) {
+                    st.Set("ShadowOffsetY", PropVal.OfInt(nums[1]));
+                    st.Set("ShadowBlur", PropVal.OfInt(nums[2]));
+                }
+                if (cols.Count > 0) { st.Set("ShadowColor", PropVal.OfColor(cols[0])); }
+            }
+        } else if (key == "--flow-border") {
+            ParseFlowBorder(st, val);
+        } else if (key == "transition") {
+            int ms = 0;
+            if (CssValues.FindMsInt(val, out ms)) { st.Set("TransitionMs", PropVal.OfInt(ms)); }
+        } else if (key == "animation") {
+            List<string> toks = CssValues.SplitWhitespace(val);
+            int timeCount = 0; int flags = 0; string animName = "";
+            for (int ti = 0; ti < toks.Count; ti = ti + 1) {
+                string tk = toks[ti];
+                string tlow = tk.ToLower();
+                int dms = 0;
+                if (CssValues.ParseDurationMs(tlow, out dms)) {
+                    if (timeCount == 0) { st.Set("AnimDurationMs", PropVal.OfInt(dms)); }
+                    else if (timeCount == 1) { st.Set("AnimDelayMs", PropVal.OfInt(dms)); }
+                    timeCount = timeCount + 1;
+                } else if (tlow == "infinite") { flags = flags | 1; }
+                else if (tlow == "alternate") { flags = flags | 2; }
+                else if (tlow == "alternate-reverse") { flags = flags | 6; }
+                else if (tlow == "reverse") { flags = flags | 4; }
+                else if (tlow == "forwards" || tlow == "both") { flags = flags | 8; }
+                else if (tlow == "spring-snappy") { st.Set("AnimCurve", PropVal.OfInt(2)); }
+                else if (tlow == "spring") { st.Set("AnimCurve", PropVal.OfInt(1)); }
+                else if (tlow == "linear") { st.Set("AnimCurve", PropVal.OfInt(3)); }
+                else if (tlow == "ease-in-out") { st.Set("AnimCurve", PropVal.OfInt(4)); }
+                else if (tlow == "ease" || tlow == "ease-out" || tlow == "ease-in") { st.Set("AnimCurve", PropVal.OfInt(0)); }
+                else if (tlow != "normal" && tlow != "none" && tlow != "running" && tlow != "paused" && tlow != "backwards" && animName.Length == 0) { animName = tk; }
+            }
+            if (animName.Length > 0) { st.Set("_AnimName", PropVal.OfString(animName)); }
+            if (flags != 0) { st.Set("AnimFlags", PropVal.OfInt(flags)); }
+        } else if (key == "animation-name") {
+            if (low != "none") { st.Set("_AnimName", PropVal.OfString(val.Trim())); }
+        } else if (key == "animation-duration") {
+            int dms = 0; if (CssValues.ParseDurationMs(val, out dms)) { st.Set("AnimDurationMs", PropVal.OfInt(dms)); }
+        } else if (key == "animation-delay") {
+            int dms = 0; if (CssValues.ParseDurationMs(val, out dms)) { st.Set("AnimDelayMs", PropVal.OfInt(dms)); }
+        } else if (key == "animation-timing-function") {
+            if (low.Contains("spring-snappy")) { st.Set("AnimCurve", PropVal.OfInt(2)); }
+            else if (low.Contains("spring")) { st.Set("AnimCurve", PropVal.OfInt(1)); }
+            else if (low.Contains("linear")) { st.Set("AnimCurve", PropVal.OfInt(3)); }
+            else if (low.Contains("ease-in-out")) { st.Set("AnimCurve", PropVal.OfInt(4)); }
+            else { st.Set("AnimCurve", PropVal.OfInt(0)); }
+        } else if (key == "animation-iteration-count") {
+            if (low == "infinite") {
+                PropVal? curF = st.Get("AnimFlags");
+                st.Set("AnimFlags", PropVal.OfInt((curF != null ? curF.IntVal : 0) | 1));
+            }
+        } else if (key == "animation-direction") {
+            PropVal? curF = st.Get("AnimFlags");
+            int fl = curF != null ? curF.IntVal : 0;
+            if (low == "alternate") { fl = fl | 2; }
+            else if (low == "reverse") { fl = fl | 4; }
+            else if (low == "alternate-reverse") { fl = fl | 6; }
+            if (fl != 0) { st.Set("AnimFlags", PropVal.OfInt(fl)); }
+        } else if (key == "animation-fill-mode") {
+            if (low == "forwards" || low == "both") {
+                PropVal? curF = st.Get("AnimFlags");
+                st.Set("AnimFlags", PropVal.OfInt((curF != null ? curF.IntVal : 0) | 8));
+            }
+        }
+    }
+
     public static PropMap ParseNodeStyleBlock(string body, Dictionary<string, string> cssVars, string pseudo) {
         PropMap st = new PropMap();
         List<DeclPair> decls = CssProperties.ParseDecls(body);
@@ -391,404 +740,15 @@ public static class CssProperties {
             string raw = decls[i].Value;
             string val = CssValues.ResolveVars(raw, cssVars, 0);
             string low = val.ToLower();
-
             if (hasPseudo) {
-                if (key == "background" || key == "background-color") {
-                    int c1 = 0; int c2 = 0; bool h = false;
-                    if (CssValues.ParseCssGradientOrColor(val, out c1, out c2, out h)) {
-                        st.Set(prefix + "Bg", CssProperties.NodeColor(c1, raw, cssVars));
-                    }
-                } else if (key == "color" && (pseudo == "hover" || pseudo == "disabled" || pseudo == "checked")) {
-                    int c = 0;
-                    if (CssValues.ParseCssColor(val, out c)) { st.Set(prefix + "Color", CssProperties.NodeColor(c, raw, cssVars)); }
-                } else if ((key == "border-color" || key == "border" || key == "outline-color" || key == "outline") &&
-                           (pseudo == "hover" || pseudo == "focus" || pseudo == "disabled" || pseudo == "checked")) {
-                    bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                    CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                    if (hc) { st.Set(prefix + "BorderColor", CssProperties.NodeColor(col, raw, cssVars)); }
-                } else if (pseudo == "hover" && (key == "box-shadow" || key == "--box-shadow")) {
-                    if (low == "none") {
-                        st.Set("HoverShadowBlur", PropVal.OfInt(0));
-                        st.Set("HoverShadowOffsetY", PropVal.OfInt(0));
-                        st.Set("HoverShadowColor", PropVal.OfColor(0));
-                    } else {
-                        List<int> nums = CssValues.FindPxInts(val);
-                        List<int> cols = CssValues.FindColorTokens(val);
-                        if (nums.Count >= 3) {
-                            st.Set("HoverShadowOffsetY", PropVal.OfInt(nums[1]));
-                            st.Set("HoverShadowBlur", PropVal.OfInt(nums[2]));
-                        } else if (nums.Count == 2) {
-                            st.Set("HoverShadowOffsetY", PropVal.OfInt(nums[0]));
-                            st.Set("HoverShadowBlur", PropVal.OfInt(nums[1]));
-                        }
-                        if (cols.Count > 0) { st.Set("HoverShadowColor", PropVal.OfColor(cols[0])); }
-                    }
-                }
+                CssProperties.ApplyPseudoDecl(st, pseudo, prefix, key, raw, val, low, cssVars);
                 continue;
             }
-
-            if (key == "background" || key == "background-color") {
-                int c1 = 0; int cMid = 0; int c2 = 0; int ang = -1; bool h = false;
-                if (CssValues.ParseCssGradientFull(val, out c1, out cMid, out c2, out ang, out h)) {
-                    st.Set("Bg", CssProperties.NodeColor(c1, raw, cssVars));
-                    if (c2 != c1 || cMid != 0) {
-                        if (cMid != 0) { st.Set("BgMid", PropVal.OfColor(cMid)); }
-                        st.Set("BgEnd", PropVal.OfColor(c2));
-                        st.Set("BgHorizontal", PropVal.OfBool(h));
-                        if (ang >= 0) { st.Set("BgAngle", PropVal.OfInt(ang)); }
-                    }
-                }
-            } else if (key == "color") {
-                int c = 0;
-                if (CssValues.ParseCssColor(val, out c)) { st.Set("Color", CssProperties.NodeColor(c, raw, cssVars)); }
-            } else if (key == "border") {
-                bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                if (hw) { st.Set("BorderWidth", PropVal.OfInt(bw)); }
-                if (hc) { st.Set("BorderColor", CssProperties.NodeColor(col, raw, cssVars)); }
-            } else if (key == "border-left") {
-                bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                if (hw) { st.Set("BorderLeftWidth", PropVal.OfInt(bw)); }
-                if (hc) { st.Set("BorderLeftColor", CssProperties.NodeColor(col, raw, cssVars)); }
-            } else if (key == "border-right") {
-                bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                if (hc) { st.Set("BorderRightColor", CssProperties.NodeColor(col, raw, cssVars)); }
-            } else if (key == "border-top") {
-                bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                if (hc) { st.Set("BorderTopColor", CssProperties.NodeColor(col, raw, cssVars)); }
-            } else if (key == "border-bottom") {
-                bool hw = false; int bw = 0; bool hc = false; int col = 0;
-                CssValues.ParseBorderShorthand(val, out hw, out bw, out hc, out col);
-                if (hc) { st.Set("BorderBottomColor", CssProperties.NodeColor(col, raw, cssVars)); }
-            } else if (key == "border-width") {
-                int px = 0;
-                if (CssValues.ParsePx(val, out px)) { st.Set("BorderWidth", PropVal.OfInt(px)); }
-            } else if (key == "border-color" || key == "outline-color") {
-                int c = 0;
-                if (CssValues.ParseCssColor(val, out c)) { st.Set("BorderColor", CssProperties.NodeColor(c, raw, cssVars)); }
-            } else if (key == "border-radius") {
-                int px = 0;
-                if (CssValues.ParsePx(val, out px)) { st.Set("Radius", PropVal.OfInt(px > 64 ? 64 : px)); }
-            } else if (key == "font-size") {
-                int px = 0;
-                if (CssValues.ParsePx(val, out px)) { st.Set("FontSize", PropVal.OfInt(px)); }
-            } else if (key == "font-weight") {
-                int w = 400;
-                if (low == "bold") { w = 700; }
-                else if (low == "semibold" || low == "semi-bold") { w = 600; }
-                else if (low == "medium") { w = 500; }
-                else if (low == "normal") { w = 400; }
-                else if (low == "light") { w = 300; }
-                else { int parsed = 0; if (CssValues.TryParseInt(val, out parsed) && parsed > 0) { w = parsed; } }
-                st.Set("FontWeight", PropVal.OfInt(w));
-                st.Set("Bold", PropVal.OfInt(w >= 600 ? 1 : 0));
-            } else if (key == "text-align") {
-                st.Set("TextAlign", PropVal.OfInt(low == "center" ? 1 : (low == "right" ? 2 : 0)));
-            } else if (key == "line-height") {
-                double lh = 0.0;
-                if (CssValues.TryParseDouble(val, out lh)) {
-                    st.Set("LineHeight", PropVal.OfInt(CssValues.RoundDouble(lh * 14.0)));
-                } else {
-                    int px = 0;
-                    if (CssValues.ParsePx(val, out px)) { st.Set("LineHeight", PropVal.OfInt(px)); }
-                }
-            } else if (key == "text-decoration") {
-                st.Set("TextDecoration", PropVal.OfInt(low.Contains("underline") ? 1 : (low.Contains("line-through") ? 2 : 0)));
-            } else if (key == "white-space") {
-                st.Set("NoWrap", PropVal.OfBool(low.Contains("nowrap")));
-            } else if (key == "text-overflow") {
-                st.Set("TextOverflowEllipsis", PropVal.OfBool(low.Contains("ellipsis")));
-            } else if (key == "opacity") {
-                double op = 0.0;
-                if (CssValues.TryParseDouble(val, out op)) {
-                    if (op < 0.0) { op = 0.0; }
-                    if (op > 1.0) { op = 1.0; }
-                    st.Set("Opacity", PropVal.OfInt(CssValues.RoundDouble(op * 255.0)));
-                }
-            } else if (key == "display") {
-                st.Set("Hidden", PropVal.OfBool(low == "none"));
-                if (low == "grid" || low == "inline-grid") {
-                    st.Set("_NodeGrid", PropVal.OfBool(true));
-                } else if ((low == "flex" || low == "inline-flex") && st.Get("FlexDirection") == null) {
-                    st.Set("FlexDirection", PropVal.OfInt(1));
-                }
-            } else if (key == "visibility") {
-                st.Set("Invisible", PropVal.OfBool(low == "hidden"));
-            } else if (key == "overflow") {
-                if (low == "hidden") { st.Set("OverflowHidden", PropVal.OfBool(true)); st.Set("OverflowMode", PropVal.OfInt(2)); }
-                else if (low == "visible") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(1)); }
-                else if (low == "auto" || low == "scroll") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(3)); st.Set("_NodeScroll", PropVal.OfBool(true)); }
-            } else if (key == "overflow-y" || key == "overflow-x") {
-                if (low == "hidden") { st.Set("OverflowHidden", PropVal.OfBool(true)); st.Set("OverflowMode", PropVal.OfInt(2)); }
-                else if (low == "visible") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(1)); }
-                else if (low == "auto" || low == "scroll") { st.Set("OverflowHidden", PropVal.OfBool(false)); st.Set("OverflowMode", PropVal.OfInt(3)); st.Set("_NodeScroll", PropVal.OfBool(true)); }
-            } else if (key == "flex-wrap") {
-                if (low == "wrap" || low == "wrap-reverse") { st.Set("_NodeWrap", PropVal.OfBool(true)); }
-            } else if (key == "flex-direction") {
-                st.Set("FlexDirection", PropVal.OfInt(low.StartsWith("row") ? 1 : (low.StartsWith("column") ? 2 : 0)));
-            } else if (key == "width") {
-                int pct = 0;
-                if (CssValues.ParsePct(val, out pct)) { st.Set("WidthPct", PropVal.OfInt(pct)); }
-                else {
-                    int px = 0;
-                    if (CssValues.ParsePx(val, out px)) { st.Set("WidthPx", PropVal.OfInt(px)); }
-                }
-            } else if (key == "min-width") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MinWidthPx", PropVal.OfInt(px)); }
-            } else if (key == "max-width") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MaxWidthPx", PropVal.OfInt(px)); }
-            } else if (key == "height") {
-                int pct = 0;
-                if (CssValues.ParsePct(val, out pct)) { st.Set("HeightPct", PropVal.OfInt(pct)); }
-                else {
-                    int px = 0;
-                    if (CssValues.ParsePx(val, out px)) { st.Set("_NodeFixedHeight", PropVal.OfInt(px)); }
-                }
-            } else if (key == "min-height") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MinHeightPx", PropVal.OfInt(px)); }
-            } else if (key == "max-height") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MaxHeightPx", PropVal.OfInt(px)); }
-            } else if (key == "padding") {
-                int t = 0; int r = 0; int b = 0; int l = 0;
-                if (CssValues.ParseBox4(val, out t, out r, out b, out l)) {
-                    st.Set("PadTop", PropVal.OfInt(t));
-                    st.Set("PadRight", PropVal.OfInt(r));
-                    st.Set("PadBottom", PropVal.OfInt(b));
-                    st.Set("PadLeft", PropVal.OfInt(l));
-                    int mx = t; if (r > mx) { mx = r; } if (b > mx) { mx = b; } if (l > mx) { mx = l; }
-                    st.Set("_NodePadding", PropVal.OfInt(mx));
-                }
-            } else if (key == "padding-top") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadTop", PropVal.OfInt(px)); }
-            } else if (key == "padding-right") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadRight", PropVal.OfInt(px)); }
-            } else if (key == "padding-bottom") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadBottom", PropVal.OfInt(px)); }
-            } else if (key == "padding-left") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PadLeft", PropVal.OfInt(px)); }
-            } else if (key == "gap") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("_NodeGap", PropVal.OfInt(px)); }
-            } else if (key == "row-gap") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("RowGap", PropVal.OfInt(px)); }
-            } else if (key == "column-gap") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("ColGap", PropVal.OfInt(px)); }
-            } else if (key == "flex") {
-                if (low == "none") {
-                    st.Set("_NodeFlex", PropVal.OfInt(0));
-                    st.Set("NoShrink", PropVal.OfBool(true));
-                } else if (low == "auto") {
-                    st.Set("_NodeFlex", PropVal.OfInt(1));
-                } else if (low == "initial") {
-                    st.Set("_NodeFlex", PropVal.OfInt(0));
-                    st.Set("NoShrink", PropVal.OfBool(false));
-                } else {
-                    List<string> ftoks = CssValues.SplitWhitespace(val);
-                    if (ftoks.Count >= 1) {
-                        int fg = 0; if (CssValues.ParsePx(ftoks[0], out fg)) { st.Set("_NodeFlex", PropVal.OfInt(fg)); }
-                    }
-                    if (ftoks.Count >= 2) {
-                        int fs = 1; if (CssValues.TryParseInt(ftoks[1], out fs)) { st.Set("NoShrink", PropVal.OfBool(fs == 0)); }
-                    }
-                    if (ftoks.Count >= 3) {
-                        int bpct = 0; int bpx = 0;
-                        if (CssValues.ParsePct(ftoks[2], out bpct) && bpct > 0) { st.Set("WidthPct", PropVal.OfInt(bpct)); }
-                        else if (CssValues.ParsePx(ftoks[2], out bpx) && bpx > 0) { st.Set("WidthPx", PropVal.OfInt(bpx)); }
-                    }
-                }
-            } else if (key == "flex-grow") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("_NodeFlex", PropVal.OfInt(px)); }
-            } else if (key == "flex-shrink") {
-                int sh = 1;
-                if (CssValues.TryParseInt(val, out sh)) {
-                    st.Set("NoShrink", PropVal.OfBool(sh == 0));
-                }
-            } else if (key == "flex-basis") {
-                int bpct = 0; int bpx = 0;
-                if (CssValues.ParsePct(val, out bpct) && bpct > 0) { st.Set("WidthPct", PropVal.OfInt(bpct)); }
-                else if (CssValues.ParsePx(val, out bpx) && bpx > 0) { st.Set("WidthPx", PropVal.OfInt(bpx)); }
-            } else if (key == "grid-template-columns") {
-                st.Set("GridTemplateCols", PropVal.OfString(val.Trim()));
-                int rIdx = low.IndexOf("repeat(");
-                if (rIdx >= 0) {
-                    int px = 0;
-                    if (CssValues.ParsePx(val.Substring(rIdx + 7, val.Length - rIdx - 7), out px)) {
-                        st.Set("_NodeColumns", PropVal.OfString(Convert.ToString(px)));
-                    }
-                } else {
-                    List<string> ws = CssValues.SplitWhitespace(val);
-                    if (ws.Count > 0) { st.Set("_NodeColumns", PropVal.OfString(Convert.ToString(ws.Count))); }
-                }
-            } else if (key == "grid-column") {
-                int spIdx = low.IndexOf("span");
-                if (spIdx >= 0) {
-                    int spN = 1;
-                    if (CssValues.ParsePx(low.Substring(spIdx + 4, low.Length - spIdx - 4), out spN) && spN > 1) {
-                        st.Set("GridColSpan", PropVal.OfInt(spN));
-                    }
-                }
-            } else if (key == "justify-content") {
-                int jv = low.Contains("center") ? 1 : (low.Contains("end") ? 2 : (low.Contains("between") ? 3 : (low.Contains("around") ? 4 : 0)));
-                st.Set("JustifyContent", PropVal.OfInt(jv));
-            } else if (key == "align-items") {
-                int av = low.Contains("stretch") ? 4 : (low.Contains("start") ? 1 : (low.Contains("center") ? 2 : (low.Contains("end") ? 3 : 0)));
-                st.Set("AlignItems", PropVal.OfInt(av));
-            } else if (key == "position") {
-                int pv = low == "relative" ? 1 : ((low == "absolute" || low == "fixed") ? 2 : 0);
-                st.Set("PosMode", PropVal.OfInt(pv));
-            } else if (key == "top") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosTop", PropVal.OfInt(px)); }
-            } else if (key == "right") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosRight", PropVal.OfInt(px)); st.Set("HasPosRight", PropVal.OfBool(true)); }
-            } else if (key == "bottom") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosBottom", PropVal.OfInt(px)); st.Set("HasPosBottom", PropVal.OfBool(true)); }
-            } else if (key == "left") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("PosLeft", PropVal.OfInt(px)); }
-            } else if (key == "z-index") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("ZIndex", PropVal.OfInt(px)); }
-            } else if (key == "transform") {
-                int tr = val.IndexOf("translate(");
-                if (tr >= 0) {
-                    int rp = val.IndexOf(')', tr + 10);
-                    if (rp > tr) {
-                        string inner = val.Substring(tr + 10, rp - tr - 10);
-                        int comma = inner.IndexOf(',');
-                        int ox = 0; int oy = 0;
-                        if (comma >= 0) {
-                            if (CssValues.ParsePx(inner.Substring(0, comma), out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
-                            if (CssValues.ParsePx(inner.Substring(comma + 1, inner.Length - comma - 1), out oy)) { st.Set("OffsetY", PropVal.OfInt(oy)); }
-                        } else {
-                            if (CssValues.ParsePx(inner, out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
-                            st.Set("OffsetY", PropVal.OfInt(0));
-                        }
-                    }
-                }
-                int tx = val.IndexOf("translateX(");
-                if (tx >= 0) {
-                    int rp = val.IndexOf(')', tx + 11);
-                    int ox = 0;
-                    if (rp > tx && CssValues.ParsePx(val.Substring(tx + 11, rp - tx - 11), out ox)) { st.Set("OffsetX", PropVal.OfInt(ox)); }
-                }
-                int ty = val.IndexOf("translateY(");
-                if (ty >= 0) {
-                    int rp = val.IndexOf(')', ty + 11);
-                    int oy = 0;
-                    if (rp > ty && CssValues.ParsePx(val.Substring(ty + 11, rp - ty - 11), out oy)) { st.Set("OffsetY", PropVal.OfInt(oy)); }
-                }
-            } else if (key == "margin") {
-                int t = 0; int r = 0; int b = 0; int l = 0;
-                if (CssValues.ParseBox4(val, out t, out r, out b, out l)) {
-                    st.Set("MarginTop", PropVal.OfInt(t));
-                    st.Set("MarginRight", PropVal.OfInt(r));
-                    st.Set("MarginBottom", PropVal.OfInt(b));
-                    st.Set("MarginLeft", PropVal.OfInt(l));
-                }
-            } else if (key == "margin-top") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginTop", PropVal.OfInt(px)); }
-            } else if (key == "margin-right") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginRight", PropVal.OfInt(px)); }
-            } else if (key == "margin-bottom") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginBottom", PropVal.OfInt(px)); }
-            } else if (key == "margin-left") {
-                int px = 0; if (CssValues.ParsePx(val, out px)) { st.Set("MarginLeft", PropVal.OfInt(px)); }
-            } else if (key == "backdrop-filter" || key == "--backdrop-blur") {
-                int px = 0;
-                if (low != "none") { CssValues.ParsePx(val, out px); }
-                st.Set("BackdropBlur", PropVal.OfInt(px));
-            } else if (key == "box-shadow" || key == "--box-shadow") {
-                if (low == "none") {
-                    st.Set("ShadowBlur", PropVal.OfInt(0));
-                    st.Set("ShadowOffsetY", PropVal.OfInt(0));
-                    st.Set("ShadowColor", PropVal.OfColor(0));
-                } else {
-                    List<int> nums = CssValues.FindPxInts(val);
-                    List<int> cols = CssValues.FindColorTokens(val);
-                    if (nums.Count >= 3) {
-                        st.Set("ShadowOffsetY", PropVal.OfInt(nums[1]));
-                        st.Set("ShadowBlur", PropVal.OfInt(nums[2]));
-                    }
-                    if (cols.Count > 0) { st.Set("ShadowColor", PropVal.OfColor(cols[0])); }
-                }
-            } else if (key == "--flow-border") {
-                ParseFlowBorder(st, val);
-            } else if (key == "transition") {
-                int ms = 0;
-                if (CssValues.FindMsInt(val, out ms)) { st.Set("TransitionMs", PropVal.OfInt(ms)); }
-            } else if (key == "animation") {
-                List<string> toks = CssValues.SplitWhitespace(val);
-                int timeCount = 0;
-                int flags = 0;
-                string animName = "";
-                for (int ti = 0; ti < toks.Count; ti = ti + 1) {
-                    string tk = toks[ti];
-                    string tlow = tk.ToLower();
-                    int dms = 0;
-                    if (CssValues.ParseDurationMs(tlow, out dms)) {
-                        if (timeCount == 0) { st.Set("AnimDurationMs", PropVal.OfInt(dms)); }
-                        else if (timeCount == 1) { st.Set("AnimDelayMs", PropVal.OfInt(dms)); }
-                        timeCount = timeCount + 1;
-                    } else if (tlow == "infinite") {
-                        flags = flags | 1;
-                    } else if (tlow == "alternate") {
-                        flags = flags | 2;
-                    } else if (tlow == "alternate-reverse") {
-                        flags = flags | 6;
-                    } else if (tlow == "reverse") {
-                        flags = flags | 4;
-                    } else if (tlow == "forwards" || tlow == "both") {
-                        flags = flags | 8;
-                    } else if (tlow == "spring-snappy") {
-                        st.Set("AnimCurve", PropVal.OfInt(2));
-                    } else if (tlow == "spring") {
-                        st.Set("AnimCurve", PropVal.OfInt(1));
-                    } else if (tlow == "linear") {
-                        st.Set("AnimCurve", PropVal.OfInt(3));
-                    } else if (tlow == "ease-in-out") {
-                        st.Set("AnimCurve", PropVal.OfInt(4));
-                    } else if (tlow == "ease" || tlow == "ease-out" || tlow == "ease-in") {
-                        st.Set("AnimCurve", PropVal.OfInt(0));
-                    } else if (tlow != "normal" && tlow != "none" && tlow != "running" && tlow != "paused" && tlow != "backwards" && animName.Length == 0) {
-                        animName = tk;
-                    }
-                }
-                if (animName.Length > 0) { st.Set("_AnimName", PropVal.OfString(animName)); }
-                if (flags != 0) { st.Set("AnimFlags", PropVal.OfInt(flags)); }
-            } else if (key == "animation-name") {
-                if (low != "none") { st.Set("_AnimName", PropVal.OfString(val.Trim())); }
-            } else if (key == "animation-duration") {
-                int dms = 0;
-                if (CssValues.ParseDurationMs(val, out dms)) { st.Set("AnimDurationMs", PropVal.OfInt(dms)); }
-            } else if (key == "animation-delay") {
-                int dms = 0;
-                if (CssValues.ParseDurationMs(val, out dms)) { st.Set("AnimDelayMs", PropVal.OfInt(dms)); }
-            } else if (key == "animation-timing-function") {
-                if (low.Contains("spring-snappy")) { st.Set("AnimCurve", PropVal.OfInt(2)); }
-                else if (low.Contains("spring")) { st.Set("AnimCurve", PropVal.OfInt(1)); }
-                else if (low.Contains("linear")) { st.Set("AnimCurve", PropVal.OfInt(3)); }
-                else if (low.Contains("ease-in-out")) { st.Set("AnimCurve", PropVal.OfInt(4)); }
-                else { st.Set("AnimCurve", PropVal.OfInt(0)); }
-            } else if (key == "animation-iteration-count") {
-                if (low == "infinite") {
-                    PropVal? curF = st.Get("AnimFlags");
-                    int fl = (curF != null ? curF.IntVal : 0) | 1;
-                    st.Set("AnimFlags", PropVal.OfInt(fl));
-                }
-            } else if (key == "animation-direction") {
-                PropVal? curF = st.Get("AnimFlags");
-                int fl = curF != null ? curF.IntVal : 0;
-                if (low == "alternate") { fl = fl | 2; }
-                else if (low == "reverse") { fl = fl | 4; }
-                else if (low == "alternate-reverse") { fl = fl | 6; }
-                if (fl != 0) { st.Set("AnimFlags", PropVal.OfInt(fl)); }
-            } else if (key == "animation-fill-mode") {
-                if (low == "forwards" || low == "both") {
-                    PropVal? curF = st.Get("AnimFlags");
-                    int fl = (curF != null ? curF.IntVal : 0) | 8;
-                    st.Set("AnimFlags", PropVal.OfInt(fl));
-                }
-            }
+            if (CssProperties.ApplyColorAndBorderDecl(st, key, raw, val, cssVars)) { continue; }
+            if (CssProperties.ApplyTypographyDecl(st, key, val, low)) { continue; }
+            if (CssProperties.ApplyLayoutAndBoxDecl(st, key, val, low)) { continue; }
+            if (CssProperties.ApplyFlexGridPosDecl(st, key, val, low)) { continue; }
+            CssProperties.ApplyEffectAndAnimDecl(st, key, val, low);
         }
         return st;
     }

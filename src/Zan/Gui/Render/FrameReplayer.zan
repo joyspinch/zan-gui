@@ -92,8 +92,8 @@ public static class FrameReplayer {
             int by = tip.Y + (int)((1.0 - tipVis) * (double)tip.Lift);
             int bw = tip.W;
             int bh = tip.H;
-            int tr = 7 * s / 100;
-            backend.DrawDropShadow(bx, by, bw, bh, tr, 10 * s / 100, 3 * s / 100, NodeStyle.ApplyOpacity(pkt.Theme.ShadowColor, tipOp));
+            int tr = PixelGrid.Scale(7, s);
+            backend.DrawDropShadow(bx, by, bw, bh, tr, PixelGrid.Scale(10, s), PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(pkt.Theme.ShadowColor, tipOp));
             if (pkt.Theme.BackdropBlur > 0) {
                 backend.BlurRoundRect(bx, by, bw, bh, tr, pkt.Theme.BackdropBlur * s * tipOp / 25500);
             }
@@ -229,23 +229,9 @@ public static class FrameReplayer {
                 continue;
             }
             if (cmd.Kind == DrawCmdKind.KeyframeGroup) {
-                int fromX = cmd.Color & 0xFFFF; if (fromX >= 32768) { fromX = fromX - 65536; }
-                int toX = (cmd.Color >> 16) & 0xFFFF; if (toX >= 32768) { toX = toX - 65536; }
-                int fromY = cmd.HoverColor & 0xFFFF; if (fromY >= 32768) { fromY = fromY - 65536; }
-                int toY = (cmd.HoverColor >> 16) & 0xFFFF; if (toY >= 32768) { toY = toY - 65536; }
-                int fromA = cmd.ActiveColor & 0xFF;
-                int toA = (cmd.ActiveColor >> 8) & 0xFF;
-                int curve = (cmd.ActiveColor >> 16) & 0x0F;
-                int flags = (cmd.ActiveColor >> 24) & 0xFF;
-                double e = anim.EvalKeyframe(cmd.SlotId, cmd.AnimDurationMs, cmd.ItemIndex, curve, flags, tickMs);
-                int kfOx = fromX + (int)((double)(toX - fromX) * e);
-                int kfOy = fromY + (int)((double)(toY - fromY) * e);
-                int kfA = fromA + (int)((double)(toA - fromA) * e);
-                if (kfA < 0) { kfA = 0; } else if (kfA > 255) { kfA = 255; }
-                int childOp = opacity * kfA / 255;
-                if (childOp > 0) {
-                    FrameReplayer.DrawRange(backend, pkt, anim, commands, j + 1, j + 1 + cmd.W, hoverSlot, hoverItem, pressSlot, pressItem, mouseX, mouseY, tickMs, ox + kfOx, oy + kfOy, childOp, useDirty, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
-                }
+                FrameReplayer.DrawKeyframeGroup(backend, pkt, anim, commands, j, cmd,
+                    hoverSlot, hoverItem, pressSlot, pressItem, mouseX, mouseY, tickMs, ox, oy, opacity,
+                    useDirty, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
                 j = j + cmd.W;
                 continue;
             }
@@ -270,213 +256,251 @@ public static class FrameReplayer {
             if (cmd.Kind == DrawCmdKind.FillRect) {
                 backend.FillRect(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Color);
             } else if (cmd.Kind == DrawCmdKind.FillRoundRect) {
-                int dx = cmd.X;
-                int dw = cmd.W;
-                int col = cmd.Color;
-                int end = cmd.GradientEnd;
-                if (cmd.Hoverable && cmd.SlotId >= 0) {
-                    bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
-                    bool pressed = hovered && cmd.SlotId == pressSlot && cmd.ItemIndex == pressItem;
-                    int targetCol = (pressed && cmd.ActiveColor != 0) ? cmd.ActiveColor : (hovered ? cmd.HoverColor : cmd.Color);
-                    long cKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
-                    int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
-                    // 按下快速响应，释放按原时长回落。背景、边框和文字保持对齐。
-                    int pressMs = pkt.Theme.PressDurationMs > 0 ? pkt.Theme.PressDurationMs : dur / 2;
-                    if (pressMs > dur) { pressMs = dur; }
-                    col = anim.SampleColor(cKey, targetCol, pressed ? pressMs : dur, tickMs);
-                    // 渐变两端独立补间，悬停和按下时收敛到指定的状态色。
-                    if (cmd.GradientEnd != 0) {
-                        long endKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 14);
-                        end = anim.SampleColor(endKey, hovered ? targetCol : end, pressed ? pressMs : dur, tickMs);
-                        if (opacity < 255) { end = NodeStyle.ApplyOpacity(end, opacity); }
-                    }
-                    if (opacity < 255) { col = NodeStyle.ApplyOpacity(col, opacity); }
-                }
-                if (cmd.AnimProp == 1 && cmd.SlotId >= 0) {
-                    long xKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 1);
-                    dx = (int)anim.SampleFloat(xKey, (double)cmd.X, cmd.AnimDurationMs, tickMs, cmd.Spring);
-                } else if (cmd.AnimProp == 2 && cmd.SlotId >= 0) {
-                    long wKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 2);
-                    dw = (int)anim.SampleFloat(wKey, (double)cmd.W, cmd.AnimDurationMs, tickMs, cmd.Spring);
-                }
-                if (cmd.GradientEnd != 0 && end != col && dw > 0) {
-                    backend.FillLinearGradient(dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, col, end, cmd.Centered);
-                } else if (col != 0 && dw > 0) {
-                    backend.FillRoundRect(dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, col);
-                }
-                if (cmd.Hoverable && cmd.InteractiveRim && dw > 4 && cmd.H > 4) {
-                    bool over = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
-                    bool down = over && cmd.SlotId == pressSlot && cmd.ItemIndex == pressItem;
-                    int rim = down ? pkt.Theme.BtnRimActive : (over ? pkt.Theme.BtnRimHover : 0);
-                    int ms = down ? pkt.Theme.PressDurationMs : pkt.Theme.TransitionMs;
-                    if (cmd.Color != 0 && (pkt.Theme.GlazeLight != 0 || pkt.Theme.GlazeShade != 0)) {
-                        double t = anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 13), down ? 1.0 : 0.0, ms, tickMs, false);
-                        int light = NodeStyle.ApplyOpacity(pkt.Theme.GlazeLight, opacity);
-                        int shade = NodeStyle.ApplyOpacity(pkt.Theme.GlazeShade, opacity);
-                        FrameReplayer.DrawGlaze(backend, dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, s,
-                            AnimEngine.LerpColor(light, shade, t), AnimEngine.LerpColor(shade, light, t));
-                    }
-                    int edge = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 12), rim, ms, tickMs);
-                    if (edge != 0) {
-                        backend.DrawRoundRectBorder(dx + ox + 1, cmd.Y + 1, dw - 2, cmd.H - 2,
-                            cmd.Radius > 1 ? cmd.Radius - 1 : 0, NodeStyle.ApplyOpacity(edge, opacity));
-                        if (over && pkt.Theme.BtnGlint != 0) {
-                            int glint = NodeStyle.ApplyOpacity(pkt.Theme.BtnGlint, opacity);
-                            FrameReplayer.DrawGlint(backend, dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, mouseX, s, glint, down);
-                        }
-                    }
-                }
+                FrameReplayer.DrawFillRoundRect(backend, pkt, anim, cmd, s, hoverSlot, hoverItem, pressSlot, pressItem, mouseX, tickMs, ox, opacity);
             } else if (cmd.Kind == DrawCmdKind.DropShadow) {
-                if (cmd.Hoverable && cmd.SlotId >= 0) {
-                    bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
-                    int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
-                    int shCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 17), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
-                    int shBlur = PixelGrid.Round(anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 18), hovered ? (double)cmd.ActiveColor : (double)cmd.FontSize, dur, tickMs, false));
-                    int targetY = hovered ? cmd.HoverShadowOffsetY : cmd.GradientEnd;
-                    int offsetY = PixelGrid.Round(anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 19), (double)targetY, dur, tickMs, false));
-                    if (opacity < 255) { shCol = NodeStyle.ApplyOpacity(shCol, opacity); }
-                    if (shBlur > 0 && shCol != 0) {
-                        backend.DrawDropShadow(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, shBlur, offsetY, shCol);
-                    }
-                } else {
-                    backend.DrawDropShadow(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.FontSize, cmd.ItemIndex, cmd.Color);
-                }
-            } else if (cmd.Kind == DrawCmdKind.LinearGradient) {
-                int gw = cmd.W;
-                if (cmd.AnimProp == 2 && cmd.SlotId >= 0) {
-                    long wKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 2);
-                    gw = (int)anim.SampleFloat(wKey, (double)cmd.W, cmd.AnimDurationMs, tickMs, cmd.Spring);
-                }
-                if (gw > 0) {
-                    if ((cmd.FontSize > 0 || cmd.ActiveColor != 0) && backend is CpuRenderBackend) {
-                        CpuRenderBackend cpu = (CpuRenderBackend)backend;
-                        int deg = cmd.FontSize > 0 ? (cmd.FontSize - 1) : (cmd.Centered ? 90 : 180);
-                        cpu.FillLinearGradientEx(cmd.X, cmd.Y, gw, cmd.H, cmd.Radius, cmd.Color, cmd.ActiveColor, cmd.HoverColor, deg);
-                    } else {
-                        backend.FillLinearGradient(cmd.X, cmd.Y, gw, cmd.H, cmd.Radius, cmd.Color, cmd.HoverColor, cmd.Centered);
-                    }
-                }
-            } else if (cmd.Kind == DrawCmdKind.Glaze) {
-                FrameReplayer.DrawGlaze(backend, cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, s, cmd.Color, cmd.HoverColor);
-            } else if (cmd.Kind == DrawCmdKind.BorderRoundRect) {
-                int bCol = cmd.Color;
-                if (cmd.Hoverable && cmd.SlotId >= 0) {
-                    bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
-                    int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
-                    bCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 15), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
-                    if (opacity < 255) { bCol = NodeStyle.ApplyOpacity(bCol, opacity); }
-                }
-                if (bCol != 0) {
-                    backend.DrawRoundRectBorder(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, bCol);
-                }
-            } else if (cmd.Kind == DrawCmdKind.FlowBorder) {
-                long period = cmd.AnimDurationMs > 0 ? (long)cmd.AnimDurationMs : 3200L;
-                double phase = cmd.FlowMoves(pkt.AnimatedBackdrop) ? (double)(tickMs % period) / (double)period * 6.283185307 : 0.0;
-                backend.DrawFlowBorder(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.Color, cmd.HoverColor, phase);
-            } else if (cmd.Kind == DrawCmdKind.BackdropBlur) {
-                backend.BlurRoundRect(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.FontSize * opacity / 255);
-            } else if (cmd.Kind == DrawCmdKind.Spotlight) {
-                backend.DrawSpotlight(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, mouseX, mouseY, cmd.FontSize, cmd.Color);
-            } else if (cmd.Kind == DrawCmdKind.FillCircle) {
-                int cx = cmd.X;
-                if (cmd.AnimProp > 0 && cmd.SlotId >= 0) {
-                    long k = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
-                    cx = (int)anim.SampleFloat(k, (double)cmd.X, cmd.AnimDurationMs, tickMs, cmd.Spring);
-                }
-                int radC = cmd.Radius;
-                int colC = cmd.Color;
-                if (cmd.Hoverable && cmd.SlotId >= 0 && cmd.FontSize > 0) {
-                    bool over = cmd.SlotId == hoverSlot;
-                    bool down = cmd.SlotId == pressSlot;
-                    double targetExp = down ? (double)(cmd.FontSize + 2 * s / 100) : (over ? (double)cmd.FontSize : 0.0);
-                    double exp = anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 14), targetExp, 120, tickMs, false);
-                    radC = radC + (int)exp;
-                    if (opacity < 255) { colC = NodeStyle.ApplyOpacity(colC, opacity); }
-                }
-                if (radC > 0) {
-                    backend.FillCircle(cx + ox, cmd.Y, radC, colC);
-                }
-            } else if (cmd.Kind == DrawCmdKind.DrawText) {
-                int tCol = cmd.Color;
-                if (cmd.Hoverable && cmd.SlotId >= 0 && cmd.HoverColor != 0) {
-                    bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
-                    int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
-                    tCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 16), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
-                    if (opacity < 255) { tCol = NodeStyle.ApplyOpacity(tCol, opacity); }
-                }
-                if (cmd.AnimProp == 1) {
-                    long key = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
-                    int left = anim.CurrentX(key, cmd.X - ox) + ox;
-                    if (left >= cmd.X + cmd.W || left + cmd.W <= cmd.X) { continue; }
-                    backend.SetClip(left, cmd.Y, cmd.W, cmd.H);
-                }
-                backend.DrawText(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Text, tCol, cmd.FontSize, cmd.Bold, cmd.Centered);
-                if (cmd.AnimProp == 1) { backend.ResetClip(); }
-            } else if (cmd.Kind == DrawCmdKind.SetClip) {
-                backend.SetClip(cmd.X, cmd.Y, cmd.W, cmd.H);
-            } else if (cmd.Kind == DrawCmdKind.ResetClip) {
-                backend.ResetClip();
-            } else if (cmd.Kind == DrawCmdKind.PulseDot) {
-                double phase = (double)(tickMs % 1600L) / 1600.0 * 6.283185;
-                int dotR = (int)((5.0 + Math.Sin(phase) * 2.5) * (double)s / 100.0);
-                backend.FillCircle(cmd.X + 10 * s / 100, cmd.Y + cmd.H / 2, dotR, cmd.Color);
-            } else if (cmd.Kind == DrawCmdKind.Spinner) {
-                double phase = (double)(tickMs % 900L) / 900.0 * 6.283185307;
-                backend.DrawSpinner(cmd.X, cmd.Y, cmd.Radius, cmd.FontSize, cmd.Color, phase);
-            } else if (cmd.Kind == DrawCmdKind.Caret) {
-                int tw = cmd.Text != "" ? PlatformHost.MeasureTextWidth(cmd.Text, cmd.FontSize, cmd.Bold) : 0;
-                int cx = cmd.X + tw + 2;
-                int caretH = 18 * s / 100;
-                int cy = cmd.Y + (cmd.H - caretH) / 2;
-                PlatformHost.ImeCaretX = cx;
-                PlatformHost.ImeCaretY = cy;
-                PlatformHost.ImeCaretH = caretH;
-                if ((tickMs / 500L) % 2L == 0L) {
-                    if (cx < cmd.X + cmd.W) {
-                        int caretW = s >= 150 ? 2 : 1;
-                        backend.FillRect(cx, cy, caretW, caretH, cmd.Color);
-                    }
-                }
+                FrameReplayer.DrawDropShadowCmd(backend, pkt, anim, cmd, hoverSlot, hoverItem, tickMs, opacity);
             } else if (cmd.Kind == DrawCmdKind.TileImage) {
-                ImageData? tile = cmd.Image;
-                if (tile != null && opacity == 255 && cmd.TilePitch > 0 && tile.Width > 0 && tile.Height > 0) {
-                    int tw = tile.Width * (int)cmd.TilePitch;
-                    int th = tile.Height * (int)cmd.TilePitch;
-                    int x0 = useDirty ? dirtyX0 : 0;
-                    int y0 = useDirty ? dirtyY0 : 0;
-                    int x1 = Math.Min(cmd.X + cmd.W, useDirty ? dirtyX1 : pkt.WidthPx);
-                    int y1 = Math.Min(cmd.Y + cmd.H, useDirty ? dirtyY1 : pkt.HeightPx);
-                    // 以原始图像位置为锚点，脏区裁剪不能改变纹理相位。
-                    int left = cmd.X + Math.Max(0, x0 - cmd.X) / tw * tw;
-                    int top = cmd.Y + Math.Max(0, y0 - cmd.Y) / th * th;
-                    backend.SetClip(cmd.X, cmd.Y, cmd.W, cmd.H);
-                    for (int y = top; y < y1; y = y + th) {
-                        for (int x = left; x < x1; x = x + tw) {
-                            backend.DrawImage(x, y, tw, th, tile);
-                        }
-                    }
-                    backend.ResetClip();
-                }
-            } else if (cmd.Kind == DrawCmdKind.DrawImage) {
-                ImageData? img = cmd.Image;
-                if (img != null) {
-                    backend.DrawImage(cmd.X, cmd.Y, cmd.W, cmd.H, img);
-                }
-            } else if (cmd.Kind == DrawCmdKind.DrawLine) {
-                backend.DrawLine(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.Color);
-            } else if (cmd.Kind == DrawCmdKind.DrawPath) {
-                if (cmd.Hoverable && cmd.HoverColor != 0) {
-                    long key = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
-                    int fill = anim.CurrentColor(key, tickMs);
-                    cmd.Color = NodeStyle.ApplyOpacity(FrameReplayer.OnSurfaceFill(pkt.Theme, fill, cmd.Color, cmd.HoverColor), opacity);
-                } else if (cmd.Hoverable) {
-                    bool inRange = cmd.ItemIndex >= cmd.SlotId
-                        ? (hoverSlot >= cmd.SlotId && hoverSlot <= cmd.ItemIndex)
-                        : (hoverSlot == cmd.SlotId);
-                    if (!inRange) { continue; }
-                }
-                backend.DrawPath(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Text, cmd.Color, cmd.Bold, cmd.FontSize);
+                FrameReplayer.DrawTileImageCmd(backend, pkt, cmd, opacity, useDirty, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+            } else {
+                FrameReplayer.DrawPrimitiveCmd(backend, pkt, anim, cmd, s, hoverSlot, hoverItem, pressSlot, mouseX, mouseY, tickMs, ox, opacity);
             }
+        }
+    }
+
+    private static void DrawKeyframeGroup(IRenderBackend backend, FramePacket pkt, AnimEngine anim, List<DrawCmd> commands, int j, DrawCmd cmd,
+        int hoverSlot, int hoverItem, int pressSlot, int pressItem, int mouseX, int mouseY, long tickMs, int ox, int oy, int opacity,
+        bool useDirty, int dirtyX0, int dirtyY0, int dirtyX1, int dirtyY1) {
+        int fromX = cmd.Color & 0xFFFF; if (fromX >= 32768) { fromX = fromX - 65536; }
+        int toX = (cmd.Color >> 16) & 0xFFFF; if (toX >= 32768) { toX = toX - 65536; }
+        int fromY = cmd.HoverColor & 0xFFFF; if (fromY >= 32768) { fromY = fromY - 65536; }
+        int toY = (cmd.HoverColor >> 16) & 0xFFFF; if (toY >= 32768) { toY = toY - 65536; }
+        int fromA = cmd.ActiveColor & 0xFF;
+        int toA = (cmd.ActiveColor >> 8) & 0xFF;
+        int curve = (cmd.ActiveColor >> 16) & 0x0F;
+        int flags = (cmd.ActiveColor >> 24) & 0xFF;
+        double e = anim.EvalKeyframe(cmd.SlotId, cmd.AnimDurationMs, cmd.ItemIndex, curve, flags, tickMs);
+        int kfOx = fromX + (int)((double)(toX - fromX) * e);
+        int kfOy = fromY + (int)((double)(toY - fromY) * e);
+        int kfA = fromA + (int)((double)(toA - fromA) * e);
+        if (kfA < 0) { kfA = 0; } else if (kfA > 255) { kfA = 255; }
+        int childOp = opacity * kfA / 255;
+        if (childOp > 0) {
+            FrameReplayer.DrawRange(backend, pkt, anim, commands, j + 1, j + 1 + cmd.W,
+                hoverSlot, hoverItem, pressSlot, pressItem, mouseX, mouseY, tickMs, ox + kfOx, oy + kfOy, childOp,
+                useDirty, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+        }
+    }
+
+    private static void DrawFillRoundRect(IRenderBackend backend, FramePacket pkt, AnimEngine anim, DrawCmd cmd, int s,
+        int hoverSlot, int hoverItem, int pressSlot, int pressItem, int mouseX, long tickMs, int ox, int opacity) {
+        int dx = cmd.X;
+        int dw = cmd.W;
+        int col = cmd.Color;
+        int end = cmd.GradientEnd;
+        if (cmd.Hoverable && cmd.SlotId >= 0) {
+            bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
+            bool pressed = hovered && cmd.SlotId == pressSlot && cmd.ItemIndex == pressItem;
+            int targetCol = (pressed && cmd.ActiveColor != 0) ? cmd.ActiveColor : (hovered ? cmd.HoverColor : cmd.Color);
+            long cKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
+            int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
+            // 按下快速响应，释放按原时长回落。背景、边框和文字保持对齐。
+            int pressMs = pkt.Theme.PressDurationMs > 0 ? pkt.Theme.PressDurationMs : dur / 2;
+            if (pressMs > dur) { pressMs = dur; }
+            col = anim.SampleColor(cKey, targetCol, pressed ? pressMs : dur, tickMs);
+            // 渐变两端独立补间，悬停和按下时收敛到指定的状态色。
+            if (cmd.GradientEnd != 0) {
+                long endKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 14);
+                end = anim.SampleColor(endKey, hovered ? targetCol : end, pressed ? pressMs : dur, tickMs);
+                if (opacity < 255) { end = NodeStyle.ApplyOpacity(end, opacity); }
+            }
+            if (opacity < 255) { col = NodeStyle.ApplyOpacity(col, opacity); }
+        }
+        if (cmd.AnimProp == 1 && cmd.SlotId >= 0) {
+            long xKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 1);
+            dx = (int)anim.SampleFloat(xKey, (double)cmd.X, cmd.AnimDurationMs, tickMs, cmd.Spring);
+        } else if (cmd.AnimProp == 2 && cmd.SlotId >= 0) {
+            long wKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 2);
+            dw = (int)anim.SampleFloat(wKey, (double)cmd.W, cmd.AnimDurationMs, tickMs, cmd.Spring);
+        }
+        if (cmd.GradientEnd != 0 && end != col && dw > 0) {
+            backend.FillLinearGradient(dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, col, end, cmd.Centered);
+        } else if (col != 0 && dw > 0) {
+            backend.FillRoundRect(dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, col);
+        }
+        if (cmd.Hoverable && cmd.InteractiveRim && dw > 4 && cmd.H > 4) {
+            bool over = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
+            bool down = over && cmd.SlotId == pressSlot && cmd.ItemIndex == pressItem;
+            int rim = down ? pkt.Theme.BtnRimActive : (over ? pkt.Theme.BtnRimHover : 0);
+            int ms = down ? pkt.Theme.PressDurationMs : pkt.Theme.TransitionMs;
+            if (cmd.Color != 0 && (pkt.Theme.GlazeLight != 0 || pkt.Theme.GlazeShade != 0)) {
+                double t = anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 13), down ? 1.0 : 0.0, ms, tickMs, false);
+                int light = NodeStyle.ApplyOpacity(pkt.Theme.GlazeLight, opacity);
+                int shade = NodeStyle.ApplyOpacity(pkt.Theme.GlazeShade, opacity);
+                FrameReplayer.DrawGlaze(backend, dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, s,
+                    AnimEngine.LerpColor(light, shade, t), AnimEngine.LerpColor(shade, light, t));
+            }
+            int edge = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 12), rim, ms, tickMs);
+            if (edge != 0) {
+                backend.DrawRoundRectBorder(dx + ox + 1, cmd.Y + 1, dw - 2, cmd.H - 2,
+                    cmd.Radius > 1 ? cmd.Radius - 1 : 0, NodeStyle.ApplyOpacity(edge, opacity));
+                if (over && pkt.Theme.BtnGlint != 0) {
+                    int glint = NodeStyle.ApplyOpacity(pkt.Theme.BtnGlint, opacity);
+                    FrameReplayer.DrawGlint(backend, dx + ox, cmd.Y, dw, cmd.H, cmd.Radius, mouseX, s, glint, down);
+                }
+            }
+        }
+    }
+
+    private static void DrawDropShadowCmd(IRenderBackend backend, FramePacket pkt, AnimEngine anim, DrawCmd cmd,
+        int hoverSlot, int hoverItem, long tickMs, int opacity) {
+        if (cmd.Hoverable && cmd.SlotId >= 0) {
+            bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
+            int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
+            int shCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 17), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
+            int shBlur = PixelGrid.Round(anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 18), hovered ? (double)cmd.ActiveColor : (double)cmd.FontSize, dur, tickMs, false));
+            int targetY = hovered ? cmd.HoverShadowOffsetY : cmd.GradientEnd;
+            int offsetY = PixelGrid.Round(anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 19), (double)targetY, dur, tickMs, false));
+            if (opacity < 255) { shCol = NodeStyle.ApplyOpacity(shCol, opacity); }
+            if (shBlur > 0 && shCol != 0) {
+                backend.DrawDropShadow(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, shBlur, offsetY, shCol);
+            }
+        } else {
+            backend.DrawDropShadow(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.FontSize, cmd.ItemIndex, cmd.Color);
+        }
+    }
+
+    private static void DrawTileImageCmd(IRenderBackend backend, FramePacket pkt, DrawCmd cmd, int opacity,
+        bool useDirty, int dirtyX0, int dirtyY0, int dirtyX1, int dirtyY1) {
+        ImageData? tile = cmd.Image;
+        if (tile == null || opacity != 255 || cmd.TilePitch <= 0 || tile.Width <= 0 || tile.Height <= 0) { return; }
+        int tw = tile.Width * (int)cmd.TilePitch;
+        int th = tile.Height * (int)cmd.TilePitch;
+        int x0 = useDirty ? dirtyX0 : 0;
+        int y0 = useDirty ? dirtyY0 : 0;
+        int x1 = Math.Min(cmd.X + cmd.W, useDirty ? dirtyX1 : pkt.WidthPx);
+        int y1 = Math.Min(cmd.Y + cmd.H, useDirty ? dirtyY1 : pkt.HeightPx);
+        // 以原始图像位置为锚点，脏区裁剪不能改变纹理相位。
+        int left = cmd.X + Math.Max(0, x0 - cmd.X) / tw * tw;
+        int top = cmd.Y + Math.Max(0, y0 - cmd.Y) / th * th;
+        backend.SetClip(cmd.X, cmd.Y, cmd.W, cmd.H);
+        for (int y = top; y < y1; y = y + th) {
+            for (int x = left; x < x1; x = x + tw) {
+                backend.DrawImage(x, y, tw, th, tile);
+            }
+        }
+        backend.ResetClip();
+    }
+
+    private static void DrawPrimitiveCmd(IRenderBackend backend, FramePacket pkt, AnimEngine anim, DrawCmd cmd, int s,
+        int hoverSlot, int hoverItem, int pressSlot, int mouseX, int mouseY, long tickMs, int ox, int opacity) {
+        if (cmd.Kind == DrawCmdKind.LinearGradient) {
+            int gw = cmd.W;
+            if (cmd.AnimProp == 2 && cmd.SlotId >= 0) {
+                long wKey = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 2);
+                gw = (int)anim.SampleFloat(wKey, (double)cmd.W, cmd.AnimDurationMs, tickMs, cmd.Spring);
+            }
+            if (gw > 0) {
+                if ((cmd.FontSize > 0 || cmd.ActiveColor != 0) && backend is CpuRenderBackend) {
+                    CpuRenderBackend cpu = (CpuRenderBackend)backend;
+                    int deg = cmd.FontSize > 0 ? (cmd.FontSize - 1) : (cmd.Centered ? 90 : 180);
+                    cpu.FillLinearGradientEx(cmd.X, cmd.Y, gw, cmd.H, cmd.Radius, cmd.Color, cmd.ActiveColor, cmd.HoverColor, deg);
+                } else {
+                    backend.FillLinearGradient(cmd.X, cmd.Y, gw, cmd.H, cmd.Radius, cmd.Color, cmd.HoverColor, cmd.Centered);
+                }
+            }
+        } else if (cmd.Kind == DrawCmdKind.Glaze) {
+            FrameReplayer.DrawGlaze(backend, cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, s, cmd.Color, cmd.HoverColor);
+        } else if (cmd.Kind == DrawCmdKind.BorderRoundRect) {
+            int bCol = cmd.Color;
+            if (cmd.Hoverable && cmd.SlotId >= 0) {
+                bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
+                int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
+                bCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 15), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
+                if (opacity < 255) { bCol = NodeStyle.ApplyOpacity(bCol, opacity); }
+            }
+            if (bCol != 0) { backend.DrawRoundRectBorder(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, bCol); }
+        } else if (cmd.Kind == DrawCmdKind.FlowBorder) {
+            long period = cmd.AnimDurationMs > 0 ? (long)cmd.AnimDurationMs : 3200L;
+            double phase = cmd.FlowMoves(pkt.AnimatedBackdrop) ? (double)(tickMs % period) / (double)period * 6.283185307 : 0.0;
+            backend.DrawFlowBorder(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.Color, cmd.HoverColor, phase);
+        } else if (cmd.Kind == DrawCmdKind.BackdropBlur) {
+            backend.BlurRoundRect(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.FontSize * opacity / 255);
+        } else if (cmd.Kind == DrawCmdKind.Spotlight) {
+            backend.DrawSpotlight(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, mouseX, mouseY, cmd.FontSize, cmd.Color);
+        } else if (cmd.Kind == DrawCmdKind.FillCircle) {
+            int cx = cmd.X;
+            if (cmd.AnimProp > 0 && cmd.SlotId >= 0) {
+                long k = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
+                cx = (int)anim.SampleFloat(k, (double)cmd.X, cmd.AnimDurationMs, tickMs, cmd.Spring);
+            }
+            int radC = cmd.Radius;
+            int colC = cmd.Color;
+            if (cmd.Hoverable && cmd.SlotId >= 0 && cmd.FontSize > 0) {
+                bool over = cmd.SlotId == hoverSlot;
+                bool down = cmd.SlotId == pressSlot;
+                double targetExp = down ? (double)(cmd.FontSize + PixelGrid.Scale(2, s)) : (over ? (double)cmd.FontSize : 0.0);
+                double exp = anim.SampleFloat(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 14), targetExp, 120, tickMs, false);
+                radC = radC + (int)exp;
+                if (opacity < 255) { colC = NodeStyle.ApplyOpacity(colC, opacity); }
+            }
+            if (radC > 0) { backend.FillCircle(cx + ox, cmd.Y, radC, colC); }
+        } else if (cmd.Kind == DrawCmdKind.DrawText) {
+            int tCol = cmd.Color;
+            if (cmd.Hoverable && cmd.SlotId >= 0 && cmd.HoverColor != 0) {
+                bool hovered = cmd.SlotId == hoverSlot && cmd.ItemIndex == hoverItem;
+                int dur = cmd.AnimDurationMs > 0 ? cmd.AnimDurationMs : (pkt.Theme.TransitionMs > 0 ? pkt.Theme.TransitionMs : 120);
+                tCol = anim.SampleColor(AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, 16), hovered ? cmd.HoverColor : cmd.Color, dur, tickMs);
+                if (opacity < 255) { tCol = NodeStyle.ApplyOpacity(tCol, opacity); }
+            }
+            if (cmd.AnimProp == 1) {
+                long key = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
+                int left = anim.CurrentX(key, cmd.X - ox) + ox;
+                if (left >= cmd.X + cmd.W || left + cmd.W <= cmd.X) { return; }
+                backend.SetClip(left, cmd.Y, cmd.W, cmd.H);
+            }
+            backend.DrawText(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Text, tCol, cmd.FontSize, cmd.Bold, cmd.Centered);
+            if (cmd.AnimProp == 1) { backend.ResetClip(); }
+        } else if (cmd.Kind == DrawCmdKind.SetClip) {
+            backend.SetClip(cmd.X, cmd.Y, cmd.W, cmd.H);
+        } else if (cmd.Kind == DrawCmdKind.ResetClip) {
+            backend.ResetClip();
+        } else if (cmd.Kind == DrawCmdKind.PulseDot) {
+            double phase = (double)(tickMs % 1600L) / 1600.0 * 6.283185;
+            int dotR = (int)((5.0 + Math.Sin(phase) * 2.5) * (double)s / 100.0);
+            backend.FillCircle(cmd.X + PixelGrid.Scale(10, s), cmd.Y + cmd.H / 2, dotR, cmd.Color);
+        } else if (cmd.Kind == DrawCmdKind.Spinner) {
+            double phase = (double)(tickMs % 900L) / 900.0 * 6.283185307;
+            backend.DrawSpinner(cmd.X, cmd.Y, cmd.Radius, cmd.FontSize, cmd.Color, phase);
+        } else if (cmd.Kind == DrawCmdKind.Caret) {
+            int tw = cmd.Text != "" ? PlatformHost.MeasureTextWidth(cmd.Text, cmd.FontSize, cmd.Bold) : 0;
+            int cx = cmd.X + tw + 2;
+            int caretH = PixelGrid.Scale(18, s);
+            int cy = cmd.Y + (cmd.H - caretH) / 2;
+            PlatformHost.ImeCaretX = cx;
+            PlatformHost.ImeCaretY = cy;
+            PlatformHost.ImeCaretH = caretH;
+            if ((tickMs / 500L) % 2L == 0L && cx < cmd.X + cmd.W) {
+                int caretW = s >= 150 ? 2 : 1;
+                backend.FillRect(cx, cy, caretW, caretH, cmd.Color);
+            }
+        } else if (cmd.Kind == DrawCmdKind.DrawImage) {
+            ImageData? img = cmd.Image;
+            if (img != null) { backend.DrawImage(cmd.X, cmd.Y, cmd.W, cmd.H, img); }
+        } else if (cmd.Kind == DrawCmdKind.DrawLine) {
+            backend.DrawLine(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Radius, cmd.Color);
+        } else if (cmd.Kind == DrawCmdKind.DrawPath) {
+            int pCol = cmd.Color;
+            if (cmd.Hoverable && cmd.HoverColor != 0) {
+                long key = AnimEngine.MakeKey(cmd.SlotId, cmd.ItemIndex, cmd.AnimProp);
+                int fill = anim.CurrentColor(key, tickMs);
+                pCol = NodeStyle.ApplyOpacity(FrameReplayer.OnSurfaceFill(pkt.Theme, fill, cmd.Color, cmd.HoverColor), opacity);
+            } else if (cmd.Hoverable) {
+                bool inRange = cmd.ItemIndex >= cmd.SlotId
+                    ? (hoverSlot >= cmd.SlotId && hoverSlot <= cmd.ItemIndex)
+                    : (hoverSlot == cmd.SlotId);
+                if (!inRange) { return; }
+            }
+            backend.DrawPath(cmd.X, cmd.Y, cmd.W, cmd.H, cmd.Text, pCol, cmd.Bold, cmd.FontSize);
         }
     }
 }
