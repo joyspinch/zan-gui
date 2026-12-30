@@ -31,6 +31,7 @@ internal class HeadlessTestDriver {
     internal int V10kCount;
     internal int LayerCountAfterOpen;
     internal int LayerCountAfterClose;
+    internal bool ModalBlocked;
     internal string EditUndoResult = "";
     internal int SvgIconCount;
     internal bool SvgIconsOk;
@@ -142,11 +143,10 @@ internal class HeadlessTestDriver {
                 mainWin.HandleFocusSlot(modalInput.SlotId);
                 mainWin.HandleTextInput("后台不应写入");
             }
-            bool modalBlocked = mainWin.DraftText == modalDraft;
+            this.ModalBlocked = modalInput != null && modalInput.SlotId >= 0 && mainWin.DraftText == modalDraft;
             mainWin.OnCloseModal();
             mainWin.OnCloseDrawer();
             mainWin.SyncAndPublish();
-            if (!modalBlocked) { this.EditUndoResult = "__modal_input_leak__"; }
 
             // 3. 桌面交互闭环：全控件 Tab 导航、文本选区/插入/撤销、剪贴板、文件框与 Layer 全弹层
             Node? editRoot = mainWin.RootNode;
@@ -304,19 +304,21 @@ internal class HeadlessTestDriver {
             this.Wave2Ok = screens.Count >= 1 && savedState && restoredState && hkFired && mainWin.MinWidth == 400 && mainWin.MaxWidth == 1920;
 
             // Wave 3: 水平滚动条、表格列宽拖拽、列表多选+拖拽重排、输入框双击选词/三击全选/拖拽选区
+            if (!mainWin.DrawerOpen) { mainWin.OnToggleDrawer(); }
+            mainWin.SyncAndPublish();
             Node? rootW3 = mainWin.RootNode;
             bool hScrollOk = false; bool colResizeOk = false; bool multiSelOk = false; bool reorderOk = false; bool wordSelOk = false;
             if (rootW3 != null) {
                 Node? tbl = GuiHeadlessTest.FindNodeByKind(rootW3, NodeKind.Table);
                 if (tbl != null && tbl.SlotId >= 0) {
-                    mainWin.HandleTableColResize(tbl.SlotId, 0, 260);
-                    colResizeOk = tbl.ColumnWidths.Count > 0 && tbl.ColumnWidths[0] > 0;
-                    tbl.ContentWidthPx = tbl.W + 400;
-                    tbl.ScrollMaxX = 400;
-                    tbl.ScrollX = 0;
+                    mainWin.HandleTableColResize(tbl.SlotId, 0, 640);
+                    mainWin.SyncAndPublish();
+                    colResizeOk = tbl.W > 0 && tbl.ColumnWidths.Count > 0 && tbl.ColumnWidths[0] > 0;
                     mainWin.HandleHScroll(tbl.SlotId, -80);
-                    hScrollOk = tbl.ScrollX > 0;
+                    hScrollOk = tbl.ContentWidthPx > tbl.W && tbl.ScrollMaxX > 0 && tbl.ScrollX > 0;
                 }
+                mainWin.OnCloseDrawer();
+                mainWin.SyncAndPublish();
                 Node? lst = GuiHeadlessTest.FindNodeByKind(rootW3, NodeKind.List);
                 if (lst != null && lst.SlotId >= 0 && lst.Items.Count >= 3) {
                     lst.MultiSelect = true;
@@ -450,19 +452,28 @@ internal class HeadlessTestDriver {
         }
 
         mainWin.ApplyChildResult("Mock 子窗口 OK");
+        int synced = mock.NativeChildSyncCount;
         mainWin.Dispatch(() => {
-            // 让可见抽屉经历一帧，验证原生子视图挂载与关闭时解绑。
-            mainWin.OnToggleDrawer();
+            if (!mainWin.DrawerOpen) { mainWin.OnToggleDrawer(); }
             mainWin.SyncAndPublish();
-            Thread.Sleep(60);
+        });
+        waited = 0;
+        while (mock.NativeChildSyncCount <= synced && waited < 1000) {
+            Thread.Sleep(5);
+            waited += 5;
+        }
+        int detached = mock.NativeChildDetachCount;
+        mainWin.Dispatch(() => {
             mainWin.OnCloseDrawer();
-            mainWin.SyncAndPublish();
-            Thread.Sleep(60);
             mainWin.OnCloseModal();
             Layer.CloseAll(mainWin);
+            mainWin.SyncAndPublish();
         });
-        Thread.Sleep(40);
-
+        waited = 0;
+        while (mock.NativeChildDetachCount <= detached && waited < 1000) {
+            Thread.Sleep(5);
+            waited += 5;
+        }
         mainWin.Close();
     }
 }
@@ -511,6 +522,7 @@ public static class GuiHeadlessTest {
         if (!Phase2ExtTest.Run()) { return 1; }
         if (!CssLayoutRegressionTest.Run()) { return 1; }
         if (!ControlSpacingTest.Run()) { return 1; }
+        if (!FeedbackGeometryTest.Run()) { return 1; }
         if (!DataNavigationTest.Run()) { return 1; }
         if (!OverlayGeometryTest.Run()) { return 1; }
         if (!MenuAndFormTest.Run()) { return 1; }
@@ -528,6 +540,10 @@ public static class GuiHeadlessTest {
         WindowRuntime.Run(mainWin);
 
         bool ok = true;
+        if (!driver.ModalBlocked) {
+            Console.WriteLine("FAIL: modal did not isolate background editor");
+            ok = false;
+        }
         if (mock.CreatedCount != 3) {
             Console.WriteLine("FAIL: expected 3 created windows (1 main + 2 children), got " + mock.CreatedCount.ToString());
             ok = false;

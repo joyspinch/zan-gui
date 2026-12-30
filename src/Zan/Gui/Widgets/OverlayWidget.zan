@@ -72,22 +72,35 @@ internal static class OverlayWidget {
         }
         if (node.Kind == NodeKind.Toast) {
             if (node.Text == null || node.Text == "") { return true; }
-            int tw = pkt.WidthPx * 56 / 100;
-            int minTw = 220 * s / 100;
-            if (tw < minTw && pkt.WidthPx > minTw) { tw = minTw; }
-            int thPx = th.ResolveControlH("lg") * s / 100;
-            int tx = (pkt.WidthPx - tw) / 2;
-            int ty = pkt.HeightPx - thPx - 16 * s / 100;
-            int panel = overlayCtx.BeginPanel(node.SlotId, 0, th.PanelOffset * s / 100, false);
-            PanelSurface.EmitCssPanel(overlayCtx, tx, ty, tw, thPx, thPx / 2, th, s, 4, node.Style);
-            int inset = 12 * s / 100;
-            int fs = NodeStyle.ResolveFontPx(node.Style, th, 13, s);
-            int room = tw - inset * 2;
-            if (room > 0) {
-                string label = TypographyWidget.Ellipsize(node.Text, room, fs, true);
-                overlayCtx.DrawText(tx + inset, ty, room, thPx, label,
-                    NodeStyle.ResolveColor(node.Style, th.Text), fs, true, true);
+            int edge = 8 * s / 100;
+            int inset = ControlMetrics.Inset(node, false, s);
+            int right = ControlMetrics.Inset(node, true, s);
+            int fs = ControlMetrics.Font(node, th, s);
+            int lineH = fs + 7 * s / 100;
+            if (lineH < 1) { return true; }
+            int room = ControlMetrics.PopupWidth(360 * s / 100, pkt.WidthPx, s) - inset - right;
+            int count = (pkt.HeightPx - topInset - 4 * edge) / lineH;
+            if (room < fs || count < 1) { return true; }
+            bool truncated = false;
+            bool bold = NodeStyle.IsBold(node.Style, false);
+            List<string> lines = TextWrap.LimitedLines(node.Text, room, fs, bold, count < 3 ? count : 3, out truncated);
+            int textW = 96 * s / 100;
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                int measured = overlayCtx.MeasureText(lines[i], fs, bold);
+                if (textW < measured) { textW = measured; }
             }
+            if (textW > room) { textW = room; }
+            int tw = textW + inset + right;
+            int thPx = lines.Count * lineH + edge * 2;
+            int tx = (pkt.WidthPx - tw) / 2;
+            int ty = pkt.HeightPx - thPx - edge;
+            int panel = overlayCtx.BeginPanel(node.SlotId, 0, th.PanelOffset * s / 100, false);
+            PanelSurface.EmitCssPanel(overlayCtx, tx, ty, tw, thPx, 18 * s / 100, th, s, 4, node.Style);
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                overlayCtx.DrawText(tx + inset, ty + edge + i * lineH, textW, lineH, lines[i],
+                    NodeStyle.ResolveColor(node.Style, th.Text), fs, bold, true);
+            }
+            if (truncated) { FramePacket.AddTooltipTo(overlayHits, tx, ty, tw, thPx, node.Text); }
             overlayCtx.EndPanel(panel);
             return true;
         }
@@ -97,9 +110,12 @@ internal static class OverlayWidget {
             int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.ResolveBtnMs();
             int sz = (node.Size == "sm" ? 40 : (node.Size == "lg" ? 56 : 48)) * s / 100;
             int margin = 16 * s / 100;
+            int limit = pkt.WidthPx < pkt.HeightPx - topInset ? pkt.WidthPx : pkt.HeightPx - topInset;
+            if (margin > limit / 6) { margin = limit / 6; }
+            if (sz > limit - margin * 2) { sz = limit - margin * 2; }
+            if (sz < 16 * s / 100) { return true; }
             int fx = pkt.WidthPx - sz - margin;
             int fy = pkt.HeightPx - sz - margin;
-            if (fy < topInset + 12 * s / 100) { fy = topInset + 12 * s / 100; }
             overlayCtx.DropShadow(fx, fy, sz, sz, sz / 2, 14 * s / 100, 4 * s / 100, th.OverlayShadow);
             int bg = node.Disabled ? ((st != null && st.DisabledBg != 0) ? st.DisabledBg : th.BtnDisabled) : ((st != null && st.Bg != 0) ? st.Bg : (node.Variant == "secondary" ? th.Surface : th.Accent));
             int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : (node.Variant == "secondary" ? th.BtnHover : th.AccentHover);
@@ -114,7 +130,8 @@ internal static class OverlayWidget {
                 overlayCtx.BorderRoundRect(fx, fy, sz, sz, sz / 2, (st != null && st.BorderColor != 0) ? st.BorderColor : th.ControlBorder());
             }
             string ico = node.Icon != "" ? node.Icon : "plus";
-            int icoSz = 20 * s / 100;
+            int icoSz = ControlMetrics.Icon(node, s);
+            if (icoSz > sz - 12 * s / 100) { icoSz = sz - 12 * s / 100; }
             overlayCtx.DrawPath(fx + (sz - icoSz) / 2, fy + (sz - icoSz) / 2, icoSz, icoSz, ico, fg, false, 2 * s / 100);
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(overlayHits, HitKind.Click, fx, fy, sz, sz, node.SlotId, -1, node.Disabled);
@@ -133,10 +150,14 @@ internal static class OverlayWidget {
             int stepY = 110 * s / 100;
             int fs = NodeStyle.ResolveFontPx(st, th, 14, s);
             int rowIdx = 0;
-            for (int wy = topInset + 32 * s / 100; wy < pkt.HeightPx - 16; wy = wy + stepY) {
+            int bottom = pkt.HeightPx - 16 * s / 100;
+            for (int wy = topInset + 32 * s / 100; wy + 24 * s / 100 <= bottom; wy = wy + stepY) {
                 int offsetX = (rowIdx % 2 == 1) ? (stepX / 2) : 0;
-                for (int wx = 24 * s / 100 + offsetX; wx < pkt.WidthPx - 20; wx = wx + stepX) {
-                    overlayCtx.DrawText(wx, wy, stepX - 16 * s / 100, 24 * s / 100, node.Text, wmCol, fs, true, false);
+                for (int wx = 24 * s / 100 + offsetX; wx < pkt.WidthPx - 20 * s / 100; wx = wx + stepX) {
+                    int room = pkt.WidthPx - 20 * s / 100 - wx;
+                    if (room > stepX - 16 * s / 100) { room = stepX - 16 * s / 100; }
+                    string label = TypographyWidget.Ellipsize(node.Text, room, fs, true);
+                    if (label != "") { overlayCtx.DrawText(wx, wy, room, 24 * s / 100, label, wmCol, fs, true, false); }
                 }
                 rowIdx = rowIdx + 1;
             }

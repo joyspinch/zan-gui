@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Overlay;
+using Zan.Gui.Render;
 
 namespace Zan.Gui.Tests;
 
@@ -27,7 +28,7 @@ internal static class OverlayGeometryTest {
         Layer.EmitAll(win, win.ActiveLayers, new PaintContext(pkt.Cmds), pkt.Hits, pkt, win.Theme, scale, -1);
         int clickCount = 0;
         int tooltipCount = 0;
-        List<HitRegion> notifyHits = new List<HitRegion>();
+        List<HitRegion> stackHits = new List<HitRegion>();
         for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
             HitRegion hit = pkt.Hits[i];
             if (hit.Kind == HitKind.Tooltip) {
@@ -38,19 +39,20 @@ internal static class OverlayGeometryTest {
             if (hit.Kind != HitKind.Click && hit.Kind != HitKind.Blocker && hit.Kind != HitKind.ModalBackdrop) { continue; }
             if (!InBounds(hit, pkt.WidthPx, pkt.HeightPx)) { return false; }
             clickCount = clickCount + 1;
-            if (KindForSlot(win, hit.SlotId) == LayerKind.Notify && (hit.SlotId - Layer.SlotBase) % 4 == 0) {
-                notifyHits.Add(hit);
+            LayerKind kind = KindForSlot(win, hit.SlotId);
+            if ((kind == LayerKind.Notify || kind == LayerKind.Toast || kind == LayerKind.Msg) && (hit.SlotId - Layer.SlotBase) % 4 == 0) {
+                stackHits.Add(hit);
             }
         }
-        for (int i = 0; i < notifyHits.Count; i = i + 1) {
-            HitRegion a = notifyHits[i];
-            for (int j = i + 1; j < notifyHits.Count; j = j + 1) {
-                HitRegion b = notifyHits[j];
+        for (int i = 0; i < stackHits.Count; i = i + 1) {
+            HitRegion a = stackHits[i];
+            for (int j = i + 1; j < stackHits.Count; j = j + 1) {
+                HitRegion b = stackHits[j];
                 bool overlap = a.X < b.X + b.W && b.X < a.X + a.W && a.Y < b.Y + b.H && b.Y < a.Y + a.H;
                 if (overlap) { return false; }
             }
         }
-        return clickCount >= 5 && (!expectTooltip || tooltipCount > 0);
+        return stackHits.Count == 4 && clickCount == 6 && (!expectTooltip || tooltipCount > 0);
     }
 
     private static bool Messages(string key, int width, int scale) {
@@ -64,7 +66,18 @@ internal static class OverlayGeometryTest {
         Layer.Notify(win, "第二条通知", "第二条通知用于验证堆叠");
         Layer.Tips(win, width * scale / 100 - 2, win.Theme.TitleBarH * scale / 100 + 2,
             "靠近标题栏和右边界的气泡必须自动翻转并钳制在窗口内，长内容需要保留可查看的完整提示");
-        bool ok = OverlayGeometryTest.CheckFrame(win, width, 320, scale, width <= 260);
+        bool ok = OverlayGeometryTest.CheckFrame(win, width, 520, scale, width <= 260);
+        FramePacket compact = new FramePacket(width * scale / 100, 320 * scale / 100, scale, theme);
+        compact.TopInsetPx = theme.TitleBarH * scale / 100;
+        Layer.EmitAll(win, win.ActiveLayers, new PaintContext(compact.Cmds), compact.Hits, compact, theme, scale, -1);
+        int clicks = 0;
+        for (int i = 0; i < compact.Hits.Count; i += 1) {
+            HitRegion hit = compact.Hits[i];
+            if (hit.Kind != HitKind.Click) { continue; }
+            if (!InBounds(hit, compact.WidthPx, compact.HeightPx) || hit.Y < compact.TopInsetPx) { ok = false; }
+            clicks += 1;
+        }
+        if (clicks < 4) { ok = false; }
         win.ActiveLayers.Clear();
         return ok;
     }
@@ -95,8 +108,42 @@ internal static class OverlayGeometryTest {
         return actions == 2;
     }
 
+    private static bool ShortViewport(string key, int scale) {
+        Theme? theme = BuiltinThemes.Resolve(key);
+        if (theme == null) { return false; }
+        Window win = new Window();
+        win.Theme = theme;
+        for (int i = 0; i < 12; i = i + 1) { Layer.Toast(win, "第" + i.ToString() + "条"); }
+        int dialog = Layer.Confirm(win, "确认", "是否继续？", () => { }, () => { });
+        FramePacket pkt = new FramePacket(260 * scale / 100, 240 * scale / 100, scale, theme);
+        pkt.TopInsetPx = theme.TitleBarH * scale / 100;
+        Layer.EmitAll(win, win.ActiveLayers, new PaintContext(pkt.Cmds), pkt.Hits, pkt, theme, scale, -1);
+        int edge = 8 * scale / 100;
+        int bottom = pkt.HeightPx - edge;
+        int count = 0;
+        bool action = false;
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind != HitKind.Click) { continue; }
+            if (hit.SlotId == Layer.SlotBase + dialog * 4 + 1) { action = true; }
+            if (KindForSlot(win, hit.SlotId) != LayerKind.Toast) { continue; }
+            if (hit.Y + hit.H != bottom || hit.Y < pkt.TopInsetPx + edge || !InBounds(hit, pkt.WidthPx, pkt.HeightPx)) { return false; }
+            bottom = hit.Y - edge;
+            count += 1;
+        }
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd cmd = pkt.Cmds[i];
+            if (cmd.Kind == DrawCmdKind.Panel && (cmd.W <= 0 || i + cmd.W >= pkt.Cmds.Count)) { return false; }
+        }
+        win.ActiveLayers.Clear();
+        string text = "测试窗口右上角的多行提示，不能超过标题栏和视口边缘，也不能覆盖鼠标位置。";
+        TooltipLayout tip = TooltipLayout.Resolve(pkt, text, pkt.WidthPx - 1, pkt.TopInsetPx + 1, scale);
+        return action && count >= 2 && count < 12 && tip.W > 0 && tip.Lines.Count > 1 && tip.X >= edge
+            && tip.X + tip.W <= pkt.WidthPx - edge && tip.Y >= pkt.TopInsetPx + edge && tip.Y + tip.H <= pkt.HeightPx - edge;
+    }
+
     public static bool Run() {
-        string[] themes = new string[] { "porcelain", "obsidian" };
+        string[] themes = BuiltinThemes.Keys();
         int[] scales = new int[] { 100, 125, 150, 200 };
         int[] widths = new int[] { 260, 520 };
         for (int ti = 0; ti < themes.Length; ti = ti + 1) {
@@ -107,7 +154,7 @@ internal static class OverlayGeometryTest {
                         return false;
                     }
                 }
-                if (!OverlayGeometryTest.Dialogs(themes[ti], scales[si])) {
+                if (!ShortViewport(themes[ti], scales[si]) || !OverlayGeometryTest.Dialogs(themes[ti], scales[si])) {
                     Console.WriteLine("FAIL: overlay dialog geometry " + themes[ti] + " scale=" + scales[si].ToString());
                     return false;
                 }

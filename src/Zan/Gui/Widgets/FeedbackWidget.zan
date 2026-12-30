@@ -20,21 +20,48 @@ internal static class FeedbackWidget {
         int rad,
         int focusedSlot
     ) {
-        if (node.Kind == NodeKind.Pulse) {
+        if (node.Kind == NodeKind.Pulse || node.Kind == NodeKind.Spinner) {
             NodeStyle? st = node.Style;
-            int dotCol = (st != null && st.Bg != 0) ? st.Bg : th.Success;
-            ctx.PulseDot(node.X, node.Y, node.W, node.H, dotCol);
-            ctx.DrawText(node.X + 26 * s / 100, node.Y, node.W - 26 * s / 100, node.H, node.Text, NodeStyle.ResolveColor(st, th.Muted), NodeStyle.ResolveFontPx(st, th, 12, s), NodeStyle.IsBold(st, false), false);
+            bool pulse = node.Kind == NodeKind.Pulse;
+            int icon = pulse ? 20 * s / 100 : ControlMetrics.Icon(node, s);
+            int offset = icon + ControlMetrics.IconGap(node, s);
+            int fs = ControlMetrics.Font(node, th, s);
+            bool bold = NodeStyle.IsBold(st, false);
+            string shown = node.H >= fs ? TypographyWidget.Ellipsize(node.Text, node.W - offset, fs, bold) : "";
+            int x = shown != "" ? node.X : node.X + (node.W - icon) / 2;
+            if (pulse) {
+                if (node.W >= icon && node.H >= 16 * s / 100) {
+                    ctx.PulseDot(x, node.Y, icon, node.H, st != null && st.Bg != 0 ? st.Bg : th.Success);
+                }
+            } else {
+                int stroke = Math.Max(1, 2 * s / 100);
+                int radius = (Math.Min(icon, Math.Min(node.W, node.H)) - stroke) / 2;
+                if (radius > 0) {
+                    ctx.Spinner(x + icon / 2, node.Y + node.H / 2, radius, stroke, st != null && st.Color != 0 ? st.Color : th.Accent);
+                }
+            }
+            if (shown != "") {
+                ctx.DrawText(node.X + offset, node.Y, node.W - offset, node.H, shown, pulse ? NodeStyle.ResolveColor(st, th.Muted) : th.Muted, fs, bold, false);
+            }
+            if (shown != node.Text) { FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, node.H, node.Text); }
             return true;
         }
         if (node.Kind == NodeKind.Progress) {
             NodeStyle? st = node.Style;
             int barH = (node.Size == "sm" ? 4 : (node.Size == "lg" ? 12 : 8)) * s / 100;
+            if (barH > node.H) { barH = node.H; }
             int by = node.Y + (node.H - barH) / 2;
             int v = node.Value < 0 ? 0 : (node.Value > 100 ? 100 : node.Value);
-            int labelW = 38 * s / 100;
-            int trackW = node.W - labelW - 6 * s / 100;
-            if (trackW < 20) { trackW = node.W; labelW = 0; }
+            int labelFs = NodeStyle.ResolveFontPx(st, th, 12, s);
+            string label = v.ToString() + "%";
+            int labelW = ctx.MeasureText("100%", labelFs, true) + 2 * s / 100;
+            int gap = ControlMetrics.IconGap(node, s);
+            int trackW = node.W - labelW - gap;
+            if (trackW < 32 * s / 100 || node.H < labelFs) {
+                trackW = node.W;
+                labelW = 0;
+                FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, node.H, label);
+            }
             int barCol = (st != null && st.Color != 0) ? st.Color : (node.Variant != "" ? TypographyWidget.VariantColor(node.Variant, th) : th.Accent);
             int trackBg = (st != null && st.Bg != 0) ? st.Bg : th.TrackBg;
             int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : (th.TransitionMs > 0 ? th.TransitionMs : 160);
@@ -48,7 +75,7 @@ internal static class FeedbackWidget {
                 }
             }
             if (labelW > 0) {
-                ctx.DrawText(node.X + trackW + 6 * s / 100, node.Y, labelW, node.H, v.ToString() + "%", th.Muted, NodeStyle.ResolveFontPx(st, th, 11, s), true, false);
+                ctx.DrawText(node.X + trackW + gap, node.Y, labelW, node.H, label, th.Muted, labelFs, true, false);
             }
             return true;
         }
@@ -60,10 +87,7 @@ internal static class FeedbackWidget {
             int boxY = node.Y + (node.H - sz) / 2;
             int cx = node.X + node.W / 2;
             int cy = node.Y + node.H / 2;
-            int r = sz / 2 - 6 * s / 100;
-            if (r < 12) { r = 12; }
-            int stroke = 5 * s / 100;
-            if (stroke < 3) { stroke = 3; }
+            int stroke = Math.Max(1, Math.Min(4 * s / 100, sz / 6));
             int arcCol = (st != null && st.Color != 0) ? st.Color : TypographyWidget.VariantColor(node.Variant, th);
             int trackBg = (st != null && st.Bg != 0) ? st.Bg : th.TrackBg;
             // 亚像素浮点 SVG 圆弧路径，彻底消除整数折线圆环的棱角与接点毛刺
@@ -79,7 +103,13 @@ internal static class FeedbackWidget {
                 ctx.DrawPath(boxX, boxY, sz, sz, arcD, arcCol, false, stroke);
             }
             string pct = node.Text != "" ? node.Text : (v.ToString() + "%");
-            ctx.DrawText(cx - r, cy - 10 * s / 100, r * 2, 20 * s / 100, pct, th.Text, NodeStyle.ResolveFontPx(st, th, 12, s), true, true);
+            int fs = NodeStyle.ResolveFontPx(st, th, 12, s);
+            int inner = (sz * 5 / 6 - stroke) * 7 / 10;
+            if (inner >= fs && ctx.MeasureText(pct, fs, true) <= inner) {
+                ctx.DrawText(cx - inner / 2, cy - inner / 2, inner, inner, pct, th.Text, fs, true, true);
+            } else {
+                FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, node.H, pct);
+            }
             return true;
         }
         if (node.Kind == NodeKind.Popover) {
@@ -155,18 +185,6 @@ internal static class FeedbackWidget {
             }
             return true;
         }
-        if (node.Kind == NodeKind.Spinner) {
-            NodeStyle? st = node.Style;
-            int spR = 8 * s / 100;
-            int spTh = 2 * s / 100;
-            if (spTh < 2) { spTh = 2; }
-            int spCol = (st != null && st.Color != 0) ? st.Color : th.Accent;
-            ctx.Spinner(node.X + spR + 4 * s / 100, node.Y + node.H / 2, spR, spTh, spCol);
-            if (node.Text != "") {
-                ctx.DrawText(node.X + spR * 2 + 12 * s / 100, node.Y, node.W - spR * 2 - 12 * s / 100, node.H, node.Text, th.Muted, NodeStyle.ResolveFontPx(st, th, 13, s), NodeStyle.IsBold(st, false), false);
-            }
-            return true;
-        }
         if (node.Kind == NodeKind.Skeleton) {
             NodeStyle? st = node.Style;
             int r = NodeStyle.ResolveRadius(st, rad / 2, s);
@@ -181,7 +199,13 @@ internal static class FeedbackWidget {
             int bg = (st != null && st.Bg != 0) ? st.Bg : th.Accent;
             int fg = NodeStyle.ResolveColor(st, th.AccentText);
             ctx.FillCircle(node.X + node.W / 2, node.Y + node.H / 2, r, bg);
-            ctx.DrawText(node.X, node.Y, node.W, node.H, node.Text, fg, NodeStyle.ResolveFontPx(st, th, 13, s), true, true);
+            int avatarFs = NodeStyle.ResolveFontPx(st, th, 13, s);
+            int room = r * 2 - 4 * s / 100;
+            string avatarText = room >= avatarFs ? TypographyWidget.Ellipsize(node.Text, room, avatarFs, true) : "";
+            if (avatarText != "") {
+                ctx.DrawText(node.X + (node.W - room) / 2, node.Y, room, node.H, avatarText, fg, avatarFs, true, true);
+            }
+            if (avatarText != node.Text) { FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, node.H, node.Text); }
             return true;
         }
         if (node.Kind == NodeKind.Image) {
@@ -190,8 +214,14 @@ internal static class FeedbackWidget {
             int bg = (st != null && st.Bg != 0) ? st.Bg : th.InputBg;
             int bc = (st != null && st.BorderColor != 0) ? st.BorderColor : th.ContainerBorder();
             ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
-            if (node.Image != null) {
-                ctx.DrawImage(node.X + 2, node.Y + 2, node.W - 4, node.H - 4, node.Image);
+            int inset = 2 * s / 100;
+            if (inset < 1) { inset = 1; }
+            int innerW = node.W - inset * 2;
+            int innerH = node.H - inset * 2;
+            if (node.Image != null && innerW > 0 && innerH > 0) {
+                ctx.SetClip(node.X + inset, node.Y + inset, innerW, innerH);
+                ctx.DrawImage(node.X + inset, node.Y + inset, innerW, innerH, node.Image);
+                ctx.ResetClip();
             } else {
                 ctx.DrawText(node.X, node.Y, node.W, node.H, node.Text != "" ? node.Text : "Image", NodeStyle.ResolveColor(st, th.Muted), NodeStyle.ResolveFontPx(st, th, 12, s), NodeStyle.IsBold(st, false), true);
             }

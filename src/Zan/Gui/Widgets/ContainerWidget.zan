@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 
 namespace Zan.Gui.Widgets;
 
@@ -23,14 +24,27 @@ internal static class ContainerWidget {
             int bg = (st != null && st.Bg != 0) ? st.Bg : th.InputBg;
             int bc = (st != null && st.BorderColor != 0) ? st.BorderColor : th.ContainerBorder();
             int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.TransitionMs;
-            int hdrH = NodeMeasure.ThemeControlH("sm", th) * s / 100;
+            int hdrH = NodeMeasure.DataRowHeight(node, s, th);
+            if (hdrH > node.H) { hdrH = node.H; }
             ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, bg);
             ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bc);
-            ctx.FillInteractiveRoundRect(node.X + 1, node.Y + 1, node.W - 2, hdrH - 2, r > 1 ? r - 1 : 0, th.Surface, th.RowHover, th.RowSelected, durMs, node.SlotId, -1);
-            int padX = 12 * s / 100;
-            ctx.DrawText(node.X + padX, node.Y, node.W - padX * 2 - 22 * s / 100, hdrH, node.Text, NodeStyle.ResolveColor(st, th.Text), NodeStyle.ResolveFontPx(st, th, 13, s), true, false);
-            int icoSz = 14 * s / 100;
-            ctx.DrawPath(node.X + node.W - 24 * s / 100, node.Y + (hdrH - icoSz) / 2, icoSz, icoSz, node.Expanded ? "chevron-down" : "chevron-right", th.Accent, false, 2);
+            if (!node.Disabled && node.W > 2 && hdrH > 2) {
+                ctx.FillInteractiveRoundRect(node.X + 1, node.Y + 1, node.W - 2, hdrH - 2, r > 1 ? r - 1 : 0, th.Surface, th.RowHover, th.RowSelected, durMs, node.SlotId, -1);
+            }
+            BoxInsets edges = BoxInsets.Resolve(node, s);
+            int icoSz = ControlMetrics.Icon(node, s);
+            int iconX = node.X + node.W - edges.Right - icoSz;
+            int textW = iconX - node.X - edges.Left - ControlMetrics.IconGap(node, s);
+            int titleFs = ControlMetrics.Font(node, th, s);
+            bool bold = NodeStyle.IsBold(st, true);
+            string title = TypographyWidget.Ellipsize(node.Text, textW, titleFs, bold);
+            if (title != "" && hdrH >= titleFs) {
+                ctx.DrawText(node.X + edges.Left, node.Y, textW, hdrH, title, node.Disabled ? th.Muted : NodeStyle.ResolveColor(st, th.Text), titleFs, bold, false);
+            }
+            if (title != node.Text) { FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, hdrH, node.Text); }
+            if (iconX >= node.X + edges.Left && icoSz <= hdrH) {
+                ctx.DrawPath(iconX, node.Y + (hdrH - icoSz) / 2, icoSz, icoSz, node.Expanded ? "chevron-down" : "chevron-right", node.Disabled ? th.Muted : th.Accent, false, 2 * s / 100);
+            }
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.Click, node.X, node.Y, node.W, hdrH, node.SlotId, -1, node.Disabled);
             }
@@ -132,14 +146,29 @@ internal static class ContainerWidget {
             ctx.FillRoundRect(node.X, node.Y, node.W, node.H, r, tintBg);
             ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, tintBc);
             int stripeW = 4 * s / 100;
-            ctx.FillRoundRect(node.X, node.Y, stripeW, node.H, stripeW / 2, accentCol);
+            if (BoxInsets.Resolve(node, s).Left >= stripeW) {
+                ctx.FillRoundRect(node.X, node.Y, stripeW, node.H, stripeW / 2, accentCol);
+            }
             if (node.Children.Count == 0) {
-                int textX = node.X + 14 * s / 100;
-                string ico = node.Icon != "" ? node.Icon : (node.Variant == "success" ? "check" : (node.Variant == "warning" || node.Variant == "danger" || node.Variant == "error" ? "alert" : "info"));
-                int icoSz = 14 * s / 100;
-                ctx.DrawPath(textX, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, ico, accentCol, false, 2 * s / 100);
-                textX = textX + icoSz + 8 * s / 100;
-                ctx.DrawText(textX, node.Y, node.X + node.W - textX - 10 * s / 100, node.H, node.Text, NodeStyle.ResolveColor(st, th.Text), NodeStyle.ResolveFontPx(st, th, 13, s), NodeStyle.IsBold(st, false), false);
+                AlertLayout box = AlertLayout.Resolve(node, node.W, s);
+                int room = node.H - box.Edges.Top - box.Edges.Bottom;
+                int count = room > 0 && box.Width > 0 ? room / box.LineHeight : 0;
+                if (count > box.Lines.Count) { count = box.Lines.Count; }
+                int top = node.Y + box.Edges.Top + (room - count * box.LineHeight) / 2;
+                if (box.Icon > 0 && box.Icon <= room) {
+                    string ico = node.Icon != "" ? node.Icon : (node.Variant == "success" ? "check" : (node.Variant == "warning" || node.Variant == "danger" || node.Variant == "error" ? "alert" : "info"));
+                    int iconY = count > 1 && box.LineHeight >= box.Icon ? top + (box.LineHeight - box.Icon) / 2 : node.Y + box.Edges.Top + (room - box.Icon) / 2;
+                    ctx.DrawPath(node.X + box.Edges.Left, iconY, box.Icon, box.Icon, ico, accentCol, false, 2 * s / 100);
+                }
+                bool truncated = count < box.Lines.Count;
+                for (int i = 0; i < count; i = i + 1) {
+                    string line = box.Lines[i];
+                    if (i + 1 == count && truncated) { line += "..."; }
+                    string shown = TypographyWidget.Ellipsize(line, box.Width, box.Font, box.Bold);
+                    if (shown != line) { truncated = true; }
+                    ctx.DrawText(node.X + box.TextX, top + i * box.LineHeight, box.Width, box.LineHeight, shown, NodeStyle.ResolveColor(st, th.Text), box.Font, box.Bold, false);
+                }
+                if (truncated) { FramePacket.AddTooltipTo(hits, node.X, node.Y, node.W, node.H, node.Text); }
             }
         }
         return false;

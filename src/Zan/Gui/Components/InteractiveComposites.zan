@@ -4,14 +4,13 @@ using Zan.Gui.Core;
 namespace Zan.Gui.Components;
 
 // 交互类组合组件展开器（Breadcrumb / Pagination / Stepper / ButtonGroup / Segmented / CheckboxGroup / Upload / Carousel）。
-// 所有子回调仅捕获标量与 host.OnSelect/OnClick 委托，绝不捕获 host 节点本身，保证 0 ARC 循环引用。
+// Wizard 按钮需要访问宿主，清理生成子树时由 DetachSubtree 解除引用。
 internal static class InteractiveComposites {
     public static void Build(Node host, GuiLocale loc) {
         NodeKind k = host.Kind;
 
         if (k == NodeKind.Breadcrumb) {
             host.CompositeLayoutKind = NodeKind.Row;
-            host.Gap = 4;
             Action<int>? onSel = host.OnSelect;
             for (int i = 0; i < host.Items.Count; i = i + 1) {
                 int idx = i;
@@ -77,7 +76,6 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.Stepper) {
             host.CompositeLayoutKind = NodeKind.Row;
-            host.Gap = 4;
             int minV = host.MinValue;
             int maxV = host.MaxValue > minV ? host.MaxValue : 100;
             int curV = host.Value;
@@ -91,6 +89,7 @@ internal static class InteractiveComposites {
             dec.OnClick = () => { if (onSel != null) { onSel(decV); } };
 
             Node valBadge = new Node(NodeKind.Badge);
+            valBadge.Size = host.Size;
             valBadge.Text = curV.ToString();
 
             Node inc = new Node(NodeKind.Button);
@@ -108,7 +107,6 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.ButtonGroup) {
             host.CompositeLayoutKind = host.Vertical ? NodeKind.Column : NodeKind.Row;
-            host.Gap = 4;
             Action<int>? onSel = host.OnSelect;
             for (int i = 0; i < host.Items.Count; i = i + 1) {
                 int idx = i;
@@ -131,7 +129,6 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.Segmented) {
             host.CompositeLayoutKind = NodeKind.Row;
-            host.Gap = 4;
             Action<int>? onSel = host.OnSelect;
             for (int i = 0; i < host.Items.Count; i = i + 1) {
                 int idx = i;
@@ -148,7 +145,6 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.CheckboxGroup) {
             host.CompositeLayoutKind = NodeKind.Row;
-            host.Gap = 12;
             int curMask = host.Value;
             Action<int>? onSel = host.OnSelect;
             for (int i = 0; i < host.Items.Count; i = i + 1) {
@@ -168,34 +164,35 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.Carousel) {
             host.CompositeLayoutKind = NodeKind.Card;
-            host.Padding = 12;
-            host.Gap = 8;
-            int cnt = host.Items.Count > 0 ? host.Items.Count : 1;
+            int cnt = host.Items.Count;
             int cur = host.SelectedIndex >= 0 && host.SelectedIndex < cnt ? host.SelectedIndex : 0;
             Action<int>? onSel = host.OnSelect;
 
             Node row = new Node(NodeKind.Row);
-            row.Gap = 8;
+            row.Gap = host.Gap;
             Node prev = new Node(NodeKind.Button);
             prev.Icon = "chevron-left";
-            prev.Size = "sm";
-            int prevIdx = (cur + cnt - 1) % cnt;
+            prev.Size = host.Size;
+            prev.Disabled = cnt < 2;
+            int prevIdx = cnt == 0 ? 0 : (cur + cnt - 1) % cnt;
             prev.OnClick = () => { if (onSel != null) { onSel(prevIdx); } };
 
             Node mid = new Node(NodeKind.Column);
             mid.Flex = 1;
             mid.Gap = 4;
             Node slideText = new Node(NodeKind.Text);
-            slideText.Text = host.Items.Count > 0 ? host.Items[cur] : "";
+            slideText.Text = cnt > 0 ? host.Items[cur] : loc.Empty;
             Node indicator = new Node(NodeKind.Muted);
+            indicator.Visible = cnt > 1;
             indicator.Text = (cur + 1).ToString() + " / " + cnt.ToString();
             mid.Children.Add(slideText);
             mid.Children.Add(indicator);
 
             Node next = new Node(NodeKind.Button);
             next.Icon = "chevron-right";
-            next.Size = "sm";
-            int nextIdx = (cur + 1) % cnt;
+            next.Size = host.Size;
+            next.Disabled = cnt < 2;
+            int nextIdx = cnt == 0 ? 0 : (cur + 1) % cnt;
             next.OnClick = () => { if (onSel != null) { onSel(nextIdx); } };
 
             row.Children.Add(prev);
@@ -207,8 +204,6 @@ internal static class InteractiveComposites {
 
         if (k == NodeKind.Wizard) {
             host.CompositeLayoutKind = NodeKind.Card;
-            host.Padding = host.Padding > 0 ? host.Padding : 16;
-            host.Gap = host.Gap > 0 ? host.Gap : 12;
             int cnt = host.Items.Count > 0 ? host.Items.Count : host.StepPanels.Count;
             if (cnt <= 0) { cnt = 1; }
             int cur = host.SelectedIndex >= 0 && host.SelectedIndex < cnt ? host.SelectedIndex : 0;
@@ -219,6 +214,7 @@ internal static class InteractiveComposites {
             for (int i = 0; i < host.Items.Count; i = i + 1) {
                 steps.Items.Add(host.Items[i]);
             }
+            steps.Size = host.Size;
             steps.SelectedIndex = cur;
             steps.Value = cur;
             steps.OnSelect = (int idx) => { host.WizardGoTo(idx); };
@@ -230,15 +226,16 @@ internal static class InteractiveComposites {
                 host.Children.Add(panel);
             } else {
                 Node emptyPanel = new Node(NodeKind.Muted);
-                emptyPanel.Text = host.Items.Count > cur ? host.Items[cur] : ("Step " + (cur + 1).ToString());
+                emptyPanel.Text = host.Items.Count > cur ? host.Items[cur] : loc.Empty;
                 host.Children.Add(emptyPanel);
             }
 
             // 3. 底部导航操作栏（上一步 / 下一步 / 完成）
             Node footer = new Node(NodeKind.Row);
-            footer.Gap = 8;
+            footer.Gap = host.Gap;
             Node prevBtn = new Node(NodeKind.Button);
-            prevBtn.Text = "上一步";
+            prevBtn.Size = host.Size;
+            prevBtn.Text = loc.PreviousStep;
             prevBtn.Disabled = cur <= 0;
             prevBtn.OnClick = () => { host.WizardPrev(); };
             footer.Children.Add(prevBtn);
@@ -249,7 +246,8 @@ internal static class InteractiveComposites {
 
             if (cur + 1 < cnt) {
                 Node nextBtn = new Node(NodeKind.PrimaryButton);
-                nextBtn.Text = "下一步";
+                nextBtn.Size = host.Size;
+                nextBtn.Text = loc.NextStep;
                 nextBtn.OnClick = () => { host.WizardNext(); };
                 footer.Children.Add(nextBtn);
             } else {
@@ -258,7 +256,8 @@ internal static class InteractiveComposites {
                 Func<int, bool>? check = host.OnBeforeStep;
                 int finalStep = cur;
                 Node finBtn = new Node(NodeKind.PrimaryButton);
-                finBtn.Text = "完成";
+                finBtn.Size = host.Size;
+                finBtn.Text = loc.Finish;
                 finBtn.OnClick = () => {
                     if (check != null && !check(finalStep)) { return; }
                     if (onFin != null) { onFin(); }

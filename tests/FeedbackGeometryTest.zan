@@ -1,0 +1,124 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Render;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+internal static class FeedbackGeometryTest {
+    private static bool CommandBounds(FramePacket pkt, int width, int height) {
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd c = pkt.Cmds[i];
+            if (c.W <= 0 || c.H <= 0) { continue; }
+            if (c.Kind == DrawCmdKind.DrawText || c.Kind == DrawCmdKind.DrawImage) {
+                if (c.X < 0 || c.Y < 0 || c.X + c.W > width || c.Y + c.H > height) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static bool Progress(Theme th, int scale) {
+        Node node = new Node(NodeKind.Progress);
+        node.Value = 78;
+        node.LayoutTheme = th;
+        int w = 116 * scale / 100;
+        int h = 18 * scale / 100;
+        node.Layout(4 * scale / 100, 4 * scale / 100, w, h, scale);
+        FramePacket pkt = FrameBuilder.Build(node, w + 8 * scale / 100, h + 8 * scale / 100, scale, th, -1);
+        bool label = false;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd c = pkt.Cmds[i];
+            if (c.Kind == DrawCmdKind.DrawText && c.Text == "78%") { label = true; }
+        }
+        int labelX = -1;
+        foreach (int value in new int[] { 9, 10, 100 }) {
+            node.Value = value;
+            FramePacket frame = FrameBuilder.Build(node, pkt.WidthPx, pkt.HeightPx, scale, th, -1);
+            bool found = false;
+            for (int i = 0; i < frame.Cmds.Count; i = i + 1) {
+                DrawCmd cmd = frame.Cmds[i];
+                if (cmd.Kind != DrawCmdKind.DrawText || cmd.Text != value.ToString() + "%") { continue; }
+                if (labelX >= 0 && cmd.X != labelX) { return false; }
+                labelX = cmd.X;
+                found = true;
+            }
+            if (!found) { return false; }
+        }
+        return label && FeedbackGeometryTest.CommandBounds(pkt, pkt.WidthPx, pkt.HeightPx);
+    }
+
+    private static bool CircleAndSpinner(Theme th, int scale) {
+        int size = 24 * scale / 100;
+        Node circle = new Node(NodeKind.ProgressCircle);
+        circle.Value = 42;
+        circle.LayoutTheme = th;
+        circle.Layout(4 * scale / 100, 4 * scale / 100, size, size, scale);
+        FramePacket cp = FrameBuilder.Build(circle, size + 8 * scale / 100, size + 8 * scale / 100, scale, th, -1);
+        Node spinner = new Node(NodeKind.Spinner);
+        spinner.Text = "正在同步长文本";
+        spinner.LayoutTheme = th;
+        spinner.Layout(4 * scale / 100, 4 * scale / 100, 84 * scale / 100, 24 * scale / 100, scale);
+        FramePacket sp = FrameBuilder.Build(spinner, 92 * scale / 100, 32 * scale / 100, scale, th, -1);
+        if (cp.HitTooltip(size / 2, size / 2) != "42%") { return false; }
+        for (int i = 0; i < cp.Cmds.Count; i = i + 1) {
+            if (cp.Cmds[i].Kind == DrawCmdKind.DrawText) { return false; }
+        }
+        return FeedbackGeometryTest.CommandBounds(cp, cp.WidthPx, cp.HeightPx)
+            && FeedbackGeometryTest.CommandBounds(sp, sp.WidthPx, sp.HeightPx);
+    }
+
+    private static bool AlertAndImage(Theme th, int scale) {
+        Node alert = new Node(NodeKind.Alert);
+        alert.Text = "这是一段较长的提示文字，用于验证窄宽度下的自然折行和统一内边距。";
+        alert.LayoutTheme = th;
+        NodeStyle st = new NodeStyle();
+        st.PadLeft = 0; st.PadRight = 17; st.PadTop = 5; st.PadBottom = 11;
+        st.LineHeight = 23; st.ColGap = 3;
+        alert.Style = st;
+        int width = 168 * scale / 100;
+        int h = alert.MeasureHeight(width, scale);
+        alert.Layout(4 * scale / 100, 4 * scale / 100, width, h, scale);
+        FramePacket ap = FrameBuilder.Build(alert, width + 8 * scale / 100, h + 8 * scale / 100, scale, th, -1);
+        int textLines = 0;
+        for (int i = 0; i < ap.Cmds.Count; i = i + 1) {
+            DrawCmd line = ap.Cmds[i];
+            if (line.Kind == DrawCmdKind.DrawText) {
+                if (line.Y != alert.Y + 5 * scale / 100 + textLines * (23 * scale / 100)
+                    || line.X + line.W != alert.X + width - 17 * scale / 100 || line.H != 23 * scale / 100) { return false; }
+                textLines += 1;
+            }
+        }
+        if (h != textLines * (23 * scale / 100) + 5 * scale / 100 + 11 * scale / 100) { return false; }
+        alert.Layout(0, 0, width, 40 * scale / 100, scale);
+        FramePacket clipped = FrameBuilder.Build(alert, width, alert.H, scale, th, -1);
+        if (clipped.HitTooltip(10, 10) != alert.Text || !CommandBounds(clipped, width, alert.H)) { return false; }
+        Node image = new Node(NodeKind.Image);
+        image.Image = new ImageData(2, 2, new int[] { unchecked((int)0xFFFF0000U), unchecked((int)0xFF00FF00U), unchecked((int)0xFF0000FFU), unchecked((int)0xFFFFFFFFU) });
+        image.LayoutTheme = th;
+        image.Layout(4 * scale / 100, 4 * scale / 100, 44 * scale / 100, 32 * scale / 100, scale);
+        FramePacket ip = FrameBuilder.Build(image, 52 * scale / 100, 40 * scale / 100, scale, th, -1);
+        return textLines >= 2 && FeedbackGeometryTest.CommandBounds(ap, ap.WidthPx, ap.HeightPx)
+            && FeedbackGeometryTest.CommandBounds(ip, ip.WidthPx, ip.HeightPx);
+    }
+
+    public static bool Run() {
+        string[] keys = BuiltinThemes.Keys();
+        int[] scales = new int[] { 100, 125, 150, 200 };
+        for (int i = 0; i < keys.Length; i = i + 1) {
+            Theme? th = BuiltinThemes.Resolve(keys[i]);
+            if (th == null) { return false; }
+            for (int j = 0; j < scales.Length; j = j + 1) {
+                int scale = scales[j];
+                if (!FeedbackGeometryTest.Progress(th, scale)
+                    || !FeedbackGeometryTest.CircleAndSpinner(th, scale)
+                    || !FeedbackGeometryTest.AlertAndImage(th, scale)) {
+                    Console.WriteLine("FAIL feedback geometry " + keys[i] + " scale=" + scale.ToString());
+                    return false;
+                }
+            }
+        }
+        Console.WriteLine("PASS: feedback geometry, narrow wrapping and scaled bounds");
+        return true;
+    }
+}

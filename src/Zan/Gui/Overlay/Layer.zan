@@ -254,25 +254,89 @@ public static class Layer {
         ctx.BorderRoundRect(x, y, w, h, rad, th.ContainerBorder());
     }
 
-    private static int MeasureLines(PaintContext ctx, List<string> lines, int font, bool bold) {
-        int width = 0;
+    // 先排版再创建动画组。空间不足的消息暂缓显示，后续模态层仍须发布。
+    private static void EmitNotice(LayerEntry e, PaintContext ctx, List<HitRegion> hits, FramePacket pkt,
+        Theme th, int s, int slot, int dx, int dy, ref int top, ref int bottom) {
+        bool msg = e.Kind == LayerKind.Msg;
+        bool notify = e.Kind == LayerKind.Notify;
+        bool tip = e.Kind == LayerKind.Tips;
+        bool toast = e.Kind == LayerKind.Toast;
+        int edge = 8 * s / 100;
+        int font = th.ScaleFontPx(tip || notify ? 12 : 13, s);
+        int cap = (msg ? 460 : (tip ? 280 : 360)) * s / 100;
+        int maxW = ControlMetrics.PopupWidth(cap, pkt.WidthPx, s);
+        if (maxW < 3 * font) { return; }
+        int pad = (notify ? 14 : (tip ? 10 : 12)) * s / 100;
+        int stripe = notify ? 4 * s / 100 : 0;
+        int action = 0;
+        if (msg && e.OnYes != null && e.Title != "") {
+            action = ctx.MeasureText(e.Title, font, true) + edge * 2;
+            if (action > maxW / 2) { action = maxW / 2; }
+        }
+        if (pad > (maxW - action - stripe) / 6) { pad = (maxW - action - stripe) / 6; }
+        int room = maxW - pad * 2 - action - stripe;
+        if (room < font) { return; }
+        bool truncated = false;
+        List<string> lines = TextWrap.LimitedLines(e.Text, room, font, msg, 3, out truncated);
+        int titleFs = th.ScaleFontPx(13, s);
+        string title = notify ? TypographyWidget.Ellipsize(e.Title, room, titleFs, true) : "";
+        int titleH = title == "" ? 0 : titleFs + 7 * s / 100;
+        int titleGap = titleH == 0 ? 0 : 4 * s / 100;
+        int content = ctx.MeasureText(title, titleFs, true);
         for (int i = 0; i < lines.Count; i = i + 1) {
-            int measured = ctx.MeasureText(lines[i], font, bold);
-            if (measured > width) { width = measured; }
+            int measured = ctx.MeasureText(lines[i], font, msg);
+            if (measured > content) { content = measured; }
         }
-        return width;
-    }
-
-    private static List<string> LimitedLines(string text, int maxWidth, int font, bool bold, int maxLines, out bool truncated) {
-        List<string> lines = TextLayout.WrapLines(text, maxWidth, font, bold);
-        if (lines.Count == 0) { lines.Add(""); }
-        truncated = lines.Count > maxLines;
-        if (truncated) {
-            while (lines.Count > maxLines) { lines.RemoveAt(lines.Count - 1); }
-            int tail = maxLines - 1;
-            lines[tail] = TypographyWidget.Ellipsize(lines[tail] + "…", maxWidth, font, bold);
+        int minW = (notify ? 160 : (toast ? 96 : (tip ? 72 : 0))) * s / 100;
+        if (content < minW) { content = minW; }
+        if (content > room) { content = room; }
+        int lineH = font + (tip ? 6 : 7) * s / 100;
+        int w = content + pad * 2 + action + stripe;
+        int insetY = notify ? pad : edge;
+        int h = insetY * 2 + titleH + titleGap + lines.Count * lineH;
+        int x = notify ? pkt.WidthPx - edge - w : (pkt.WidthPx - w) / 2;
+        int y = toast ? bottom - h : top;
+        if (tip) {
+            x = ControlMetrics.PopupX(e.AnchorX + edge, w, pkt.WidthPx, s);
+            int minY = pkt.TopInsetPx + edge;
+            int maxY = pkt.HeightPx - edge - h;
+            if (maxY < minY) { return; }
+            y = e.AnchorY - h - edge;
+            if (y < minY) { y = e.AnchorY + 18 * s / 100; }
+            if (y > maxY) { y = maxY; }
+            if (y < minY) { y = minY; }
+        } else {
+            if (y < top || y + h > bottom) { return; }
+            if (toast) { bottom = y - edge; }
+            else { top = y + h + edge; }
         }
-        return lines;
+        int panel = ctx.BeginPanel(slot, dx, dy, false);
+        int radius = notify ? th.Radius * s / 100 : (tip ? edge : 18 * s / 100);
+        Layer.EmitPanel(ctx, x, y, w, h, radius, th, s, notify ? 6 : 4);
+        int textX = x + pad + stripe;
+        int textY = y + insetY;
+        if (notify) {
+            ctx.FillRoundRect(x + 1, y + edge, 3 * s / 100, h - edge * 2, 2, th.Accent);
+            if (titleH > 0) { ctx.DrawText(textX, textY, content, titleH, title, th.Text, titleFs, true, false); }
+            textY += titleH + titleGap;
+        }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            ctx.DrawText(textX, textY + i * lineH, content, lineH, lines[i], notify ? th.Muted : th.Text, font, msg, !notify);
+        }
+        FramePacket.AddHitTo(hits, HitKind.Click, x, y, w, h, slot, -1, false);
+        if (action > 0) {
+            int ax = x + w - action;
+            string label = TypographyWidget.Ellipsize(e.Title, action - edge, font, true);
+            ctx.FillInteractiveRoundRect(ax, y, action, h, radius, 0, th.RowHover, th.BtnActive, th.TransitionMs, slot + 1, -1);
+            ctx.DrawText(ax, y, action, h, label, th.Accent, font, true, true);
+            FramePacket.AddHitTo(hits, HitKind.Click, ax, y, action, h, slot + 1, -1, false);
+            if (label != e.Title) { FramePacket.AddTooltipTo(hits, ax, y, action, h, e.Title); }
+        }
+        if (truncated || (notify && title != e.Title)) {
+            string full = notify && e.Title != "" ? e.Title + "  " + e.Text : e.Text;
+            FramePacket.AddTooltipTo(hits, x, y, w - action, h, full);
+        }
+        ctx.EndPanel(panel);
     }
 
     internal static void EmitAll(
@@ -290,11 +354,8 @@ public static class Layer {
         int topInset = pkt.TopInsetPx;
         int bodyH = pkt.HeightPx - topInset;
         if (bodyH < 1) { bodyH = pkt.HeightPx; }
-        int topBase = topInset + 10 * s / 100;
-        int topMsgY = topBase;
-        int topRightY = topBase;
-        int msgBottom = topBase;
-        int botToastY = pkt.HeightPx - 56 * s / 100;
+        int top = topInset + 8 * s / 100;
+        int bottom = pkt.HeightPx - 8 * s / 100;
 
         for (int i = 0; i < entries.Count; i = i + 1) {
             LayerEntry e = entries[i];
@@ -304,167 +365,14 @@ public static class Layer {
             int slideX = e.Kind == LayerKind.Notify ? offset : 0;
             int slideY = e.Kind == LayerKind.Msg || e.Kind == LayerKind.ContextMenu ? -offset : offset;
             if (e.Kind == LayerKind.Notify) { slideY = 0; }
+            if (e.Kind == LayerKind.Msg || e.Kind == LayerKind.Notify || e.Kind == LayerKind.Toast || e.Kind == LayerKind.Tips) {
+                EmitNotice(e, overlayCtx, overlayHits, pkt, th, s, baseSlot, slideX, slideY, ref top, ref bottom);
+                continue;
+            }
             bool shade = e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer
                 || (e.Shade && (e.Kind == LayerKind.Alert || e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Window || e.Kind == LayerKind.Prompt));
             int panel = overlayCtx.BeginPanel(baseSlot, slideX, slideY, shade);
-            if (e.Kind == LayerKind.Msg) {
-                int font = 13 * s / 100;
-                int inset = 14 * s / 100;
-                int maxW = pkt.WidthPx - 2 * inset;
-                if (maxW < 8 * font) { maxW = pkt.WidthPx; }
-                if (maxW > 460 * s / 100) { maxW = 460 * s / 100; }
-                int actionW = 0;
-                if (e.OnYes != null && e.Title != "") {
-                    actionW = overlayCtx.MeasureText(e.Title, font, true) + inset * 2;
-                    if (actionW < 64 * s / 100) { actionW = 64 * s / 100; }
-                    if (actionW > maxW / 2) { actionW = maxW / 2; }
-                }
-                if (inset > (maxW - actionW) / 5) { inset = (maxW - actionW) / 5; }
-                int available = maxW - inset * 2 - actionW;
-                List<string> lines = TextLayout.WrapLines(e.Text, available, font, true);
-                int textW = 0;
-                for (int li = 0; li < lines.Count; li = li + 1) {
-                    int measured = overlayCtx.MeasureText(lines[li], font, true);
-                    if (measured > textW) { textW = measured; }
-                }
-                // 给粗体字形和分数缩放留出余量。
-                textW += 4 * s / 100;
-                if (textW > available) { textW = available; }
-                int w = textW + inset * 2 + actionW;
-                int lineH = 20 * s / 100;
-                int radius = 18 * s / 100;
-                int h = 36 * s / 100;
-                if (lines.Count > 1) { h += (lines.Count - 1) * lineH; }
-                if (pkt.WidthPx < 600 * s / 100 && topMsgY < topRightY) { topMsgY = topRightY; }
-                int x = (pkt.WidthPx - w) / 2;
-                Layer.EmitPanel(overlayCtx, x, topMsgY, w, h, radius, th, s, 4);
-                int lineY = topMsgY + (h - lines.Count * lineH) / 2;
-                for (int li = 0; li < lines.Count; li = li + 1) {
-                    overlayCtx.DrawText(x + inset, lineY + li * lineH, textW, lineH, lines[li], th.Text, font, true, true);
-                }
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, topMsgY, w, h, baseSlot, -1, false);
-                if (actionW > 0) {
-                    int ax = x + w - actionW;
-                    overlayCtx.FillInteractiveRoundRect(ax, topMsgY, actionW, h, radius, 0, th.RowHover, th.BtnActive, th.TransitionMs, baseSlot + 1, -1);
-                    overlayCtx.DrawText(ax, topMsgY, actionW, h, e.Title, th.Accent, font, true, true);
-                    FramePacket.AddHitTo(overlayHits, HitKind.Click, ax, topMsgY, actionW, h, baseSlot + 1, -1, false);
-                }
-                msgBottom = topMsgY + h + 8 * s / 100;
-                topMsgY = msgBottom;
-            } else if (e.Kind == LayerKind.Toast) {
-                int font = 13 * s / 100;
-                int edge = 8 * s / 100;
-                int pad = 12 * s / 100;
-                int maxW = pkt.WidthPx - edge * 2;
-                int cap = 360 * s / 100;
-                if (maxW > cap) { maxW = cap; }
-                if (maxW < 32 * s / 100) { continue; }
-                int textW = maxW - pad * 2;
-                if (textW < font * 2) { textW = font * 2; }
-                bool truncated = false;
-                List<string> lines = Layer.LimitedLines(e.Text, textW, font, false, 3, out truncated);
-                int lineH = font + 7 * s / 100;
-                int measuredW = Layer.MeasureLines(overlayCtx, lines, font, false);
-                if (measuredW < 96 * s / 100) { measuredW = 96 * s / 100; }
-                int w = measuredW + pad * 2;
-                if (w > maxW) { w = maxW; }
-                int h = lines.Count * lineH + pad * 2;
-                int minH = 36 * s / 100;
-                if (h < minH) { h = minH; }
-                int y = botToastY;
-                if (y + h > pkt.HeightPx - edge) { y = pkt.HeightPx - edge - h; }
-                if (y < topInset + edge) { break; }
-                int x = (pkt.WidthPx - w) / 2;
-                Layer.EmitPanel(overlayCtx, x, y, w, h, h / 2, th, s, 4);
-                int textY = y + (h - lines.Count * lineH) / 2;
-                for (int li = 0; li < lines.Count; li = li + 1) {
-                    overlayCtx.DrawText(x + pad, textY + li * lineH, w - pad * 2, lineH, lines[li], th.Text, font, true, true);
-                }
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
-                if (truncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, e.Text); }
-                botToastY = y - 8 * s / 100;
-            } else if (e.Kind == LayerKind.Notify) {
-                int edge = 8 * s / 100;
-                int pad = 14 * s / 100;
-                int titleFont = 13 * s / 100;
-                int bodyFont = 12 * s / 100;
-                int maxW = pkt.WidthPx - edge * 2;
-                int cap = 360 * s / 100;
-                if (maxW > cap) { maxW = cap; }
-                int contentW = maxW - pad * 2 - 4 * s / 100;
-                if (contentW < bodyFont * 2) { contentW = bodyFont * 2; }
-                bool bodyTruncated = false;
-                List<string> bodyLines = Layer.LimitedLines(e.Text, contentW, bodyFont, false, 3, out bodyTruncated);
-                string title = e.Title;
-                int titleW = title != "" ? overlayCtx.MeasureText(title, titleFont, true) : 0;
-                bool titleTruncated = titleW > contentW;
-                if (titleTruncated) { title = TypographyWidget.Ellipsize(title, contentW, titleFont, true); }
-                if (titleW > contentW) { titleW = contentW; }
-                int bodyW = Layer.MeasureLines(overlayCtx, bodyLines, bodyFont, false);
-                if (bodyW > contentW) { bodyW = contentW; }
-                int measuredW = titleW > bodyW ? titleW : bodyW;
-                if (measuredW < 160 * s / 100) { measuredW = 160 * s / 100; }
-                int w = measuredW + pad * 2 + 4 * s / 100;
-                if (w > maxW) { w = maxW; }
-                int lineH = bodyFont + 7 * s / 100;
-                int titleH = title != "" ? 20 * s / 100 : 0;
-                int titleGap = titleH > 0 ? 4 * s / 100 : 0;
-                int h = pad + titleH + titleGap + bodyLines.Count * lineH + pad;
-                int minH = 56 * s / 100;
-                if (h < minH) { h = minH; }
-                if (pkt.WidthPx < 600 * s / 100 && topRightY < msgBottom) { topRightY = msgBottom; }
-                int y = topRightY;
-                if (y + h > pkt.HeightPx - edge) { continue; }
-                int x = pkt.WidthPx - w - edge;
-                Layer.EmitPanel(overlayCtx, x, y, w, h, rad, th, s, 6);
-                overlayCtx.FillRoundRect(x + 1, y + 10 * s / 100, 3 * s / 100, h - 20 * s / 100, 2, th.Accent);
-                int cursorY = y + pad;
-                if (title != "") {
-                    overlayCtx.DrawText(x + pad + 4 * s / 100, cursorY, w - pad * 2 - 4 * s / 100, titleH, title, th.Text, titleFont, true, false);
-                    cursorY = cursorY + titleH + titleGap;
-                }
-                for (int li = 0; li < bodyLines.Count; li = li + 1) {
-                    overlayCtx.DrawText(x + pad + 4 * s / 100, cursorY + li * lineH, w - pad * 2 - 4 * s / 100, lineH, bodyLines[li], th.Muted, bodyFont, false, false);
-                }
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
-                if (titleTruncated || bodyTruncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, (e.Title != "" ? e.Title + "  " : "") + e.Text); }
-                topRightY = y + h + 10 * s / 100;
-            } else if (e.Kind == LayerKind.Tips) {
-                int font = 12 * s / 100;
-                int pad = 10 * s / 100;
-                int edge = 8 * s / 100;
-                int maxW = pkt.WidthPx - edge * 2;
-                int cap = 280 * s / 100;
-                if (maxW > cap) { maxW = cap; }
-                int textW = maxW - pad * 2;
-                if (textW < font * 2) { textW = font * 2; }
-                bool truncated = false;
-                List<string> lines = Layer.LimitedLines(e.Text, textW, font, false, 3, out truncated);
-                int lineH = font + 6 * s / 100;
-                int measuredW = Layer.MeasureLines(overlayCtx, lines, font, false);
-                if (measuredW < 72 * s / 100) { measuredW = 72 * s / 100; }
-                int w = measuredW + pad * 2;
-                if (w > maxW) { w = maxW; }
-                int h = lines.Count * lineH + pad * 2;
-                int minH = 34 * s / 100;
-                if (h < minH) { h = minH; }
-                int gap = 6 * s / 100;
-                int x = ControlMetrics.PopupX(e.AnchorX + 10 * s / 100, w, pkt.WidthPx, s);
-                int y = e.AnchorY - h - gap;
-                int minY = topInset + edge;
-                int maxY = pkt.HeightPx - edge - h;
-                if (y < minY) { y = e.AnchorY + 18 * s / 100; }
-                if (y > maxY) { y = maxY; }
-                if (y < minY) { y = minY; }
-                if (y + h > pkt.HeightPx || h <= 0) { continue; }
-                Layer.EmitPanel(overlayCtx, x, y, w, h, 8 * s / 100, th, s, 4);
-                int textY = y + (h - lines.Count * lineH) / 2;
-                for (int li = 0; li < lines.Count; li = li + 1) {
-                    overlayCtx.DrawText(x + pad, textY + li * lineH, w - pad * 2, lineH, lines[li], th.Text, font, false, true);
-                }
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
-                if (truncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, e.Text); }
-            } else if (e.Kind == LayerKind.ContextMenu) {
+            if (e.Kind == LayerKind.ContextMenu) {
                 int menuW = 176 * s / 100;
                 int itemH = 30 * s / 100;
                 int pad = 6 * s / 100;
@@ -553,7 +461,7 @@ public static class Layer {
         int body = e.Kind == LayerKind.Prompt ? btnH : lines.Count * lineH;
         if (body < lineH) { body = lineH; }
         if (!drawer && !full) {
-            int desired = e.Height > 0 ? e.Height * s / 100 : header + pad * 2 + body + gap + btnH;
+            int desired = e.Height > 0 ? e.Height * s / 100 : header + pad + body + gap * 2 + btnH;
             if (desired < h) { h = desired; }
             int baseX = (pkt.WidthPx - w) / 2;
             int baseY = top + (viewport - h) / 2;
@@ -562,7 +470,7 @@ public static class Layer {
             e.OffsetX = x - baseX;
             e.OffsetY = y - baseY;
         }
-        if (header + pad * 2 + gap + btnH + lineH > h) {
+        if (header + pad + gap * 2 + btnH + lineH > h) {
             pad = pad > edge ? edge : pad;
             gap = edge;
             header = btnH;

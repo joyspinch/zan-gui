@@ -5,7 +5,44 @@ namespace Zan.Gui.Core;
 
 // 中英文自动折行排版器（Word Wrap）：单行命中直接零拆分返回，超宽按像素精确折行。
 internal static class TextWrap {
-    public static List<string> WrapLines(string text, int maxWidthPx, int fontSize, bool bold) {
+    internal static string Ellipsize(string text, int maxW, int fs, bool bold) {
+        if (text == "" || maxW <= 0) { return ""; }
+        if (PlatformHost.MeasureTextWidth(text, fs, bold) <= maxW) { return text; }
+        int dotsW = PlatformHost.MeasureTextWidth("...", fs, bold);
+        int target = maxW - dotsW;
+        if (target <= 0) { return target == 0 ? "..." : ""; }
+        // 二分查找可显示的 UTF-8 前缀，避免长单元格逐字反复测量。
+        int low = 0;
+        int high = text.Length;
+        while (low < high) {
+            int mid = Utf8Text.SnapCharBoundary(text, low + (high - low) / 2);
+            if (mid == low) { mid = Utf8Text.NextCharIndex(text, low); }
+            if (PlatformHost.MeasureTextWidth(text.Substring(0, mid), fs, bold) <= target) {
+                low = mid;
+            } else {
+                high = Utf8Text.PrevCharIndex(text, mid);
+            }
+        }
+        return text.Substring(0, low) + "...";
+    }
+
+    // 显示受限的反馈文本只测量可见行和一行溢出标记。
+    internal static List<string> LimitedLines(string text, int width, int font, bool bold, int limit, out bool truncated) {
+        List<string> lines = WrapLines(text, width, font, bold, limit + 1);
+        if (lines.Count == 0) { lines.Add(""); }
+        truncated = lines.Count > limit;
+        if (truncated) {
+            lines.RemoveAt(limit);
+            lines[limit - 1] = Ellipsize(lines[limit - 1] + "…", width, font, bold);
+        }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string label = Ellipsize(lines[i], width, font, bold);
+            if (label != lines[i]) { truncated = true; lines[i] = label; }
+        }
+        return lines;
+    }
+
+    public static List<string> WrapLines(string text, int maxWidthPx, int fontSize, bool bold, int limit = 0) {
         List<string> lines = new List<string>();
         if (text == null || text == "") { return lines; }
         if (maxWidthPx <= fontSize * 2) {
@@ -15,6 +52,7 @@ internal static class TextWrap {
         // 按显式换行符分段，每段按像素宽度自动折行
         int segStart = 0;
         for (int i = 0; i <= text.Length; i = i + 1) {
+            if (limit > 0 && lines.Count >= limit) { break; }
             if (i == text.Length || text[i] == '\n') {
                 string para = text.Substring(segStart, i - segStart);
                 segStart = i + 1;
@@ -27,7 +65,7 @@ internal static class TextWrap {
                     continue;
                 }
                 int pos = 0;
-                while (pos < para.Length) {
+                while (pos < para.Length && (limit == 0 || lines.Count < limit)) {
                     int lo = 1;
                     int hi = para.Length - pos;
                     // Zan strings use UTF-8 byte offsets. Never measure or emit a partial scalar.
