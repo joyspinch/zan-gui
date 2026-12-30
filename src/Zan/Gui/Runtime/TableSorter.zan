@@ -50,11 +50,10 @@ internal static class TableSorter {
         return true;
     }
 
-    private static int CompareCells(string a, string b) {
-        double na = 0.0; double nb = 0.0;
-        if (TableSorter.TryParseLeadNumber(a, out na) && TableSorter.TryParseLeadNumber(b, out nb)) {
-            if (na < nb) { return -1; }
-            if (na > nb) { return 1; }
+    private static int CompareParsed(string a, bool aHasNum, double aNum, string b, bool bHasNum, double bNum) {
+        if (aHasNum && bHasNum) {
+            if (aNum < bNum) { return -1; }
+            if (aNum > bNum) { return 1; }
         }
         int minL = a.Length < b.Length ? a.Length : b.Length;
         for (int i = 0; i < minL; i = i + 1) {
@@ -70,42 +69,62 @@ internal static class TableSorter {
         if (node == null || node.Disabled || node.Kind != NodeKind.Table || colIdx < 0) { return; }
         if (node.SortCol == colIdx) { node.SortAsc = !node.SortAsc; }
         else { node.SortCol = colIdx; node.SortAsc = true; }
-        int n = node.Items.Count;
+        List<string>? items = node.RawItems;
+        int n = items != null ? items.Count : 0;
+        if (items == null || n <= 1) {
+            w.SyncAndPublish();
+            return;
+        }
         int[] origIdx = new int[n];
-        for (int i = 0; i < n; i = i + 1) { origIdx[i] = i; }
+        string[] cells = new string[n];
+        bool[] hasNums = new bool[n];
+        double[] nums = new double[n];
+        for (int i = 0; i < n; i = i + 1) {
+            origIdx[i] = i;
+            string c = TableSorter.ExtractTableCell(items[i], colIdx);
+            cells[i] = c;
+            double nv = 0.0;
+            hasNums[i] = TableSorter.TryParseLeadNumber(c, out nv);
+            nums[i] = nv;
+        }
         for (int i = 1; i < n; i = i + 1) {
-            string keyRow = node.Items[i];
+            string keyRow = items[i];
             int keyOrig = origIdx[i];
-            string keyCell = TableSorter.ExtractTableCell(keyRow, colIdx);
+            string keyCell = cells[i];
+            bool keyHasNum = hasNums[i];
+            double keyNum = nums[i];
             int j = i - 1;
             while (j >= 0) {
-                string cmpCell = TableSorter.ExtractTableCell(node.Items[j], colIdx);
-                int cmp = TableSorter.CompareCells(cmpCell, keyCell);
+                int cmp = TableSorter.CompareParsed(cells[j], hasNums[j], nums[j], keyCell, keyHasNum, keyNum);
                 bool swap = node.SortAsc ? (cmp > 0) : (cmp < 0);
                 if (!swap) { break; }
-                node.Items[j + 1] = node.Items[j];
+                items[j + 1] = items[j];
                 origIdx[j + 1] = origIdx[j];
+                cells[j + 1] = cells[j];
+                hasNums[j + 1] = hasNums[j];
+                nums[j + 1] = nums[j];
                 j = j - 1;
             }
-            node.Items[j + 1] = keyRow;
+            items[j + 1] = keyRow;
             origIdx[j + 1] = keyOrig;
+            cells[j + 1] = keyCell;
+            hasNums[j + 1] = keyHasNum;
+            nums[j + 1] = keyNum;
         }
-        if (n > 0) {
-            int[] newPos = new int[n];
-            for (int i = 0; i < n; i = i + 1) { newPos[origIdx[i]] = i; }
-            if (node.SelectedIndex >= 0 && node.SelectedIndex < n) {
-                node.SelectedIndex = newPos[node.SelectedIndex];
-            }
-            if (node.SelectionAnchor >= 0 && node.SelectionAnchor < n) {
-                node.SelectionAnchor = newPos[node.SelectionAnchor];
-            }
-            List<int>? selIdx = node.RawSelectedIndices;
-            if (selIdx != null) {
-                for (int k = 0; k < selIdx.Count; k = k + 1) {
-                    int oldIdx = selIdx[k];
-                    if (oldIdx >= 0 && oldIdx < n) {
-                        selIdx[k] = newPos[oldIdx];
-                    }
+        int[] newPos = new int[n];
+        for (int i = 0; i < n; i = i + 1) { newPos[origIdx[i]] = i; }
+        if (node.SelectedIndex >= 0 && node.SelectedIndex < n) {
+            node.SelectedIndex = newPos[node.SelectedIndex];
+        }
+        if (node.SelectionAnchor >= 0 && node.SelectionAnchor < n) {
+            node.SelectionAnchor = newPos[node.SelectionAnchor];
+        }
+        List<int>? selIdx = node.RawSelectedIndices;
+        if (selIdx != null) {
+            for (int k = 0; k < selIdx.Count; k = k + 1) {
+                int oldIdx = selIdx[k];
+                if (oldIdx >= 0 && oldIdx < n) {
+                    selIdx[k] = newPos[oldIdx];
                 }
             }
         }
