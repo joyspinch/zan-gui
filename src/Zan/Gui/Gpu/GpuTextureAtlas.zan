@@ -13,6 +13,7 @@ public class GpuTextureAtlas : IDisposable {
     private int shelfH;
     private Dictionary<string, long> regions = new Dictionary<string, long>();
     private Dictionary<long, long> idRegions = new Dictionary<long, long>();
+    private Dictionary<string, List<long>> specRegions = new Dictionary<string, List<long>>();
     public int Version;
     public int EntryCount;
     public int DirtyMinY = AtlasSize;
@@ -46,6 +47,7 @@ public class GpuTextureAtlas : IDisposable {
     public void Clear() {
         this.regions.Clear();
         this.idRegions.Clear();
+        this.specRegions.Clear();
         this.cursorX = 1;
         this.cursorY = 1;
         this.shelfH = 0;
@@ -220,11 +222,25 @@ public class GpuTextureAtlas : IDisposable {
         return false;
     }
 
-    public bool PackSurface(string key, Surface surf, int w, int h, out int p0, out int p1) {
+    public bool TryGetSpec(string name, long spec, out int p0, out int p1) {
         p0 = 0;
         p1 = 0;
-        if (this.pixels == (nint)0 || surf == null || w <= 0 || h <= 0) { return false; }
-        if (this.TryGet(key, out p0, out p1)) { return true; }
+        List<long> chain;
+        if (this.specRegions.TryGetValue(name, out chain)) {
+            for (int i = 0; i + 1 < chain.Count; i = i + 2) {
+                if (chain[i] == spec) {
+                    long cached = chain[i + 1];
+                    p0 = (int)((cached >> 32) & 0xFFFFFFFFL);
+                    p1 = (int)(cached & 0xFFFFFFFFL);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool BlitSurfaceRect(Surface surf, int w, int h, out long packed) {
+        packed = 0L;
         int sw = surf.Width();
         int sh = surf.Height();
         int copyW = w < sw ? w : sw;
@@ -244,10 +260,39 @@ public class GpuTextureAtlas : IDisposable {
             }
         }
         this.MarkDirty(oy, copyH);
-        long packed = GpuTextureAtlas.PackRegion(ox, oy, copyW, copyH);
-        this.regions[key] = packed;
+        packed = GpuTextureAtlas.PackRegion(ox, oy, copyW, copyH);
         this.EntryCount = this.EntryCount + 1;
         this.Version = this.Version + 1;
+        return true;
+    }
+
+    public bool PackSurface(string key, Surface surf, int w, int h, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        if (this.pixels == (nint)0 || surf == null || w <= 0 || h <= 0) { return false; }
+        if (this.TryGet(key, out p0, out p1)) { return true; }
+        long packed;
+        if (!this.BlitSurfaceRect(surf, w, h, out packed)) { return false; }
+        this.regions[key] = packed;
+        p0 = (int)((packed >> 32) & 0xFFFFFFFFL);
+        p1 = (int)(packed & 0xFFFFFFFFL);
+        return true;
+    }
+
+    public bool PackSurfaceSpec(string name, long spec, Surface surf, int w, int h, out int p0, out int p1) {
+        p0 = 0;
+        p1 = 0;
+        if (this.pixels == (nint)0 || surf == null || w <= 0 || h <= 0) { return false; }
+        if (this.TryGetSpec(name, spec, out p0, out p1)) { return true; }
+        long packed;
+        if (!this.BlitSurfaceRect(surf, w, h, out packed)) { return false; }
+        List<long> chain;
+        if (!this.specRegions.TryGetValue(name, out chain)) {
+            chain = new List<long>();
+            this.specRegions[name] = chain;
+        }
+        chain.Add(spec);
+        chain.Add(packed);
         p0 = (int)((packed >> 32) & 0xFFFFFFFFL);
         p1 = (int)(packed & 0xFFFFFFFFL);
         return true;
@@ -256,6 +301,7 @@ public class GpuTextureAtlas : IDisposable {
     public void Dispose() {
         this.regions.Clear();
         this.idRegions.Clear();
+        this.specRegions.Clear();
         if (this.pixels != (nint)0) {
             NativeMemory.Free(this.pixels);
             this.pixels = (nint)0;

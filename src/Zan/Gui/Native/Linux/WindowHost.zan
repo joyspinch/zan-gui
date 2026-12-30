@@ -251,32 +251,32 @@ public class WindowHost : IWindowHost {
     }
 
     private int DetectScale() {
-        int detected = 100;
+        string zanScale = Environment.GetEnvironmentVariable("ZAN_GUI_SCALE");
+        string qtScale = Environment.GetEnvironmentVariable("QT_SCALE_FACTOR");
+        string gdkScale = Environment.GetEnvironmentVariable("GDK_SCALE");
+        string gdkDpi = Environment.GetEnvironmentVariable("GDK_DPI_SCALE");
+        if ((zanScale != null && zanScale != "") || (qtScale != null && qtScale != "")
+            || (gdkScale != null && gdkScale != "") || (gdkDpi != null && gdkDpi != "")) {
+            return DisplayMetrics.ResolveWaylandScalePercent(zanScale, qtScale, gdkScale, gdkDpi, "", "", "", "");
+        }
+        string rmsText = "";
         if (this.dpy != (nint)0 && this.fnXResourceManagerString != (nint)0) {
             nint rmsPtr = NativeMemory.InvokeWithCC<nint>("c", this.fnXResourceManagerString, this.dpy);
             if (rmsPtr != (nint)0) {
                 string? rms = Marshal.PtrToStringUtf8(rmsPtr);
-                if (rms != null && rms != "") {
-                    int idx = rms.IndexOf("Xft.dpi:");
-                    if (idx >= 0) {
-                        int pos = idx + 8;
-                        while (pos < rms.Length && (rms[pos] == ' ' || rms[pos] == '\t')) { pos = pos + 1; }
-                        int dpi = 0;
-                        while (pos < rms.Length && rms[pos] >= '0' && rms[pos] <= '9') {
-                            dpi = dpi * 10 + ((int)rms[pos] - (int)'0');
-                            pos = pos + 1;
-                        }
-                        if (dpi >= 96 && dpi <= 384) { detected = dpi * 100 / 96; }
-                    }
-                }
+                if (rms != null) { rmsText = rms; }
             }
         }
-        string gdk = Environment.GetEnvironmentVariable("GDK_SCALE");
-        if (gdk != null && gdk.Length > 0 && gdk[0] >= '1' && gdk[0] <= '4') {
-            int gs = ((int)gdk[0] - (int)'0') * 100;
-            if (gs > detected) { detected = gs; }
+        int xftPct = DisplayMetrics.ParseXftDpiPercent(rmsText);
+        if (xftPct > 100) { return DisplayMetrics.ClampScalePercent(xftPct); }
+        string gsInt = this.RunShellLine("gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null");
+        string gsTxt = this.RunShellLine("gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null");
+        string kde = "";
+        if (gsInt == "" && gsTxt == "") {
+            kde = this.RunShellLine("kreadconfig6 --file kdeglobals --group KScreen --key ScaleFactor 2>/dev/null");
+            if (kde == "") { kde = this.RunShellLine("kreadconfig5 --file kdeglobals --group KScreen --key ScaleFactor 2>/dev/null"); }
         }
-        return detected >= 100 && detected <= 400 ? detected : 100;
+        return DisplayMetrics.ResolveWaylandScalePercent("", "", "", "", gsInt, gsTxt, kde, rmsText);
     }
 
     public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
