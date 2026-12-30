@@ -10,10 +10,10 @@ using Zan.Gui.Themes;
 namespace Zan.Gui.Tests;
 
 internal static class PaletteTest {
-    private static bool Readable(int fg, int bg) {
+    private static bool Readable(int fg, int bg, double minimum = 4.5) {
         double a = FrameReplayer.Luminance(fg) + 0.05;
         double b = FrameReplayer.Luminance(bg) + 0.05;
-        return (a > b ? a / b : b / a) >= 4.5;
+        return (a > b ? a / b : b / a) >= minimum;
     }
 
     private static bool Contrast(Theme theme) {
@@ -26,6 +26,18 @@ internal static class PaletteTest {
             && Readable(theme.Text, theme.BtnBg) && Readable(theme.Text, theme.BtnHover)
             && Readable(theme.Text, theme.BtnActive) && Readable(theme.AccentText, theme.Accent)
             && Readable(theme.AccentText, theme.AccentHover) && Readable(theme.AccentText, theme.AccentActive);
+    }
+
+    private static bool ProductPalette(Theme th) {
+        if (!Contrast(th) || !Readable(th.Muted, th.TrackBg) || !Readable(th.Muted, th.RowSelected)
+            || !Readable(th.Muted, th.RowHover) || !Readable(th.Accent, th.RowHover)) { return false; }
+        foreach (int fill in new int[] { th.Success, th.SuccessHover, th.SuccessActive, th.Warning, th.WarningHover, th.WarningActive }) {
+            if (!Readable(th.AccentText, fill)) { return false; }
+        }
+        foreach (int fill in new int[] { th.Danger, th.DangerHover, th.DangerActive }) {
+            if (!Readable(th.DangerText, fill)) { return false; }
+        }
+        return Readable(th.Accent, th.TrackBg, 3.0) && Readable(th.AccentEnd, th.TrackBg, 3.0);
     }
 
     private static void Paint(RenderWindowSlot slot, FramePacket pkt, int mx, int press, long tick) {
@@ -86,6 +98,11 @@ internal static class PaletteTest {
             int middle = (h / 2) * w;
             if (theme.CardMaterial == CardTexture.Lacquer) {
                 int d = 4 * dpi / 100;
+                bool flow = false;
+                foreach (DrawCmd cmd in pkt.Cmds) {
+                    if (cmd.Kind == DrawCmdKind.FlowBorder && cmd.AnimDurationMs == theme.FlowBorderMs) { flow = true; }
+                }
+                if (!flow) { return false; }
                 if (FrameReplayer.Luminance(pixels[middle + d]) <= FrameReplayer.Luminance(pixels[middle + d + 1]) + 0.03) { return false; }
             } else if (theme.CardMaterial == CardTexture.Ceramic || theme.CardMaterial == CardTexture.Stoneware) {
                 if (FrameReplayer.Luminance(pixels[middle + w / 8]) <= FrameReplayer.Luminance(pixels[middle + w * 7 / 8]) + 0.04) { return false; }
@@ -97,7 +114,7 @@ internal static class PaletteTest {
             for (int i = 0; i < styled.Cmds.Count; i = i + 1) {
                 DrawCmdKind kind = styled.Cmds[i].Kind;
                 if (kind == DrawCmdKind.TileImage || kind == DrawCmdKind.Glaze || kind == DrawCmdKind.Spotlight
-                    || kind == DrawCmdKind.LinearGradient) { return false; }
+                    || kind == DrawCmdKind.LinearGradient || kind == DrawCmdKind.FlowBorder) { return false; }
             }
             if (!grain) { return true; }
             // 隔离纹理层，核对真实回放后的边角和局部重绘。脏区跨过瓦片接缝。
@@ -128,7 +145,78 @@ internal static class PaletteTest {
         }
     }
 
+    private static bool Gilding(Theme th, int dpi) {
+        int w = 188 * dpi / 100;
+        int h = 36 * dpi / 100;
+        Node btn = new Node(NodeKind.PrimaryButton);
+        btn.LayoutTheme = th;
+        btn.Layout(0, 0, w, h, dpi);
+        FramePacket pkt = FrameBuilder.Build(btn, w, h, dpi, th, -1);
+        if (FrameReplayer.ContinuousAnimLevel(pkt) != 2) { return false; }
+        RenderWindowSlot slot = new RenderWindowSlot(1, new Window(), (nint)1, w, h, true);
+        try {
+            Span<int> pixels = new Span<int>(slot.Surface.PixelsPtr(), w * h);
+            Paint(slot, pkt, -w, -1, 0L);
+            int[] reference = new int[w * h];
+            for (int i = 0; i < w * h; i += 1) { reference[i] = pixels[i]; }
+            int x = w / 2;
+            if (FrameReplayer.Luminance(reference[w * (4 * dpi / 100) + x])
+                <= FrameReplayer.Luminance(reference[w * (h - 4 * dpi / 100) + x]) + 0.07) { return false; }
+            Paint(slot, pkt, -w, -1, (long)th.FlowBorderMs / 4L);
+            int changed = 0;
+            for (int y = 0; y < h; y += 1) {
+                for (int i = 0; i < w; i += 1) {
+                    int pos = y * w + i;
+                    if (pixels[pos] == reference[pos]) { continue; }
+                    if (y >= h / 3 && y < h * 2 / 3 && i >= h / 3 && i < w - h / 3) { return false; }
+                    changed += 1;
+                }
+            }
+            if (changed < w / 2) { return false; }
+            pkt.AnimatedBackdrop = false;
+            if (FrameReplayer.HasContinuousAnim(pkt)) { return false; }
+            Paint(slot, pkt, -w, -1, (long)th.FlowBorderMs / 4L);
+            for (int i = 0; i < w * h; i += 1) {
+                if (reference[i] != pixels[i]) { return false; }
+            }
+            btn.Disabled = true;
+            if (FrameReplayer.HasContinuousAnim(FrameBuilder.Build(btn, w, h, dpi, th, -1))) { return false; }
+            btn.Disabled = false;
+            NodeStyle style = new NodeStyle();
+            style.FlowBorderMs = 0; btn.Style = style;
+            if (FrameReplayer.HasContinuousAnim(FrameBuilder.Build(btn, w, h, dpi, th, -1))) { return false; }
+            style.FlowBorderMs = -1; style.Bg = th.Surface;
+            return !FrameReplayer.HasContinuousAnim(FrameBuilder.Build(btn, w, h, dpi, th, -1));
+        } finally {
+            slot.Anim.Clear();
+            slot.Surface.Dispose();
+        }
+    }
+
     public static bool Run(MainWindow win) {
+        Theme? gold = BuiltinThemes.Resolve("qijin");
+        Theme? slate = BuiltinThemes.Resolve("slate");
+        Theme parsedFlow = RuntimeThemeLoader.ParseCss("--flow-border: #C38739 #FFF2BF 6200ms; --card-material: brushed;");
+        if (gold == null || slate == null || gold.FlowBorderMs != 6200 || parsedFlow.FlowBorderMs != gold.FlowBorderMs
+            || parsedFlow.FlowBorderA != gold.FlowBorderA || parsedFlow.FlowBorderB != gold.FlowBorderB
+            || slate.CardMaterial != CardTexture.Brushed || parsedFlow.CardMaterial != slate.CardMaterial) {
+            Console.WriteLine("FAIL compiled and runtime material settings");
+            return false;
+        }
+        foreach (int scale in new int[] { 100, 125, 150, 200 }) {
+            if (!Gilding(gold, scale) || !Texture(slate, scale)) {
+                Console.WriteLine("FAIL animated gilding or brushed surface " + scale.ToString());
+                return false;
+            }
+        }
+        foreach (string key in BuiltinThemes.Keys()) {
+            Theme? theme = win.ResolveThemeForKeyDirect(key);
+            Theme? builtin = BuiltinThemes.Resolve(key);
+            if (theme == null || builtin == null || !ProductPalette(theme) || !ProductPalette(builtin)) {
+                Console.WriteLine("FAIL product palette contrast " + key);
+                return false;
+            }
+        }
         string[] keys = new string[] { "songyan", "zhusha", "shanmo", "xingwu", "yueteng", "jilan", "qijin" };
         string[] materials = new string[] { "ink", "silk", "paper", "stoneware", "ceramic", "ceramic", "lacquer" };
         int[] dpi = new int[] { 100, 125, 150, 200 };
@@ -153,7 +241,7 @@ internal static class PaletteTest {
                 }
             }
         }
-        Console.WriteLine("PASS: PaletteTest (7 palettes, 6 materials, 4 DPI scales, hover/press)");
+        Console.WriteLine("PASS: PaletteTest (contrast, 7 materials, 4 DPI scales, hover/press, flow and static mode)");
         return true;
     }
 }

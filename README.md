@@ -6,9 +6,15 @@
 - **单一 `Window` 基类**：主窗口与子窗口完全同构，默认 `Show = true`，零 `Main()` / 零 `static` / 零 `Form`。
 - **Vue 式纯实例视图 + 模型绑定**：`theme.css` + `*.html` + 纯实例 `*.zan`（字段即状态，方法即异步安全事件处理器），并支持 `Bindable<T>` 与嵌套路径 `ModelBinder`。
 - **零膨胀编译期降维**：纯 Zan 原生包级生成器 `zan-gui-gen`（`tools/gui_gen/`，由 `zanc` 自动触发，零 Python/脚本依赖）将静态 HTML/CSS 预编译为紧凑二进制模板表 + 按需裁剪 SVG 图标。
-- **组件级材质与运行时动态皮肤**：默认展示浅色与极夜两套 CSS 皮肤，另保留 10 套兼容皮肤与组件级材质/动效曲线配置，同时支持 `LoadThemeCss` / `LoadThemeCssFile` 运行时热加载第三方 CSS 主题。
+- **组件级材质与运行时动态皮肤**：默认展示浅色、极夜、松烟竹影、玄漆描金、绢白朱砂和岩灰六套 CSS 皮肤，另保留 6 套兼容皮肤与组件级材质/动效曲线配置，同时支持 `LoadThemeCss` / `LoadThemeCssFile` 运行时热加载第三方 CSS 主题。
 - **渲染/逻辑物理隔离与高刷自适应**：渲染线程（OS 主线程）基于 `DisplayMetrics` 自动适配高刷显示器，仅负责事件、动画与不可变 `FramePacket` 绘制（CPU / Metal / D3D12 / Vulkan 自适应呈现）；逻辑 Actor 线程独占 `Window` 与 `Node` 树。
 - **跨平台完整原生体验**：三端统一 `IWindowHost` 契约，覆盖 macOS / Windows（含 IMM32 候选框跟随）/ Linux（含 XIM/XIC 输入法）、全组件键盘导航与无障碍树，支持 `PlatformHost.Use(mock)` 无头自动化测试。
+
+## 共享布局与皮肤
+
+工作台默认采用 16 的页面内边距、12 的分组间距和 8 的同行间距。先用 [组件尺寸表](docs/COMPONENTS.md#尺寸与留白) 对齐测量、绘制和命中范围，再通过 [主题 CSS](src/Zan/Gui/Themes/theme.css) 调整表面材质。修改内置主题后运行 `bash build.sh` 更新生成表并执行回归。
+
+用 `win.SetTheme("qijin")` 查看玄漆描金。用 `win.SetAnimatedBackdrop(false)` 比较静止高光和流光，检查文字、焦点、边距与点击范围。局部样式可用 `--flow-border: none` 关闭边缘流光。验收时保留相同窗口、数据和缩放比例，分别记录像素回放和实机结果。
 
 ## 节点右键事件
 

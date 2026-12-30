@@ -1,6 +1,6 @@
 # Zan.Gui 组件与开发参考手册
 
-`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **85 种 `NodeKind` 组件与布局节点**、**1,000+ 矢量 SVG 图标**、**2 套默认主题与 10 套兼容主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
+`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **85 种 `NodeKind` 组件与布局节点**、**1,000+ 矢量 SVG 图标**、**6 套产品主题与 6 套兼容主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
 
 ---
 
@@ -46,7 +46,7 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 | `Wrap` | 自动换行流式容器 |
 | `Grid` | 网格布局容器 |
 | `Drawer` | 四方向抽屉（左/右/上/下，支持自定义尺寸与内容托管） |
-| `Collapse` | 折叠面板（支持键盘展开/收起） |
+| `Collapse` | 折叠面板，标题与正文共用左右内边距，支持 `size`、`line-height` 和键盘展开/收起 |
 
 ### 2. 文本、媒体与状态（15）
 | `NodeKind` | 说明 |
@@ -94,7 +94,7 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 | `Breadcrumb` | 面包屑导航 |
 | `Pagination` | 分页器（支持页码跳转与左右翻页） |
 | `Steps` | 步骤条 |
-| `Timeline` | 时间轴 |
+| `Timeline` | 时间轴，行高随 `size` 变化，支持 `line-height` 和四边独立内边距 |
 
 #### 数据与导航组件的尺寸和交互
 
@@ -164,8 +164,11 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 
 ## 三、皮肤、材质与动态 CSS 主题体系
 
-- 默认列表只显示 `porcelain`（浅色）和 `obsidian`（极夜）。其余 10 套保留旧键名和中文名，可用 `SetTheme` 直接切换。在应用样式中为对应主题设置 `--theme-listed: true` 并重新生成视图，可将其放回列表。
+- 默认列表显示 `porcelain`、`obsidian`、`songyan`、`qijin`、`zhusha`、`slate` 六套产品皮肤。兼容主题 `liquid`、`frosted`、`yueteng`、`shanmo`、`jilan`、`xingwu` 保留旧键名和中文名，可用 `SetTheme` 直接切换。切换内置皮肤时，输入值、编辑焦点、四档字号和控件高度保持一致。应用可在 CSS 中设置 `--theme-listed`，重新生成视图后生效。
+- `PaletteTest` 对六套可选皮肤检查正文、辅助文字、徽标和按钮常用状态的前景与背景色。文字对比度至少 4.5∶1，进度条和滑块的渐变两端与轨道对比度至少 3∶1。
 - **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
+- 材质与尺寸分开配置。松烟竹影使用纵向墨纹，绢白朱砂使用经纬纹，岩灰使用横向拉丝。玄漆描金在卡片内侧保留静态金线，主按钮有上下明暗反射。卡片与主按钮外缘使用 `--flow-border: #C38739 #FFF2BF 6200ms`。省略周期时为 3600ms，局部 `--flow-border: none` 可关闭。显式背景或边框优先于主题流光。禁用与加载中的按钮不播放流光。CSS 八位色写作 `#RRGGBBAA`，Zan 颜色整数为 `0xAARRGGBB`。
+- 调用 `win.SetAnimatedBackdrop(false)` 会冻结装饰流光，保留静态高光。加载器和骨架屏仍指示操作状态。
 - **运行时动态加载第三方 CSS 皮肤**：
   ```zan
   // 从 CSS 字符串或磁盘文件热加载第三方主题
@@ -197,9 +200,9 @@ bash build.sh
 ```
 包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、无头回归、皮肤交互测试与 **12 套内置主题和 1 套运行时 CSS 主题的代表性场景回放**（100% 和 150% 缩放）（`tests/VisualRegressionMatrixTest.zan`）。
 
-`tests/DataNavigationTest.zan` 检查六类数据和导航组件在两套默认主题、四档尺寸、四种缩放下的 192 组尺寸与字号组合。另测表头分界像素、滚动末行、折叠分支、窄窗菜单、分页上限和连续翻页时的事件槽回收。
+`tests/DataNavigationTest.zan` 检查六类数据和导航组件在六套可选主题、四档尺寸、四种缩放下的 576 组尺寸与字号组合。另测步骤条余数像素、时间轴末行和组合控件重新展开后的显式配置。同时检查表头分界像素、滚动末行、折叠分支、窄窗菜单、分页上限和连续翻页时的事件槽回收。
 
-另对 `ControlSpacingTest.LineKinds()` 中 20 种单行控件逐个回放。浅色和极夜各跑四档尺寸及 100%、125%、150%、200% 缩放，共 640 组。每组检查正常态非空、重复绘制一致、禁用态有差异且无光标或删除图标。该检查只比较同次运行的输出，仍需人工检查排版和对比度。
+另对 `ControlSpacingTest.LineKinds()` 中 20 种单行控件逐个回放。六套可选主题各跑四档尺寸及 100%、125%、150%、200% 缩放，共 1,920 组。每组检查正常态非空、重复绘制一致、禁用态有差异且无光标或删除图标。该检查只比较同次运行的输出，仍需人工检查排版和对比度。
 
 ### 性能基准（`-O2`）
 ```bash
