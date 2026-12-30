@@ -166,7 +166,7 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 
 - 默认列表显示 `porcelain`、`obsidian`、`songyan`、`qijin`、`zhusha`、`slate`、`qingci` 七套产品皮肤。兼容主题 `liquid`、`frosted`、`yueteng`、`shanmo`、`jilan`、`xingwu` 保留旧键名和中文名，可用 `SetTheme` 直接切换。切换内置皮肤时，输入值、编辑焦点、四档字号和控件高度保持一致。应用可在 CSS 中设置 `--theme-listed`，重新生成视图后生效。
 - 青瓷开片以 `--card-material: crackle` 启用低对比裂纹和釉面反光。输入区和按钮使用 `ceramic`，不铺裂纹。编译期和运行时主题均可选该卡片材质。
-- `stat`、`empty`、`result`、`upload` 生成卡片默认内距 12，内容间距分别为 4、8、8、8。它们和 `page-header` 都保留显式 `pad`、`gap`，包括零值。更新后请核对编译器目录中的 `zan-gui-gen` 是否与包版本一致。
+- `stat`、`empty`、`result`、`upload` 生成卡片默认内距 12，内容间距分别为 4、8、8、8。它们和 `page-header` 都保留显式 `pad`、`gap`，包括零值。更新后请确保使用与包版本匹配的 `zanc`（视图预编译已内置于编译器进程内）。
 - `PaletteTest` 对七套可选皮肤检查正文、辅助文字、徽标和按钮常用状态的前景与背景色。文字对比度至少 4.5∶1，进度条和滑块的渐变两端与轨道对比度至少 3∶1。
 - **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
 - 材质与尺寸分开配置。松烟竹影使用纵向墨纹，绢白朱砂使用经纬纹，岩灰使用横向拉丝。玄漆描金在卡片内侧保留静态金线，主按钮有上下明暗反射。卡片与主按钮外缘使用 `--flow-border: #C38739 #FFF2BF 6200ms`。省略周期时为 3600ms，局部 `--flow-border: none` 可关闭。显式背景或边框优先于主题流光。禁用与加载中的按钮不播放流光。CSS 八位色写作 `#RRGGBBAA`，Zan 颜色整数为 `0xAARRGGBB`。

@@ -5,7 +5,7 @@
 ## 核心特性
 - **单一 `Window` 基类**：主窗口与子窗口完全同构，默认 `Show = true`，零 `Main()` / 零 `static` / 零 `Form`。
 - **Vue 式纯实例视图 + 模型绑定**：`theme.css` + `*.html` + 纯实例 `*.zan`（字段即状态，方法即异步安全事件处理器），并支持 `Bindable<T>` 与嵌套路径 `ModelBinder`。
-- **零膨胀编译期降维**：纯 Zan 原生包级生成器 `zan-gui-gen`（`tools/gui_gen/`，由 `zanc` 自动触发，零 Python/脚本依赖）将静态 HTML/CSS 预编译为紧凑二进制模板表 + 按需裁剪 SVG 图标。
+- **零膨胀编译期降维**：由 `zanc` 进程内自动预编译视图（通过 `zan.pkg` 的 `generator = "zan-gui-gen"` 触发，零外部工具/脚本依赖），将静态 HTML/CSS 编译为紧凑二进制模板表 + 按需裁剪 SVG 图标。
 - **组件级材质与运行时动态皮肤**：默认展示浅色、极夜、松烟竹影、玄漆描金、绢白朱砂、岩灰和青瓷开片七套 CSS 皮肤，另保留 6 套兼容皮肤与组件级材质/动效曲线配置，同时支持 `LoadThemeCss` / `LoadThemeCssFile` 运行时热加载第三方 CSS 主题。
 - **渲染/逻辑物理隔离与高刷自适应**：渲染线程（OS 主线程）基于 `DisplayMetrics` 自动适配高刷显示器，仅负责事件、动画与不可变 `FramePacket` 绘制（CPU / Metal / D3D12 / Vulkan 自适应呈现）；逻辑 Actor 线程独占 `Window` 与 `Node` 树。
 - **跨平台完整原生体验**：三端统一 `IWindowHost` 契约，覆盖 macOS / Windows（含 IMM32 候选框跟随）/ Linux（含 XIM/XIC 输入法）、全组件键盘导航与无障碍树，支持 `PlatformHost.Use(mock)` 无头自动化测试。
@@ -35,7 +35,7 @@ root.Add(popup);
 
 ## 构建、测试与性能基准
 
-使用与包版本匹配的 `zan-gui-gen`。编译器优先搜索可执行文件所在目录，升级时检查那里是否仍有旧版生成器。包外应用可参照 `tests/fixtures/css/CssProbe.zan`，用独立命名空间中的 `Window` 子类、同名 HTML 和 CSS 验证生成结果。遇到生成代码访问内部主题字段或局部流光周期不生效时，先核对实际调用版本。
+视图预编译已内置在 `zanc` 进程内，升级 `Zan.Gui` 时确保使用与包版本匹配的 `zanc` 即可。包外应用可参照 `tests/fixtures/css/CssProbe.zan`，用独立命名空间中的 `Window` 子类、同名 HTML 和 CSS 验证生成结果。
 
 ```bash
 # 完整严格空检查 + ARC 零泄漏无头回归（含 13 套内置主题及 1 套运行时主题的代表性场景）+ Demo 编译
