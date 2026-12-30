@@ -236,11 +236,11 @@ internal static class NodeMeasure {
         st.CachedGridKinds = kinds;
         st.CachedGridVals = vals;
         st.CachedGridMinPx = minLogical;
+        st.CachedGridColWidths = null;
     }
 
     // 解析标准 CSS grid-template-columns 轨道（px / % / fr / auto / repeat() / minmax()），无模板时退回等分列数。
-    internal static List<int> ResolveGridColWidths(Node node, int gridW, int colGapPx, int scale) {
-        List<int> widths = new List<int>();
+    internal static int[] ResolveGridColWidths(Node node, int gridW, int colGapPx, int scale) {
         NodeStyle? st = node.Style;
         string rawTpl = (st != null && st.GridTemplateCols != null) ? st.GridTemplateCols : "";
         int n = 0;
@@ -249,6 +249,10 @@ internal static class NodeMeasure {
         int[]? minLogical = null;
         if (st != null && rawTpl.Length > 0) {
             NodeMeasure.EnsureGridTrackCache(st, rawTpl);
+            int[]? cached = st.CachedGridColWidths;
+            if (cached != null && st.CachedGridW == gridW && st.CachedGridGap == colGapPx && st.CachedGridScale == scale) {
+                return cached;
+            }
             kinds = st.CachedGridKinds;
             vals = st.CachedGridVals;
             minLogical = st.CachedGridMinPx;
@@ -256,15 +260,17 @@ internal static class NodeMeasure {
         }
         if (n == 0 || kinds == null || vals == null || minLogical == null) {
             int cols = NodeMeasure.ParseGridCols(node);
+            int[] eqWidths = new int[cols];
             int avail = gridW - colGapPx * (cols - 1);
             if (avail < 0) { avail = 0; }
             int cellW = avail / cols;
             int extra = avail % cols;
             for (int c = 0; c < cols; c = c + 1) {
-                widths.Add(cellW + (c < extra ? 1 : 0));
+                eqWidths[c] = cellW + (c < extra ? 1 : 0);
             }
-            return widths;
+            return eqWidths;
         }
+        int[] widths = new int[n];
         int availW = gridW - colGapPx * (n - 1);
         if (availW < 0) { availW = 0; }
         int fixedSum = 0;
@@ -297,7 +303,13 @@ internal static class NodeMeasure {
                 if (cw < minPx) { cw = minPx; }
             }
             if (cw < 0) { cw = 0; }
-            widths.Add(cw);
+            widths[i] = cw;
+        }
+        if (st != null) {
+            st.CachedGridW = gridW;
+            st.CachedGridGap = colGapPx;
+            st.CachedGridScale = scale;
+            st.CachedGridColWidths = widths;
         }
         return widths;
     }
@@ -533,8 +545,8 @@ internal static class NodeMeasure {
         int colGap = NodeStyle.GapPx(node, true, scale);
         int innerW = maxWidthPx - edges.Left - edges.Right;
         if (innerW < 0) { innerW = 0; }
-        List<int> colWs = NodeMeasure.ResolveGridColWidths(node, innerW, colGap, scale);
-        int cols = colWs.Count;
+        int[] colWs = NodeMeasure.ResolveGridColWidths(node, innerW, colGap, scale);
+        int cols = colWs.Length;
         if (cols < 1) { return edges.Top + edges.Bottom; }
         int totalH = edges.Top + edges.Bottom;
         int curCol = 0;

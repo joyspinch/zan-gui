@@ -261,6 +261,25 @@ internal static class LayoutEngine {
         }
     }
 
+    private static void LayoutGridRow(List<Node> gridCh, int startIdx, int endIdx, int cols, int[] colWs, int[] colXs, int colGapPx, int curY, int rowH, int scale) {
+        int rc = 0;
+        for (int ri = startIdx; ri < endIdx; ri = ri + 1) {
+            Node ch = gridCh[ri];
+            NodeStyle? chSt = ch.Style;
+            if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
+            int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
+            if (span > cols) { span = cols; }
+            if (rc >= cols) { break; }
+            int spanW = 0;
+            for (int k = 0; k < span && rc + k < cols; k = k + 1) {
+                spanW = spanW + colWs[rc + k];
+                if (k > 0) { spanW = spanW + colGapPx; }
+            }
+            ch.Layout(colXs[rc], curY, spanW, rowH, scale);
+            rc = rc + span;
+        }
+    }
+
     private static bool LayoutGridIfMatched(Node node, int w, int h, int scale, NodeStyle? st, NodeKind ek, int gapPx, int innerX, int innerY, int innerW) {
         if (ek == NodeKind.Grid) {
             int rowGapPx = gapPx;
@@ -273,8 +292,8 @@ internal static class LayoutEngine {
             if (gridW < innerW) { totalH = NodeMeasure.MeasureGridHeight(node, w - sbReserve, scale); }
             node.ContentHeightPx = (canScroll && totalH > h) ? totalH : h;
             NodeMeasure.ClampScroll(node, scale);
-            List<int> colWs = NodeMeasure.ResolveGridColWidths(node, gridW, colGapPx, scale);
-            int cols = colWs.Count;
+            int[] colWs = NodeMeasure.ResolveGridColWidths(node, gridW, colGapPx, scale);
+            int cols = colWs.Length;
             if (cols < 1) { return true; }
             int[] colXs = new int[cols];
             int accX = innerX;
@@ -283,13 +302,11 @@ internal static class LayoutEngine {
                 accX = accX + colWs[c] + colGapPx;
             }
             int curY = innerY - (canScroll ? node.ScrollY : 0);
-            List<Node> rowNodes = new List<Node>();
-            List<int> rowStarts = new List<int>();
-            List<int> rowWidths = new List<int>();
             List<Node>? gridCh = node.RawChildren;
             if (gridCh == null) { return true; }
             int curCol = 0;
             int curRowH = 0;
+            int rowStartIdx = 0;
             for (int i = 0; i < gridCh.Count; i = i + 1) {
                 Node ch = gridCh[i];
                 NodeStyle? chSt = ch.Style;
@@ -297,15 +314,12 @@ internal static class LayoutEngine {
                 int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
                 if (span > cols) { span = cols; }
                 if (curCol > 0 && curCol + span > cols) {
-                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                    }
+                    LayoutEngine.LayoutGridRow(gridCh, rowStartIdx, i, cols, colWs, colXs, colGapPx, curY, curRowH, scale);
                     curY = curY + curRowH + rowGapPx;
-                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
                     curCol = 0;
                     curRowH = 0;
+                    rowStartIdx = i;
                 }
-                int cx = colXs[curCol];
                 int spanW = 0;
                 for (int k = 0; k < span && curCol + k < cols; k = k + 1) {
                     spanW = spanW + colWs[curCol + k];
@@ -313,22 +327,17 @@ internal static class LayoutEngine {
                 }
                 int itemH = ch.MeasureHeight(spanW, scale);
                 if (itemH > curRowH) { curRowH = itemH; }
-                rowNodes.Add(ch); rowStarts.Add(cx); rowWidths.Add(spanW);
                 curCol = curCol + span;
                 if (curCol >= cols) {
-                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                    }
+                    LayoutEngine.LayoutGridRow(gridCh, rowStartIdx, i + 1, cols, colWs, colXs, colGapPx, curY, curRowH, scale);
                     curY = curY + curRowH + rowGapPx;
-                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
                     curCol = 0;
                     curRowH = 0;
+                    rowStartIdx = i + 1;
                 }
             }
-            if (rowNodes.Count > 0) {
-                for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                    rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                }
+            if (curCol > 0) {
+                LayoutEngine.LayoutGridRow(gridCh, rowStartIdx, gridCh.Count, cols, colWs, colXs, colGapPx, curY, curRowH, scale);
             }
             return true;
         }

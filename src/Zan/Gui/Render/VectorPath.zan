@@ -11,6 +11,7 @@ namespace Zan.Gui.Render;
 public static class VectorPath {
     private static object maskCacheLock = new object();
     private static Dictionary<string, VectorMaskEntry> maskCache = new Dictionary<string, VectorMaskEntry>();
+    private static int maskCacheCount = 0;
     private static Func<string, string>? iconResolver = null;
 
     public static void SetIconResolver(Func<string, string>? resolver) {
@@ -24,6 +25,7 @@ public static class VectorPath {
     public static void ClearCache() {
         lock (VectorPath.maskCacheLock) {
             VectorPath.maskCache.Clear();
+            VectorPath.maskCacheCount = 0;
         }
     }
 
@@ -415,14 +417,18 @@ public static class VectorPath {
         int maskW = w + pad * 2;
         int maskH = h + pad * 2;
         bool cacheable = maskW > 0 && maskH > 0 && maskW <= 128 && maskH <= 128;
-        string cacheKey = "";
+        long spec = ((long)(w & 65535)) | (((long)(h & 65535)) << 16) | (((long)(strokeWidth & 65535)) << 32) | ((fill ? 1L : 0L) << 48);
         if (cacheable) {
-            cacheKey = nameOrPath + "|" + w.ToString() + "|" + h.ToString() + (fill ? "|F|" : "|S|") + strokeWidth.ToString();
             VectorMaskEntry? hit = null;
             lock (VectorPath.maskCacheLock) {
                 VectorMaskEntry found;
-                if (VectorPath.maskCache.TryGetValue(cacheKey, out found)) {
-                    hit = found;
+                if (VectorPath.maskCache.TryGetValue(nameOrPath, out found)) {
+                    VectorMaskEntry? cur = found;
+                    while (cur != null) {
+                        VectorMaskEntry entry = cur;
+                        if (entry.Spec == spec) { hit = entry; break; }
+                        cur = entry.Next;
+                    }
                 }
             }
             if (hit != null) {
@@ -446,14 +452,14 @@ public static class VectorPath {
         VectorPath.ParseAndEmitPath(surf, covMask, maskX, maskY, maskW, maskH, (double)x, (double)y, (double)w / 24.0, (double)h / 24.0, d, sw, argb, fill, polyX, polyY, subStarts);
 
         if (covMask != null) {
-            if (cacheable) { VectorPath.PutMaskCache(cacheKey, maskW, maskH, pad, covMask); }
+            if (cacheable) { VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, covMask); }
             surf.BlitAlphaMaskAA(maskX, maskY, maskW, maskH, maskW, maskH, covMask, argb, false);
         }
         if (fill && polyX.Count >= 3) {
             if (cacheable) {
                 byte[] fillMask = new byte[maskW * maskH];
                 VectorPath.FillPolygonToMask(fillMask, maskX, maskY, maskW, maskH, polyX, polyY, subStarts);
-                VectorPath.PutMaskCache(cacheKey, maskW, maskH, pad, fillMask);
+                VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, fillMask);
                 surf.BlitAlphaMaskAA(maskX, maskY, maskW, maskH, maskW, maskH, fillMask, argb, false);
             } else {
                 VectorPath.FillPolygonScanline(surf, polyX, polyY, subStarts, x, y, w, h, argb);
@@ -461,15 +467,24 @@ public static class VectorPath {
         }
     }
 
-    private static void PutMaskCache(string key, int mw, int mh, int pad, byte[] mask) {
+    private static void PutMaskCache(string nameKey, long spec, int mw, int mh, int pad, byte[] mask) {
         VectorMaskEntry entry = new VectorMaskEntry();
+        entry.Spec = spec;
         entry.Width = mw;
         entry.Height = mh;
         entry.Pad = pad;
         entry.Mask = mask;
         lock (VectorPath.maskCacheLock) {
-            if (VectorPath.maskCache.Count >= 256) { VectorPath.maskCache.Clear(); }
-            VectorPath.maskCache[key] = entry;
+            if (VectorPath.maskCacheCount >= 256) {
+                VectorPath.maskCache.Clear();
+                VectorPath.maskCacheCount = 0;
+            }
+            VectorMaskEntry head;
+            if (VectorPath.maskCache.TryGetValue(nameKey, out head)) {
+                entry.Next = head;
+            }
+            VectorPath.maskCache[nameKey] = entry;
+            VectorPath.maskCacheCount = VectorPath.maskCacheCount + 1;
         }
     }
 

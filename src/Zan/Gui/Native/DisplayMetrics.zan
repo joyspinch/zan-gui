@@ -40,6 +40,102 @@ public static class DisplayMetrics {
         return units > 2147483647L ? 2147483647 : (int)units;
     }
 
+    public static int ClampScalePercent(int pct) {
+        if (pct < 100) { return 100; }
+        if (pct > 400) { return 400; }
+        return pct;
+    }
+
+    // macOS 异构双屏：仅当窗口未附着(<=0)时回退主屏，绝不用 2x Retina 主屏覆盖 1x 外接屏。
+    public static int ResolveMacScalePercent(double windowScale, double mainScreenScale) {
+        double f = windowScale > 0.0 ? windowScale : mainScreenScale;
+        if (f <= 0.0) { return 200; }
+        int s = (int)(f * 100.0 + 0.5);
+        return s >= 100 && s <= 400 ? s : 200;
+    }
+
+    public static int ParseScaleFactorPercent(string? raw) {
+        if (raw == null || raw.Length == 0) { return 0; }
+        int start = 0;
+        int len = raw.Length;
+        int eqIdx = raw.IndexOf('=');
+        if (eqIdx >= 0 && eqIdx + 1 < len) { start = eqIdx + 1; }
+        while (start < len && (raw[start] == ' ' || raw[start] == '\t')) { start = start + 1; }
+        // 跳过 gsettings 输出的类型前缀（如 "uint32 2"、"double 1.25"）
+        if (start < len && ((raw[start] >= 'a' && raw[start] <= 'z') || (raw[start] >= 'A' && raw[start] <= 'Z'))) {
+            while (start < len && raw[start] != ' ' && raw[start] != '\t' && raw[start] != ';' && raw[start] != ',') {
+                start = start + 1;
+            }
+            while (start < len && (raw[start] == ' ' || raw[start] == '\t')) { start = start + 1; }
+        }
+        if (start >= len || raw[start] < '0' || raw[start] > '9') { return 0; }
+        int intPart = 0;
+        int pos = start;
+        while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') {
+            if (intPart < 10000) { intPart = intPart * 10 + ((int)raw[pos] - (int)'0'); }
+            pos = pos + 1;
+        }
+        int fracPart = 0;
+        int fracDiv = 1;
+        if (pos < len && raw[pos] == '.') {
+            pos = pos + 1;
+            while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') {
+                if (fracDiv < 10000) {
+                    fracPart = fracPart * 10 + ((int)raw[pos] - (int)'0');
+                    fracDiv = fracDiv * 10;
+                }
+                pos = pos + 1;
+            }
+        }
+        bool isPct = pos < len && raw[pos] == '%';
+        if (intPart == 0 && fracPart == 0) { return 0; }
+        if (isPct) {
+            return intPart >= 50 && intPart <= 400 ? intPart : 0;
+        }
+        double f = (double)intPart + (double)fracPart / (double)fracDiv;
+        int pct = (int)(f * 100.0 + 0.5);
+        return pct >= 50 && pct <= 400 ? pct : 0;
+    }
+
+    public static int ParseXftDpiPercent(string? raw) {
+        if (raw == null || raw.Length == 0) { return 0; }
+        int idx = raw.IndexOf("Xft.dpi:");
+        if (idx < 0) { return 0; }
+        int pos = idx + 8;
+        while (pos < raw.Length && (raw[pos] == ' ' || raw[pos] == '\t')) { pos = pos + 1; }
+        int dpi = 0;
+        while (pos < raw.Length && raw[pos] >= '0' && raw[pos] <= '9') {
+            dpi = dpi * 10 + ((int)raw[pos] - (int)'0');
+            pos = pos + 1;
+        }
+        if (dpi < 96 || dpi > 384) { return 0; }
+        return (dpi * 100 + 48) / 96;
+    }
+
+    // Linux Wayland 分数 DPI 优先级解析：ZAN_GUI_SCALE -> QT_SCALE_FACTOR -> GDK_SCALE*GDK_DPI_SCALE -> GNOME/KDE/Xft.dpi -> 100%。
+    public static int ResolveWaylandScalePercent(string? zanScale, string? qtScale, string? gdkScale, string? gdkDpiScale,
+        string? gsettingsScale, string? gsettingsTextScale, string? kdeScale, string? xrdbText) {
+        int z = DisplayMetrics.ParseScaleFactorPercent(zanScale);
+        if (z >= 100) { return DisplayMetrics.ClampScalePercent(z); }
+        int q = DisplayMetrics.ParseScaleFactorPercent(qtScale);
+        if (q >= 100) { return DisplayMetrics.ClampScalePercent(q); }
+        int gs = DisplayMetrics.ParseScaleFactorPercent(gdkScale);
+        int gds = DisplayMetrics.ParseScaleFactorPercent(gdkDpiScale);
+        if (gs > 0 && gds > 0) { return DisplayMetrics.ClampScalePercent((gs * gds + 50) / 100); }
+        if (gs >= 100) { return DisplayMetrics.ClampScalePercent(gs); }
+        if (gds >= 100) { return DisplayMetrics.ClampScalePercent(gds); }
+        int gInt = DisplayMetrics.ParseScaleFactorPercent(gsettingsScale);
+        int gTxt = DisplayMetrics.ParseScaleFactorPercent(gsettingsTextScale);
+        if (gInt > 0 && gTxt > 0) { return DisplayMetrics.ClampScalePercent((gInt * gTxt + 50) / 100); }
+        if (gInt >= 100) { return DisplayMetrics.ClampScalePercent(gInt); }
+        if (gTxt > 100) { return DisplayMetrics.ClampScalePercent(gTxt); }
+        int k = DisplayMetrics.ParseScaleFactorPercent(kdeScale);
+        if (k >= 100) { return DisplayMetrics.ClampScalePercent(k); }
+        int xd = DisplayMetrics.ParseXftDpiPercent(xrdbText);
+        if (xd >= 100) { return DisplayMetrics.ClampScalePercent(xd); }
+        return 100;
+    }
+
     public static int ClampHz(int hz) {
         if (hz <= 0) { return 60; }
         if (hz < 30) { return 30; }

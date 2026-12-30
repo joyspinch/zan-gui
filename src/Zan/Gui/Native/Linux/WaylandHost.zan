@@ -38,8 +38,12 @@ public class WaylandHost : IWindowHost {
     private nint wakeBuf;
 
     private int scale = 100;
+    private int scaleProbeKind;
+    private long lastScalePollMs;
     private long nextHandle = 0x20000L;
     private List<nint> wins = new List<nint>();
+    private List<int> logicalWidths = new List<int>();
+    private List<int> logicalHeights = new List<int>();
     private List<int> widths = new List<int>();
     private List<int> heights = new List<int>();
     private List<int> shmFds = new List<int>();
@@ -119,11 +123,61 @@ public class WaylandHost : IWindowHost {
         if (this.fnDisplayRoundtrip != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayRoundtrip, this.wlDisplay);
         }
-        string gdk = Environment.GetEnvironmentVariable("GDK_SCALE");
-        if (gdk != null && gdk.Length > 0 && gdk[0] >= '1' && gdk[0] <= '4') {
-            this.scale = ((int)gdk[0] - (int)'0') * 100;
-        }
+        this.scale = this.DetectScale(true);
+        this.lastScalePollMs = Stopwatch.GetMilliseconds();
         return true;
+    }
+
+    private int DetectScale(bool probeDesktop) {
+        string zanScale = Environment.GetEnvironmentVariable("ZAN_GUI_SCALE");
+        string qtScale = Environment.GetEnvironmentVariable("QT_SCALE_FACTOR");
+        string gdkScale = Environment.GetEnvironmentVariable("GDK_SCALE");
+        string gdkDpi = Environment.GetEnvironmentVariable("GDK_DPI_SCALE");
+        int envScale = DisplayMetrics.ResolveWaylandScalePercent(zanScale, qtScale, gdkScale, gdkDpi, "", "", "", "");
+        if ((zanScale != null && zanScale != "") || (qtScale != null && qtScale != "")
+            || (gdkScale != null && gdkScale != "") || (gdkDpi != null && gdkDpi != "")) {
+            if (probeDesktop) { this.scaleProbeKind = 0; }
+            return envScale;
+        }
+        string gsInt = "";
+        string gsTxt = "";
+        string kde = "";
+        string xrdb = "";
+        if (probeDesktop || this.scaleProbeKind == 1) {
+            gsInt = this.RunLine("gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null");
+            gsTxt = this.RunLine("gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null");
+            if (probeDesktop && (gsInt != "" || gsTxt != "")) { this.scaleProbeKind = 1; }
+        }
+        if ((probeDesktop && this.scaleProbeKind == 0) || this.scaleProbeKind == 2) {
+            kde = this.RunLine("kreadconfig6 --file kdeglobals --group KScreen --key ScaleFactor 2>/dev/null");
+            if (probeDesktop && kde != "") { this.scaleProbeKind = 2; }
+        }
+        if ((probeDesktop && this.scaleProbeKind == 0) || this.scaleProbeKind == 3) {
+            kde = this.RunLine("kreadconfig5 --file kdeglobals --group KScreen --key ScaleFactor 2>/dev/null");
+            if (probeDesktop && kde != "") { this.scaleProbeKind = 3; }
+        }
+        if ((probeDesktop && this.scaleProbeKind == 0) || this.scaleProbeKind == 4) {
+            xrdb = this.RunLine("xrdb -query 2>/dev/null | grep -i Xft.dpi");
+            if (probeDesktop && xrdb != "") { this.scaleProbeKind = 4; }
+        }
+        return DisplayMetrics.ResolveWaylandScalePercent("", "", "", "", gsInt, gsTxt, kde, xrdb);
+    }
+
+    private void PollScaleChange() {
+        if (this.wins.Count == 0 || this.scaleProbeKind == 0) { return; }
+        long nowMs = Stopwatch.GetMilliseconds();
+        if (nowMs - this.lastScalePollMs < 1500L) { return; }
+        this.lastScalePollMs = nowMs;
+        int curScale = this.DetectScale(false);
+        if (curScale == this.scale) { return; }
+        this.scale = curScale;
+        for (int i = 0; i < this.wins.Count; i = i + 1) {
+            int nw = DisplayMetrics.ToPixels(this.logicalWidths[i], this.scale);
+            int nh = DisplayMetrics.ToPixels(this.logicalHeights[i], this.scale);
+            this.widths[i] = nw;
+            this.heights[i] = nh;
+            this.events.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, this.wins[i]));
+        }
     }
 
     public bool IsConnected() { return this.wlDisplay != (nint)0; }
@@ -194,11 +248,15 @@ public class WaylandHost : IWindowHost {
 
     public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
         if (!this.Init()) { return (nint)0; }
-        int w = (widthPt > 0 ? widthPt : 640) * this.scale / 100;
-        int h = (heightPt > 0 ? heightPt : 480) * this.scale / 100;
+        int lw = widthPt > 0 ? widthPt : 640;
+        int lh = heightPt > 0 ? heightPt : 480;
+        int w = DisplayMetrics.ToPixels(lw, this.scale);
+        int h = DisplayMetrics.ToPixels(lh, this.scale);
         nint handle = (nint)this.nextHandle;
         this.nextHandle = this.nextHandle + 1L;
         this.wins.Add(handle);
+        this.logicalWidths.Add(lw);
+        this.logicalHeights.Add(lh);
         this.widths.Add(w);
         this.heights.Add(h);
         this.shmFds.Add(-1);
@@ -219,6 +277,8 @@ public class WaylandHost : IWindowHost {
         if (idx >= 0) {
             this.ReleaseShmAt(idx);
             this.wins.RemoveAt(idx);
+            this.logicalWidths.RemoveAt(idx);
+            this.logicalHeights.RemoveAt(idx);
             this.widths.RemoveAt(idx);
             this.heights.RemoveAt(idx);
             this.shmFds.RemoveAt(idx);
@@ -320,6 +380,7 @@ public class WaylandHost : IWindowHost {
         if (this.wlDisplay != (nint)0 && this.fnDisplayDispatchPending != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDispatchPending, this.wlDisplay);
         }
+        this.PollScaleChange();
         ShellHost.DrainPendingEvents(this.events);
         if (this.events.Count == 0 && timeoutMs > 0) {
             if (this.fnPoll != (nint)0 && this.pollFds != (nint)0 && (this.wlFd >= 0 || this.wakeReadFd >= 0)) {
