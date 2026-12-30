@@ -110,8 +110,10 @@ public partial class Window {
         this.RootNode = root;
     }
 
-    private void RegisterDynamicSlots(Node node) {
-        bool interactive = node.OnHoverChanged != null || node.OnClick != null || node.OnToggle != null || node.OnChange != null || node.OnSelect != null || node.OnSubmit != null
+    private void RegisterDynamicSlots(Node node, int contextParent = -1) {
+        // 只保存最近的监听者槽位，避免父子节点强引用环。每次同步都重建，允许换父节点。
+        node.ContextParentSlot = contextParent;
+        bool interactive = node.OnContextMenu != null || node.OnHoverChanged != null || node.OnClick != null || node.OnToggle != null || node.OnChange != null || node.OnSelect != null || node.OnSubmit != null
             || node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton || node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch || node.Kind == NodeKind.Link
             || node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.Select
             || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.Segmented || node.Kind == NodeKind.Slider || node.Kind == NodeKind.Stepper
@@ -141,9 +143,10 @@ public partial class Window {
                 this.DynamicSlots.Add(node);
             }
         }
+        if (node.OnContextMenu != null) { contextParent = node.SlotId; }
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             if (node.Kind == NodeKind.Pagination) { node.Children[i].PageOwnerSlot = node.SlotId; }
-            this.RegisterDynamicSlots(node.Children[i]);
+            this.RegisterDynamicSlots(node.Children[i], contextParent);
         }
     }
 
@@ -322,9 +325,37 @@ public partial class Window {
     internal void HandleLayerRaise(int layerId) { LayerManager.Raise(this, layerId); }
     internal void HandleLayerDrag(int layerId, int dx, int dy) { LayerManager.Drag(this, layerId, dx, dy); }
 
-    internal void HandleRightClick(int x, int y) {
+    internal void HandleRightClick(int x, int y, int slotId = -1, int modifiers = 0) {
         if (this.Closed) { return; }
-        try { this.OnRightClick(x, y); }
+        Node? target = this.ResolveSlot(slotId);
+        if (slotId >= 0 && target == null) { return; }
+        try {
+            bool handled = false;
+            if (target != null) {
+                if (!target.Visible || target.Disabled) { return; }
+                ContextMenuEvent? e = null;
+                Node? node = target;
+                while (node != null) {
+                    if (!node.Visible || node.Disabled) { break; }
+                    int parent = node.ContextParentSlot;
+                    Action<ContextMenuEvent>? listener = node.OnContextMenu;
+                    if (listener != null) {
+                        if (e == null) { e = new ContextMenuEvent(target, x, y, modifiers); }
+                        e.CurrentTarget = node;
+                        listener(e);
+                        if (this.Closed) { return; }
+                        if (e.Handled) { handled = true; break; }
+                    }
+                    if (parent < 0) { break; }
+                    node = this.ResolveSlot(parent);
+                }
+                if (!handled && target.Kind == NodeKind.Custom) {
+                    this.HandleCustomMouseDown(slotId, x, y, 1, modifiers);
+                    return;
+                }
+            }
+            if (!handled) { this.OnRightClick(x, y); }
+        }
         catch (Exception ex) { this.OnError(ex); }
         if (!this.Closed) { this.SyncAndPublish(); }
     }
@@ -395,6 +426,7 @@ public partial class Window {
                 n.OnChange = null;
                 n.OnToggle = null;
                 n.OnHoverChanged = null;
+                n.OnContextMenu = null;
                 n.OnSubmit = null;
                 n.OnSelect = null;
                 n.OnReorder = null;
@@ -413,6 +445,7 @@ public partial class Window {
             dn.OnChange = null;
             dn.OnToggle = null;
             dn.OnHoverChanged = null;
+            dn.OnContextMenu = null;
             dn.OnSubmit = null;
             dn.OnSelect = null;
             dn.OnReorder = null;

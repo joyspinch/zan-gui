@@ -10,6 +10,23 @@
 - **渲染/逻辑物理隔离与高刷自适应**：渲染线程（OS 主线程）基于 `DisplayMetrics` 自动适配高刷显示器，仅负责事件、动画与不可变 `FramePacket` 绘制（CPU / Metal / D3D12 / Vulkan 自适应呈现）；逻辑 Actor 线程独占 `Window` 与 `Node` 树。
 - **跨平台完整原生体验**：三端统一 `IWindowHost` 契约，覆盖 macOS / Windows（含 IMM32 候选框跟随）/ Linux（含 XIM/XIC 输入法）、全组件键盘导航与无障碍树，支持 `PlatformHost.Use(mock)` 无头自动化测试。
 
+## 节点右键事件
+
+给布局容器、按钮或自定义组件的宿主节点绑定 `OnContextMenu`。事件从命中节点 `Target` 依次传到父节点。`CurrentTarget` 是当前监听节点，`X/Y` 是窗口物理像素坐标，`LocalX/LocalY` 相对当前监听节点。设置 `Handled` 后停止冒泡。未处理的右键沿用原有行为，普通节点交给 `Window.OnRightClick`，自定义组件交给 `OnMouseDown`。
+
+```csharp
+Node popup = new Node(NodeKind.ContextMenu);
+popup.Visible = false;
+popup.AddMenuItem(new MenuItem("刷新", "refresh", "", Refresh));
+row.OnContextMenu = (ContextMenuEvent e) => {
+    popup.PopupX = e.X;
+    popup.PopupY = e.Y;
+    popup.Visible = true;
+    e.Handled = true;
+};
+root.Add(popup);
+```
+
 ## 构建、测试与性能基准
 ```bash
 # 完整严格空检查 + ARC 零泄漏无头回归（含 12 套内置主题及 1 套运行时主题的代表性场景）+ Demo 编译

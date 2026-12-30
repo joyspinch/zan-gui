@@ -1,0 +1,96 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Widgets;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+class ContextMenuRoutingTest : Window {
+    private int fallback;
+
+    protected override void OnRightClick(int x, int y) {
+        this.fallback++;
+    }
+
+    private static void Check(bool ok, string name) {
+        if (!ok) { Console.WriteLine("FAIL " + name); Environment.Exit(1); }
+    }
+
+    internal static void Run() {
+        ContextMenuRoutingTest w = new ContextMenuRoutingTest();
+        w.Show = false;
+        Node root = new Node(NodeKind.Column);
+        Node row = new Node(NodeKind.Row);
+        Node button = new Node(NodeKind.Button);
+        button.Text = "子项";
+        row.Add(button);
+        root.Add(row);
+        w.SetRoot(root);
+        int parentCalls = 0;
+        int childCalls = 0;
+        bool stop = false;
+        root.OnContextMenu = (ContextMenuEvent e) => {
+            Check(e.CurrentTarget == root && e.Target == button, "bubble target");
+            Check(e.X == 47 && e.Y == 59 && e.LocalX == 37 && e.LocalY == 39, "ancestor coordinates");
+            parentCalls++;
+            e.Handled = true;
+        };
+        button.OnContextMenu = (ContextMenuEvent e) => {
+            Check(e.CurrentTarget == button && e.Target == button, "child target");
+            Check(e.LocalX == 7 && e.LocalY == 9 && e.Modifiers == NativeEvent.ModShift, "child coordinates");
+            childCalls++;
+            e.Handled = stop;
+        };
+        w.SyncAndPublish();
+        root.X = 10; root.Y = 20; root.W = 420; root.H = 190;
+        button.X = 40; button.Y = 50; button.W = 100; button.H = 30;
+        FramePacket frame = FrameBuilder.Build(root, 500, 300, 100, w.Theme, -1);
+        HitRegion hit;
+        Check(frame.HitTest(47, 59, out hit, true) && hit.SlotId == button.SlotId, "deepest hit");
+        w.HandleRightClick(47, 59, hit.SlotId, NativeEvent.ModShift);
+        Check(childCalls == 1 && parentCalls == 1 && w.fallback == 0, "bubble through row");
+        stop = true;
+        root.X = 10; root.Y = 20;
+        button.X = 40; button.Y = 50;
+        w.HandleRightClick(47, 59, button.SlotId, NativeEvent.ModShift);
+        Check(childCalls == 2 && parentCalls == 1 && w.fallback == 0, "handled stops propagation");
+        button.Disabled = true;
+        w.HandleRightClick(47, 59, button.SlotId);
+        Check(childCalls == 2 && w.fallback == 0, "disabled");
+        button.Disabled = false;
+        root.OnContextMenu = null;
+        button.OnContextMenu = null;
+        w.SyncAndPublish();
+        w.HandleRightClick(47, 59, button.SlotId);
+        Check(w.fallback == 1, "window fallback");
+
+        Node text = new Node(NodeKind.Text);
+        text.OnContextMenu = (ContextMenuEvent e) => { e.Handled = true; };
+        w.SetRoot(text);
+        w.SyncAndPublish();
+        text.X = 0; text.Y = 0; text.W = 250; text.H = 50;
+        int[] scales = new int[] { 100, 125, 150, 200 };
+        foreach (int scale in scales) {
+            FramePacket plain = FrameBuilder.Build(text, 500, 300, scale, w.Theme, -1);
+            Check(!plain.HitTest(12, 15, out hit), "context-only hit must not capture left clicks");
+            Check(plain.HitTest(12, 15, out hit, true) && hit.SlotId == text.SlotId && hit.SlotId >= 0, "passive text");
+            FramePacket.AddHitTo(plain.Hits, HitKind.Blocker, 0, 0, 100, 50, -1, -1, false);
+            Check(plain.HitTest(12, 15, out hit, true) && hit.Kind == HitKind.Blocker, "overlay blocker");
+        }
+        Node popup = new Node(NodeKind.ContextMenu);
+        popup.SlotId = 10;
+        Node host = new Node(NodeKind.Column);
+        host.Add(popup);
+        MenuItem parent = new MenuItem("格式");
+        parent.AddChild(new MenuItem("数字"));
+        popup.AddMenuItem(parent);
+        popup.OpenSubmenuIndex = 0;
+        FramePacket menus = FrameBuilder.Build(host, 940, 610, 100, w.Theme, -1);
+        AnimEngine anim = new AnimEngine();
+        anim.SyncPanels(menus, 10);
+        Check(anim.Panels.Count == 2 && anim.Panels[0].Slot != anim.Panels[1].Slot, "independent menu panels");
+        Console.WriteLine("PASS node context menu routing");
+    }
+}
