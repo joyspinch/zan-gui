@@ -1,11 +1,22 @@
 using System;
 using System.Collections.Generic;
+using Zan.Gui.Core.Layout;
 using Zan.Gui.Native;
 
 namespace Zan.Gui.Core;
 
 // 节点尺寸测量与滚动钳制引擎（从 Node 剥离，单一职责）。
 internal static class NodeMeasure {
+    // 父容器可能在子树第一次布局之前就读取固有尺寸。
+    internal static void InheritTheme(Node node) {
+        Theme? theme = node.LayoutTheme;
+        if (theme == null) { return; }
+        for (int i = 0; i < node.Children.Count; i = i + 1) {
+            Node child = node.Children[i];
+            if (child.LayoutTheme != theme) { child.LayoutTheme = theme; }
+        }
+    }
+
     internal static int ThemeControlH(string size, Theme? th = null) {
         if (th != null) { return th.ResolveControlH(size); }
         if (size == "xs") { return 22; }
@@ -136,13 +147,11 @@ internal static class NodeMeasure {
         if (tracks.Count == 0) {
             int cols = NodeMeasure.ParseGridCols(node);
             int avail = gridW - colGapPx * (cols - 1);
-            if (avail < cols * 10) { avail = cols * 10; }
+            if (avail < 0) { avail = 0; }
             int cellW = avail / cols;
-            int used = 0;
+            int extra = avail % cols;
             for (int c = 0; c < cols; c = c + 1) {
-                int cw = (c + 1 == cols) ? (avail - used) : cellW;
-                widths.Add(cw);
-                used = used + cw;
+                widths.Add(cellW + (c < extra ? 1 : 0));
             }
             return widths;
         }
@@ -198,17 +207,14 @@ internal static class NodeMeasure {
         }
         int rem = availW - fixedSum;
         if (rem < 0) { rem = 0; }
-        int lastFrIdx = -1;
-        for (int i = 0; i < n; i = i + 1) {
-            if (frUnits[i] > 0) { lastFrIdx = i; }
-        }
-        int frUsed = 0;
+        int remainingUnits = frSum;
         for (int i = 0; i < n; i = i + 1) {
             int cw = fixedPx[i];
-            if (frUnits[i] > 0 && frSum > 0) {
-                cw = (i == lastFrIdx) ? (rem - frUsed) : (rem * frUnits[i] / frSum);
+            if (frUnits[i] > 0 && remainingUnits > 0) {
+                cw = (int)((long)rem * frUnits[i] / remainingUnits);
                 if (cw < minPx[i]) { cw = minPx[i]; }
-                frUsed = frUsed + cw;
+                rem = Math.Max(0, rem - cw);
+                remainingUnits = remainingUnits - frUnits[i];
             }
             if (cw < 0) { cw = 0; }
             widths.Add(cw);
@@ -237,6 +243,7 @@ internal static class NodeMeasure {
         if (!node.Visible) { return 0; }
         NodeStyle? st = node.Style;
         if (st != null && st.Hidden) { return 0; }
+        NodeMeasure.InheritTheme(node);
         int baseW = NodeMeasure.MeasureIntrinsicWidth(node, s);
         if (st != null) {
             if (st.WidthPx > 0) { baseW = st.WidthPx * s / 100; }
@@ -248,7 +255,7 @@ internal static class NodeMeasure {
                 int maxW = st.MaxWidthPx * s / 100;
                 if (baseW > maxW) { baseW = maxW; }
             }
-            baseW = baseW + (st.MarginLeft + st.MarginRight) * s / 100;
+            baseW = baseW + st.HorizontalMargin(s);
         }
         return baseW;
     }
@@ -269,10 +276,9 @@ internal static class NodeMeasure {
         bool isColDir = (ek == NodeKind.Column || ek == NodeKind.Card) && !isRowDir;
         if (ek == NodeKind.Row && nst != null && nst.FlexDirection == 2) { isRowDir = false; isColDir = true; }
         if (isRowDir) {
-            int padL = (nst != null && nst.PadLeft >= 0) ? nst.PadLeft : node.Padding;
-            int padR = (nst != null && nst.PadRight >= 0) ? nst.PadRight : node.Padding;
-            int sumW = (padL + padR) * s / 100;
-            int g = node.Gap * s / 100;
+            BoxInsets edges = BoxInsets.Resolve(node, s);
+            int sumW = edges.Left + edges.Right;
+            int g = NodeStyle.GapPx(node, true, s);
             int visCount = 0;
             for (int i = 0; i < node.Children.Count; i = i + 1) {
                 Node ch = node.Children[i];
@@ -287,8 +293,7 @@ internal static class NodeMeasure {
         }
         if (isColDir) {
             if (node.Children.Count > 0) {
-                int padL = (nst != null && nst.PadLeft >= 0) ? nst.PadLeft : node.Padding;
-                int padR = (nst != null && nst.PadRight >= 0) ? nst.PadRight : node.Padding;
+                BoxInsets edges = BoxInsets.Resolve(node, s);
                 int maxW = 0;
                 for (int i = 0; i < node.Children.Count; i = i + 1) {
                     Node ch = node.Children[i];
@@ -297,20 +302,22 @@ internal static class NodeMeasure {
                     int cw = ch.MeasureWidth(s);
                     if (cw > maxW) { maxW = cw; }
                 }
-                if (maxW > 0) { return maxW + (padL + padR) * s / 100; }
+                if (maxW > 0) { return maxW + edges.Left + edges.Right; }
             }
         }
         if (ek == NodeKind.Divider && node.Vertical) { return 9 * s / 100; }
         if (ek == NodeKind.RadioGroup) {
             if (node.Items.Count > 0) {
-                int sumW = 0;
-                int g = 12 * s / 100;
-                int rfs = NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme);
+                // 等宽选项按最长标签预留，切换选中态时宽度保持稳定。
+                int maxLabel = 0;
+                int fs = ControlMetrics.Font(node, node.LayoutTheme, s);
+                bool bold = NodeStyle.IsBold(node.Style, true);
                 for (int i = 0; i < node.Items.Count; i = i + 1) {
-                    sumW = sumW + PlatformHost.MeasureTextWidth(node.Items[i], rfs, false) + 28 * s / 100;
-                    if (i + 1 < node.Items.Count) { sumW = sumW + g; }
+                    int tw = PlatformHost.MeasureTextWidth(node.Items[i], fs, bold);
+                    if (tw > maxLabel) { maxLabel = tw; }
                 }
-                return sumW > (64 * s / 100) ? sumW : (64 * s / 100);
+                int item = ControlMetrics.MarkWidth(node, s) + NodeStyle.GapPx(node, true, s) + maxLabel;
+                return Math.Max(64 * s / 100, (item + 8 * s / 100) * node.Items.Count);
             }
         }
         if (ek == NodeKind.Tabs) {
@@ -331,7 +338,10 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Select) { return 156 * s / 100; }
         if (ek == NodeKind.Dropdown) {
             string lbl = node.Text != "" ? node.Text : "更多操作";
-            int w = PlatformHost.MeasureTextWidth(lbl, NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme), NodeStyle.IsBold(node.Style, false)) + (node.Icon != "" ? 58 : 40) * s / 100;
+            int font = ControlMetrics.Font(node, node.LayoutTheme, s);
+            int w = PlatformHost.MeasureTextWidth(lbl, font, node.Variant == "primary" || NodeStyle.IsBold(node.Style, false))
+                + ControlMetrics.Inset(node, false, s) + ControlMetrics.ArrowInset(node, s);
+            if (node.Icon != "") { w = w + ControlMetrics.IconSpace(node, s); }
             return w < 108 * s / 100 ? (108 * s / 100) : w;
         }
         if (ek == NodeKind.Cascader || ek == NodeKind.TreeSelect) { return 176 * s / 100; }
@@ -357,29 +367,27 @@ internal static class NodeMeasure {
         if (ek == NodeKind.ProgressCircle) { return 76 * s / 100; }
         if (ek == NodeKind.Rating) {
             int stars = node.MaxValue > 0 && node.MaxValue <= 10 ? node.MaxValue : 5;
-            return stars * 24 * s / 100 + 8 * s / 100;
+            return stars * ControlMetrics.RatingStep(node, s);
         }
         if (node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton) {
-            if ((node.Text == null || node.Text == "") && (node.Icon != "" || node.Loading)) {
-                int sq = NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme);
+            if (ControlMetrics.IconOnly(node)) {
+                int sq = node.FixedHeight > 0 ? node.FixedHeight : NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme);
                 return sq * s / 100;
             }
-            int fs = (nst != null && nst.FontSize > 0) ? (nst.FontSize * s / 100) : (NodeMeasure.ThemeControlFont(node.Size, node.LayoutTheme) * s / 100);
-            bool b = NodeStyle.IsBold(node.Style, node.Kind == NodeKind.PrimaryButton);
+            int fs = ControlMetrics.Font(node, node.LayoutTheme, s);
+            bool b = NodeStyle.IsBold(node.Style, ControlMetrics.SolidButton(node));
             int tw = PlatformHost.MeasureTextWidth(node.Text, fs, b);
-            int pad = node.Size == "xs" ? (14 * s / 100) : (node.Size == "sm" ? (18 * s / 100) : (node.Size == "lg" ? (30 * s / 100) : (24 * s / 100)));
-            int iconAdd = (node.Icon != "" || node.Loading) ? (20 * s / 100) : 0;
+            int pad = ControlMetrics.Inset(node, false, s) + ControlMetrics.Inset(node, true, s);
+            int iconAdd = (node.Icon != "" || node.Loading) ? ControlMetrics.IconSpace(node, s) : 0;
             int w = tw + pad + iconAdd;
             int minW = node.Size == "xs" ? (38 * s / 100) : (node.Size == "sm" ? (46 * s / 100) : (node.Size == "lg" ? (64 * s / 100) : (56 * s / 100)));
             return w > minW ? w : minW;
         }
-        if (node.Kind == NodeKind.Checkbox) {
-            int tw = PlatformHost.MeasureTextWidth(node.Text, NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme), NodeStyle.IsBold(node.Style, false));
-            return tw + 30 * s / 100;
-        }
-        if (node.Kind == NodeKind.Switch) {
-            int tw = PlatformHost.MeasureTextWidth(node.Text, NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme), NodeStyle.IsBold(node.Style, false));
-            return tw + 52 * s / 100;
+        if (node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch) {
+            int mark = ControlMetrics.MarkWidth(node, s);
+            if (node.Text == "") { return mark; }
+            int tw = PlatformHost.MeasureTextWidth(node.Text, ControlMetrics.Font(node, node.LayoutTheme, s), NodeStyle.IsBold(node.Style, false));
+            return mark + NodeStyle.GapPx(node, true, s) + tw;
         }
         if (node.Kind == NodeKind.Text || node.Kind == NodeKind.Muted || node.Kind == NodeKind.Spinner) {
             int fs = NodeMeasure.TextFontSize(node, s);
@@ -390,47 +398,47 @@ internal static class NodeMeasure {
         return 88 * s / 100;
     }
 
-    internal static int MeasureWrapHeight(Node node, int maxWidthPx, int scale) {
-        int p = node.Padding * scale / 100;
-        int g = node.Gap * scale / 100;
-        int innerW = maxWidthPx - p * 2;
-        if (innerW <= 20) { innerW = 200 * scale / 100; }
-        int curX = 0;
+    // 测量和排版共用相同的断行条件。只在排版阶段触碰子节点坐标。
+    internal static int WrapRows(Node node, int width, int scale, bool arrange = false) {
+        BoxInsets edges = BoxInsets.Resolve(node, scale);
+        int innerW = Math.Max(0, width - edges.Left - edges.Right);
+        int gapX = NodeStyle.GapPx(node, true, scale);
+        int gapY = NodeStyle.GapPx(node, false, scale);
+        int x = 0;
+        int y = edges.Top;
         int rowH = 0;
-        int totalH = p * 2;
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             Node c = node.Children[i];
-            NodeStyle? cst = c.Style;
-            if (!c.Visible || (cst != null && cst.Hidden)) { continue; }
-            int cw = c.MeasureWidth(scale);
-            if (cw > innerW) { cw = innerW; }
+            NodeStyle? childStyle = c.Style;
+            if (!c.Visible || (childStyle != null && childStyle.Hidden)) {
+                if (arrange) { c.W = 0; c.H = 0; }
+                continue;
+            }
+            int cw = Math.Min(innerW, c.MeasureWidth(scale));
             int ch = c.MeasureHeight(cw, scale);
-            if (curX > 0 && curX + cw > innerW) {
-                totalH = totalH + rowH + g;
-                curX = 0;
+            if (x > 0 && x + gapX + cw > innerW) {
+                y = y + rowH + gapY;
+                x = 0;
                 rowH = 0;
             }
-            if (ch > rowH) { rowH = ch; }
-            curX = curX + cw + g;
+            if (x > 0) { x = x + gapX; }
+            if (arrange) { c.Layout(node.X + edges.Left + x, node.Y + y - node.ScrollY, cw, ch, scale); }
+            x = x + cw;
+            rowH = Math.Max(rowH, ch);
         }
-        if (rowH > 0) { totalH = totalH + rowH; }
-        return totalH;
+        return y + rowH + edges.Bottom;
     }
 
     internal static int MeasureGridHeight(Node node, int maxWidthPx, int scale) {
-        NodeStyle? st = node.Style;
-        int padT = (st != null && st.PadTop >= 0) ? (st.PadTop * scale / 100) : (node.Padding * scale / 100);
-        int padR = (st != null && st.PadRight >= 0) ? (st.PadRight * scale / 100) : (node.Padding * scale / 100);
-        int padB = (st != null && st.PadBottom >= 0) ? (st.PadBottom * scale / 100) : (node.Padding * scale / 100);
-        int padL = (st != null && st.PadLeft >= 0) ? (st.PadLeft * scale / 100) : (node.Padding * scale / 100);
-        int rowGap = (st != null && st.RowGap >= 0) ? (st.RowGap * scale / 100) : (node.Gap * scale / 100);
-        int colGap = (st != null && st.ColGap >= 0) ? (st.ColGap * scale / 100) : (node.Gap * scale / 100);
-        int innerW = maxWidthPx - padL - padR;
-        if (innerW < 20) { innerW = 200 * scale / 100; }
+        BoxInsets edges = BoxInsets.Resolve(node, scale);
+        int rowGap = NodeStyle.GapPx(node, false, scale);
+        int colGap = NodeStyle.GapPx(node, true, scale);
+        int innerW = maxWidthPx - edges.Left - edges.Right;
+        if (innerW < 0) { innerW = 0; }
         List<int> colWs = NodeMeasure.ResolveGridColWidths(node, innerW, colGap, scale);
         int cols = colWs.Count;
-        if (cols < 1) { return padT + padB; }
-        int totalH = padT + padB;
+        if (cols < 1) { return edges.Top + edges.Bottom; }
+        int totalH = edges.Top + edges.Bottom;
         int curCol = 0;
         int curRowH = 0;
         int rowCount = 0;
@@ -473,6 +481,10 @@ internal static class NodeMeasure {
         if (!node.Visible) { return 0; }
         NodeStyle? st = node.Style;
         if (st != null && st.Hidden) { return 0; }
+        NodeMeasure.InheritTheme(node);
+        if (st != null && maxWidthPx > 0) {
+            maxWidthPx = Math.Max(0, maxWidthPx - st.HorizontalMargin(scale));
+        }
         int h = NodeMeasure.MeasureIntrinsicHeight(node, maxWidthPx, scale);
         if (st != null) {
             if (st.MinHeightPx > 0) {
@@ -483,7 +495,7 @@ internal static class NodeMeasure {
                 int maxH = st.MaxHeightPx * scale / 100;
                 if (h > maxH) { h = maxH; }
             }
-            h = h + (st.MarginTop + st.MarginBottom) * scale / 100;
+            h = h + st.VerticalMargin(scale);
         }
         return h;
     }
@@ -513,43 +525,26 @@ internal static class NodeMeasure {
         }
         if (ek == NodeKind.Pulse || ek == NodeKind.Spinner) { return 24 * scale / 100; }
         if (ek == NodeKind.Skeleton) { return 20 * scale / 100; }
-        int errExtra = (node.ErrorText != null && node.ErrorText != "") ? (18 * scale / 100) : 0;
+        int errExtra = ControlMetrics.ErrorHeight(node, scale);
         if (ek == NodeKind.Input || ek == NodeKind.Password || ek == NodeKind.AutoComplete || ek == NodeKind.TagInput) { return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100 + errExtra; }
         if (ek == NodeKind.Textarea) { return 84 * scale / 100 + errExtra; }
         if (ek == NodeKind.InputBox) { return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100; }
         if (ek == NodeKind.List || ek == NodeKind.Tree || ek == NodeKind.Timeline) { return 120 * scale / 100; }
         if (ek == NodeKind.Table) { return 148 * scale / 100; }
         if (ek == NodeKind.Scroll) { return 180 * scale / 100; }
-        if (ek == NodeKind.Wrap) { return NodeMeasure.MeasureWrapHeight(node, maxWidthPx, scale); }
+        if (ek == NodeKind.Wrap) { return NodeMeasure.WrapRows(node, maxWidthPx, scale); }
         if (ek == NodeKind.Grid) { return NodeMeasure.MeasureGridHeight(node, maxWidthPx, scale); }
         if (ek == NodeKind.Collapse) {
             int hdrH = NodeMeasure.ThemeControlH("sm", node.LayoutTheme) * scale / 100;
             if (!node.Expanded) { return hdrH; }
-            NodeStyle? cst = node.Style;
-            bool hasExplicitPad = cst != null && (cst.PadTop >= 0 || cst.PadRight >= 0 || cst.PadBottom >= 0 || cst.PadLeft >= 0);
-            int defPad = (node.Padding > 0 || hasExplicitPad) ? node.Padding : 10;
-            int padT = (cst != null && cst.PadTop >= 0 ? cst.PadTop : defPad) * scale / 100;
-            int padR = (cst != null && cst.PadRight >= 0 ? cst.PadRight : defPad) * scale / 100;
-            int padB = (cst != null && cst.PadBottom >= 0 ? cst.PadBottom : defPad) * scale / 100;
-            int padL = (cst != null && cst.PadLeft >= 0 ? cst.PadLeft : defPad) * scale / 100;
-            int g = node.Gap * scale / 100;
-            int total = hdrH + padT + padB;
-            int innerW = maxWidthPx - padL - padR;
-            int visC = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node ch = node.Children[i];
-                NodeStyle? chSt = ch.Style;
-                if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
-                total = total + ch.MeasureHeight(innerW, scale);
-                visC = visC + 1;
-            }
-            if (visC > 1) { total = total + g * (visC - 1); }
-            return total;
+            return hdrH + NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale);
         }
-        if (ek == NodeKind.Checkbox || ek == NodeKind.Switch || ek == NodeKind.Rating || ek == NodeKind.Slider) { return 24 * scale / 100; }
+        if (ek == NodeKind.Checkbox || ek == NodeKind.Switch || ek == NodeKind.Rating || ek == NodeKind.Slider
+            || ek == NodeKind.RadioGroup || ek == NodeKind.InputOtp) {
+            return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100;
+        }
         if (ek == NodeKind.Dropdown) { return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100; }
         if (ek == NodeKind.Select || ek == NodeKind.ColorPicker || ek == NodeKind.DatePicker || ek == NodeKind.DateRangePicker || ek == NodeKind.TimePicker || ek == NodeKind.Cascader || ek == NodeKind.TreeSelect) { return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100 + errExtra; }
-        if (ek == NodeKind.InputOtp) { return 38 * scale / 100; }
         if (ek == NodeKind.RichText) { return 64 * scale / 100; }
         if (ek == NodeKind.Tabs) {
             int cnt = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
@@ -558,7 +553,7 @@ internal static class NodeMeasure {
                 int barH = (cnt > 0 ? cnt : 1) * tabRowH + 8 * scale / 100;
                 if (node.Children.Count > 0) {
                     int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
-                    int tabGap = (node.Gap > 0 ? node.Gap : 8) * scale / 100;
+                    int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
                     int paneW = maxWidthPx - (148 * scale / 100) - tabGap;
                     if (paneW < 60) { paneW = maxWidthPx; }
                     int ch = node.Children[actIdx].MeasureHeight(paneW, scale);
@@ -569,7 +564,7 @@ internal static class NodeMeasure {
             int topH = tabRowH;
             if (node.Children.Count > 0) {
                 int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
-                int tabGap = (node.Gap > 0 ? node.Gap : 8) * scale / 100;
+                int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
                 return topH + tabGap + node.Children[actIdx].MeasureHeight(maxWidthPx, scale);
             }
             return topH;
@@ -578,7 +573,6 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Ribbon) { return (node.Expanded ? 96 : 30) * scale / 100; }
         if (ek == NodeKind.Transfer) { return 156 * scale / 100; }
         if (ek == NodeKind.Calendar) { return 212 * scale / 100; }
-        if (ek == NodeKind.RadioGroup) { return 26 * scale / 100; }
         if (ek == NodeKind.Progress) { return 18 * scale / 100; }
         if (ek == NodeKind.ProgressCircle) { return 76 * scale / 100; }
         if (ek == NodeKind.Link) { return 22 * scale / 100; }
@@ -606,22 +600,17 @@ internal static class NodeMeasure {
                 int ch = chNode.MeasureHeight(maxWidthPx, scale);
                 if (ch > maxH) { maxH = ch; }
             }
-            int padT = (hst != null && hst.PadTop >= 0) ? hst.PadTop : node.Padding;
-            int padB = (hst != null && hst.PadBottom >= 0) ? hst.PadBottom : node.Padding;
-            return maxH + (padT + padB) * scale / 100;
+            BoxInsets edges = BoxInsets.Resolve(node, scale);
+            return maxH + edges.Top + edges.Bottom;
         }
         return NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale);
     }
 
     internal static int MeasureChildrenHeight(Node node, int maxWidthPx, int scale) {
-        NodeStyle? st = node.Style;
-        int padT = (st != null && st.PadTop >= 0) ? st.PadTop : node.Padding;
-        int padB = (st != null && st.PadBottom >= 0) ? st.PadBottom : node.Padding;
-        int padL = (st != null && st.PadLeft >= 0) ? st.PadLeft : node.Padding;
-        int padR = (st != null && st.PadRight >= 0) ? st.PadRight : node.Padding;
-        int g = node.Gap * scale / 100;
-        int total = (padT + padB) * scale / 100;
-        int innerW = maxWidthPx - (padL + padR) * scale / 100;
+        BoxInsets edges = BoxInsets.Resolve(node, scale);
+        int g = NodeStyle.GapPx(node, false, scale);
+        int total = edges.Top + edges.Bottom;
+        int innerW = Math.Max(0, maxWidthPx - edges.Left - edges.Right);
         int visibleCount = 0;
         for (int i = 0; i < node.Children.Count; i = i + 1) {
             Node c = node.Children[i];
@@ -655,19 +644,17 @@ internal static class NodeMeasure {
         } else if (node.Kind == NodeKind.Select || node.Kind == NodeKind.Tabs) {
             maxScroll = node.ScrollMaxY;
         } else if (node.Kind == NodeKind.Drawer) {
-            int padPx = (node.Padding > 0 ? node.Padding : 18) * scale / 100;
-            int hdrH = 36 * scale / 100;
-            int viewH = node.H - (padPx / 2 + hdrH + 6);
+            BoxInsets edges = BoxInsets.Resolve(node, scale);
+            int viewH = node.H - edges.DrawerClipTop(scale) - 2;
             if (viewH < 4) { viewH = 4; }
             maxScroll = node.ContentHeightPx - viewH;
         } else if (node.Kind == NodeKind.Textarea) {
-            int errH = (node.ErrorText != null && node.ErrorText != "") ? (18 * scale / 100) : 0;
+            int errH = ControlMetrics.ErrorHeight(node, scale);
             int boxH = node.H - errH;
             if (boxH < 36 * scale / 100) { boxH = node.H; }
-            int padY = 8 * scale / 100;
-            int lineH = 20 * scale / 100;
-            if (lineH < 12) { lineH = 12; }
-            int viewH = boxH - padY * 2;
+            BoxInsets textEdges = BoxInsets.Resolve(node, scale);
+            int lineH = ControlMetrics.TextareaLineHeight(node, scale);
+            int viewH = boxH - textEdges.Top - textEdges.Bottom;
             if (viewH < 1) { viewH = 1; }
             string src = node.Text != null ? node.Text : "";
             int lineCount = 0;
