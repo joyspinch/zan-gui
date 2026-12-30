@@ -44,6 +44,7 @@ public class D3D12GpuDevice : IGpuDevice {
     private nint stagingBuf;
     private int stagingBytes;
     private nint atlasStagingBuf;
+    private nint frameScratch;
     private int syncedAtlasVer = -1;
     public int SubmittedFrames;
     public int LastQuadCount;
@@ -727,12 +728,15 @@ public class D3D12GpuDevice : IGpuDevice {
             if (backRes != (nint)0 && fnAllocReset != (nint)0 && fnListReset != (nint)0 && fnDraw != (nint)0 && fnExec != (nint)0 && fnHeapStart != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", fnAllocReset, this.cmdAlloc);
                 NativeMemory.InvokeWithCC<int>("c", fnListReset, this.cmdList, this.cmdAlloc, this.pso);
-                nint bar = NativeMemory.Alloc(72);
-                nint vp = NativeMemory.Alloc(24);
-                nint sc = NativeMemory.Alloc(16);
-                nint rtHandle = NativeMemory.Alloc(8);
-                nint listArr = NativeMemory.Alloc(8);
-                if (bar != (nint)0 && vp != (nint)0 && sc != (nint)0 && rtHandle != (nint)0 && listArr != (nint)0) {
+                if (this.frameScratch == (nint)0) { this.frameScratch = NativeMemory.Alloc(256); }
+                if (this.frameScratch != (nint)0) {
+                    nint bar = this.frameScratch;
+                    nint vp = this.frameScratch + (nint)72;
+                    nint sc = this.frameScratch + (nint)96;
+                    nint rtHandle = this.frameScratch + (nint)112;
+                    nint listArr = this.frameScratch + (nint)120;
+                    nint dstLoc = this.frameScratch + (nint)128;
+                    nint srcLoc = this.frameScratch + (nint)176;
                     // 若纹理图集已更新，先执行 Upload Heap -> Texture2D CopyTextureRegion
                     if (this.atlasNeedsUpload && this.atlasTex != (nint)0 && this.atlasUploadRes != (nint)0 && fnCopyTex != (nint)0) {
                         NativeMemory.Fill(bar, 0, 72);
@@ -742,26 +746,20 @@ public class D3D12GpuDevice : IGpuDevice {
                         Marshal.WriteInt32(bar, 24, 0x400); // COPY_DEST
                         if (fnBarrier != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnBarrier, this.cmdList, 1, bar); }
 
-                        nint dstLoc = NativeMemory.Alloc(48);
-                        nint srcLoc = NativeMemory.Alloc(48);
-                        if (dstLoc != (nint)0 && srcLoc != (nint)0) {
-                            NativeMemory.Fill(dstLoc, 0, 48);
-                            Marshal.WriteIntPtr(dstLoc, 0, this.atlasTex);
-                            Marshal.WriteInt32(dstLoc, 8, 0); // SUBRESOURCE_INDEX
+                        NativeMemory.Fill(dstLoc, 0, 48);
+                        Marshal.WriteIntPtr(dstLoc, 0, this.atlasTex);
+                        Marshal.WriteInt32(dstLoc, 8, 0); // SUBRESOURCE_INDEX
 
-                            NativeMemory.Fill(srcLoc, 0, 48);
-                            Marshal.WriteIntPtr(srcLoc, 0, this.atlasUploadRes);
-                            Marshal.WriteInt32(srcLoc, 8, 1); // PLACED_FOOTPRINT
-                            Marshal.WriteInt64(srcLoc, 16, 0L);
-                            Marshal.WriteInt32(srcLoc, 24, 87); // BGRA8_UNORM
-                            Marshal.WriteInt32(srcLoc, 28, GpuTextureAtlas.AtlasSize);
-                            Marshal.WriteInt32(srcLoc, 32, GpuTextureAtlas.AtlasSize);
-                            Marshal.WriteInt32(srcLoc, 36, 1);
-                            Marshal.WriteInt32(srcLoc, 40, GpuTextureAtlas.AtlasSize * 4);
-                            NativeMemory.InvokeWithCC<int>("c", fnCopyTex, this.cmdList, dstLoc, 0, 0, 0, srcLoc, (nint)0);
-                        }
-                        if (dstLoc != (nint)0) { NativeMemory.Free(dstLoc); }
-                        if (srcLoc != (nint)0) { NativeMemory.Free(srcLoc); }
+                        NativeMemory.Fill(srcLoc, 0, 48);
+                        Marshal.WriteIntPtr(srcLoc, 0, this.atlasUploadRes);
+                        Marshal.WriteInt32(srcLoc, 8, 1); // PLACED_FOOTPRINT
+                        Marshal.WriteInt64(srcLoc, 16, 0L);
+                        Marshal.WriteInt32(srcLoc, 24, 87); // BGRA8_UNORM
+                        Marshal.WriteInt32(srcLoc, 28, GpuTextureAtlas.AtlasSize);
+                        Marshal.WriteInt32(srcLoc, 32, GpuTextureAtlas.AtlasSize);
+                        Marshal.WriteInt32(srcLoc, 36, 1);
+                        Marshal.WriteInt32(srcLoc, 40, GpuTextureAtlas.AtlasSize * 4);
+                        NativeMemory.InvokeWithCC<int>("c", fnCopyTex, this.cmdList, dstLoc, 0, 0, 0, srcLoc, (nint)0);
 
                         Marshal.WriteInt32(bar, 20, 0x400);
                         Marshal.WriteInt32(bar, 24, 0x80);
@@ -812,11 +810,6 @@ public class D3D12GpuDevice : IGpuDevice {
                     Marshal.WriteIntPtr(listArr, 0, this.cmdList);
                     NativeMemory.InvokeWithCC<int>("c", fnExec, this.cmdQueue, 1, listArr);
                 }
-                if (bar != (nint)0) { NativeMemory.Free(bar); }
-                if (vp != (nint)0) { NativeMemory.Free(vp); }
-                if (sc != (nint)0) { NativeMemory.Free(sc); }
-                if (rtHandle != (nint)0) { NativeMemory.Free(rtHandle); }
-                if (listArr != (nint)0) { NativeMemory.Free(listArr); }
             }
         }
         if (this.swapChain != (nint)0) {
@@ -829,6 +822,18 @@ public class D3D12GpuDevice : IGpuDevice {
 
     public void EndFrame(nint hwnd) {
         this.SubmittedFrames = this.SubmittedFrames + 1;
+    }
+
+    public void ReleaseWindow(nint hwnd) {
+        if (hwnd == (nint)0 || this.attachedHwnd != hwnd) { return; }
+        this.WaitGpuIdle();
+        D3D12GpuDevice.ComRelease(this.backBuf0); this.backBuf0 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.backBuf1); this.backBuf1 = (nint)0;
+        D3D12GpuDevice.ComRelease(this.swapChain); this.swapChain = (nint)0;
+        this.attachedHwnd = (nint)0;
+        this.swapW = 0;
+        this.swapH = 0;
+        this.curBackIdx = 0;
     }
 
     public void Dispose() {
@@ -852,6 +857,7 @@ public class D3D12GpuDevice : IGpuDevice {
         D3D12GpuDevice.ComRelease(this.d3dDevice); this.d3dDevice = (nint)0;
         if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); this.stagingBuf = (nint)0; this.stagingBytes = 0; }
         if (this.atlasStagingBuf != (nint)0) { NativeMemory.Free(this.atlasStagingBuf); this.atlasStagingBuf = (nint)0; }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         this.attachedHwnd = (nint)0;
         this.swapW = 0;
         this.swapH = 0;

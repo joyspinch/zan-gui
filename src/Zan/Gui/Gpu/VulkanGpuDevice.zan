@@ -47,6 +47,7 @@ public class VulkanGpuDevice : IGpuDevice {
 
     // Xlib Surface & Swapchain 资源
     private nint x11Display;
+    private nint fnCloseDisplay;
     private nint vkSurface;
     private nint vkSwapchain;
     private nint attachedHwnd;
@@ -125,6 +126,7 @@ public class VulkanGpuDevice : IGpuDevice {
     private nint stagingBuf;
     private int stagingBytes;
     private nint atlasStagingBuf;
+    private nint frameScratch;
     private int syncedAtlasVer = -1;
     public int SubmittedFrames;
     public int LastQuadCount;
@@ -326,8 +328,12 @@ public class VulkanGpuDevice : IGpuDevice {
         nint libc = Interop.Load("libc.so.6");
         nint fnSys = libc != (nint)0 ? Interop.Symbol(libc, "system") : (nint)0;
         if (fnSys == (nint)0) { return null; }
-        string inPath = "/tmp/zan_vk_shader." + ext;
-        string outPath = "/tmp/zan_vk_shader." + ext + ".spv";
+        string tmpDir = Path.GetTempPath();
+        if (tmpDir == "") { tmpDir = "."; }
+        if (tmpDir.EndsWith("/") || tmpDir.EndsWith("\\")) { tmpDir = tmpDir.Substring(0, tmpDir.Length - 1); }
+        string tag = "zan_vk_" + Stopwatch.GetMilliseconds().ToString() + "_" + ((long)this.vkDevice).ToString();
+        string inPath = tmpDir + "/" + tag + "." + ext;
+        string outPath = inPath + ".spv";
         try {
             File.WriteAllText(inPath, src);
             string cmd = "(glslc \"" + inPath + "\" -o \"" + outPath + "\" || glslangValidator -V \"" + inPath + "\" -o \"" + outPath + "\") >/dev/null 2>&1";
@@ -739,6 +745,7 @@ public class VulkanGpuDevice : IGpuDevice {
             nint x11 = Interop.Load("libX11.so.6");
             if (x11 == (nint)0) { x11 = Interop.Load("libX11.so"); }
             nint fnOpen = x11 != (nint)0 ? Interop.Symbol(x11, "XOpenDisplay") : (nint)0;
+            this.fnCloseDisplay = x11 != (nint)0 ? Interop.Symbol(x11, "XCloseDisplay") : (nint)0;
             if (fnOpen != (nint)0) { this.x11Display = NativeMemory.InvokeWithCC<nint>("c", fnOpen, (nint)0); }
         }
         if (this.x11Display == (nint)0) { return; }
@@ -1266,103 +1273,94 @@ public class VulkanGpuDevice : IGpuDevice {
                 NativeMemory.Copy(this.quadMappedPtr, this.stagingBuf, needBytes);
             }
             if (this.fnResetCmdBuf != (nint)0 && this.fnBeginCmdBuf != (nint)0 && this.fnEndCmdBuf != (nint)0 && this.fnQueueSubmit != (nint)0) {
-                int imgIdx = -1;
-                if (this.vkSwapchain != (nint)0 && this.fnAcquireNextImage != (nint)0 && this.swapFramebuffers.Count > 0) {
-                    nint idxBuf = NativeMemory.Alloc(4);
-                    if (idxBuf != (nint)0) {
+                if (this.frameScratch == (nint)0) { this.frameScratch = NativeMemory.Alloc(512); }
+                if (this.frameScratch != (nint)0) {
+                    nint idxBuf = this.frameScratch;
+                    nint bi = this.frameScratch + (nint)8;
+                    nint si = this.frameScratch + (nint)40;
+                    nint cbArr = this.frameScratch + (nint)112;
+                    nint fArr = this.frameScratch + (nint)120;
+                    nint bar = this.frameScratch + (nint)128;
+                    nint reg = this.frameScratch + (nint)200;
+                    nint clearCol = this.frameScratch + (nint)256;
+                    nint rpbi = this.frameScratch + (nint)272;
+                    nint vp = this.frameScratch + (nint)336;
+                    nint sc = this.frameScratch + (nint)360;
+                    nint dsArr = this.frameScratch + (nint)376;
+                    nint pi = this.frameScratch + (nint)384;
+                    nint scArr = this.frameScratch + (nint)448;
+                    nint idxPtr = this.frameScratch + (nint)456;
+
+                    int imgIdx = -1;
+                    if (this.vkSwapchain != (nint)0 && this.fnAcquireNextImage != (nint)0 && this.swapFramebuffers.Count > 0) {
                         Marshal.WriteInt32(idxBuf, 0, 0);
                         int acq = NativeMemory.InvokeWithCC<int>("c", this.fnAcquireNextImage, this.vkDevice, this.vkSwapchain, 100000000L, (nint)0, (nint)0, idxBuf);
                         if (acq == 0 || acq == 1000001003) { imgIdx = Marshal.ReadInt32(idxBuf, 0); }
-                        NativeMemory.Free(idxBuf);
                     }
-                }
 
-                NativeMemory.InvokeWithCC<int>("c", this.fnResetCmdBuf, this.cmdBuffer, 0);
-                nint bi = NativeMemory.Alloc(32);
-                nint si = NativeMemory.Alloc(72);
-                nint cbArr = NativeMemory.Alloc(8);
-                nint fArr = NativeMemory.Alloc(8);
-                if (bi != (nint)0 && si != (nint)0 && cbArr != (nint)0 && fArr != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnResetCmdBuf, this.cmdBuffer, 0);
                     NativeMemory.Fill(bi, 0, 32);
                     Marshal.WriteInt32(bi, 0, 42);
                     Marshal.WriteInt32(bi, 16, 1);
                     if (NativeMemory.InvokeWithCC<int>("c", this.fnBeginCmdBuf, this.cmdBuffer, bi) == 0) {
                         // 若 1024x1024 图集已更新，记录 vkCmdCopyBufferToImage + 图像布局屏障
                         if (this.atlasNeedsUpload && this.atlasImg != (nint)0 && this.atlasStageBuf != (nint)0 && this.fnCmdPipelineBarrier != (nint)0 && this.fnCmdCopyBufToImg != (nint)0) {
-                            nint bar = NativeMemory.Alloc(72);
-                            nint reg = NativeMemory.Alloc(56);
-                            if (bar != (nint)0 && reg != (nint)0) {
-                                NativeMemory.Fill(bar, 0, 72);
-                                Marshal.WriteInt32(bar, 0, 45); // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-                                Marshal.WriteInt32(bar, 16, this.atlasLayoutInitialized ? 0x20 : 0);
-                                Marshal.WriteInt32(bar, 20, 0x1000); // TRANSFER_WRITE
-                                Marshal.WriteInt32(bar, 24, this.atlasLayoutInitialized ? 5 : 0); // SHADER_READ_ONLY or UNDEFINED
-                                Marshal.WriteInt32(bar, 28, 7); // TRANSFER_DST_OPTIMAL
-                                Marshal.WriteInt32(bar, 32, -1);
-                                Marshal.WriteInt32(bar, 36, -1);
-                                Marshal.WriteIntPtr(bar, 40, this.atlasImg);
-                                Marshal.WriteInt32(bar, 48, 1); Marshal.WriteInt32(bar, 56, 1); Marshal.WriteInt32(bar, 64, 1);
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdPipelineBarrier, this.cmdBuffer, 0x1000, 0x1000, 0, 0, (nint)0, 0, (nint)0, 1, bar);
+                            NativeMemory.Fill(bar, 0, 72);
+                            Marshal.WriteInt32(bar, 0, 45); // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+                            Marshal.WriteInt32(bar, 16, this.atlasLayoutInitialized ? 0x20 : 0);
+                            Marshal.WriteInt32(bar, 20, 0x1000); // TRANSFER_WRITE
+                            Marshal.WriteInt32(bar, 24, this.atlasLayoutInitialized ? 5 : 0); // SHADER_READ_ONLY or UNDEFINED
+                            Marshal.WriteInt32(bar, 28, 7); // TRANSFER_DST_OPTIMAL
+                            Marshal.WriteInt32(bar, 32, -1);
+                            Marshal.WriteInt32(bar, 36, -1);
+                            Marshal.WriteIntPtr(bar, 40, this.atlasImg);
+                            Marshal.WriteInt32(bar, 48, 1); Marshal.WriteInt32(bar, 56, 1); Marshal.WriteInt32(bar, 64, 1);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdPipelineBarrier, this.cmdBuffer, 0x1000, 0x1000, 0, 0, (nint)0, 0, (nint)0, 1, bar);
 
-                                NativeMemory.Fill(reg, 0, 56);
-                                Marshal.WriteInt32(reg, 16, 1); // COLOR_BIT
-                                Marshal.WriteInt32(reg, 28, 1); // layerCount
-                                Marshal.WriteInt32(reg, 44, GpuTextureAtlas.AtlasSize);
-                                Marshal.WriteInt32(reg, 48, GpuTextureAtlas.AtlasSize);
-                                Marshal.WriteInt32(reg, 52, 1);
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdCopyBufToImg, this.cmdBuffer, this.atlasStageBuf, this.atlasImg, 7, 1, reg);
+                            NativeMemory.Fill(reg, 0, 56);
+                            Marshal.WriteInt32(reg, 16, 1); // COLOR_BIT
+                            Marshal.WriteInt32(reg, 28, 1); // layerCount
+                            Marshal.WriteInt32(reg, 44, GpuTextureAtlas.AtlasSize);
+                            Marshal.WriteInt32(reg, 48, GpuTextureAtlas.AtlasSize);
+                            Marshal.WriteInt32(reg, 52, 1);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdCopyBufToImg, this.cmdBuffer, this.atlasStageBuf, this.atlasImg, 7, 1, reg);
 
-                                Marshal.WriteInt32(bar, 16, 0x1000);
-                                Marshal.WriteInt32(bar, 20, 0x20); // SHADER_READ
-                                Marshal.WriteInt32(bar, 24, 7);    // TRANSFER_DST_OPTIMAL
-                                Marshal.WriteInt32(bar, 28, 5);    // SHADER_READ_ONLY_OPTIMAL
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdPipelineBarrier, this.cmdBuffer, 0x1000, 0x80, 0, 0, (nint)0, 0, (nint)0, 1, bar);
-                                this.atlasLayoutInitialized = true;
-                                this.atlasNeedsUpload = false;
-                            }
-                            if (bar != (nint)0) { NativeMemory.Free(bar); }
-                            if (reg != (nint)0) { NativeMemory.Free(reg); }
+                            Marshal.WriteInt32(bar, 16, 0x1000);
+                            Marshal.WriteInt32(bar, 20, 0x20); // SHADER_READ
+                            Marshal.WriteInt32(bar, 24, 7);    // TRANSFER_DST_OPTIMAL
+                            Marshal.WriteInt32(bar, 28, 5);    // SHADER_READ_ONLY_OPTIMAL
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdPipelineBarrier, this.cmdBuffer, 0x1000, 0x80, 0, 0, (nint)0, 0, (nint)0, 1, bar);
+                            this.atlasLayoutInitialized = true;
+                            this.atlasNeedsUpload = false;
                         }
 
                         // 若 Swapchain 与 SPIR-V GraphicsPipeline 就绪，录制完整 RenderPass + Draw
                         if (imgIdx >= 0 && imgIdx < this.swapFramebuffers.Count && this.swapFramebuffers[imgIdx] != (nint)0
                             && this.graphicsPipeline != (nint)0 && this.fnCmdBeginRenderPass != (nint)0 && this.fnCmdEndRenderPass != (nint)0 && this.fnCmdDraw != (nint)0) {
-                            nint clearCol = NativeMemory.Alloc(16);
-                            nint rpbi = NativeMemory.Alloc(64);
-                            nint vp = NativeMemory.Alloc(24);
-                            nint sc = NativeMemory.Alloc(16);
-                            nint dsArr = NativeMemory.Alloc(8);
-                            if (clearCol != (nint)0 && rpbi != (nint)0 && vp != (nint)0 && sc != (nint)0 && dsArr != (nint)0) {
-                                NativeMemory.Fill(clearCol, 0, 16);
-                                NativeMemory.Fill(rpbi, 0, 64);
-                                Marshal.WriteInt32(rpbi, 0, 43); // VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
-                                Marshal.WriteIntPtr(rpbi, 16, this.renderPass);
-                                Marshal.WriteIntPtr(rpbi, 24, this.swapFramebuffers[imgIdx]);
-                                Marshal.WriteInt32(rpbi, 40, this.swapW);
-                                Marshal.WriteInt32(rpbi, 44, this.swapH);
-                                Marshal.WriteInt32(rpbi, 48, 1);
-                                Marshal.WriteIntPtr(rpbi, 56, clearCol);
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdBeginRenderPass, this.cmdBuffer, rpbi, 0);
-                                if (this.fnCmdBindPipeline != (nint)0) {
-                                    NativeMemory.InvokeWithCC<int>("c", this.fnCmdBindPipeline, this.cmdBuffer, 0, this.graphicsPipeline);
-                                }
-                                if (this.descSet != (nint)0 && this.fnCmdBindDescSets != (nint)0) {
-                                    Marshal.WriteIntPtr(dsArr, 0, this.descSet);
-                                    NativeMemory.InvokeWithCC<int>("c", this.fnCmdBindDescSets, this.cmdBuffer, 0, this.pipelineLayout, 0, 1, dsArr, 0, (nint)0);
-                                }
-                                Span<float> vpf = new Span<float>(vp, 6);
-                                vpf[0] = 0.0f; vpf[1] = 0.0f; vpf[2] = (float)this.swapW; vpf[3] = (float)this.swapH; vpf[4] = 0.0f; vpf[5] = 1.0f;
-                                if (this.fnCmdSetViewport != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetViewport, this.cmdBuffer, 0, 1, vp); }
-                                Marshal.WriteInt32(sc, 0, 0); Marshal.WriteInt32(sc, 4, 0); Marshal.WriteInt32(sc, 8, this.swapW); Marshal.WriteInt32(sc, 12, this.swapH);
-                                if (this.fnCmdSetScissor != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetScissor, this.cmdBuffer, 0, 1, sc); }
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdDraw, this.cmdBuffer, 6, count, 0, 0);
-                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdEndRenderPass, this.cmdBuffer);
+                            NativeMemory.Fill(clearCol, 0, 16);
+                            NativeMemory.Fill(rpbi, 0, 64);
+                            Marshal.WriteInt32(rpbi, 0, 43); // VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
+                            Marshal.WriteIntPtr(rpbi, 16, this.renderPass);
+                            Marshal.WriteIntPtr(rpbi, 24, this.swapFramebuffers[imgIdx]);
+                            Marshal.WriteInt32(rpbi, 40, this.swapW);
+                            Marshal.WriteInt32(rpbi, 44, this.swapH);
+                            Marshal.WriteInt32(rpbi, 48, 1);
+                            Marshal.WriteIntPtr(rpbi, 56, clearCol);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdBeginRenderPass, this.cmdBuffer, rpbi, 0);
+                            if (this.fnCmdBindPipeline != (nint)0) {
+                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdBindPipeline, this.cmdBuffer, 0, this.graphicsPipeline);
                             }
-                            if (clearCol != (nint)0) { NativeMemory.Free(clearCol); }
-                            if (rpbi != (nint)0) { NativeMemory.Free(rpbi); }
-                            if (vp != (nint)0) { NativeMemory.Free(vp); }
-                            if (sc != (nint)0) { NativeMemory.Free(sc); }
-                            if (dsArr != (nint)0) { NativeMemory.Free(dsArr); }
+                            if (this.descSet != (nint)0 && this.fnCmdBindDescSets != (nint)0) {
+                                Marshal.WriteIntPtr(dsArr, 0, this.descSet);
+                                NativeMemory.InvokeWithCC<int>("c", this.fnCmdBindDescSets, this.cmdBuffer, 0, this.pipelineLayout, 0, 1, dsArr, 0, (nint)0);
+                            }
+                            Span<float> vpf = new Span<float>(vp, 6);
+                            vpf[0] = 0.0f; vpf[1] = 0.0f; vpf[2] = (float)this.swapW; vpf[3] = (float)this.swapH; vpf[4] = 0.0f; vpf[5] = 1.0f;
+                            if (this.fnCmdSetViewport != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetViewport, this.cmdBuffer, 0, 1, vp); }
+                            Marshal.WriteInt32(sc, 0, 0); Marshal.WriteInt32(sc, 4, 0); Marshal.WriteInt32(sc, 8, this.swapW); Marshal.WriteInt32(sc, 12, this.swapH);
+                            if (this.fnCmdSetScissor != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnCmdSetScissor, this.cmdBuffer, 0, 1, sc); }
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdDraw, this.cmdBuffer, 6, count, 0, 0);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnCmdEndRenderPass, this.cmdBuffer);
                         }
 
                         NativeMemory.InvokeWithCC<int>("c", this.fnEndCmdBuf, this.cmdBuffer);
@@ -1378,29 +1376,17 @@ public class VulkanGpuDevice : IGpuDevice {
                             NativeMemory.InvokeWithCC<int>("c", this.fnResetFences, this.vkDevice, 1, fArr);
                         }
                         if (imgIdx >= 0 && this.vkSwapchain != (nint)0 && this.fnQueuePresent != (nint)0) {
-                            nint pi = NativeMemory.Alloc(64);
-                            nint scArr = NativeMemory.Alloc(8);
-                            nint idxPtr = NativeMemory.Alloc(4);
-                            if (pi != (nint)0 && scArr != (nint)0 && idxPtr != (nint)0) {
-                                Marshal.WriteIntPtr(scArr, 0, this.vkSwapchain);
-                                Marshal.WriteInt32(idxPtr, 0, imgIdx);
-                                NativeMemory.Fill(pi, 0, 64);
-                                Marshal.WriteInt32(pi, 0, 1000001001); // VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
-                                Marshal.WriteInt32(pi, 32, 1);
-                                Marshal.WriteIntPtr(pi, 40, scArr);
-                                Marshal.WriteIntPtr(pi, 48, idxPtr);
-                                NativeMemory.InvokeWithCC<int>("c", this.fnQueuePresent, this.graphicsQueue, pi);
-                            }
-                            if (pi != (nint)0) { NativeMemory.Free(pi); }
-                            if (scArr != (nint)0) { NativeMemory.Free(scArr); }
-                            if (idxPtr != (nint)0) { NativeMemory.Free(idxPtr); }
+                            Marshal.WriteIntPtr(scArr, 0, this.vkSwapchain);
+                            Marshal.WriteInt32(idxPtr, 0, imgIdx);
+                            NativeMemory.Fill(pi, 0, 64);
+                            Marshal.WriteInt32(pi, 0, 1000001001); // VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
+                            Marshal.WriteInt32(pi, 32, 1);
+                            Marshal.WriteIntPtr(pi, 40, scArr);
+                            Marshal.WriteIntPtr(pi, 48, idxPtr);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnQueuePresent, this.graphicsQueue, pi);
                         }
                     }
                 }
-                if (bi != (nint)0) { NativeMemory.Free(bi); }
-                if (si != (nint)0) { NativeMemory.Free(si); }
-                if (cbArr != (nint)0) { NativeMemory.Free(cbArr); }
-                if (fArr != (nint)0) { NativeMemory.Free(fArr); }
                 return;
             }
         }
@@ -1411,6 +1397,21 @@ public class VulkanGpuDevice : IGpuDevice {
 
     public void EndFrame(nint hwnd) {
         this.SubmittedFrames = this.SubmittedFrames + 1;
+    }
+
+    public void ReleaseWindow(nint hwnd) {
+        if (hwnd == (nint)0 || this.attachedHwnd != hwnd) { return; }
+        if (this.graphicsQueue != (nint)0 && this.fnQueueWaitIdle != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnQueueWaitIdle, this.graphicsQueue);
+        }
+        this.ReleaseSwapchainResources();
+        if (this.vkInstance != (nint)0 && this.vkSurface != (nint)0 && this.fnDestroySurface != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnDestroySurface, this.vkInstance, this.vkSurface, (nint)0);
+            this.vkSurface = (nint)0;
+        }
+        this.attachedHwnd = (nint)0;
+        this.swapW = 0;
+        this.swapH = 0;
     }
 
     public void Dispose() {
@@ -1496,8 +1497,15 @@ public class VulkanGpuDevice : IGpuDevice {
                 this.vkInstance = (nint)0;
             }
         }
+        if (this.x11Display != (nint)0) {
+            if (this.fnCloseDisplay != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnCloseDisplay, this.x11Display);
+            }
+            this.x11Display = (nint)0;
+        }
         if (this.stagingBuf != (nint)0) { NativeMemory.Free(this.stagingBuf); this.stagingBuf = (nint)0; this.stagingBytes = 0; }
         if (this.atlasStagingBuf != (nint)0) { NativeMemory.Free(this.atlasStagingBuf); this.atlasStagingBuf = (nint)0; }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         this.descSet = (nint)0;
         this.cmdBuffer = (nint)0;
         this.physDevice = (nint)0;

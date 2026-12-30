@@ -6,12 +6,15 @@ namespace Zan.Gui.Render;
 
 // 渲染线程轻量级动效引擎（零组件耦合）：负责属性缓动/弹簧补间、RGBA 色彩平滑过渡与点击涟漪。
 public class AnimEngine {
+    private const int MaxCachedEntries = 2048;
+    private const long StaleKeyframeMs = 60000L;
     private Dictionary<long, AnimChannel> floats = new Dictionary<long, AnimChannel>();
     private Dictionary<long, int> colorStart = new Dictionary<long, int>();
     private Dictionary<long, int> colorTarget = new Dictionary<long, int>();
     private Dictionary<long, long> colorStartMs = new Dictionary<long, long>();
     private Dictionary<long, int> colorDurMs = new Dictionary<long, int>();
     private Dictionary<long, long> keyframeStartMs = new Dictionary<long, long>();
+    private List<long> pruneScratch = new List<long>();
     private List<RippleState> ripples = new List<RippleState>();
     private Dictionary<long, bool> curActiveSlotItems = new Dictionary<long, bool>();
     private Dictionary<long, bool> prevActiveSlotItems = new Dictionary<long, bool>();
@@ -168,6 +171,7 @@ public class AnimEngine {
         long key = AnimEngine.MakeKey(slotId, 0, 99);
         long startMs = nowMs;
         if (!this.keyframeStartMs.TryGetValue(key, out startMs)) {
+            if (this.keyframeStartMs.Count >= AnimEngine.MaxCachedEntries) { this.PruneKeyframes(nowMs); }
             startMs = nowMs;
             this.keyframeStartMs[key] = startMs;
         }
@@ -214,6 +218,7 @@ public class AnimEngine {
         if (durationMs <= 0) { return target; }
         AnimChannel ch;
         if (!this.floats.TryGetValue(key, out ch)) {
+            if (this.floats.Count >= AnimEngine.MaxCachedEntries) { this.PruneFloats(nowMs); }
             ch = new AnimChannel();
             ch.StartVal = target;
             ch.CurVal = target;
@@ -265,6 +270,7 @@ public class AnimEngine {
         if (durationMs <= 0) { return target; }
         int curTarget = 0;
         if (!this.colorTarget.TryGetValue(key, out curTarget)) {
+            if (this.colorTarget.Count >= AnimEngine.MaxCachedEntries) { this.PruneColors(nowMs); }
             this.colorStart[key] = target;
             this.colorTarget[key] = target;
             this.colorStartMs[key] = nowMs;
@@ -341,6 +347,49 @@ public class AnimEngine {
         this.ClearColors();
     }
 
+    private void PruneFloats(long nowMs) {
+        this.pruneScratch.Clear();
+        foreach (long k in this.floats) {
+            AnimChannel ch = this.floats[k];
+            if (nowMs - ch.StartMs >= (long)ch.DurationMs) { this.pruneScratch.Add(k); }
+        }
+        for (int i = 0; i < this.pruneScratch.Count; i = i + 1) {
+            this.floats.Remove(this.pruneScratch[i]);
+        }
+        this.pruneScratch.Clear();
+        if (this.floats.Count >= AnimEngine.MaxCachedEntries) { this.floats.Clear(); }
+    }
+
+    private void PruneColors(long nowMs) {
+        this.pruneScratch.Clear();
+        foreach (long k in this.colorTarget) {
+            long sMs = this.colorStartMs[k];
+            int dMs = this.colorDurMs[k];
+            if (nowMs - sMs >= (long)dMs) { this.pruneScratch.Add(k); }
+        }
+        for (int i = 0; i < this.pruneScratch.Count; i = i + 1) {
+            long k = this.pruneScratch[i];
+            this.colorStart.Remove(k);
+            this.colorTarget.Remove(k);
+            this.colorStartMs.Remove(k);
+            this.colorDurMs.Remove(k);
+        }
+        this.pruneScratch.Clear();
+        if (this.colorTarget.Count >= AnimEngine.MaxCachedEntries) { this.ClearColors(); }
+    }
+
+    private void PruneKeyframes(long nowMs) {
+        this.pruneScratch.Clear();
+        foreach (long k in this.keyframeStartMs) {
+            if (nowMs - this.keyframeStartMs[k] >= AnimEngine.StaleKeyframeMs) { this.pruneScratch.Add(k); }
+        }
+        for (int i = 0; i < this.pruneScratch.Count; i = i + 1) {
+            this.keyframeStartMs.Remove(this.pruneScratch[i]);
+        }
+        this.pruneScratch.Clear();
+        if (this.keyframeStartMs.Count >= AnimEngine.MaxCachedEntries) { this.keyframeStartMs.Clear(); }
+    }
+
     private void ClearColors() {
         this.colorStart.Clear();
         this.colorTarget.Clear();
@@ -352,6 +401,7 @@ public class AnimEngine {
         this.floats.Clear();
         this.ClearColors();
         this.keyframeStartMs.Clear();
+        this.pruneScratch.Clear();
         this.ripples.Clear();
         this.curActiveSlotItems.Clear();
         this.prevActiveSlotItems.Clear();
