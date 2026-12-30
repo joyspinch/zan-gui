@@ -1,6 +1,6 @@
 # Zan.Gui 组件与开发参考手册
 
-`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **79 个 `NodeKind` 全自绘组件**、**1,000+ 矢量 SVG 图标**、**9 套内置主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
+`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **85 种 `NodeKind` 组件与布局节点**、**1,000+ 矢量 SVG 图标**、**2 套默认主题与 10 套兼容主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
 
 ---
 
@@ -11,17 +11,18 @@
 
 | 尺寸 | 默认单行高度 | 默认字号 | 按钮和输入框单侧内边距 | 内容图标 | 图文间距 |
 |---|---:|---:|---:|---:|---:|
-| xs | 22 | 11 | 6 | 12 | 4 |
-| sm | 26 | 12 | 8 | 14 | 4 |
-| md | 32 | 13 | 12 | 14 | 6 |
-| lg | 38 | 14 | 16 | 16 | 6 |
+| xs | 24 | 12 | 6 | 12 | 4 |
+| sm | 28 | 13 | 8 | 14 | 4 |
+| md | 32 | 14 | 12 | 16 | 8 |
+| lg | 40 | 16 | 16 | 20 | 8 |
 
+- 主题的 `--control-inset`、`--control-icon`、`--control-gap` 按 md 档定义内边距、图标尺寸和图文间距，其余档按比例派生。xs 高度取 sm 减 4。控件显式指定的左右内边距和列间距优先。
 - 高度和字号取当前主题。纯图标按钮随控件高度取方形，显式宽度优先。带文字的图标按钮使用 `class="icon-only"` 时保留原文字作提示。勾选框、开关和单选按钮保留各自的标记尺寸，点击区域与同行控件等高。
 - 容器的 `padding` 和 `margin` 逐边换算。可用 `row-gap`、`column-gap` 分别控制行列间距，显式的零值有效。多行输入的 `line-height` 同时参与绘制、滚动和光标命中。
 - 默认行对齐保留输入框下方的校验提示空间。使用 `align-items` 时遵照指定的对齐方式。
 - 新增单行控件时扩充 `tests/ControlSpacingTest.zan`，检查内置主题、四档尺寸及 100%、125%、150%、200% 缩放。等分列的宽度差应不超过一个物理像素。
 
-## 一、全部组件目录（79 个 `NodeKind`）
+## 一、全部组件目录（85 个 `NodeKind`）
 
 ### 1. 布局与容器（12）
 | `NodeKind` | 说明 |
@@ -126,6 +127,16 @@
 | `RichText` | 富文本展示 |
 | `Wizard` | 多步骤向导（步骤内容托管、上一步/下一步/完成事件） |
 
+### 7. 菜单与高级输入（6）
+| `NodeKind` | 说明 |
+|---|---|
+| `Dropdown` | 下拉菜单 |
+| `AutoComplete` | 按输入内容筛选候选项 |
+| `DateRangePicker` | 选择起止日期 |
+| `TreeSelect` | 展开分支并选择层级节点 |
+| `TagInput` | 输入、确认和移除标签 |
+| `CommandPalette` | 按名称或快捷键搜索命令 |
+
 ---
 
 ## 二、数据绑定（实例字段 + 嵌套模型路径）
@@ -137,7 +148,7 @@
 
 ## 三、皮肤、材质与动态 CSS 主题体系
 
-- **9 套内置皮肤**：`obsidian`（黑曜石）、`porcelain`（素瓷）、`yueteng`（青瓷釉）、`songyan`（松烟墨）、`zhusha`（朱砂）、`qijin`（栖金玻璃）等，统一定义在 `theme.css`。
+- 默认列表只显示 `porcelain`（浅色）和 `obsidian`（极夜）。其余 10 套保留旧键名和中文名，可用 `SetTheme` 直接切换。在应用样式中为对应主题设置 `--theme-listed: true` 并重新生成视图，可将其放回列表。
 - **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
 - **运行时动态加载第三方 CSS 皮肤**：
   ```zan
@@ -168,7 +179,7 @@
 ```bash
 bash build.sh
 ```
-包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、全组件无头回归、皮肤交互测试与 **10 套皮肤（9 内置 + 1 运行时 CSS）× 多状态 × 多 DPI 视觉回归矩阵**（`tests/VisualRegressionMatrixTest.zan`）。
+包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、无头回归、皮肤交互测试与 **12 套内置主题和 1 套运行时 CSS 主题的代表性场景回放**（100% 和 150% 缩放）（`tests/VisualRegressionMatrixTest.zan`）。
 
 ### 性能基准（`-O2`）
 ```bash

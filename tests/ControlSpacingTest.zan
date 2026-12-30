@@ -198,11 +198,46 @@ internal static class ControlSpacingTest {
         return false;
     }
 
-    private static bool CheckPopupAndUtf8() {
-        int cell = ControlMetrics.PopupCell(28, 7, 180, 12, 0, 100);
-        if (cell > 20 || 12 * 2 + cell * 7 > 164) { return false; }
-        string shaped = RichTextEngine.ShapeLigatures("中文 ffi", false);
-        return shaped.Contains("中文") && shaped.Contains("ﬃ");
+    private static bool CheckPopupBounds(int scale) {
+        Theme theme = new Theme();
+        int width = 180 * scale / 100;
+        int height = 320 * scale / 100;
+        int edge = 8 * scale / 100;
+        foreach (NodeKind kind in new NodeKind[] { NodeKind.DatePicker, NodeKind.DateRangePicker, NodeKind.ColorPicker, NodeKind.TimePicker, NodeKind.TreeSelect }) {
+            Node field = new Node(kind);
+            field.Items.Add("节点");
+            field.LayoutTheme = theme;
+            field.SlotId = 1;
+            field.Expanded = true;
+            field.Layout(width / 2, height - 48 * scale / 100, width / 2, 32 * scale / 100, scale);
+            FramePacket pkt = FrameBuilder.Build(field, width, height, scale, theme, -1);
+            bool found = false;
+            foreach (HitRegion hit in pkt.Hits) {
+                if (hit.Kind != HitKind.Blocker) { continue; }
+                if (hit.X < edge || hit.X + hit.W > width - edge || hit.Y < 0 || hit.Y + hit.H > height - edge || hit.W <= 0 || hit.H <= 0) {
+                    Console.WriteLine("FAIL popup bounds " + kind.ToString());
+                    return false;
+                }
+                found = true;
+            }
+            if (!found) { Console.WriteLine("FAIL missing popup " + kind.ToString()); return false; }
+        }
+        return true;
+    }
+
+    private static bool CheckMetrics() {
+        Theme defaults = new Theme();
+        Theme custom = RuntimeThemeLoader.ParseCss(":root { --control-inset: 16px; --control-gap: 4px; --control-icon: 20px; }").Clone();
+        Node input = new Node(NodeKind.Input);
+        input.LayoutTheme = custom;
+        input.PrefixIcon = "edit";
+        foreach (int scale in new int[] { 100, 125, 150, 200 }) {
+            for (int px = 10; px <= 20; px++) {
+                if (NodeMeasure.ThemeFontPx(px, scale) != defaults.ScaleFontPx(px, scale)) { return false; }
+            }
+            if (TextEditor.InputLeftOffset(input, scale) != 40 * scale / 100 || !CheckPopupBounds(scale)) { return false; }
+        }
+        return RichTextEngine.ShapeLigatures("中文🙂ffi") == "中文🙂\uFB03";
     }
 
     public static bool Run() {
@@ -230,7 +265,7 @@ internal static class ControlSpacingTest {
         if (!CheckOverlays()) { Console.WriteLine("FAIL overlay insets"); return false; }
         if (!CheckHits()) { Console.WriteLine("FAIL control hits or caret"); return false; }
         if (!CheckTracks()) { Console.WriteLine("FAIL grid rounding"); return false; }
-        if (!CheckPopupAndUtf8()) { Console.WriteLine("FAIL popup width or UTF-8 shaping"); return false; }
+        if (!CheckMetrics()) { Console.WriteLine("FAIL typography, CSS metrics, popup bounds or UTF-8"); return false; }
         Console.WriteLine("PASS control density, validation, insets, margins, wrap and grid");
         return true;
     }
