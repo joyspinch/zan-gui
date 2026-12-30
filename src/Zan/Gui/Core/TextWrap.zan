@@ -54,7 +54,7 @@ internal static class TextWrap {
         for (int i = 0; i <= text.Length; i = i + 1) {
             if (limit > 0 && lines.Count >= limit) { break; }
             if (i == text.Length || text[i] == '\n') {
-                string para = text.Substring(segStart, i - segStart);
+                string para = (segStart == 0 && i == text.Length) ? text : text.Substring(segStart, i - segStart);
                 segStart = i + 1;
                 if (para == "") {
                     lines.Add("");
@@ -66,35 +66,64 @@ internal static class TextWrap {
                 }
                 int pos = 0;
                 while (pos < para.Length && (limit == 0 || lines.Count < limit)) {
-                    int lo = 1;
-                    int hi = para.Length - pos;
-                    // Zan strings use UTF-8 byte offsets. Never measure or emit a partial scalar.
-                    int best = Utf8Text.NextCharIndex(para, pos) - pos;
-                    while (lo <= hi) {
-                        int mid = (lo + hi) / 2;
-                        int bytes = Utf8Text.SnapCharBoundary(para, pos + mid) - pos;
-                        if (bytes < best) { lo = mid + 1; continue; }
-                        string sub = para.Substring(pos, bytes);
-                        if (PlatformHost.MeasureTextWidth(sub, fontSize, bold) <= maxWidthPx) {
-                            best = bytes;
-                            lo = mid + 1;
-                        } else {
-                            hi = mid - 1;
-                        }
-                    }
-                    // 英文单词尽量在空格处断行
-                    if (pos + best < para.Length && best > 2) {
-                        int lastSpace = -1;
-                        for (int k = best - 1; k >= best / 2; k = k - 1) {
-                            if (para[pos + k] == ' ' && k + 1 < best && para[pos + k + 1] < 128) { lastSpace = k; break; }
-                        }
-                        if (lastSpace > 0) { best = lastSpace + 1; }
-                    }
+                    int best = TextWrap.FitLineBytes(para, pos, maxWidthPx, fontSize, bold);
                     lines.Add(para.Substring(pos, best).TrimEnd());
                     pos = pos + best;
                 }
             }
         }
         return lines;
+    }
+
+    // 仅统计折行行数（布局测量专用），零 List<string> 与 TrimEnd 临时分配。
+    internal static int CountLines(string text, int maxWidthPx, int fontSize, bool bold) {
+        if (text == null || text == "") { return 0; }
+        if (maxWidthPx <= fontSize * 2) { return 1; }
+        int count = 0;
+        int segStart = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i == text.Length || text[i] == '\n') {
+                string para = (segStart == 0 && i == text.Length) ? text : text.Substring(segStart, i - segStart);
+                segStart = i + 1;
+                if (para == "" || PlatformHost.MeasureTextWidth(para, fontSize, bold) <= maxWidthPx) {
+                    count = count + 1;
+                    continue;
+                }
+                int pos = 0;
+                while (pos < para.Length) {
+                    pos = pos + TextWrap.FitLineBytes(para, pos, maxWidthPx, fontSize, bold);
+                    count = count + 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    private static int FitLineBytes(string para, int pos, int maxWidthPx, int fontSize, bool bold) {
+        int lo = 1;
+        int hi = para.Length - pos;
+        // Zan strings use UTF-8 byte offsets. Never measure or emit a partial scalar.
+        int best = Utf8Text.NextCharIndex(para, pos) - pos;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            int bytes = Utf8Text.SnapCharBoundary(para, pos + mid) - pos;
+            if (bytes < best) { lo = mid + 1; continue; }
+            string sub = para.Substring(pos, bytes);
+            if (PlatformHost.MeasureTextWidth(sub, fontSize, bold) <= maxWidthPx) {
+                best = bytes;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        // 英文单词尽量在空格处断行
+        if (pos + best < para.Length && best > 2) {
+            int lastSpace = -1;
+            for (int k = best - 1; k >= best / 2; k = k - 1) {
+                if (para[pos + k] == ' ' && k + 1 < best && para[pos + k + 1] < 128) { lastSpace = k; break; }
+            }
+            if (lastSpace > 0) { best = lastSpace + 1; }
+        }
+        return best;
     }
 }

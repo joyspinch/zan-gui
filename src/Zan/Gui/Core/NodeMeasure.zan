@@ -11,8 +11,10 @@ internal static class NodeMeasure {
     internal static void InheritTheme(Node node) {
         Theme? theme = node.LayoutTheme;
         if (theme == null) { return; }
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node child = node.Children[i];
+        List<Node>? ch = node.RawChildren;
+        if (ch == null) { return; }
+        for (int i = 0; i < ch.Count; i = i + 1) {
+            Node child = ch[i];
             if (child.LayoutTheme != theme) { child.LayoutTheme = theme; }
         }
     }
@@ -51,10 +53,13 @@ internal static class NodeMeasure {
     }
 
     internal static List<MenuItem> ResolveTabItems(Node node) {
-        if (node.MenuItems.Count > 0) { return node.MenuItems; }
+        List<MenuItem>? mi = node.RawMenuItems;
+        if (mi != null && mi.Count > 0) { return mi; }
         List<MenuItem> res = new List<MenuItem>();
-        for (int i = 0; i < node.Items.Count; i = i + 1) {
-            string raw = node.Items[i];
+        List<string>? items = node.RawItems;
+        if (items == null) { return res; }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string raw = items[i];
             if (raw != null && (raw.StartsWith("!") || raw.StartsWith("icon:") || raw.IndexOf("|") >= 0)) {
                 res.Add(MenuItem.ParseShorthand(raw, i));
             } else {
@@ -188,13 +193,68 @@ internal static class NodeMeasure {
         return toks;
     }
 
+    // 仅在 GridTemplateCols 变更时解析一次轨道定义并缓存到 NodeStyle，稳态布局零字符串切片与分配。
+    private static void EnsureGridTrackCache(NodeStyle st, string tpl) {
+        if (st.CachedGridTpl == tpl && st.CachedGridKinds != null) { return; }
+        List<string> tracks = NodeMeasure.SplitGridTracks(tpl);
+        int n = tracks.Count;
+        int[] kinds = new int[n]; // 0=px, 1=fr, 2=pct
+        int[] vals = new int[n];
+        int[] minLogical = new int[n];
+        for (int i = 0; i < n; i = i + 1) {
+            string tk = tracks[i].Trim().ToLower();
+            if (tk.StartsWith("minmax(") && tk.EndsWith(")")) {
+                string inner = tk.Substring(7, tk.Length - 8);
+                int comma = inner.IndexOf(',');
+                if (comma > 0) {
+                    string lo = inner.Substring(0, comma).Trim();
+                    string hi = inner.Substring(comma + 1, inner.Length - comma - 1).Trim();
+                    if (lo.EndsWith("px")) { minLogical[i] = NodeMeasure.ParseScaledInt(lo, 1); }
+                    tk = hi;
+                }
+            }
+            if (tk.EndsWith("fr")) {
+                int fr = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 100);
+                kinds[i] = 1;
+                vals[i] = fr <= 0 ? 100 : fr;
+            } else if (tk.EndsWith("%")) {
+                kinds[i] = 2;
+                vals[i] = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 1), 1);
+            } else if (tk.EndsWith("px")) {
+                kinds[i] = 0;
+                vals[i] = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 1);
+            } else if (tk == "auto") {
+                kinds[i] = 1;
+                vals[i] = 100;
+            } else {
+                int px = NodeMeasure.ParseScaledInt(tk, 1);
+                if (px > 0) { kinds[i] = 0; vals[i] = px; }
+                else { kinds[i] = 1; vals[i] = 100; }
+            }
+        }
+        st.CachedGridTpl = tpl;
+        st.CachedGridKinds = kinds;
+        st.CachedGridVals = vals;
+        st.CachedGridMinPx = minLogical;
+    }
+
     // 解析标准 CSS grid-template-columns 轨道（px / % / fr / auto / repeat() / minmax()），无模板时退回等分列数。
     internal static List<int> ResolveGridColWidths(Node node, int gridW, int colGapPx, int scale) {
         List<int> widths = new List<int>();
         NodeStyle? st = node.Style;
-        string tpl = (st != null && st.GridTemplateCols != null) ? st.GridTemplateCols.Trim() : "";
-        List<string> tracks = tpl.Length > 0 ? NodeMeasure.SplitGridTracks(tpl) : new List<string>();
-        if (tracks.Count == 0) {
+        string rawTpl = (st != null && st.GridTemplateCols != null) ? st.GridTemplateCols : "";
+        int n = 0;
+        int[]? kinds = null;
+        int[]? vals = null;
+        int[]? minLogical = null;
+        if (st != null && rawTpl.Length > 0) {
+            NodeMeasure.EnsureGridTrackCache(st, rawTpl);
+            kinds = st.CachedGridKinds;
+            vals = st.CachedGridVals;
+            minLogical = st.CachedGridMinPx;
+            if (kinds != null) { n = kinds.Length; }
+        }
+        if (n == 0 || kinds == null || vals == null || minLogical == null) {
             int cols = NodeMeasure.ParseGridCols(node);
             int avail = gridW - colGapPx * (cols - 1);
             if (avail < 0) { avail = 0; }
@@ -205,66 +265,36 @@ internal static class NodeMeasure {
             }
             return widths;
         }
-        int n = tracks.Count;
-        int[] fixedPx = new int[n];
-        int[] frUnits = new int[n];
-        int[] minPx = new int[n];
         int availW = gridW - colGapPx * (n - 1);
         if (availW < 0) { availW = 0; }
         int fixedSum = 0;
         int frSum = 0;
         for (int i = 0; i < n; i = i + 1) {
-            string tk = tracks[i].Trim().ToLower();
-            if (tk.StartsWith("minmax(") && tk.EndsWith(")")) {
-                string inner = tk.Substring(7, tk.Length - 8);
-                int comma = inner.IndexOf(',');
-                if (comma > 0) {
-                    string lo = inner.Substring(0, comma).Trim();
-                    string hi = inner.Substring(comma + 1, inner.Length - comma - 1).Trim();
-                    if (lo.EndsWith("px")) { minPx[i] = PixelGrid.Scale(NodeMeasure.ParseScaledInt(lo, 1), scale); }
-                    tk = hi;
-                }
-            }
-            if (tk.EndsWith("fr")) {
-                int fr = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 100);
-                if (fr <= 0) { fr = 100; }
-                frUnits[i] = fr;
-                frSum = frSum + fr;
-            } else if (tk.EndsWith("%")) {
-                int pct = NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 1), 1);
-                int px = availW * pct / 100;
-                if (px < minPx[i]) { px = minPx[i]; }
-                fixedPx[i] = px;
-                fixedSum = fixedSum + px;
-            } else if (tk.EndsWith("px")) {
-                int px = PixelGrid.Scale(NodeMeasure.ParseScaledInt(tk.Substring(0, tk.Length - 2), 1), scale);
-                if (px < minPx[i]) { px = minPx[i]; }
-                fixedPx[i] = px;
-                fixedSum = fixedSum + px;
-            } else if (tk == "auto") {
-                frUnits[i] = 100;
-                frSum = frSum + 100;
+            int k = kinds[i];
+            int minPx = minLogical[i] > 0 ? PixelGrid.Scale(minLogical[i], scale) : 0;
+            if (k == 1) {
+                frSum = frSum + vals[i];
             } else {
-                int px = PixelGrid.Scale(NodeMeasure.ParseScaledInt(tk, 1), scale);
-                if (px > 0) {
-                    fixedPx[i] = px;
-                    fixedSum = fixedSum + px;
-                } else {
-                    frUnits[i] = 100;
-                    frSum = frSum + 100;
-                }
+                int px = k == 2 ? (availW * vals[i] / 100) : PixelGrid.Scale(vals[i], scale);
+                if (px < minPx) { px = minPx; }
+                fixedSum = fixedSum + px;
             }
         }
         int rem = availW - fixedSum;
         if (rem < 0) { rem = 0; }
         int remainingUnits = frSum;
         for (int i = 0; i < n; i = i + 1) {
-            int cw = fixedPx[i];
-            if (frUnits[i] > 0 && remainingUnits > 0) {
-                cw = (int)((long)rem * frUnits[i] / remainingUnits);
-                if (cw < minPx[i]) { cw = minPx[i]; }
+            int k = kinds[i];
+            int minPx = minLogical[i] > 0 ? PixelGrid.Scale(minLogical[i], scale) : 0;
+            int cw;
+            if (k == 1) {
+                cw = remainingUnits > 0 ? (int)((long)rem * vals[i] / remainingUnits) : 0;
+                if (cw < minPx) { cw = minPx; }
                 rem = Math.Max(0, rem - cw);
-                remainingUnits = remainingUnits - frUnits[i];
+                remainingUnits = remainingUnits - vals[i];
+            } else {
+                cw = k == 2 ? (availW * vals[i] / 100) : PixelGrid.Scale(vals[i], scale);
+                if (cw < minPx) { cw = minPx; }
             }
             if (cw < 0) { cw = 0; }
             widths.Add(cw);
@@ -335,23 +365,27 @@ internal static class NodeMeasure {
             int sumW = edges.Left + edges.Right;
             int g = NodeStyle.GapPx(node, true, s);
             int visCount = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node ch = node.Children[i];
-                NodeStyle? chSt = ch.Style;
-                if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
-                sumW = sumW + ch.MeasureWidth(s);
-                visCount = visCount + 1;
+            List<Node>? rowCh = node.RawChildren;
+            if (rowCh != null) {
+                for (int i = 0; i < rowCh.Count; i = i + 1) {
+                    Node ch = rowCh[i];
+                    NodeStyle? chSt = ch.Style;
+                    if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
+                    sumW = sumW + ch.MeasureWidth(s);
+                    visCount = visCount + 1;
+                }
             }
             if (visCount > 1) { sumW = sumW + g * (visCount - 1); }
             if (visCount == 0 && node.IsCompositeHost) { return PixelGrid.Scale(64, s); }
             return sumW;
         }
         if (isColDir) {
-            if (node.Children.Count > 0) {
+            List<Node>? colCh = node.RawChildren;
+            if (colCh != null && colCh.Count > 0) {
                 BoxInsets edges = BoxInsets.Resolve(node, s);
                 int maxW = 0;
-                for (int i = 0; i < node.Children.Count; i = i + 1) {
-                    Node ch = node.Children[i];
+                for (int i = 0; i < colCh.Count; i = i + 1) {
+                    Node ch = colCh[i];
                     NodeStyle? chSt = ch.Style;
                     if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
                     int cw = ch.MeasureWidth(s);
@@ -362,22 +396,24 @@ internal static class NodeMeasure {
         }
         if (ek == NodeKind.Divider && node.Vertical) { return PixelGrid.Scale(9, s); }
         if (ek == NodeKind.RadioGroup) {
-            if (node.Items.Count > 0) {
+            List<string>? rgItems = node.RawItems;
+            if (rgItems != null && rgItems.Count > 0) {
                 // 等宽选项按最长标签预留，切换选中态时宽度保持稳定。
                 int maxLabel = 0;
                 int fs = ControlMetrics.Font(node, node.LayoutTheme, s);
                 bool bold = NodeStyle.IsBold(node.Style, true);
-                for (int i = 0; i < node.Items.Count; i = i + 1) {
-                    int tw = PlatformHost.MeasureTextWidth(node.Items[i], fs, bold);
+                for (int i = 0; i < rgItems.Count; i = i + 1) {
+                    int tw = PlatformHost.MeasureTextWidth(rgItems[i], fs, bold);
                     if (tw > maxLabel) { maxLabel = tw; }
                 }
                 int item = ControlMetrics.MarkWidth(node, s) + NodeStyle.GapPx(node, true, s) + maxLabel;
-                return Math.Max(PixelGrid.Scale(64, s), (item + PixelGrid.Scale(8, s)) * node.Items.Count);
+                return Math.Max(PixelGrid.Scale(64, s), (item + PixelGrid.Scale(8, s)) * rgItems.Count);
             }
         }
         if (ek == NodeKind.Tabs) {
             if (node.Vertical) { return PixelGrid.Scale(148, s); }
-            int cnt = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
+            List<MenuItem>? tabMi = node.RawMenuItems;
+            int cnt = (tabMi != null && tabMi.Count > 0) ? tabMi.Count : node.ItemCount;
             if (cnt > 0) {
                 List<MenuItem> items = ResolveTabItems(node);
                 int sumW = PixelGrid.Scale(8, s) + (node.Addable ? PixelGrid.Scale(32, s) : 0);
@@ -467,8 +503,10 @@ internal static class NodeMeasure {
         int x = 0;
         int y = edges.Top;
         int rowH = 0;
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node c = node.Children[i];
+        List<Node>? wrapCh = node.RawChildren;
+        if (wrapCh == null) { return edges.Top + edges.Bottom; }
+        for (int i = 0; i < wrapCh.Count; i = i + 1) {
+            Node c = wrapCh[i];
             NodeStyle? childStyle = c.Style;
             if (!c.Visible || (childStyle != null && childStyle.Hidden)) {
                 if (arrange) { c.W = 0; c.H = 0; }
@@ -502,8 +540,10 @@ internal static class NodeMeasure {
         int curCol = 0;
         int curRowH = 0;
         int rowCount = 0;
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node ch = node.Children[i];
+        List<Node>? gridCh = node.RawChildren;
+        if (gridCh == null) { return edges.Top + edges.Bottom; }
+        for (int i = 0; i < gridCh.Count; i = i + 1) {
+            Node ch = gridCh[i];
             NodeStyle? chSt = ch.Style;
             if (!ch.Visible || (chSt != null && chSt.Hidden)) { continue; }
             int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
@@ -576,7 +616,7 @@ internal static class NodeMeasure {
             int lineH = st != null && st.LineHeight > 0 ? PixelGrid.Scale(st.LineHeight, scale) : fs + PixelGrid.Scale(7, scale);
             if (node.Text != "" && maxWidthPx > fs * 2 && !(st != null && (st.NoWrap || st.TextOverflowEllipsis))) {
                 if (node.Text.Contains("\n") || PlatformHost.MeasureTextWidth(node.Text, fs, bold) > maxWidthPx) {
-                    int count = TextWrap.WrapLines(node.Text, maxWidthPx, fs, bold).Count;
+                    int count = TextWrap.CountLines(node.Text, maxWidthPx, fs, bold);
                     return count * lineH + PixelGrid.Scale(4, scale);
                 }
             }
@@ -613,26 +653,28 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Select || ek == NodeKind.ColorPicker || ek == NodeKind.DatePicker || ek == NodeKind.DateRangePicker || ek == NodeKind.TimePicker || ek == NodeKind.Cascader || ek == NodeKind.TreeSelect) { return PixelGrid.Scale(NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme), scale) + errExtra; }
         if (ek == NodeKind.RichText) { return PixelGrid.Scale(64, scale); }
         if (ek == NodeKind.Tabs) {
-            int cnt = node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
+            List<MenuItem>? tabMi = node.RawMenuItems;
+            int cnt = (tabMi != null && tabMi.Count > 0) ? tabMi.Count : node.ItemCount;
             int tabRowH = DataRowHeight(node, scale, node.LayoutTheme);
+            List<Node>? tabCh = node.RawChildren;
             if (node.Vertical) {
                 int barH = (cnt > 0 ? cnt : 1) * tabRowH + 2 * (PixelGrid.Scale(4, scale));
                 if (node.Addable) { barH = barH + PixelGrid.Scale(30, scale) + PixelGrid.Scale(4, scale); }
-                if (node.Children.Count > 0) {
-                    int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
+                if (tabCh != null && tabCh.Count > 0) {
+                    int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < tabCh.Count ? node.SelectedIndex : 0;
                     int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
                     int paneW = maxWidthPx - (PixelGrid.Scale(148, scale)) - tabGap;
                     if (paneW < 60) { paneW = maxWidthPx; }
-                    int ch = node.Children[actIdx].MeasureHeight(paneW, scale);
+                    int ch = tabCh[actIdx].MeasureHeight(paneW, scale);
                     return ch > barH ? ch : barH;
                 }
                 return barH;
             }
             int topH = tabRowH;
-            if (node.Children.Count > 0) {
-                int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
+            if (tabCh != null && tabCh.Count > 0) {
+                int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < tabCh.Count ? node.SelectedIndex : 0;
                 int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
-                return topH + tabGap + node.Children[actIdx].MeasureHeight(maxWidthPx, scale);
+                return topH + tabGap + tabCh[actIdx].MeasureHeight(maxWidthPx, scale);
             }
             return topH;
         }
@@ -656,7 +698,7 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Avatar) { return PixelGrid.Scale(36, scale); }
         if (ek == NodeKind.Image) { return PixelGrid.Scale(72, scale); }
         if (ek == NodeKind.Alert) {
-            if (node.Children.Count > 0) { return NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale); }
+            if (node.ChildCount > 0) { return NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale); }
             AlertLayout alert = AlertLayout.Resolve(node, maxWidthPx, scale);
             return alert.Height(scale);
         }
@@ -676,12 +718,15 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Row && hst != null && hst.FlexDirection == 2) { isRowH = false; }
         if (isRowH) {
             int maxH = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node chNode = node.Children[i];
-                NodeStyle? chSt = chNode.Style;
-                if (!chNode.Visible || (chSt != null && chSt.Hidden)) { continue; }
-                int ch = chNode.MeasureHeight(maxWidthPx, scale);
-                if (ch > maxH) { maxH = ch; }
+            List<Node>? rowCh = node.RawChildren;
+            if (rowCh != null) {
+                for (int i = 0; i < rowCh.Count; i = i + 1) {
+                    Node chNode = rowCh[i];
+                    NodeStyle? chSt = chNode.Style;
+                    if (!chNode.Visible || (chSt != null && chSt.Hidden)) { continue; }
+                    int ch = chNode.MeasureHeight(maxWidthPx, scale);
+                    if (ch > maxH) { maxH = ch; }
+                }
             }
             BoxInsets edges = BoxInsets.Resolve(node, scale);
             return maxH + edges.Top + edges.Bottom;
@@ -691,12 +736,14 @@ internal static class NodeMeasure {
 
     internal static int MeasureChildrenHeight(Node node, int maxWidthPx, int scale) {
         BoxInsets edges = BoxInsets.Resolve(node, scale);
-        int g = NodeStyle.GapPx(node, false, scale);
         int total = edges.Top + edges.Bottom;
+        List<Node>? chList = node.RawChildren;
+        if (chList == null || chList.Count == 0) { return total; }
+        int g = NodeStyle.GapPx(node, false, scale);
         int innerW = Math.Max(0, maxWidthPx - edges.Left - edges.Right);
         int visibleCount = 0;
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node c = node.Children[i];
+        for (int i = 0; i < chList.Count; i = i + 1) {
+            Node c = chList[i];
             NodeStyle? cst = c.Style;
             if (!c.Visible || (cst != null && cst.Hidden)) { continue; }
             if (c.Kind == NodeKind.Modal || c.Kind == NodeKind.Toast || c.Kind == NodeKind.Drawer || c.Kind == NodeKind.ContextMenu || c.Kind == NodeKind.FloatButton || c.Kind == NodeKind.Watermark || c.Kind == NodeKind.CommandPalette) { continue; }
@@ -711,13 +758,13 @@ internal static class NodeMeasure {
         int maxScroll = 0;
         if (node.Kind == NodeKind.List || node.Kind == NodeKind.Tree || node.Kind == NodeKind.Table) {
             int rowH = DataRowHeight(node, scale, node.LayoutTheme);
-            int count = node.Kind == NodeKind.Tree ? node.VisibleTreeRows() : node.Items.Count;
+            int count = node.Kind == NodeKind.Tree ? node.VisibleTreeRows() : node.ItemCount;
             int viewH = DataViewHeight(node, scale, node.LayoutTheme);
             maxScroll = count * rowH - (viewH > 0 ? viewH : 0);
         } else if (node.Kind == NodeKind.Timeline) {
             int rowH = DataRowHeight(node, scale, node.LayoutTheme);
             BoxInsets edges = BoxInsets.Resolve(node, scale);
-            int contentH = node.Items.Count * rowH + edges.Top + edges.Bottom;
+            int contentH = node.ItemCount * rowH + edges.Top + edges.Bottom;
             maxScroll = contentH - node.H;
         } else if (node.Kind == NodeKind.Select || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.MenuBar
             || node.Kind == NodeKind.Dropdown || node.Kind == NodeKind.ContextMenu || node.Kind == NodeKind.Popover) {

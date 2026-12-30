@@ -41,7 +41,9 @@ internal static class TextInputWidget {
         int boxH, int x, int end, int removeBase) {
         bool multi = node.Kind == NodeKind.Select;
         bool removable = node.SlotId >= 0 && !node.Disabled && !node.ReadOnly;
-        int count = multi ? node.SelectedIndices.Count : node.Items.Count;
+        List<int>? selIdx = node.RawSelectedIndices;
+        List<string>? items = node.RawItems;
+        int count = multi ? (selIdx != null ? selIdx.Count : 0) : (items != null ? items.Count : 0);
         int gap = PixelGrid.Scale(4, s);
         int pad = PixelGrid.Scale(8, s);
         int height = boxH - 2 * gap;
@@ -57,9 +59,9 @@ internal static class TextInputWidget {
         int bg = node.Disabled ? th.TrackBg : th.RowSelected;
         int radius = PixelGrid.Scale(4, s);
         for (int i = 0; i < count && x < end; i++) {
-            int idx = multi ? node.SelectedIndices[i] : i;
-            if (idx < 0 || idx >= node.Items.Count) { continue; }
-            string label = node.Items[idx];
+            int idx = multi ? (selIdx != null ? selIdx[i] : -1) : i;
+            if (items == null || idx < 0 || idx >= items.Count) { continue; }
+            string label = items[idx];
             int tw = PlatformHost.MeasureTextWidth(label, font, false);
             int width = tw + pad * 2 + action;
             int remain = count - i;
@@ -92,23 +94,11 @@ internal static class TextInputWidget {
         }
     }
 
-    private static List<string> SplitLines(string s) {
-        List<string> res = new List<string>();
-        if (s == null || s == "") { return res; }
-        int start = 0;
-        for (int i = 0; i <= s.Length; i = i + 1) {
-            if (i == s.Length || s[i] == '\n') {
-                res.Add(s.Substring(start, i - start));
-                start = i + 1;
-            }
-        }
-        return res;
-    }
-
     private static string RepeatStar(int count) {
-        string s = "";
-        for (int i = 0; i < count; i = i + 1) { s = s + "*"; }
-        return s;
+        if (count <= 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i = i + 1) { sb.Append("*"); }
+        return sb.ToString();
     }
 
 
@@ -300,12 +290,19 @@ internal static class TextInputWidget {
                 ctx.DrawText(node.X + padX + 2, node.Y + textEdges.Top, preW, lineH, node.ImePreedit, th.Accent, fontSize, taBold, false);
                 ctx.FillRect(node.X + padX, node.Y + textEdges.Top + lineH - 1, preW, 2, th.Accent);
             } else {
-                if (node.Placeholder != null && node.Placeholder != "") {
-                    List<string> phLines = TextInputWidget.SplitLines(node.Placeholder);
-                    for (int pi = 0; pi < phLines.Count; pi = pi + 1) {
-                        int ply = node.Y + textEdges.Top + pi * lineH;
-                        if (ply >= node.Y + boxH) { break; }
-                        ctx.DrawText(node.X + padX, ply, contentW, lineH, phLines[pi], th.Muted, fontSize, false, false);
+                string ph = node.Placeholder;
+                if (ph != null && ph != "") {
+                    int phStart = 0;
+                    int pi = 0;
+                    for (int k = 0; k <= ph.Length; k = k + 1) {
+                        if (k == ph.Length || ph[k] == '\n') {
+                            int ply = node.Y + textEdges.Top + pi * lineH;
+                            if (ply >= node.Y + boxH) { break; }
+                            string phLine = (phStart == 0 && k == ph.Length) ? ph : ph.Substring(phStart, k - phStart);
+                            ctx.DrawText(node.X + padX, ply, contentW, lineH, phLine, th.Muted, fontSize, false, false);
+                            pi = pi + 1;
+                            phStart = k + 1;
+                        }
                     }
                 }
                 if (focused && !node.ReadOnly) { ctx.Caret(node.X + padX, node.Y + textEdges.Top, contentW, lineH, th.Accent, fontSize, ""); }
@@ -331,57 +328,59 @@ internal static class TextInputWidget {
         int padX, int contentW, BoxInsets textEdges, int lineH, int fontSize, bool taBold, int taFg,
         bool focused, bool hasPreedit
     ) {
-        List<string> lines = TextInputWidget.SplitLines(node.Text);
+        string text = node.Text;
+        int textLen = text.Length;
         int caret = node.GetCaretPos();
-        int caretLine = lines.Count - 1;
-        int caretCol = lines.Count > 0 ? lines[caretLine].Length : 0;
         bool hasSel = focused && node.HasSelection();
         int selMin = hasSel ? node.SelMin() : 0;
         int selMax = hasSel ? node.SelMax() : 0;
-        int acc = 0;
-        for (int li = 0; li < lines.Count; li = li + 1) {
-            int lineLen = lines[li].Length;
-            if (caret <= acc + lineLen) {
-                caretLine = li;
-                caretCol = Utf8Text.SnapCharBoundary(lines[li], caret - acc);
-                break;
-            }
-            acc = acc + lineLen + 1;
-        }
+        bool caretHandled = false;
         int lineStart = 0;
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            int lineLen = lines[i].Length;
-            int ly = node.Y + textEdges.Top + i * lineH - node.ScrollY;
-            if (ly + lineH >= node.Y && ly <= node.Y + boxH) {
-                if (hasSel && selMax > lineStart && selMin < lineStart + lineLen + (i + 1 < lines.Count ? 1 : 0)) {
-                    int localS0 = selMin > lineStart ? Utf8Text.SnapCharBoundary(lines[i], selMin - lineStart) : 0;
-                    int localS1 = selMax < lineStart + lineLen ? Utf8Text.SnapCharBoundary(lines[i], selMax - lineStart) : lineLen;
-                    int sx0 = localS0 > 0 ? PlatformHost.MeasureTextWidth(lines[i].Substring(0, localS0), fontSize, taBold) : 0;
-                    int sx1 = localS1 > 0 ? PlatformHost.MeasureTextWidth(lines[i].Substring(0, localS1), fontSize, taBold) : 0;
-                    if (selMax > lineStart + lineLen && i + 1 < lines.Count) {
-                        sx1 = sx1 + PixelGrid.Scale(6, s);
+        int lineIdx = 0;
+        for (int k = 0; k <= textLen; k = k + 1) {
+            if (k == textLen || text[k] == '\n') {
+                int lineLen = k - lineStart;
+                bool hasNextLine = k < textLen;
+                bool isCaretLine = !caretHandled && (caret <= k || !hasNextLine);
+                if (isCaretLine) { caretHandled = true; }
+                int ly = node.Y + textEdges.Top + lineIdx * lineH - node.ScrollY;
+                if (ly + lineH >= node.Y && ly <= node.Y + boxH) {
+                    string lineText = (lineStart == 0 && k == textLen) ? text : text.Substring(lineStart, lineLen);
+                    if (hasSel && selMax > lineStart && selMin < lineStart + lineLen + (hasNextLine ? 1 : 0)) {
+                        int localS0 = selMin > lineStart ? Utf8Text.SnapCharBoundary(lineText, selMin - lineStart) : 0;
+                        int localS1 = selMax < lineStart + lineLen ? Utf8Text.SnapCharBoundary(lineText, selMax - lineStart) : lineLen;
+                        int sx0 = localS0 > 0 ? PlatformHost.MeasureTextWidth(lineText.Substring(0, localS0), fontSize, taBold) : 0;
+                        int sx1 = localS1 > 0 ? PlatformHost.MeasureTextWidth(lineText.Substring(0, localS1), fontSize, taBold) : 0;
+                        if (selMax > lineStart + lineLen && hasNextLine) {
+                            sx1 = sx1 + PixelGrid.Scale(6, s);
+                        }
+                        if (sx1 > sx0) {
+                            ctx.FillRoundRect(node.X + padX + sx0, ly + 1, sx1 - sx0, lineH - 2, PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(th.Accent, 95));
+                        }
                     }
-                    if (sx1 > sx0) {
-                        ctx.FillRoundRect(node.X + padX + sx0, ly + 1, sx1 - sx0, lineH - 2, PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(th.Accent, 95));
+                    ctx.DrawText(node.X + padX, ly, contentW, lineH, lineText, taFg, fontSize, taBold, false);
+                    if (focused && !node.ReadOnly && isCaretLine) {
+                        int rawCol = caret - lineStart;
+                        if (rawCol < 0) { rawCol = 0; }
+                        if (rawCol > lineLen) { rawCol = lineLen; }
+                        int caretCol = Utf8Text.SnapCharBoundary(lineText, rawCol);
+                        string pref = caretCol > 0 && caretCol <= lineLen ? lineText.Substring(0, caretCol) : "";
+                        if (hasPreedit) {
+                            int preX = node.X + padX + (pref != "" ? PlatformHost.MeasureTextWidth(pref, fontSize, taBold) : 0);
+                            int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, taBold) + PixelGrid.Scale(4, s);
+                            ctx.FillRoundRect(preX, ly, preW, lineH, PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(th.Accent, 42));
+                            ctx.DrawText(preX + 2, ly, preW, lineH, node.ImePreedit, th.Accent, fontSize, taBold, false);
+                            ctx.FillRect(preX, ly + lineH - 1, preW, 2, th.Accent);
+                        } else {
+                            ctx.Caret(node.X + padX, ly, contentW, lineH, th.Accent, fontSize, pref, taBold);
+                        }
                     }
                 }
-                ctx.DrawText(node.X + padX, ly, contentW, lineH, lines[i], taFg, fontSize, taBold, false);
-                if (focused && !node.ReadOnly && i == caretLine) {
-                    string pref = caretCol > 0 && caretCol <= lineLen ? lines[i].Substring(0, caretCol) : "";
-                    if (hasPreedit) {
-                        int preX = node.X + padX + (pref != "" ? PlatformHost.MeasureTextWidth(pref, fontSize, taBold) : 0);
-                        int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, fontSize, taBold) + PixelGrid.Scale(4, s);
-                        ctx.FillRoundRect(preX, ly, preW, lineH, PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(th.Accent, 42));
-                        ctx.DrawText(preX + 2, ly, preW, lineH, node.ImePreedit, th.Accent, fontSize, taBold, false);
-                        ctx.FillRect(preX, ly + lineH - 1, preW, 2, th.Accent);
-                    } else {
-                        ctx.Caret(node.X + padX, ly, contentW, lineH, th.Accent, fontSize, pref, taBold);
-                    }
-                }
+                lineIdx = lineIdx + 1;
+                lineStart = k + 1;
             }
-            lineStart = lineStart + lineLen + 1;
         }
-        PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, node.Y + textEdges.Top, boxH - textEdges.Top - textEdges.Bottom, lines.Count * lineH, node.ScrollY, th, s);
+        PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, node.Y + textEdges.Top, boxH - textEdges.Top - textEdges.Bottom, lineIdx * lineH, node.ScrollY, th, s);
     }
 
     private static void EmitInputOtp(Node node, PaintContext ctx, List<HitRegion> hits, Theme th, int s, int rad, int focusedSlot) {

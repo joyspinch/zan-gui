@@ -9,16 +9,19 @@ namespace Zan.Gui.Widgets;
 // 导航与流程原子组件（Tabs / MenuBar / Steps / Timeline）。
 internal static class NavWidget {
     internal static int TabItemCount(Node node) {
-        return node.MenuItems.Count > 0 ? node.MenuItems.Count : node.Items.Count;
+        List<MenuItem>? menuItems = node.RawMenuItems;
+        return menuItems != null && menuItems.Count > 0 ? menuItems.Count : node.ItemCount;
     }
 
     internal static bool IsTabDisabled(Node node, int idx) {
         if (node.Disabled) { return true; }
-        if (node.MenuItems.Count > 0) {
-            return idx < 0 || idx >= node.MenuItems.Count || node.MenuItems[idx].Disabled;
+        List<MenuItem>? menuItems = node.RawMenuItems;
+        if (menuItems != null && menuItems.Count > 0) {
+            return idx < 0 || idx >= menuItems.Count || menuItems[idx].Disabled;
         }
-        if (idx < 0 || idx >= node.Items.Count) { return true; }
-        string raw = node.Items[idx];
+        List<string>? items = node.RawItems;
+        if (items == null || idx < 0 || idx >= items.Count) { return true; }
+        string raw = items[idx];
         return raw != null && raw.StartsWith("!");
     }
 
@@ -85,7 +88,7 @@ internal static class NavWidget {
 
     internal static int HitTestTabIndex(Node? node, int xPx, int yPx, int s) {
         if (node == null || node.Kind != NodeKind.Tabs || !node.Visible) { return -1; }
-        bool hasPane = node.Children.Count > 0;
+        bool hasPane = node.ChildCount > 0;
         int barX = node.X;
         int barY = node.Y;
         int barW = node.W;
@@ -199,7 +202,8 @@ internal static class NavWidget {
         List<MenuItem> items = NodeMeasure.ResolveTabItems(node);
         bool isLine = NavWidget.LineTabs(node);
         bool isCard = node.Variant == "card" || node.Variant == "browser";
-        bool hasPane = node.Children.Count > 0;
+        List<Node>? tabCh = node.RawChildren;
+        bool hasPane = tabCh != null && tabCh.Count > 0;
         int barX = node.X;
         int barY = node.Y;
         int barW = node.W;
@@ -225,12 +229,12 @@ internal static class NavWidget {
         } else {
             NavWidget.EmitHorizontalTabs(node, ctx, hits, items, th, s, r, durMs, tabMs, tabSpring, tabRad, isLine, isCard, barX, barY, barW, barH, trackBg, borderCol, rowHover, rowActive, mutedCol, disabledCol, focusedSlot);
         }
-        if (hasPane) {
-            int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                if (i != actIdx) { PanelSurface.CollectOffscreenNativeViews(node.Children[i], pkt); }
+        if (tabCh != null && tabCh.Count > 0) {
+            int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < tabCh.Count ? node.SelectedIndex : 0;
+            for (int i = 0; i < tabCh.Count; i = i + 1) {
+                if (i != actIdx) { PanelSurface.CollectOffscreenNativeViews(tabCh[i], pkt); }
             }
-            WidgetPainter.EmitNode(node.Children[actIdx], ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
+            WidgetPainter.EmitNode(tabCh[actIdx], ctx, hits, overlayCtx, overlayHits, pkt, th, s, focusedSlot);
         }
     }
 
@@ -466,8 +470,9 @@ internal static class NavWidget {
             return true;
         }
         if (node.Kind == NodeKind.Steps) {
-            int count = node.Items.Count;
-            if (count > 0) {
+            List<string>? stepItems = node.RawItems;
+            int count = stepItems != null ? stepItems.Count : 0;
+            if (stepItems != null && count > 0) {
                 int halo = PixelGrid.Scale(3, s);
                 int labelFs = ControlMetrics.Font(node, th, s);
                 int labelH = labelFs + PixelGrid.Scale(6, s);
@@ -506,11 +511,12 @@ internal static class NavWidget {
                         }
                     }
                     bool bold = curr || NodeStyle.IsBold(st, false);
-                    string label = showLabel ? TypographyWidget.Ellipsize(node.Items[i], width - PixelGrid.Scale(4, s), labelFs, bold) : "";
+                    string rawItem = stepItems[i];
+                    string label = showLabel ? TypographyWidget.Ellipsize(rawItem, width - PixelGrid.Scale(4, s), labelFs, bold) : "";
                     if (label != "") {
                         ctx.DrawText(left, node.Y + band, width, labelH, label, curr && !node.Disabled ? NodeStyle.ResolveColor(st, th.Text) : muted, labelFs, bold, true);
                     }
-                    if (label != node.Items[i]) { FramePacket.AddTooltipTo(hits, left, node.Y, width, node.H, node.Items[i]); }
+                    if (label != rawItem) { FramePacket.AddTooltipTo(hits, left, node.Y, width, node.H, rawItem); }
                     if (node.SlotId >= 0) { FramePacket.AddHitTo(hits, HitKind.TabItem, left, node.Y, width, node.H, node.SlotId, i, node.Disabled); }
                 }
             }
@@ -526,40 +532,43 @@ internal static class NavWidget {
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
             }
+            List<string>? tlItems = node.RawItems;
+            int tlCount = tlItems != null ? tlItems.Count : 0;
             BoxInsets edges = BoxInsets.Resolve(node, s);
             int rowH = NodeMeasure.DataRowHeight(node, s, th);
             int clipY = node.Y + edges.Top;
             int clipH = node.H - edges.Top - edges.Bottom;
             int clipW = node.W - edges.Left - edges.Right;
-            if (clipH > 0 && clipW > 0) {
+            if (tlItems != null && tlCount > 0 && clipH > 0 && clipW > 0) {
                 ctx.SetClip(node.X + edges.Left, clipY, clipW, clipH);
                 int dotR = PixelGrid.Scale(5, s);
                 int dotX = node.X + edges.Left + dotR;
                 int textX = dotX + dotR + ControlMetrics.IconGap(node, s);
                 int room = node.X + node.W - edges.Right - textX;
-                if (node.Items.Count * rowH > clipH) { room -= NodeMeasure.ScrollbarHitExtent(s); }
+                if (tlCount * rowH > clipH) { room -= NodeMeasure.ScrollbarHitExtent(s); }
                 int first = node.ScrollY / rowH;
                 if (first < 0) { first = 0; }
                 int last = (node.ScrollY + clipH) / rowH + 1;
-                if (last >= node.Items.Count) { last = node.Items.Count - 1; }
+                if (last >= tlCount) { last = tlCount - 1; }
                 for (int i = first; i <= last; i = i + 1) {
                     int iy = clipY + i * rowH - node.ScrollY;
                     if (iy + rowH <= clipY || iy >= clipY + clipH) { continue; }
                     int center = iy + rowH / 2;
                     int stroke = PixelGrid.Scale(2, s);
                     if (i > 0) { ctx.FillRect(dotX - stroke / 2, iy, stroke, center - iy, bc); }
-                    if (i + 1 < node.Items.Count) { ctx.FillRect(dotX - stroke / 2, center, stroke, iy + rowH - center, bc); }
+                    if (i + 1 < tlCount) { ctx.FillRect(dotX - stroke / 2, center, stroke, iy + rowH - center, bc); }
                     ctx.FillCircle(dotX, center, dotR, i == 0 ? th.Success : th.Accent);
                     bool bold = i == 0 || NodeStyle.IsBold(st, false);
-                    string label = TypographyWidget.Ellipsize(node.Items[i], room, fs, bold);
+                    string rawItem = tlItems[i];
+                    string label = TypographyWidget.Ellipsize(rawItem, room, fs, bold);
                     if (label != "") { ctx.DrawText(textX, iy, room, rowH, label, textCol, fs, bold, false); }
-                    if (label != node.Items[i] && room > 0) {
+                    if (label != rawItem && room > 0) {
                         int top = Math.Max(clipY, iy);
-                        FramePacket.AddTooltipTo(hits, textX, top, room, Math.Min(clipY + clipH, iy + rowH) - top, node.Items[i]);
+                        FramePacket.AddTooltipTo(hits, textX, top, room, Math.Min(clipY + clipH, iy + rowH) - top, rawItem);
                     }
                 }
                 ctx.ResetClip();
-                PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, node.Items.Count * rowH, node.ScrollY, th, s);
+                PanelSurface.EmitScrollbar(ctx, hits, node, node.X + node.W, clipY, clipH, tlCount * rowH, node.ScrollY, th, s);
             }
             return true;
         }

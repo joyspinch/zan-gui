@@ -49,7 +49,7 @@ internal static class LayoutEngine {
             NodeMeasure.ClampScroll(node, scale);
             return;
         }
-        if (node.Children.Count == 0 && node.Kind != NodeKind.Drawer && node.Kind != NodeKind.Modal) { return; }
+        if (node.ChildCount == 0 && node.Kind != NodeKind.Drawer && node.Kind != NodeKind.Modal) { return; }
 
         BoxInsets edges = BoxInsets.Resolve(node, scale);
         int padT = edges.Top;
@@ -83,8 +83,9 @@ internal static class LayoutEngine {
         // 网格布局（Grid）：标准 CSS Grid 轨道（grid-template-columns / row-gap / column-gap / grid-column: span N）
         if (LayoutGridIfMatched(node, w, h, scale, st, ek, gapPx, innerX, innerY, innerW)) { return; }
         // 选项卡（Tabs）：存在 Children 时自动将当前激活页签对应的子节点排版至内容区，其余页签置空隐藏
-        if (node.Kind == NodeKind.Tabs && node.Children.Count > 0) {
-            int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
+        List<Node>? chList = node.RawChildren;
+        if (node.Kind == NodeKind.Tabs && chList != null && chList.Count > 0) {
+            int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < chList.Count ? node.SelectedIndex : 0;
             int tabGap = NodeStyle.GapPx(node, node.Vertical, scale);
             if (node.Vertical) {
                 int barW = PixelGrid.Scale(148, scale);
@@ -92,12 +93,12 @@ internal static class LayoutEngine {
                 int paneX = x + barW + tabGap;
                 int paneW = w - barW - tabGap;
                 if (paneW < 0) { paneW = 0; }
-                for (int i = 0; i < node.Children.Count; i = i + 1) {
+                for (int i = 0; i < chList.Count; i = i + 1) {
                     if (i == actIdx) {
-                        node.Children[i].Layout(paneX, y, paneW, h, scale);
+                        chList[i].Layout(paneX, y, paneW, h, scale);
                     } else {
-                        node.Children[i].W = 0;
-                        node.Children[i].H = 0;
+                        chList[i].W = 0;
+                        chList[i].H = 0;
                     }
                 }
             } else {
@@ -105,12 +106,12 @@ internal static class LayoutEngine {
                 int paneY = y + barH + tabGap;
                 int paneH = h - barH - tabGap;
                 if (paneH < 0) { paneH = 0; }
-                for (int i = 0; i < node.Children.Count; i = i + 1) {
+                for (int i = 0; i < chList.Count; i = i + 1) {
                     if (i == actIdx) {
-                        node.Children[i].Layout(x, paneY, w, paneH, scale);
+                        chList[i].Layout(x, paneY, w, paneH, scale);
                     } else {
-                        node.Children[i].W = 0;
-                        node.Children[i].H = 0;
+                        chList[i].W = 0;
+                        chList[i].H = 0;
                     }
                 }
             }
@@ -119,11 +120,11 @@ internal static class LayoutEngine {
 
         // 折叠面板（Collapse）：标题和内容共享水平内边距，显式 padding: 0 优先
         if (node.Kind == NodeKind.Collapse) {
-            if (!node.Expanded) { return; }
+            if (!node.Expanded || chList == null) { return; }
             int hdrH = NodeMeasure.DataRowHeight(node, scale, node.LayoutTheme);
             int curY = innerY + hdrH;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node child = node.Children[i];
+            for (int i = 0; i < chList.Count; i = i + 1) {
+                Node child = chList[i];
                 NodeStyle? cst = child.Style;
                 if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
                 int ch = child.MeasureHeight(innerW, scale);
@@ -148,9 +149,10 @@ internal static class LayoutEngine {
             if (childW < innerW) { totalH = NodeMeasure.MeasureChildrenHeight(node, w - sbReserve, scale); }
             node.ContentHeightPx = totalH;
             NodeMeasure.ClampScroll(node, scale);
+            if (chList == null) { return; }
             int curY = innerY - node.ScrollY;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node child = node.Children[i];
+            for (int i = 0; i < chList.Count; i = i + 1) {
+                Node child = chList[i];
                 NodeStyle? cst = child.Style;
                 if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
                 int ch = child.MeasureHeight(childW, scale);
@@ -161,29 +163,31 @@ internal static class LayoutEngine {
         }
 
         // 可拖拽双栏分割（Split）：优先按 SplitRatio（15..85）分配左右宽度
-        if (node.Kind == NodeKind.Split && node.Children.Count == 2) {
+        if (node.Kind == NodeKind.Split && chList != null && chList.Count == 2) {
             int ratio = node.SplitRatio;
             if (ratio < 15) { ratio = 15; }
             if (ratio > 85) { ratio = 85; }
             int availSplit = innerW - gapPx;
             if (availSplit < 20) { availSplit = 20; }
-            NodeStyle? left = node.Children[0].Style;
-            NodeStyle? right = node.Children[1].Style;
+            Node leftNode = chList[0];
+            Node rightNode = chList[1];
+            NodeStyle? left = leftNode.Style;
+            NodeStyle? right = rightNode.Style;
             int minLeft = left != null ? PixelGrid.Scale(left.MinWidthPx, scale) : 0;
             int minRight = right != null ? PixelGrid.Scale(right.MinWidthPx, scale) : 0;
             // 两栏的最小宽度无法同时满足时，改为上下排列，各自保留滚动区域。
             if (minLeft + minRight > availSplit) {
                 int topH = innerH > gapPx ? (innerH - gapPx) / 2 : 0;
-                node.Children[0].Layout(innerX, innerY, innerW, topH, scale);
-                node.Children[1].Layout(innerX, innerY + topH + gapPx, innerW, topH, scale);
+                leftNode.Layout(innerX, innerY, innerW, topH, scale);
+                rightNode.Layout(innerX, innerY + topH + gapPx, innerW, topH, scale);
                 return;
             }
             int leftW = availSplit * ratio / 100;
             if (leftW < minLeft) { leftW = minLeft; }
             if (leftW > availSplit - minRight) { leftW = availSplit - minRight; }
             int rightW = availSplit - leftW;
-            node.Children[0].Layout(innerX, innerY, leftW, innerH, scale);
-            node.Children[1].Layout(innerX + leftW + gapPx, innerY, rightW, innerH, scale);
+            leftNode.Layout(innerX, innerY, leftW, innerH, scale);
+            rightNode.Layout(innerX + leftW + gapPx, innerY, rightW, innerH, scale);
             return;
         }
 
@@ -245,8 +249,10 @@ internal static class LayoutEngine {
         int curY = node.Y + header + edges.Top - node.ScrollY;
         int cw = node.W - edges.Left - edges.Right - reserve;
         if (cw < 0) { cw = 0; }
-        for (int i = 0; i < node.Children.Count; i++) {
-            Node child = node.Children[i];
+        List<Node>? panelCh = node.RawChildren;
+        if (panelCh == null) { return; }
+        for (int i = 0; i < panelCh.Count; i++) {
+            Node child = panelCh[i];
             NodeStyle? style = child.Style;
             if (!child.Visible || (style != null && style.Hidden)) { child.W = 0; child.H = 0; continue; }
             int ch = child.MeasureHeight(cw, scale);
@@ -280,10 +286,12 @@ internal static class LayoutEngine {
             List<Node> rowNodes = new List<Node>();
             List<int> rowStarts = new List<int>();
             List<int> rowWidths = new List<int>();
+            List<Node>? gridCh = node.RawChildren;
+            if (gridCh == null) { return true; }
             int curCol = 0;
             int curRowH = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node ch = node.Children[i];
+            for (int i = 0; i < gridCh.Count; i = i + 1) {
+                Node ch = gridCh[i];
                 NodeStyle? chSt = ch.Style;
                 if (!ch.Visible || (chSt != null && chSt.Hidden)) { ch.W = 0; ch.H = 0; continue; }
                 int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
@@ -330,12 +338,14 @@ internal static class LayoutEngine {
 
     // 保留前后翻页和当前页，空间不足时从离当前页最远的一端依次收起。
     private static void FitPages(Node node, int width, int gap, int scale) {
-        int last = node.Children.Count - 1;
+        List<Node>? pageCh = node.RawChildren;
+        if (pageCh == null) { return; }
+        int last = pageCh.Count - 1;
         if (last < 2) { return; }
         int current = 1;
         int needed = last * gap;
         for (int i = 0; i <= last; i++) {
-            Node child = node.Children[i];
+            Node child = pageCh[i];
             child.Visible = true;
             if (child.Kind == NodeKind.PrimaryButton) { current = i; }
             needed = needed + child.MeasureWidth(scale);
@@ -344,7 +354,7 @@ internal static class LayoutEngine {
         int right = last - 1;
         while (needed > width && left < right) {
             int remove = right - current >= current - left ? right : left;
-            Node child = node.Children[remove];
+            Node child = pageCh[remove];
             needed = needed - child.MeasureWidth(scale) - gap;
             child.Visible = false;
             if (remove == right) { right--; } else { left++; }
@@ -352,6 +362,8 @@ internal static class LayoutEngine {
     }
 
     private static void LayoutFlexBox(Node node, int x, int y, int w, int h, int scale, NodeStyle? st, int padT, int padB, int gapPx, int innerX, int innerY, int innerW, int innerH, bool horizontal, int justify, int align) {
+        List<Node>? chList = node.RawChildren;
+        if (chList == null) { return; }
         if (horizontal) {
             int flowN = 0;
             int totalFlex = 0;
@@ -360,8 +372,8 @@ internal static class LayoutEngine {
             int shrinkSum = 0;
             // 默认行对齐以输入框为基准，校验文字单独占据下方空间。
             int errorBand = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node c = node.Children[i];
+            for (int i = 0; i < chList.Count; i = i + 1) {
+                Node c = chList[i];
                 NodeStyle? cst = c.Style;
                 if (!c.Visible || (cst != null && cst.Hidden)) { c.W = 0; c.H = 0; continue; }
                 if (LayoutAlign.IsAbsolute(c)) { continue; }
@@ -392,8 +404,8 @@ internal static class LayoutEngine {
             if (shrinkAvail < 0) { shrinkAvail = 0; }
             bool defaultCenterVert = align == 0 && (node.Kind == NodeKind.Row || node.Kind == NodeKind.InputBox || node.Kind == NodeKind.Pagination);
             int curX = innerX;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node child = node.Children[i];
+            for (int i = 0; i < chList.Count; i = i + 1) {
+                Node child = chList[i];
                 NodeStyle? cst = child.Style;
                 if (!child.Visible || (cst != null && cst.Hidden)) { continue; }
                 if (LayoutAlign.IsAbsolute(child)) { continue; }
@@ -463,8 +475,8 @@ internal static class LayoutEngine {
         int totalFlexV = 0;
         int minFlexTotal = 0;
         int lastFlexVIdx = -1;
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node child = node.Children[i];
+        for (int i = 0; i < chList.Count; i = i + 1) {
+            Node child = chList[i];
             NodeStyle? cst = child.Style;
             if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
             if (LayoutAlign.IsAbsolute(child)) { continue; }
@@ -497,8 +509,8 @@ internal static class LayoutEngine {
         int flexUsedV = 0;
 
         int curYV = innerY - (overflow ? node.ScrollY : 0);
-        for (int i = 0; i < node.Children.Count; i = i + 1) {
-            Node child = node.Children[i];
+        for (int i = 0; i < chList.Count; i = i + 1) {
+            Node child = chList[i];
             NodeStyle? cst = child.Style;
             if (!child.Visible || (cst != null && cst.Hidden)) { continue; }
             if (LayoutAlign.IsAbsolute(child)) { continue; }

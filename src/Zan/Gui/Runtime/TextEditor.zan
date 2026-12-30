@@ -160,8 +160,10 @@ internal static class TextEditor {
         if (root.SlotId >= 0 && TextEditor.IsKeyboardFocusable(root)) {
             dst.Add(root.SlotId);
         }
-        for (int i = 0; i < root.Children.Count; i = i + 1) {
-            TextEditor.CollectSubtreeFocusables(root.Children[i], dst);
+        List<Node>? ch = root.RawChildren;
+        if (ch == null) { return; }
+        for (int i = 0; i < ch.Count; i = i + 1) {
+            TextEditor.CollectSubtreeFocusables(ch[i], dst);
         }
     }
 
@@ -236,7 +238,7 @@ internal static class TextEditor {
     }
 
     private static void HandleSelectKey(Window w, Node node, int keyCode) {
-        int cnt = node.Items.Count;
+        int cnt = node.ItemCount;
         if (keyCode == NativeEvent.KeySpace || keyCode == NativeEvent.KeyEnter) {
             if (node.Expanded && cnt > 0) {
                 int idx = node.SelectedIndex >= 0 && node.SelectedIndex < cnt ? node.SelectedIndex : 0;
@@ -299,7 +301,7 @@ internal static class TextEditor {
     }
 
     private static void HandleListTreeKey(Window w, Node node, int keyCode) {
-        int cnt = node.Items.Count;
+        int cnt = node.ItemCount;
         if (cnt <= 0) { return; }
         int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
         if (node.Kind == NodeKind.Tree) {
@@ -352,7 +354,7 @@ internal static class TextEditor {
                 return;
             }
             if (k == NodeKind.Wizard) {
-                int steps = node.Items.Count > 0 ? node.Items.Count : node.Children.Count;
+                int steps = node.ItemCount > 0 ? node.ItemCount : node.ChildCount;
                 if (steps > 0) {
                     int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
                     if (cur + 1 < steps) {
@@ -403,7 +405,7 @@ internal static class TextEditor {
             return;
         }
         if (k == NodeKind.Wizard) {
-            int steps = node.Items.Count > 0 ? node.Items.Count : node.Children.Count;
+            int steps = node.ItemCount > 0 ? node.ItemCount : node.ChildCount;
             if (steps > 0) {
                 int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
                 int next = cur;
@@ -424,7 +426,7 @@ internal static class TextEditor {
         }
         if (k == NodeKind.Tabs) { TextEditor.HandleTabsKey(w, node, keyCode); return; }
         if (k == NodeKind.Segmented || k == NodeKind.RadioGroup || k == NodeKind.Steps || k == NodeKind.ButtonGroup || k == NodeKind.Carousel) {
-            int cnt = node.Items.Count;
+            int cnt = node.ItemCount;
             if (cnt > 0) {
                 int cur = node.SelectedIndex >= 0 ? node.SelectedIndex : 0;
                 if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyUp) { InteractionRouter.HandleSelectList(w, w.FocusedSlot, (cur - 1 + cnt) % cnt); }
@@ -579,21 +581,29 @@ internal static class TextEditor {
         }
         int relX = mouseX - (node.X + padX);
         if (relX <= 0 || lineEnd <= lineStart) { return lineStart; }
-        int best = lineEnd;
-        int prevW = 0;
-        int prevIdx = lineStart;
-        int i = lineStart;
-        while (i < lineEnd) {
-            int nextI = TextEditor.NextCharIndex(src, i);
-            if (nextI > lineEnd) { nextI = lineEnd; }
-            string pref = src.Substring(lineStart, nextI - lineStart);
-            int w = PlatformHost.MeasureTextWidth(pref, fontSize, NodeStyle.IsBold(node.Style, false));
-            if (relX <= (prevW + w) / 2) { best = prevIdx; break; }
-            prevW = w;
-            prevIdx = nextI;
-            i = nextI;
+        bool bold = NodeStyle.IsBold(node.Style, false);
+        int fullW = PlatformHost.MeasureTextWidth(src.Substring(lineStart, lineEnd - lineStart), fontSize, bold);
+        if (relX >= fullW) { return lineEnd; }
+        int lo = lineStart;
+        int hi = lineEnd;
+        int loW = 0;
+        while (lo < hi) {
+            int mid = TextEditor.SnapCharBoundary(src, lo + (hi - lo) / 2);
+            if (mid <= lo) {
+                int nx = TextEditor.NextCharIndex(src, lo);
+                if (nx > lineEnd) { nx = lineEnd; }
+                int nxW = nx == lineEnd ? fullW : PlatformHost.MeasureTextWidth(src.Substring(lineStart, nx - lineStart), fontSize, bold);
+                return relX <= (loW + nxW) / 2 ? lo : nx;
+            }
+            int w = PlatformHost.MeasureTextWidth(src.Substring(lineStart, mid - lineStart), fontSize, bold);
+            if (w <= relX) {
+                lo = mid;
+                loW = w;
+            } else {
+                hi = mid;
+            }
         }
-        return best;
+        return lo;
     }
 
     internal static int MoveTextareaVertical(string src, int caret, bool up) {
@@ -646,7 +656,8 @@ internal static class TextEditor {
         if (to < from) { to = from; }
         node.UndoText = cur;
         TextEditor.PushHistory(node.UndoStack, cur);
-        node.RedoStack.Clear();
+        List<string>? redo = node.RawRedoStack;
+        if (redo != null) { redo.Clear(); }
         string next = cur.Substring(0, from) + insert + cur.Substring(to, cur.Length - to);
         int nextCaret = from + insert.Length;
         if (node.MaxLength > 0 && TextEditor.CountChars(next) > node.MaxLength) {
@@ -880,12 +891,12 @@ internal static class TextEditor {
                 return true;
             }
             List<MenuItem> allCmds = MenuItem.ResolveItems(node);
-            string qcp = node.FilterText != null ? node.FilterText.ToLower() : "";
+            string qcp = node.FilterText != null ? node.FilterText : "";
             List<int> mCmds = new List<int>();
             for (int ci = 0; ci < allCmds.Count; ci = ci + 1) {
                 MenuItem it = allCmds[ci];
                 if (it.Divider) { continue; }
-                if (qcp == "" || it.Label.ToLower().Contains(qcp) || (it.Shortcut != "" && it.Shortcut.ToLower().Contains(qcp))) {
+                if (qcp == "" || Utf8Text.ContainsIgnoreCase(it.Label, qcp) || (it.Shortcut != "" && Utf8Text.ContainsIgnoreCase(it.Shortcut, qcp))) {
                     mCmds.Add(ci);
                 }
             }
@@ -921,11 +932,14 @@ internal static class TextEditor {
                 return true;
             }
             if (keyCode == NativeEvent.KeyEnter) {
-                string q = node.FilterText.ToLower();
-                for (int i = 0; i < node.Items.Count; i = i + 1) {
-                    if (q == "" || node.Items[i].ToLower().Contains(q)) {
-                        InteractionRouter.HandleSelectList(w, w.FocusedSlot, i);
-                        return true;
+                List<string>? selItems = node.RawItems;
+                if (selItems != null) {
+                    string q = node.FilterText;
+                    for (int i = 0; i < selItems.Count; i = i + 1) {
+                        if (q == "" || Utf8Text.ContainsIgnoreCase(selItems[i], q)) {
+                            InteractionRouter.HandleSelectList(w, w.FocusedSlot, i);
+                            return true;
+                        }
                     }
                 }
             }
@@ -1038,10 +1052,11 @@ internal static class TextEditor {
         }
         if (keyCode == 90 && !shift) {
             if (node.ReadOnly) { return; }
-            if (node.UndoStack.Count > 0) {
-                int lastIdx = node.UndoStack.Count - 1;
-                string prevUndo = node.UndoStack[lastIdx];
-                node.UndoStack.RemoveAt(lastIdx);
+            List<string>? undo = node.RawUndoStack;
+            if (undo != null && undo.Count > 0) {
+                int lastIdx = undo.Count - 1;
+                string prevUndo = undo[lastIdx];
+                undo.RemoveAt(lastIdx);
                 TextEditor.PushHistory(node.RedoStack, cur);
                 node.UndoText = prevUndo;
                 TextEditor.ApplyHistorySnapshot(w, node, prevUndo);
@@ -1054,10 +1069,11 @@ internal static class TextEditor {
             return;
         }
         if (keyCode == 89 || (keyCode == 90 && shift)) {
-            if (node.ReadOnly || node.RedoStack.Count == 0) { return; }
-            int lastIdx = node.RedoStack.Count - 1;
-            string nextRedo = node.RedoStack[lastIdx];
-            node.RedoStack.RemoveAt(lastIdx);
+            List<string>? redo = node.RawRedoStack;
+            if (node.ReadOnly || redo == null || redo.Count == 0) { return; }
+            int lastIdx = redo.Count - 1;
+            string nextRedo = redo[lastIdx];
+            redo.RemoveAt(lastIdx);
             TextEditor.PushHistory(node.UndoStack, cur);
             node.UndoText = cur;
             TextEditor.ApplyHistorySnapshot(w, node, nextRedo);
@@ -1181,11 +1197,13 @@ internal static class TextEditor {
                 return;
             }
             if (node.Kind == NodeKind.AutoComplete && node.Expanded) {
-                string q = cur.ToLower();
-                for (int ai = 0; ai < node.Items.Count; ai = ai + 1) {
-                    if (q == "" || node.Items[ai].ToLower().Contains(q)) {
-                        InteractionRouter.HandleSelectList(w, w.FocusedSlot, ai);
-                        return;
+                List<string>? acItems = node.RawItems;
+                if (acItems != null) {
+                    for (int ai = 0; ai < acItems.Count; ai = ai + 1) {
+                        if (cur == "" || Utf8Text.ContainsIgnoreCase(acItems[ai], cur)) {
+                            InteractionRouter.HandleSelectList(w, w.FocusedSlot, ai);
+                            return;
+                        }
                     }
                 }
                 node.Expanded = false;
