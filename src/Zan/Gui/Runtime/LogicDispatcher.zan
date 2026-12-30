@@ -8,11 +8,29 @@ namespace Zan.Gui.Runtime;
 
 // 逻辑线程消息泵与窗口事件分发器（从 WindowRuntime 剥离）。
 internal static class LogicDispatcher {
+    internal static int ComputeMinTickIntervalMs() {
+        int minTick = 250;
+        bool anyTick = false;
+        foreach (Window w in WindowRuntime.logicWindows.Values) {
+            if (w.HasTickingWidgets) {
+                anyTick = true;
+                int iv = w.MinTickIntervalMs > 16 && w.MinTickIntervalMs != 250 ? w.MinTickIntervalMs : 16;
+                if (iv < minTick) { minTick = iv; }
+            }
+        }
+        return anyTick ? minTick : 250;
+    }
+
     internal static int ComputeIdleWaitMs(long nowMs, long lastTickMs) {
         bool anyTick = false;
+        int minTickMs = 250;
         long minExpireDelay = 250;
         foreach (Window w in WindowRuntime.logicWindows.Values) {
-            if (w.HasTickingWidgets) { anyTick = true; break; }
+            if (w.HasTickingWidgets) {
+                anyTick = true;
+                int iv = w.MinTickIntervalMs > 16 && w.MinTickIntervalMs != 250 ? w.MinTickIntervalMs : 16;
+                if (iv < minTickMs) { minTickMs = iv; }
+            }
             for (int i = 0; i < w.ActiveLayers.Count; i = i + 1) {
                 long exp = w.ActiveLayers[i].ExpireAtMs;
                 if (exp > 0) {
@@ -23,9 +41,10 @@ internal static class LogicDispatcher {
             }
         }
         if (anyTick) {
-            long elapsed = lastTickMs > 0 ? (nowMs - lastTickMs) : 16;
-            int rem = 16 - (int)elapsed;
-            return rem > 1 ? rem : 1;
+            long elapsed = lastTickMs > 0 ? (nowMs - lastTickMs) : (long)minTickMs;
+            int rem = minTickMs - (int)elapsed;
+            int waitTick = rem > 1 ? rem : 1;
+            return (long)waitTick < minExpireDelay ? waitTick : (int)minExpireDelay;
         }
         return minExpireDelay > 250 ? 250 : (int)minExpireDelay;
     }
@@ -42,8 +61,9 @@ internal static class LogicDispatcher {
                     w.PruneExpiredLayers(nowMs);
                 }
             }
-            if (nowMs - lastTickMs >= 16) {
-                int deltaMs = lastTickMs > 0 ? (int)(nowMs - lastTickMs) : 16;
+            int minTickMs = LogicDispatcher.ComputeMinTickIntervalMs();
+            if (nowMs - lastTickMs >= (long)minTickMs) {
+                int deltaMs = lastTickMs > 0 ? (int)(nowMs - lastTickMs) : minTickMs;
                 lastTickMs = nowMs;
                 foreach (Window w in WindowRuntime.logicWindows.Values) {
                     w.TickCustomWidgets(nowMs, deltaMs);

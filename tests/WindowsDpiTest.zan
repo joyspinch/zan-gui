@@ -1,0 +1,98 @@
+using System;
+using Zan.Gui.Native.Win;
+
+namespace Zan.Gui.Tests;
+
+// Compile with src/Zan/Gui/Native/Win/WindowsDpi.zan. No native desktop or DLL required.
+internal class WindowsDpiTest {
+    private static int systemDpi;
+    private static int monitorDpi;
+    private static int windowDpi;
+    private static int dcDpi;
+    private static int releases;
+    private static int acquisitions;
+    private static int monitorResult;
+
+    private static void Check(bool condition, string label) {
+        if (!condition) {
+            Console.WriteLine("FAIL " + label);
+            Environment.Exit(1);
+        }
+    }
+
+    private static nint GetDC(nint hwnd) {
+        acquisitions++;
+        return hwnd == (nint)0 ? (nint)7 : (nint)0;
+    }
+    private static nint NoDC(nint hwnd) { return (nint)0; }
+    private static int ReleaseDC(nint hwnd, nint dc) {
+        if (hwnd == (nint)0 && dc == (nint)7) { releases++; }
+        return 1;
+    }
+    private static int Caps(nint dc, int index) { return dc == (nint)7 && index == 88 ? dcDpi : 0; }
+    private static int SystemDpi() { return systemDpi; }
+    private static int WindowDpi(nint hwnd) { return hwnd == (nint)42 ? windowDpi : 0; }
+    private static nint Nearest(nint hwnd, int mode) { return hwnd == (nint)42 && mode == 2 ? (nint)9 : (nint)0; }
+    private static int MonitorDpi(nint monitor, int mode, nint x, nint y) {
+        if (monitor != (nint)9 || mode != 0 || x == y) { return -1; }
+        Marshal.WriteInt32(x, 0, monitorDpi);
+        Marshal.WriteInt32(y, 0, monitorDpi);
+        return monitorResult;
+    }
+
+    static void Main() {
+        int pos = -1020;
+        int extent = 1980;
+        WindowsDpi.FitAxis(-1280, 0, ref pos, ref extent);
+        Check(pos == -1280 && extent == 1280, "oversized window on left monitor");
+        pos = -300;
+        extent = 720;
+        WindowsDpi.FitAxis(-1280, 0, ref pos, ref extent);
+        Check(pos == -720 && extent == 720, "right edge");
+        pos = 30;
+        WindowsDpi.FitAxis(0, 1366, ref pos, ref extent);
+        Check(pos == 30 && extent == 720, "normal position preserved");
+        WindowsDpi.FitAxis(60, 1366, ref pos, ref extent);
+        Check(pos == 60 && extent == 720, "work area inset");
+        WindowsDpi dpi = new WindowsDpi();
+        nint hwnd = (nint)42;
+        Check(dpi.WindowScale(hwnd) == 100, "no DPI functions");
+        dpi.getDC = (nint)WindowsDpiTest.GetDC;
+        dpi.getDeviceCaps = (nint)WindowsDpiTest.Caps;
+        dcDpi = 120;
+        Check(dpi.SystemScale() == 100 && acquisitions == 0, "no DC without release");
+        dpi.releaseDC = (nint)WindowsDpiTest.ReleaseDC;
+        for (int i = 0; i <= 4; i++) {
+            dcDpi = 96 + i * 24;
+            int expected = 100 + i * 25;
+            Check(dpi.WindowScale(hwnd) == expected && dpi.MonitorScale((nint)9) == expected
+                && dpi.SystemScale() == expected, "Win7 system DPI");
+        }
+        dcDpi = 0;
+        Check(dpi.SystemScale() == 100 && acquisitions == 16 && releases == 16, "release on invalid DPI");
+        dpi.getDC = (nint)WindowsDpiTest.NoDC;
+        Check(dpi.SystemScale() == 100 && releases == 16, "failed acquisition");
+        dpi.getDC = (nint)WindowsDpiTest.GetDC;
+        dcDpi = 120;
+        dpi.monitorFromWindow = (nint)WindowsDpiTest.Nearest;
+        dpi.getMonitorDpi = (nint)WindowsDpiTest.MonitorDpi;
+        monitorDpi = 144;
+        Check(dpi.WindowScale(hwnd) == 150 && dpi.WindowScale((nint)0) == 125, "Win8.1 primary and secondary screens");
+        monitorDpi = 192;
+        Check(dpi.WindowScale(hwnd) == 200, "monitor change");
+        monitorResult = -1;
+        Check(dpi.WindowScale(hwnd) == 125, "monitor HRESULT failure");
+        dpi.getSystemDpi = (nint)WindowsDpiTest.SystemDpi;
+        dpi.getWindowDpi = (nint)WindowsDpiTest.WindowDpi;
+        systemDpi = 168;
+        windowDpi = 144;
+        Check(dpi.WindowScale(hwnd) == 150 && dpi.WindowScale((nint)0) == 175, "Win10 window first");
+        windowDpi = 480;
+        Check(dpi.WindowScale(hwnd) == 500, "Win11 custom DPI");
+        windowDpi = 0;
+        Check(dpi.WindowScale(hwnd) == 175, "system fallback");
+        monitorResult = 0;
+        Check(dpi.WindowScale(hwnd) == 200 && acquisitions == releases, "monitor fallback");
+        Console.WriteLine("PASS system, monitor, window, custom scaling, failed calls and DC lifetime");
+    }
+}

@@ -1,0 +1,82 @@
+using System;
+
+namespace Zan.Gui.Native.Win;
+
+// Keep newer APIs optional. A missing DPI entry point must not block startup on Windows 7.
+internal class WindowsDpi {
+    internal nint getWindowDpi;
+    internal nint getSystemDpi;
+    internal nint monitorFromWindow;
+    internal nint getMonitorDpi;
+    internal nint getDC;
+    internal nint releaseDC;
+    internal nint getDeviceCaps;
+
+    internal void Init(nint user32, nint gdi32, nint shcore) {
+        if (user32 != (nint)0) {
+            this.getWindowDpi = Interop.Symbol(user32, "GetDpiForWindow");
+            this.getSystemDpi = Interop.Symbol(user32, "GetDpiForSystem");
+            this.monitorFromWindow = Interop.Symbol(user32, "MonitorFromWindow");
+            this.getDC = Interop.Symbol(user32, "GetDC");
+            this.releaseDC = Interop.Symbol(user32, "ReleaseDC");
+        }
+        if (gdi32 != (nint)0) { this.getDeviceCaps = Interop.Symbol(gdi32, "GetDeviceCaps"); }
+        if (shcore != (nint)0) { this.getMonitorDpi = Interop.Symbol(shcore, "GetDpiForMonitor"); }
+    }
+
+    // Work area and window position are both in native desktop pixels.
+    internal static void FitAxis(int start, int end, ref int pos, ref int extent) {
+        if (end <= start) { return; }
+        if (extent > end - start) { extent = end - start; }
+        if (pos < start) { pos = start; }
+        if (pos > end - extent) { pos = end - extent; }
+    }
+
+    private static int Percent(int dpi) {
+        // Windows supports custom display scaling up to 500%.
+        return dpi >= 96 && dpi <= 480 ? (dpi * 100 + 48) / 96 : 0;
+    }
+
+    internal int SystemScale() {
+        if (this.getSystemDpi != (nint)0) {
+            int scale = WindowsDpi.Percent(NativeMemory.InvokeWithCC<int>("c", this.getSystemDpi));
+            if (scale != 0) { return scale; }
+        }
+        // LOGPIXELSX returns system DPI after SetProcessDPIAware on Windows 7/8.
+        if (this.getDC == (nint)0 || this.releaseDC == (nint)0 || this.getDeviceCaps == (nint)0) { return 100; }
+        nint dc = NativeMemory.InvokeWithCC<nint>("c", this.getDC, (nint)0);
+        if (dc == (nint)0) { return 100; }
+        int dpi = 0;
+        try {
+            dpi = NativeMemory.InvokeWithCC<int>("c", this.getDeviceCaps, dc, 88);
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.releaseDC, (nint)0, dc);
+        }
+        int percent = WindowsDpi.Percent(dpi);
+        return percent == 0 ? 100 : percent;
+    }
+
+    internal int MonitorScale(nint monitor) {
+        if (monitor != (nint)0 && this.getMonitorDpi != (nint)0) {
+            int x = 0;
+            int y = 0;
+            int result = NativeMemory.InvokeWithCC<int>("c", this.getMonitorDpi, monitor, 0,
+                NativeMemory.AddressOf(ref x), NativeMemory.AddressOf(ref y));
+            int scale = WindowsDpi.Percent(x);
+            if (result == 0 && scale != 0) { return scale; }
+        }
+        return this.SystemScale();
+    }
+
+    internal int WindowScale(nint hwnd) {
+        if (hwnd != (nint)0 && this.getWindowDpi != (nint)0) {
+            int scale = WindowsDpi.Percent(NativeMemory.InvokeWithCC<int>("c", this.getWindowDpi, hwnd));
+            if (scale != 0) { return scale; }
+        }
+        if (hwnd != (nint)0 && this.monitorFromWindow != (nint)0 && this.getMonitorDpi != (nint)0) {
+            // Windows 8.1 and early Windows 10. MONITOR_DEFAULTTONEAREST = 2.
+            return this.MonitorScale(NativeMemory.InvokeWithCC<nint>("c", this.monitorFromWindow, hwnd, 2));
+        }
+        return this.SystemScale();
+    }
+}

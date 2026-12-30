@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using Zan.Gui.Native;
 
@@ -42,10 +41,33 @@ internal static class NativeChildHost {
         WindowRuntime.PostRenderCmd(cmd);
     }
 
+    private static void ResetClip(NativeEmbed emb) {
+        if (emb.LastClip != "" || emb.InputBlocked) {
+            emb.OnClipChanged(NativeRegion.RectSpec(emb.LastX, emb.LastY, emb.LastW, emb.LastH), false);
+            emb.InputBlocked = false;
+            emb.LastClip = "";
+        }
+    }
+
+    private static void SyncClip(NativeEmbed emb, NativeChildRect nr, bool resized) {
+        if (!nr.Visible) { return; }
+        NativeRegion? region = nr.Region;
+        if (region == null && !nr.BlockInput) {
+            NativeChildHost.ResetClip(emb);
+            return;
+        }
+        string spec = region != null ? region.Spec() : NativeRegion.RectSpec(nr.X, nr.Y, nr.W, nr.H);
+        if (!resized && emb.LastVisible && emb.LastClip == spec && emb.InputBlocked == nr.BlockInput) { return; }
+        emb.OnClipChanged(spec, nr.BlockInput);
+        emb.LastClip = spec;
+        emb.InputBlocked = nr.BlockInput;
+    }
+
     internal static void DetachAllNativeChildren(RenderWindowSlot slot) {
         for (int i = slot.AttachedEmbeds.Count - 1; i >= 0; i = i - 1) {
             NativeEmbed emb = slot.AttachedEmbeds[i];
             if (emb.Attached) {
+                NativeChildHost.ResetClip(emb);
                 emb.OnDetach();
                 emb.Attached = false;
                 emb.NativeDispatcher = null;
@@ -74,6 +96,7 @@ internal static class NativeChildHost {
             }
             if (!keepEmb) {
                 if (oldEmb.Attached) {
+                    NativeChildHost.ResetClip(oldEmb);
                     oldEmb.OnDetach();
                     oldEmb.Attached = false;
                     oldEmb.NativeDispatcher = null;
@@ -87,6 +110,7 @@ internal static class NativeChildHost {
             NativeChildRect nr = desired[j];
             NativeEmbed? emb = nr.Embed;
             if (emb != null) {
+                if (nr.RetainOnly && !emb.Attached && emb.Handle == (nint)0) { continue; }
                 if (!emb.Attached) {
                     emb.Attached = true;
                     emb.NativeDispatcher = NativeChildHost.DispatchPostNative;
@@ -97,16 +121,19 @@ internal static class NativeChildHost {
                     emb.LastH = nr.H;
                     emb.LastVisible = nr.Visible;
                     emb.OnAttach(slot.Hwnd, nr.X, nr.Y, nr.W, nr.H);
+                    NativeChildHost.SyncClip(emb, nr, true);
                     if (!nr.Visible) { emb.OnVisibilityChanged(false); }
                     slot.AttachedEmbeds.Add(emb);
                 } else {
-                    if (nr.W > 0 && nr.H > 0 && (emb.LastX != nr.X || emb.LastY != nr.Y || emb.LastW != nr.W || emb.LastH != nr.H)) {
+                    bool resized = nr.Visible && nr.W > 0 && nr.H > 0 && (emb.LastX != nr.X || emb.LastY != nr.Y || emb.LastW != nr.W || emb.LastH != nr.H);
+                    if (resized) {
                         emb.LastX = nr.X;
                         emb.LastY = nr.Y;
                         emb.LastW = nr.W;
                         emb.LastH = nr.H;
                         emb.OnResize(nr.X, nr.Y, nr.W, nr.H);
                     }
+                    NativeChildHost.SyncClip(emb, nr, resized);
                     if (emb.LastVisible != nr.Visible) {
                         emb.LastVisible = nr.Visible;
                         emb.OnVisibilityChanged(nr.Visible);

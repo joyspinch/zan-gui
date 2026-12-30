@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using Zan.Gui.Native;
 using Zan.Gui.Core;
 
 namespace Zan.Gui.Render;
@@ -14,6 +13,8 @@ public class AnimEngine {
     private Dictionary<long, int> colorDurMs = new Dictionary<long, int>();
     private Dictionary<long, long> keyframeStartMs = new Dictionary<long, long>();
     private List<RippleState> ripples = new List<RippleState>();
+    private Dictionary<long, bool> curActiveSlotItems = new Dictionary<long, bool>();
+    private Dictionary<long, bool> prevActiveSlotItems = new Dictionary<long, bool>();
     internal List<PanelMotion> Panels = new List<PanelMotion>();
     private List<DrawCmd>? panelCommands;
     private int panelWidth;
@@ -24,12 +25,33 @@ public class AnimEngine {
     private int paletteAccent;
     public bool ActiveThisFrame;
 
-    public bool HasAnimatingPanelsOrRipples() {
-        if (this.ripples.Count > 0) { return true; }
+    public bool HasAnimatingPanels() {
         for (int i = 0; i < this.Panels.Count; i = i + 1) {
             if (this.Panels[i].Closing || this.Panels[i].Progress < 1.0) { return true; }
         }
         return false;
+    }
+
+    public bool HasAnimatingPanelsOrRipples() {
+        if (this.ripples.Count > 0) { return true; }
+        return this.HasAnimatingPanels();
+    }
+
+    public void UnionRippleBounds(ref bool has, ref int ux0, ref int uy0, ref int ux1, ref int uy1) {
+        for (int i = 0; i < this.ripples.Count; i = i + 1) {
+            RippleState rp = this.ripples[i];
+            if (rp.ClipW > 0 && rp.ClipH > 0) {
+                DirtyRegion.Union(ref has, ref ux0, ref uy0, ref ux1, ref uy1,
+                    rp.ClipX, rp.ClipY, rp.ClipX + rp.ClipW, rp.ClipY + rp.ClipH);
+            }
+        }
+    }
+
+    public bool WasSlotItemAnimating(int slotId, int itemIdx) {
+        if (this.prevActiveSlotItems.Count == 0) { return false; }
+        long siKey = AnimEngine.MakeKey(slotId, itemIdx, 0) >> 8;
+        bool v = false;
+        return this.prevActiveSlotItems.TryGetValue(siKey, out v) && v;
     }
 
     internal PanelMotion? FindPanel(int slot) {
@@ -182,6 +204,10 @@ public class AnimEngine {
 
     public void BeginFrame() {
         this.ActiveThisFrame = false;
+        Dictionary<long, bool> tmp = this.prevActiveSlotItems;
+        this.prevActiveSlotItems = this.curActiveSlotItems;
+        tmp.Clear();
+        this.curActiveSlotItems = tmp;
     }
 
     public double SampleFloat(long key, double target, int durationMs, long nowMs, bool spring) {
@@ -214,6 +240,7 @@ public class AnimEngine {
         ch.CurVal = ch.StartVal + (ch.TargetVal - ch.StartVal) * e;
         this.floats[key] = ch;
         this.ActiveThisFrame = true;
+        this.curActiveSlotItems[key >> 8] = true;
         return ch.CurVal;
     }
 
@@ -253,10 +280,12 @@ public class AnimEngine {
             this.colorStartMs[key] = nowMs;
             this.colorDurMs[key] = durationMs;
             this.ActiveThisFrame = true;
+            this.curActiveSlotItems[key >> 8] = true;
             return curCol;
         }
         if (nowMs - sMs < (long)dMs) {
             this.ActiveThisFrame = true;
+            this.curActiveSlotItems[key >> 8] = true;
             return curCol;
         }
         return target;
@@ -324,6 +353,8 @@ public class AnimEngine {
         this.ClearColors();
         this.keyframeStartMs.Clear();
         this.ripples.Clear();
+        this.curActiveSlotItems.Clear();
+        this.prevActiveSlotItems.Clear();
         this.Panels.Clear();
         this.panelCommands = null;
         this.ActiveThisFrame = false;

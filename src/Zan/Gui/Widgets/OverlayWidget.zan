@@ -1,8 +1,6 @@
-using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
 using Zan.Gui.Core.Layout;
-using Zan.Gui.Native;
 
 namespace Zan.Gui.Widgets;
 
@@ -23,69 +21,44 @@ internal static class OverlayWidget {
         int topInset = pkt.TopInsetPx;
         int bodyH = pkt.HeightPx - topInset;
         if (bodyH < 1) { bodyH = pkt.HeightPx; }
-        if (node.Kind == NodeKind.Modal) {
+        if (node.Kind == NodeKind.Modal || node.Kind == NodeKind.Drawer) {
             if (!node.Visible) { return true; }
-            int panel = overlayCtx.BeginPanel(node.SlotId, 0, th.PanelOffset * s / 100, true);
-            overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdropStrong);
-            if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
-            } else {
-                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, -1, -1, false);
-            }
-            int modalY = node.Y < topInset + 8 ? (topInset + 8) : node.Y;
-            PanelSurface.EmitCssPanel(overlayCtx, node.X, modalY, node.W, node.H, rad + 2 * s / 100, th, s, 8, node.Style);
-            FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, modalY, node.W, node.H, -1, -1, false);
-            BoxInsets edges = BoxInsets.Resolve(node, s);
-            int titleW = node.W - edges.Left - edges.Right;
-            if (titleW < 0) { titleW = 0; }
-            if (node.Text != "") {
-                overlayCtx.DrawText(node.X + edges.Left, modalY + edges.Top / 2, titleW, 28 * s / 100, node.Text, NodeStyle.ResolveColor(node.Style, th.Text), th.ScaleFontPx(16, s), true, false);
-            }
-            List<DrawCmd> popCmds = new List<DrawCmd>();
-            List<HitRegion> popHits = new List<HitRegion>();
-            PaintContext popCtx = new PaintContext(popCmds);
-            int nativeBefore = pkt.NativeChildren.Count;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                WidgetPainter.EmitNode(node.Children[i], overlayCtx, overlayHits, popCtx, popHits, pkt, th, s, focusedSlot);
-            }
-            int nativeCut = overlayHits.Count;
-            overlayCtx.EndPanel(panel);
-            overlayCtx.MergeFrom(popCmds);
-            for (int i = 0; i < popHits.Count; i = i + 1) { overlayHits.Add(popHits[i]); }
-            for (int ni = nativeBefore; ni < pkt.NativeChildren.Count; ni = ni + 1) {
-                NativeChildRect nr = pkt.NativeChildren[ni];
-                nr.OverlayCutoff = nativeCut;
-                pkt.NativeChildren[ni] = nr;
-            }
-            return true;
-        }
-        if (node.Kind == NodeKind.Drawer) {
-            if (!node.Visible) { return true; }
+            bool modal = node.Kind == NodeKind.Modal;
             string side = node.Variant;
-            int slideX = side == "left" ? -node.W : (side == "top" || side == "bottom" ? 0 : node.W);
-            int slideY = side == "top" ? -node.H : (side == "bottom" ? node.H : 0);
+            int slideX = modal || side == "top" || side == "bottom" ? 0 : (side == "left" ? -node.W : node.W);
+            int slideY = modal ? th.PanelOffset * s / 100 : (side == "top" ? -node.H : (side == "bottom" ? node.H : 0));
             int panel = overlayCtx.BeginPanel(node.SlotId, slideX, slideY, true);
             overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdropStrong);
-            if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
-            } else {
-                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, -1, -1, false);
-            }
-            PanelSurface.EmitCssPanel(overlayCtx, node.X, node.Y, node.W, node.H, 0, th, s, 10, node.Style);
+            bool dismiss = node.SlotId >= 0 && !node.Disabled;
+            FramePacket.AddHitTo(overlayHits, dismiss ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, node.SlotId, -1, false);
+            PanelSurface.EmitCssPanel(overlayCtx, node.X, node.Y, node.W, node.H, modal ? rad + 2 * s / 100 : 0, th, s, 8, node.Style);
             FramePacket.AddHitTo(overlayHits, HitKind.Blocker, node.X, node.Y, node.W, node.H, -1, -1, false);
             BoxInsets edges = BoxInsets.Resolve(node, s);
+            int header = edges.PanelHeader(node, s);
             int titleW = node.W - edges.Left - edges.Right;
-            if (titleW < 0) { titleW = 0; }
-            int hdrH = 36 * s / 100;
-            if (node.Text != "") {
-                overlayCtx.DrawText(node.X + edges.Left, node.Y + edges.Top / 2, titleW, hdrH, node.Text, NodeStyle.ResolveColor(node.Style, th.Text), th.ScaleFontPx(16, s), true, false);
+            if (header > 0 && header <= node.H && titleW > 0) {
+                int size = th.ResolveControlH("xs") * s / 100;
+                int cy = node.Y + edges.Top / 2;
+                int height = header - edges.Top / 2 - 4 * s / 100;
+                int room = titleW;
+                if (dismiss && titleW >= size) {
+                    PanelSurface.EmitClose(overlayCtx, overlayHits, node.X + node.W - edges.Right - size, cy + (height - size) / 2, size, node.SlotId, th, s);
+                    room = room - size - 8 * s / 100;
+                }
+                if (room > 0) {
+                    int fs = NodeStyle.ResolveFontPx(node.Style, th, 16, s);
+                    string title = TypographyWidget.Ellipsize(node.Text, room, fs, true);
+                    overlayCtx.DrawText(node.X + edges.Left, cy, room, height, title, NodeStyle.ResolveColor(node.Style, th.Text), fs, true, false);
+                }
+                overlayCtx.FillRect(node.X + edges.Left, node.Y + header - 1, titleW, 1, th.ContainerBorder());
             }
-            overlayCtx.FillRect(node.X + edges.Left, node.Y + edges.Top / 2 + hdrH, titleW, 1, th.ContainerBorder());
             List<DrawCmd> popCmds = new List<DrawCmd>();
             List<HitRegion> popHits = new List<HitRegion>();
             PaintContext popCtx = new PaintContext(popCmds);
             int nativeBefore = pkt.NativeChildren.Count;
-            PanelSurface.EmitScrollableChildren(node, overlayCtx, overlayHits, popCtx, popHits, pkt, th, s, focusedSlot, node.Y + edges.DrawerClipTop(s));
+            if (node.H > header + 2 && node.W > 4) {
+                PanelSurface.EmitScrollableChildren(node, overlayCtx, overlayHits, popCtx, popHits, pkt, th, s, focusedSlot, node.Y + header);
+            }
             int nativeCut = overlayHits.Count;
             overlayCtx.EndPanel(panel);
             overlayCtx.MergeFrom(popCmds);

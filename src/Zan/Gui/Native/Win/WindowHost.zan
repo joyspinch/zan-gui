@@ -54,8 +54,7 @@ public class WindowHost : IWindowHost {
     private nint fnGetWindowLongW;
     private nint fnSetWindowLongW;
     private nint fnMoveWindow;
-    private nint fnGetDpiForWindow;
-    private nint fnGetDpiForSystem;
+    private WindowsDpi dpi = new WindowsDpi();
     private nint fnSetProcessDpiAwarenessContext;
     private nint fnSetProcessDpiAwareness;
     private nint fnSetProcessDPIAware;
@@ -164,8 +163,7 @@ public class WindowHost : IWindowHost {
         this.fnGetWindowLongW = Interop.Symbol(user32, "GetWindowLongW");
         this.fnSetWindowLongW = Interop.Symbol(user32, "SetWindowLongW");
         this.fnMoveWindow = Interop.Symbol(user32, "MoveWindow");
-        this.fnGetDpiForWindow = Interop.Symbol(user32, "GetDpiForWindow");
-        this.fnGetDpiForSystem = Interop.Symbol(user32, "GetDpiForSystem");
+        this.dpi.Init(user32, gdi32, shcore);
         this.fnSetProcessDpiAwarenessContext = Interop.Symbol(user32, "SetProcessDpiAwarenessContext");
         this.fnSetProcessDPIAware = Interop.Symbol(user32, "SetProcessDPIAware");
         if (shcore != (nint)0) {
@@ -493,10 +491,10 @@ public class WindowHost : IWindowHost {
                 if (minW <= 0) { minW = 160; }
                 if (minH <= 0) { minH = 120; }
             }
-            Marshal.WriteInt32(lp, 24, minW * sc / 100);
-            Marshal.WriteInt32(lp, 28, minH * sc / 100);
-            if (maxW > 0) { Marshal.WriteInt32(lp, 32, maxW * sc / 100); }
-            if (maxH > 0) { Marshal.WriteInt32(lp, 36, maxH * sc / 100); }
+            Marshal.WriteInt32(lp, 24, DisplayMetrics.ToPixels(minW, sc));
+            Marshal.WriteInt32(lp, 28, DisplayMetrics.ToPixels(minH, sc));
+            if (maxW > 0) { Marshal.WriteInt32(lp, 32, DisplayMetrics.ToPixels(maxW, sc)); }
+            if (maxH > 0) { Marshal.WriteInt32(lp, 36, DisplayMetrics.ToPixels(maxH, sc)); }
             return (nint)0;
         }
         if (msg == ShellHost.TrayCallbackMsg) {
@@ -656,14 +654,10 @@ public class WindowHost : IWindowHost {
         if (!this.Init() || this.fnCreateWindowExW == (nint)0) { return (nint)0; }
         nint ttl = WindowHost.ToUtf16(title);
         nint hwnd = (nint)0;
-        int sysScale = 100;
+        int sysScale = this.dpi.SystemScale();
         try {
-            if (this.fnGetDpiForSystem != (nint)0) {
-                int sdpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForSystem);
-                if (sdpi >= 96 && sdpi <= 384) { sysScale = sdpi * 100 / 96; }
-            }
-            int wPx = widthPt * sysScale / 100;
-            int hPx = heightPt * sysScale / 100;
+            int wPx = DisplayMetrics.ToPixels(widthPt, sysScale);
+            int hPx = DisplayMetrics.ToPixels(heightPt, sysScale);
             // WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
             // 配合自定义 WndProc 的 WM_NCCALCSIZE 零白条 + DWM 原生阴影、Win11 圆角与 Aero Snap
             int style = 0x02CF0000;
@@ -678,8 +672,8 @@ public class WindowHost : IWindowHost {
         }
         if (hwnd != (nint)0) {
             int winScale = this.ScaleOf(hwnd);
-            int targetW = widthPt * winScale / 100;
-            int targetH = heightPt * winScale / 100;
+            int targetW = DisplayMetrics.ToPixels(widthPt, winScale);
+            int targetH = DisplayMetrics.ToPixels(heightPt, winScale);
             int posX = 120 + offsetX;
             int posY = 80 + offsetY;
             if (this.fnSystemParametersInfoW != (nint)0 && this.rectBuf != (nint)0) {
@@ -787,15 +781,7 @@ public class WindowHost : IWindowHost {
     }
 
     public int ScaleOf(nint hwnd) {
-        if (hwnd != (nint)0 && this.fnGetDpiForWindow != (nint)0) {
-            int dpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForWindow, hwnd);
-            if (dpi >= 96 && dpi <= 384) { return dpi * 100 / 96; }
-        }
-        if (this.fnGetDpiForSystem != (nint)0) {
-            int sdpi = NativeMemory.InvokeWithCC<int>("c", this.fnGetDpiForSystem);
-            if (sdpi >= 96 && sdpi <= 384) { return sdpi * 100 / 96; }
-        }
-        return 100;
+        return this.dpi.WindowScale(hwnd);
     }
 
     public void Present(nint hwnd, Surface surface) {

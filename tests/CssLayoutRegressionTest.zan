@@ -3,9 +3,20 @@ using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Widgets;
 using Zan.Gui.Runtime;
+using Zan.Gui.Native;
 using Zan.Gui.Render;
 
 namespace Zan.Gui.Tests;
+
+internal class NativeClipProbe : NativeEmbed {
+    public int Attaches;
+    public int Detaches;
+    public int Clips;
+    public override bool SupportsClip() { return true; }
+    public override void OnAttach(nint parentHandle, int x, int y, int w, int h) { this.Attaches = this.Attaches + 1; }
+    public override void OnClipChanged(string spec, bool blockInput) { this.Clips = this.Clips + 1; }
+    public override void OnDetach() { this.Detaches = this.Detaches + 1; }
+}
 
 internal class DoubleScaleWidget : CustomWidget {
     internal int MeasuredWidth;
@@ -348,14 +359,131 @@ internal static class CssLayoutRegressionTest {
         return true;
     }
 
+    private static bool TestScaledTypographyAndTabs(int scale) {
+        Node heading = new Node(NodeKind.Heading);
+        heading.Text = "登录店铺，开始选品";
+        if (NodeMeasure.MeasureWidth(heading, scale) < PlatformHost.MeasureTextWidth(heading.Text, 20 * scale / 100, true)) {
+            Console.WriteLine("FAIL centered heading clipped at " + scale.ToString());
+            return false;
+        }
+        Node body = new Node(NodeKind.Text);
+        body.Text = "关键词分析指南选品指南登录店铺开始选品关键词分析指南选品指南登录店铺开始选品关键词分析指南选品指南登录店铺开始选品关键词分析指南选品指南登录店铺开始选品";
+        int width = 90 * scale / 100;
+        int fs = NodeMeasure.TextFontSize(body, scale);
+        var lines = TextLayout.WrapLines(body.Text, width, fs, false);
+        string joined = "";
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            joined = joined + lines[i];
+            if (PlatformHost.MeasureTextWidth(lines[i], fs, false) > width) { Console.WriteLine("FAIL wrap overflow at " + scale.ToString()); return false; }
+        }
+        if (joined != body.Text || lines.Count <= 6 || NodeMeasure.MeasureHeight(body, width, scale) < lines.Count * (fs + 7 * scale / 100)) {
+            Console.WriteLine("FAIL wrapped text at " + scale.ToString());
+            return false;
+        }
+        Node tabs = new Node(NodeKind.Tabs);
+        tabs.SlotId = 1;
+        tabs.Items.Add("店铺登录");
+        tabs.Items.Add("关键词分析");
+        tabs.Items.Add("分析指南");
+        LayoutEngine.Layout(tabs, 0, 0, 264 * scale / 100, 36 * scale / 100, scale);
+        int guideX = -1;
+        for (int index = 0; index < 3; index = index + 1) {
+            tabs.SelectedIndex = index;
+            FramePacket pkt = FrameBuilder.Build(tabs, tabs.W, tabs.H, scale, new Theme(), -1, 0);
+            int hits = 0;
+            for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+                HitRegion hit = pkt.Hits[i];
+                if (hit.Kind != HitKind.TabItem) { continue; }
+                hits = hits + 1;
+                int y = hit.Y + hit.H / 2;
+                if (NavWidget.HitTestTabIndex(tabs, hit.X, y, scale) != hit.ItemIndex ||
+                    NavWidget.HitTestTabIndex(tabs, hit.X + hit.W - 1, y, scale) != hit.ItemIndex) {
+                    Console.WriteLine("FAIL tab edge at " + scale.ToString());
+                    return false;
+                }
+                if (hit.ItemIndex == 2) {
+                    if (guideX >= 0 && guideX != hit.X) { Console.WriteLine("FAIL tab shift at " + scale.ToString()); return false; }
+                    guideX = hit.X;
+                }
+            }
+            if (hits != 3) { Console.WriteLine("FAIL tab count " + hits.ToString() + " at " + scale.ToString()); return false; }
+        }
+        return true;
+    }
+
+    private static bool TestNativeRegionsAndLifetime() {
+        NativeClipProbe probe = new NativeClipProbe();
+        Node view = new Node(NodeKind.NativeView);
+        view.Embed = probe;
+        Node tabs = new Node(NodeKind.Tabs);
+        tabs.Items.Add("A");
+        tabs.Items.Add("B");
+        tabs.Add(view);
+        tabs.Add(new Node(NodeKind.Column));
+        Window win = new Window();
+        RenderWindowSlot slot = new RenderWindowSlot(11, win, (nint)1, 320, 240, false);
+        Theme th = win.Theme;
+        tabs.SelectedIndex = 1;
+        tabs.Layout(0, 0, 320, 240, 100);
+        FramePacket parked = FrameBuilder.Build(tabs, 320, 240, 100, th, -1);
+        NativeChildHost.SyncNativeChildren(slot, parked.NativeChildren);
+        if (probe.Attaches != 0) { return false; }
+
+        tabs.SelectedIndex = 0;
+        tabs.Layout(0, 0, 320, 240, 100);
+        FramePacket page = FrameBuilder.Build(tabs, 320, 240, 100, th, -1);
+        NativeChildHost.SyncNativeChildren(slot, page.NativeChildren);
+        NativeChildHost.SyncNativeChildren(slot, parked.NativeChildren);
+        if (probe.LastVisible || !probe.Attached) { return false; }
+        NativeChildHost.SyncNativeChildren(slot, page.NativeChildren);
+        if (!probe.LastVisible || probe.Attaches != 1 || probe.Detaches != 0) { return false; }
+
+        FramePacket popup = FrameBuilder.Build(tabs, 320, 240, 100, th, -1);
+        FramePacket.AddHitTo(popup.Hits, HitKind.Blocker, 40, 80, 120, 60, 2, 1, false);
+        FramePacket.AddHitTo(popup.Hits, HitKind.Blocker, 110, 100, 70, 70, 3, 2, false);
+        popup.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(slot, popup.NativeChildren);
+        NativeChildHost.SyncNativeChildren(slot, popup.NativeChildren);
+        if (probe.Clips != 1 || !probe.LastVisible || !popup.HitVisibleNativeChild(20, 100) ||
+            popup.HitVisibleNativeChild(40, 80) || popup.HitVisibleNativeChild(120, 120) ||
+            popup.HitVisibleNativeChild(179, 169) || !popup.HitVisibleNativeChild(180, 169)) { return false; }
+
+        FramePacket drawer = FrameBuilder.Build(tabs, 320, 240, 100, th, -1);
+        FramePacket.AddHitTo(drawer.Hits, HitKind.ModalBackdrop, 0, 0, 320, 240, 2, -1, false);
+        FramePacket.AddHitTo(drawer.Hits, HitKind.Blocker, 180, 0, 140, 240, 2, 3, false);
+        drawer.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(slot, drawer.NativeChildren);
+        if (!probe.LastVisible || !probe.InputBlocked || drawer.HitVisibleNativeChild(20, 100)) { return false; }
+        NativeChildHost.SyncNativeChildren(slot, page.NativeChildren);
+        if (probe.InputBlocked || probe.LastClip != "" || probe.Clips != 3) { return false; }
+
+        FramePacket covered = FrameBuilder.Build(tabs, 320, 240, 100, th, -1);
+        FramePacket.AddHitTo(covered.Hits, HitKind.Blocker, 0, 0, 320, 240, 2, 1, false);
+        covered.ResolveNativeChildAirspace();
+        NativeChildHost.SyncNativeChildren(slot, covered.NativeChildren);
+        if (probe.LastVisible || !probe.Attached) { return false; }
+        tabs.Children.Clear();
+        NativeChildHost.SyncNativeChildren(slot, FrameBuilder.Build(tabs, 320, 240, 100, th, -1).NativeChildren);
+        NativeChildHost.DetachAllNativeChildren(slot);
+        slot.Surface.Dispose();
+        return probe.Detaches == 1 && !probe.Attached;
+    }
+
     internal static bool Run() {
+        if (!TestNativeRegionsAndLifetime()) {
+            Console.WriteLine("FAIL native regions or lifetime");
+            return false;
+        }
+        foreach (int scale in new int[] { 100, 125, 150, 200 }) {
+            if (!TestScaledTypographyAndTabs(scale)) { return false; }
+        }
         if (!TestColumnFlexAndSizing()) { return false; }
         if (!TestRowShrinkAlignAndMargin()) { return false; }
         if (!TestOverflowScrollSemantics()) { return false; }
         if (!TestGridTracksAndSpan()) { return false; }
         if (!TestThemeDensityTokens()) { return false; }
         if (!TestIconsCustomWidgetAndTabsCompat()) { return false; }
-        Console.WriteLine("PASS: CssLayoutRegressionTest (ColumnFlex+Pct+Pad0+RowShrink+Stretch+Margin+Overflow+GridTracksSpan+ThemeDensity+IconsCustomWidgetTabs=OK)");
+        Console.WriteLine("PASS: CssLayoutRegressionTest (ColumnFlex+Pct+Pad0+RowShrink+Stretch+Margin+Overflow+GridTracksSpan+ThemeDensity+IconsCustomWidgetTabs+NativeRegions+ScaledText=OK)");
         return true;
     }
 }

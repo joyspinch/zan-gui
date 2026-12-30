@@ -1,7 +1,8 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
-using Zan.Gui.Native;
+using Zan.Gui.Core.Layout;
+using Zan.Gui.Render;
 using Zan.Gui.Themes;
 
 namespace Zan.Gui.Widgets;
@@ -179,6 +180,47 @@ internal static class PanelSurface {
         }
     }
 
+    // 气泡、确认框和抽屉共享正文视口。滚动时只发射可见行，标题和操作区保持固定。
+    internal static void EmitTextBody(PaintContext ctx, List<HitRegion> hits, Node scroll, List<string> lines,
+        string text, int x, int y, int w, int h, int fs, int lineH, int color, Theme th, int s) {
+        if (w <= 0 || h <= 0 || lineH <= 0) { return; }
+        int room = w;
+        if (lines.Count * lineH > h) {
+            room = w - NodeMeasure.ScrollbarHitExtent(s);
+            if (room <= 0) { return; }
+            lines = TextLayout.WrapLines(text, room, fs, false);
+        }
+        int contentH = lines.Count * lineH;
+        int maxScroll = contentH > h ? contentH - h : 0;
+        if (scroll.ScrollY > maxScroll) { scroll.ScrollY = maxScroll; }
+        if (scroll.ScrollY < 0) { scroll.ScrollY = 0; }
+        if (scroll.Kind == NodeKind.Scroll) {
+            scroll.H = h;
+            scroll.ContentHeightPx = contentH;
+        }
+        if (maxScroll > 0 && scroll.SlotId >= 0) {
+            FramePacket.AddHitTo(hits, HitKind.ScrollArea, x, y, w, h, scroll.SlotId, -1, false);
+        }
+        int first = scroll.ScrollY / lineH;
+        int last = (scroll.ScrollY + h + lineH - 1) / lineH;
+        if (last > lines.Count) { last = lines.Count; }
+        ctx.SetClip(x, y, room, h);
+        for (int i = first; i < last; i++) {
+            ctx.DrawText(x, y + i * lineH - scroll.ScrollY, room, lineH, lines[i], color, fs, false, false);
+        }
+        ctx.ResetClip();
+        EmitScrollbar(ctx, hits, scroll, x + w, y, h, contentH, scroll.ScrollY, th, s);
+        scroll.ScrollMaxY = maxScroll;
+    }
+
+    internal static void EmitClose(PaintContext ctx, List<HitRegion> hits, int x, int y, int size, int slot, Theme th, int s) {
+        int icon = 14 * s / 100;
+        int offset = (size - icon) / 2;
+        ctx.FillInteractiveRoundRect(x, y, size, size, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, slot, 99);
+        ctx.DrawPath(x + offset, y + offset, icon, icon, "close", th.Muted, false, 2 * s / 100);
+        FramePacket.AddHitTo(hits, HitKind.Click, x, y, size, size, slot, 99, false);
+    }
+
     internal static void EmitScrollbar(PaintContext ctx, List<HitRegion> hits, Node node, int rightX, int topY, int viewH, int contentH, int scrollY, Theme th, int s) {
         if (contentH <= viewH || viewH <= 16) {
             node.ScrollTrackH = 0;
@@ -283,8 +325,9 @@ internal static class PanelSurface {
         int focusedSlot,
         int clipTopY
     ) {
-        int clipH = node.Y + node.H - clipTopY - 2;
-        if (clipH < 4) { clipH = 4; }
+        bool panel = node.Kind == NodeKind.Modal || node.Kind == NodeKind.Drawer;
+        int clipH = node.Y + node.H - clipTopY - (panel ? 0 : 2);
+        if (clipH < 4 && !panel) { clipH = 4; }
         if (node.SlotId >= 0) {
             FramePacket.AddHitTo(hits, HitKind.ScrollArea, node.X, clipTopY, node.W, clipH, node.SlotId, -1, false);
         }
@@ -316,7 +359,7 @@ internal static class PanelSurface {
     internal static void CollectOffscreenNativeViews(Node node, FramePacket pkt) {
         if (node.Kind == NodeKind.NativeView) {
             NativeEmbed? emb = node.Embed;
-            if (emb != null && (emb.Handle != (nint)0 || emb.Attached)) {
+            if (emb != null) {
                 NativeChildRect nr = new NativeChildRect();
                 nr.Handle = emb.Handle;
                 nr.Embed = emb;
@@ -324,6 +367,8 @@ internal static class PanelSurface {
                 nr.Y = node.Y;
                 nr.W = node.W;
                 nr.H = node.H;
+                // Do not depend on Attached here: the preceding frame can still be queued.
+                nr.RetainOnly = true;
                 nr.Visible = false;
                 nr.OverlayCutoff = -1;
                 pkt.NativeChildren.Add(nr);

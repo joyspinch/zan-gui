@@ -58,7 +58,7 @@ internal class HeadlessTestDriver {
         MockWindowHost mock = this.Mock;
         MainWindow mainWin = this.MainWin;
         int waited = 0;
-        while (mock.PresentCount < 1 && waited < 1000) {
+        while (mock.PresentCount < 2 && waited < 1000) {
             Thread.Sleep(5);
             waited = waited + 5;
         }
@@ -133,8 +133,22 @@ internal class HeadlessTestDriver {
             mainWin.OnToggleModal();
             mainWin.Sparkline.OnClick(75, 20, 100, 68);
             mainWin.OnSparklineClick();
+            // 模态层必须先发布一帧，确认后台输入被隔离，再关闭浮层恢复编辑焦点。
+            mainWin.SyncAndPublish();
+            string modalDraft = mainWin.DraftText;
+            Node? modalRoot = mainWin.RootNode;
+            Node? modalInput = modalRoot != null ? GuiHeadlessTest.FindNodeByKind(modalRoot, NodeKind.Input) : null;
+            if (modalInput != null && modalInput.SlotId >= 0) {
+                mainWin.HandleFocusSlot(modalInput.SlotId);
+                mainWin.HandleTextInput("后台不应写入");
+            }
+            bool modalBlocked = mainWin.DraftText == modalDraft;
+            mainWin.OnCloseModal();
+            mainWin.OnCloseDrawer();
+            mainWin.SyncAndPublish();
+            if (!modalBlocked) { this.EditUndoResult = "__modal_input_leak__"; }
 
-            // 3. 桌面交互闭环：全控件 Tab 导航、文本选区/插入/撤销、剪贴板、文件框、右键菜单与 Layer 全弹层
+            // 3. 桌面交互闭环：全控件 Tab 导航、文本选区/插入/撤销、剪贴板、文件框与 Layer 全弹层
             Node? editRoot = mainWin.RootNode;
             Node? inputNodeForEdit = editRoot != null ? GuiHeadlessTest.FindNodeByKind(editRoot, NodeKind.Input) : null;
             if (inputNodeForEdit != null && inputNodeForEdit.SlotId >= 0) {
@@ -278,9 +292,10 @@ internal class HeadlessTestDriver {
             mainWin.SetMinSize(400, 300);
             mainWin.SetMaxSize(1920, 1080);
             List<ScreenInfo> screens = Window.GetScreens();
-            string stateFile = "/tmp/zan_gui_headless_win_state.txt";
+            string stateFile = "build/zan_gui_headless_win_state.txt";
             bool savedState = mainWin.SaveWindowState(stateFile);
             bool restoredState = mainWin.RestoreWindowState(stateFile);
+            restoredState = restoredState && GuiHeadlessTest.CheckDesignUnits(stateFile);
             if (File.Exists(stateFile)) { File.Delete(stateFile); }
             bool hkFired = false;
             mainWin.RegisterGlobalHotkey(77, (int)'K', NativeEvent.ModCmdCtrl | NativeEvent.ModShift, () => { hkFired = true; });
@@ -297,6 +312,7 @@ internal class HeadlessTestDriver {
                     mainWin.HandleTableColResize(tbl.SlotId, 0, 260);
                     colResizeOk = tbl.ColumnWidths.Count > 0 && tbl.ColumnWidths[0] > 0;
                     tbl.ContentWidthPx = tbl.W + 400;
+                    tbl.ScrollMaxX = 400;
                     tbl.ScrollX = 0;
                     mainWin.HandleHScroll(tbl.SlotId, -80);
                     hScrollOk = tbl.ScrollX > 0;
@@ -435,8 +451,14 @@ internal class HeadlessTestDriver {
 
         mainWin.ApplyChildResult("Mock 子窗口 OK");
         mainWin.Dispatch(() => {
-            mainWin.OnCloseModal();
+            // 让可见抽屉经历一帧，验证原生子视图挂载与关闭时解绑。
+            mainWin.OnToggleDrawer();
+            mainWin.SyncAndPublish();
+            Thread.Sleep(60);
             mainWin.OnCloseDrawer();
+            mainWin.SyncAndPublish();
+            Thread.Sleep(60);
+            mainWin.OnCloseModal();
             Layer.CloseAll(mainWin);
         });
         Thread.Sleep(40);
@@ -450,6 +472,34 @@ internal class HeadlessTestDriver {
 // 自绘标题栏 38px 留白（TopInsetPx）、零硬编码 CSS 皮肤、Layer 全弹层、O(1) 万行虚拟滚动、
 // MetalGpuDevice 零分配合批与 ARC 零泄漏。
 public static class GuiHeadlessTest {
+    internal static bool CheckDesignUnits(string stateFile) {
+        Window window = new Window();
+        window.Closed = true; // No host requests from this isolated window.
+        Node row = new Node(NodeKind.Row);
+        int width = 0;
+        int height = 0;
+        row.OnLayoutViewport = (int w, int h) => { width = w; height = h; };
+        for (int scale = 100; scale <= 200; scale += 25) {
+            window.Scale = scale;
+            window.ClientWidthPx = DisplayMetrics.ToPixels(1041, scale);
+            window.ClientHeightPx = DisplayMetrics.ToPixels(641, scale);
+            row.Layout(0, 0, window.ClientWidthPx, window.ClientHeightPx, scale);
+            if (width != 1041 || height != 641 || window.LayoutWidth() != width || window.LayoutHeight() != height) { return false; }
+        }
+        window.ZoomPercent = 200;
+        if (window.LayoutWidth() != 521 || window.LayoutHeight() != 321) { return false; }
+        if (DisplayMetrics.ToPixels(466, 150) != 699 || DisplayMetrics.ToPixels(466, 125) != 583) { return false; }
+        File.WriteAllText(stateFile, "-1200,12,1980,1140,0,150");
+        if (!window.RestoreWindowState(stateFile) || window.Width != 1320 || window.Height != 760) { return false; }
+        if (!window.SaveWindowState(stateFile) || File.ReadAllText(stateFile) != "0,0,1320,760,0,100") { return false; }
+        File.WriteAllText(stateFile, "10,20,1024,720,0");
+        if (!window.RestoreWindowState(stateFile) || window.Width != 1024 || window.Height != 720) { return false; }
+        File.WriteAllText(stateFile, "10,20,1024,720,0,0");
+        if (window.RestoreWindowState(stateFile)) { return false; }
+        Console.WriteLine("PASS logical viewport, zoom, rounding, saved DPI and legacy window state");
+        return true;
+    }
+
     public static int Main() {
         IconCatalog.RegisterAll();
         PlatformHost.Use(new MockWindowHost());
@@ -462,6 +512,7 @@ public static class GuiHeadlessTest {
         if (!CssLayoutRegressionTest.Run()) { return 1; }
         if (!ControlSpacingTest.Run()) { return 1; }
         if (!DataNavigationTest.Run()) { return 1; }
+        if (!OverlayGeometryTest.Run()) { return 1; }
         if (!MenuAndFormTest.Run()) { return 1; }
         if (!FormExtraTest.Run()) { return 1; }
         MockWindowHost mock = new MockWindowHost();

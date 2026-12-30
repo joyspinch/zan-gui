@@ -134,44 +134,8 @@ internal static class LayoutEngine {
         }
 
         // 侧边抽屉（Drawer，支持 right/left/top/bottom 四方向与自定义尺寸，内容超长自动滚轮）
-        if (node.Kind == NodeKind.Drawer) {
-            string side = node.Variant;
-            if (side == "top" || side == "bottom") {
-                int dh = node.Value > 0 ? (node.Value * scale / 100) : (h * 42 / 100);
-                int minDH = (node.Value > 0 ? 80 : 200) * scale / 100;
-                if (dh < minDH && h > minDH) { dh = minDH; }
-                if (dh > h - 40 * scale / 100) { dh = h - 40 * scale / 100; }
-                node.X = x;
-                node.Y = side == "top" ? y : (y + h - dh);
-                node.W = w;
-                node.H = dh;
-            } else {
-                int dw = node.Value > 0 ? (node.Value * scale / 100) : (w * 42 / 100);
-                int minDW = (node.Value > 0 ? 120 : 300) * scale / 100;
-                if (dw < minDW && w > minDW) { dw = minDW; }
-                if (dw > w - 40 * scale / 100) { dw = w - 40 * scale / 100; }
-                node.X = side == "left" ? x : (x + w - dw);
-                node.Y = y;
-                node.W = dw;
-                node.H = h;
-            }
-            int cW = node.W - padL - padR;
-            if (cW < 0) { cW = 0; }
-            int clipOffset = edges.DrawerClipTop(scale);
-            int start = padT + 36 * scale / 100;
-            if (start < clipOffset) { start = clipOffset; }
-            int childrenH = NodeMeasure.MeasureChildrenHeight(node, node.W, scale) - padT - padB;
-            node.ContentHeightPx = start - clipOffset + childrenH + padB;
-            NodeMeasure.ClampScroll(node, scale);
-            int curY = node.Y + start - node.ScrollY;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node child = node.Children[i];
-                NodeStyle? cst = child.Style;
-                if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
-                int ch = child.MeasureHeight(cW, scale);
-                child.Layout(node.X + padL, curY, cW, ch, scale);
-                curY = curY + ch + gapPx;
-            }
+        if (node.Kind == NodeKind.Drawer || node.Kind == NodeKind.Modal) {
+            LayoutPanel(node, edges, gapPx, scale);
             return;
         }
 
@@ -180,6 +144,7 @@ internal static class LayoutEngine {
             int sbReserve = totalH > h ? (6 * scale / 100) : 0;
             int childW = innerW - sbReserve;
             if (childW < 20) { childW = innerW; }
+            // A scrollbar can push text onto another line. Use the actual laid-out height.
             if (childW < innerW) { totalH = NodeMeasure.MeasureChildrenHeight(node, w - sbReserve, scale); }
             node.ContentHeightPx = totalH;
             NodeMeasure.ClampScroll(node, scale);
@@ -190,34 +155,6 @@ internal static class LayoutEngine {
                 if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
                 int ch = child.MeasureHeight(childW, scale);
                 child.Layout(innerX, curY, childW, ch, scale);
-                curY = curY + ch + gapPx;
-            }
-            return;
-        }
-
-        if (node.Kind == NodeKind.Modal) {
-            int dialogW = w * 68 / 100;
-            int minDW = 340 * scale / 100;
-            if (dialogW < minDW && w > minDW) { dialogW = minDW; }
-            if (dialogW > w - 40 * scale / 100) { dialogW = w - 40 * scale / 100; }
-            int dialogH = NodeMeasure.MeasureChildrenHeight(node, dialogW, scale) + 28 * scale / 100;
-            if (dialogH > h - 60 * scale / 100) { dialogH = h - 60 * scale / 100; }
-            int dx = x + (w - dialogW) / 2;
-            int dy = y + (h - dialogH) / 2;
-            if (dy < y + 8) { dy = y + 8; }
-            node.X = dx;
-            node.Y = dy;
-            node.W = dialogW;
-            node.H = dialogH;
-            int curY = dy + padT + 28 * scale / 100;
-            int cW = dialogW - padL - padR;
-            if (cW < 0) { cW = 0; }
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node child = node.Children[i];
-                NodeStyle? cst = child.Style;
-                if (!child.Visible || (cst != null && cst.Hidden)) { child.W = 0; child.H = 0; continue; }
-                int ch = child.MeasureHeight(cW, scale);
-                child.Layout(dx + padL, curY, cW, ch, scale);
                 curY = curY + ch + gapPx;
             }
             return;
@@ -263,6 +200,59 @@ internal static class LayoutEngine {
             FitPages(node, innerW, gapPx, scale);
         }
         LayoutFlexBox(node, x, y, w, h, scale, st, padT, padB, gapPx, innerX, innerY, innerW, innerH, horizontal, justify, align);
+    }
+
+    private static void LayoutPanel(Node node, BoxInsets edges, int gap, int scale) {
+        int w = node.W;
+        int h = node.H;
+        if (w <= 0 || h <= 0) { return; }
+        int header = edges.PanelHeader(node, scale);
+        NodeStyle? st = node.Style;
+        if (node.Kind == NodeKind.Modal) {
+            int width = 420 * scale / 100;
+            if (st != null && st.WidthPct > 0) { width = w * st.WidthPct / 100; }
+            if (st != null && st.WidthPx > 0) { width = st.WidthPx * scale / 100; }
+            if (st != null && st.MaxWidthPx > 0 && width > st.MaxWidthPx * scale / 100) { width = st.MaxWidthPx * scale / 100; }
+            node.W = ControlMetrics.PopupWidth(width, w, scale);
+            int height = NodeMeasure.MeasureChildrenHeight(node, node.W, scale) + header;
+            if (node.FixedHeight > 0) { height = node.FixedHeight * scale / 100; }
+            if (st != null && st.MaxHeightPx > 0 && height > st.MaxHeightPx * scale / 100) { height = st.MaxHeightPx * scale / 100; }
+            node.H = ControlMetrics.PopupWidth(height, h, scale);
+            node.X = node.X + (w - node.W) / 2;
+            node.Y = node.Y + (h - node.H) / 2;
+        } else {
+            bool vertical = node.Variant == "top" || node.Variant == "bottom";
+            int extent = vertical ? h : w;
+            int desired = node.Value > 0 ? node.Value * scale / 100 : extent * 42 / 100;
+            int minimum = (vertical ? 200 : 320) * scale / 100;
+            if (node.Value <= 0 && desired < minimum) { desired = minimum; }
+            int size = ControlMetrics.DrawerSize(desired, extent, scale);
+            if (vertical) {
+                node.H = size;
+                if (node.Variant == "bottom") { node.Y = node.Y + h - size; }
+            } else {
+                node.W = size;
+                if (node.Variant != "left") { node.X = node.X + w - size; }
+            }
+        }
+        int reserve = 0;
+        node.ContentHeightPx = NodeMeasure.MeasureChildrenHeight(node, node.W, scale);
+        if (node.ContentHeightPx > node.H - header && edges.Right < NodeMeasure.ScrollbarHitExtent(scale)) {
+            reserve = NodeMeasure.ScrollbarHitExtent(scale) - edges.Right;
+            node.ContentHeightPx = NodeMeasure.MeasureChildrenHeight(node, node.W - reserve, scale);
+        }
+        NodeMeasure.ClampScroll(node, scale);
+        int curY = node.Y + header + edges.Top - node.ScrollY;
+        int cw = node.W - edges.Left - edges.Right - reserve;
+        if (cw < 0) { cw = 0; }
+        for (int i = 0; i < node.Children.Count; i++) {
+            Node child = node.Children[i];
+            NodeStyle? style = child.Style;
+            if (!child.Visible || (style != null && style.Hidden)) { child.W = 0; child.H = 0; continue; }
+            int ch = child.MeasureHeight(cw, scale);
+            child.Layout(node.X + edges.Left, curY, cw, ch, scale);
+            curY = curY + ch + gap;
+        }
     }
 
     private static bool LayoutGridIfMatched(Node node, int w, int h, int scale, NodeStyle? st, NodeKind ek, int gapPx, int innerX, int innerY, int innerW) {

@@ -38,6 +38,8 @@ public class WindowHost : IWindowHost {
     private List<WinRecord> windows = new List<WinRecord>();
     private List<NativeEvent> events = new List<NativeEvent>();
     private nint primaryWin;
+    private nint openDelegate;
+    private List<string> pendingDocuments = new List<string>();
     private bool lastDarkKnown;
     private bool lastDarkMode;
     private long lastThemePollMs;
@@ -142,6 +144,38 @@ public class WindowHost : IWindowHost {
         // 标准编辑命令（退格/回车/方向键）留给 Zan 键盘路由处理，避免重复触发
     }
 
+    // Finder may deliver a document before the first window exists or between
+    // event drains. Only opt-in apps route these requests to their drop handler.
+    private static int OnOpenFile(nint self, nint cmd, nint app, nint filename) {
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst == null || self != inst.openDelegate) { return 0; }
+        string path = WindowHost.ExtractNsStringOrAttr(inst, filename);
+        if (path.Length == 0) { return 0; }
+        inst.pendingDocuments.Add(path);
+        return 1;
+    }
+
+    private void InstallOpenDelegate() {
+        if (this.Send0(this.nsApp, "delegate") != (nint)0) { return; }
+        nint bundle = this.Send0(this.Cls("NSBundle"), "mainBundle");
+        nint optIn = this.Send1(bundle, "objectForInfoDictionaryKey:", this.NsStr("ZanOpenDocumentsAsDrops"));
+        if (optIn == (nint)0 || this.Send0(optIn, "boolValue") == (nint)0) { return; }
+        nint cls = this.Cls("ZanOpenDocumentDelegate");
+        if (cls == (nint)0) {
+            if (this.fnObjcAllocClass == (nint)0 || this.fnClassAddMethod == (nint)0 || this.fnObjcRegClass == (nint)0) { return; }
+            nint name = Marshal.StringToHGlobalUtf8("ZanOpenDocumentDelegate");
+            if (name == (nint)0) { return; }
+            try {
+                cls = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcAllocClass, this.Cls("NSObject"), name, 0L);
+            } finally { Marshal.FreeHGlobal(name); }
+            if (cls == (nint)0) { return; }
+            this.AddObjcMethod(cls, "application:openFile:", (nint)WindowHost.OnOpenFile, "c@:@@");
+            NativeMemory.InvokeWithCC<int>("c", this.fnObjcRegClass, cls);
+        }
+        this.openDelegate = this.Send0(this.Send0(cls, "alloc"), "init");
+        this.Send1(this.nsApp, "setDelegate:", this.openDelegate);
+    }
+
     private void EnsureImeClient() {
         if (this.imeContext != (nint)0 || this.fnGetClass == (nint)0 || this.fnMsgSend == (nint)0) { return; }
         nint cls = this.Cls("ZanImeView");
@@ -237,6 +271,7 @@ public class WindowHost : IWindowHost {
             NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("setActivationPolicy:"), 0L);
             this.InstallNativeAppMenu();
             this.EnsureImeClient();
+            this.InstallOpenDelegate();
             NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("finishLaunching"));
         }
         return this.nsApp != (nint)0;
@@ -295,6 +330,14 @@ public class WindowHost : IWindowHost {
     }
 
     public void Shutdown() {
+        if (this.openDelegate != (nint)0) {
+            if (this.Send0(this.nsApp, "delegate") == this.openDelegate) {
+                this.Send1(this.nsApp, "setDelegate:", (nint)0);
+            }
+            this.Send0(this.openDelegate, "release");
+            this.openDelegate = (nint)0;
+        }
+        this.pendingDocuments.Clear();
         for (int i = this.windows.Count - 1; i >= 0; i = i - 1) {
             this.CloseWindow(this.windows[i].NsWindow);
         }
@@ -794,6 +837,12 @@ public class WindowHost : IWindowHost {
             }
         } finally {
             NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
+        if (this.primaryWin != (nint)0 && this.pendingDocuments.Count > 0) {
+            for (int i = 0; i < this.pendingDocuments.Count; i++) {
+                this.events.Add(NativeEvent.FileDropOf(this.pendingDocuments[i], this.primaryWin));
+            }
+            this.pendingDocuments.Clear();
         }
         return this.events;
     }

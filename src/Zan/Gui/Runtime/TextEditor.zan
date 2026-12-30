@@ -150,7 +150,7 @@ internal static class TextEditor {
             || k == NodeKind.Tabs || k == NodeKind.Segmented || k == NodeKind.RadioGroup
             || k == NodeKind.Steps || k == NodeKind.ButtonGroup || k == NodeKind.Carousel
             || k == NodeKind.List || k == NodeKind.Table || k == NodeKind.Tree
-            || k == NodeKind.Collapse || k == NodeKind.Rating || k == NodeKind.Pagination
+            || k == NodeKind.Collapse || k == NodeKind.Rating || k == NodeKind.Pagination || k == NodeKind.Popover
             || k == NodeKind.Wizard || k == NodeKind.DatePicker || k == NodeKind.DateRangePicker || k == NodeKind.TimePicker
             || k == NodeKind.ColorPicker || k == NodeKind.Cascader || k == NodeKind.AutoComplete || k == NodeKind.TreeSelect || k == NodeKind.TagInput || k == NodeKind.CommandPalette;
     }
@@ -169,13 +169,18 @@ internal static class TextEditor {
         List<int> focusables = new List<int>();
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal != null) {
-            if (modal.Kind == LayerKind.Prompt) {
-                w.FocusedSlot = Layer.SlotBase + modal.Id * 4 + 3;
-                w.SyncAndPublish();
-                return;
+            int start = Layer.SlotBase + modal.Id * 4;
+            if (modal.Kind == LayerKind.Prompt) { focusables.Add(start + 3); }
+            if (modal.Kind == LayerKind.Confirm || modal.Kind == LayerKind.Prompt) {
+                focusables.Add(start + 2);
+                focusables.Add(start + 1);
+            } else if (modal.Kind == LayerKind.Alert || (modal.Kind == LayerKind.Drawer && modal.Content == null)) {
+                focusables.Add(start + 1);
+            } else {
+                TextEditor.CollectSubtreeFocusables(modal.Content, focusables);
             }
-            if (modal.Content == null) { return; }
-            TextEditor.CollectSubtreeFocusables(modal.Content, focusables);
+        } else if (w.PanelSlot >= 0) {
+            TextEditor.CollectSubtreeFocusables(w.ResolveSlot(w.PanelSlot), focusables);
         } else {
             for (int i = 0; i < w.Slots.Length; i = i + 1) {
                 Node? n = w.Slots[i];
@@ -205,7 +210,19 @@ internal static class TextEditor {
         TextEditor.ApplyFocusTransition(w, targetSlot);
         if (w.Closed) { return; }
         Node? target = w.ResolveSlot(targetSlot);
-        if (target != null) { target.PointerFocused = false; }
+        if (target != null) {
+            target.PointerFocused = false;
+            Node? panel = w.ResolveSlot(w.PanelSlot);
+            if (modal == null && panel != null && panel.ScrollMaxY > 0) {
+                int scale = w.EffectiveScale();
+                BoxInsets edges = BoxInsets.Resolve(panel, scale);
+                int top = panel.Y + edges.PanelHeader(panel, scale);
+                int bottom = panel.Y + panel.H;
+                if (target.Y < top) { panel.ScrollY = panel.ScrollY - (top - target.Y); }
+                else if (target.Y + target.H > bottom) { panel.ScrollY = panel.ScrollY + target.Y + target.H - bottom; }
+                panel.ClampScroll(scale);
+            }
+        }
         if (target != null && (target.Kind == NodeKind.Input || target.Kind == NodeKind.Password || target.Kind == NodeKind.Textarea)) {
             target.SelAnchor = 0;
             target.CaretPos = target.Text != null ? target.Text.Length : 0;
@@ -667,10 +684,11 @@ internal static class TextEditor {
         string pe = preedit != null ? preedit : "";
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal != null && !LayerManager.LayerOwnsFocus(modal, w.FocusedSlot)) { return; }
+        if (modal == null && w.PanelSlot >= 0 && !LayerManager.SubtreeContainsSlot(w.ResolveSlot(w.PanelSlot), w.FocusedSlot)) { return; }
         if (w.FocusedSlot >= Layer.SlotBase) {
             int id = (w.FocusedSlot - Layer.SlotBase) / 4;
             LayerEntry? le = w.FindLayerById(id);
-            if (le != null && le.Kind == LayerKind.Prompt) {
+            if (le != null && le.Kind == LayerKind.Prompt && (w.FocusedSlot - Layer.SlotBase) % 4 == 3) {
                 le.ImePreedit = pe;
                 w.SyncAndPublish();
             }
@@ -686,7 +704,48 @@ internal static class TextEditor {
 
     public static void HandleKeyDown(Window w, int keyCode, int modifiers) {
         if (w.Closed) { return; }
-        Action? scHandler = w.Shortcuts.Match(keyCode, modifiers);
+        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        Node? panel = modal == null ? w.ResolveSlot(w.PanelSlot) : null;
+        Node? focused = w.ResolveSlot(w.FocusedSlot);
+        if (keyCode == NativeEvent.KeyEsc && focused != null && focused.Expanded
+            && InteractionRouter.IsCollapsiblePopup(focused.Kind) && focused.Kind != NodeKind.CommandPalette
+            && (modal == null || LayerManager.LayerOwnsFocus(modal, w.FocusedSlot))) {
+            InteractionRouter.CollapseAllSelects(w, -1);
+            w.SyncAndPublish();
+            return;
+        }
+        if (keyCode == NativeEvent.KeyEsc && modal != null) {
+            if (modal.Kind != LayerKind.Loading || modal.ShadeClose) {
+                InteractionRouter.HandleClickSlot(w, Layer.SlotBase + modal.Id * 4);
+            }
+            return;
+        }
+        if (keyCode == NativeEvent.KeyEsc && panel != null) {
+            if (!panel.Disabled) { InteractionRouter.HandleBackdropDismiss(w, panel.SlotId); }
+            return;
+        }
+        if (modal != null && modifiers == 0) {
+            int start = Layer.SlotBase + modal.Id * 4;
+            Node? body = modal.BodyScroll;
+            if (body != null && body.ScrollMaxY > 0) {
+                int delta = 0;
+                if (keyCode == NativeEvent.KeyPageDown) { delta = -body.H; }
+                if (keyCode == NativeEvent.KeyPageUp) { delta = body.H; }
+                if (keyCode == NativeEvent.KeyHome) { delta = body.ScrollMaxY; }
+                if (keyCode == NativeEvent.KeyEnd) { delta = -body.ScrollMaxY; }
+                if (delta != 0) { w.HandleScrollList(body.SlotId, delta); return; }
+            }
+            bool pair = modal.Kind == LayerKind.Confirm || modal.Kind == LayerKind.Prompt;
+            if (keyCode == NativeEvent.KeyEnter || keyCode == NativeEvent.KeySpace) {
+                if (pair && w.FocusedSlot == start + 2) { InteractionRouter.HandleClickSlot(w, start + 2); return; }
+                if ((pair || modal.Kind == LayerKind.Alert || (modal.Kind == LayerKind.Drawer && modal.Content == null))
+                    && (w.FocusedSlot == start + 1 || (keyCode == NativeEvent.KeyEnter && w.FocusedSlot < 0))) {
+                    InteractionRouter.HandleClickSlot(w, start + 1);
+                    return;
+                }
+            }
+        }
+        Action? scHandler = modal == null && panel == null ? w.Shortcuts.Match(keyCode, modifiers) : null;
         if (scHandler != null) {
             try { scHandler(); }
             catch (Exception ex) { w.NotifyError(ex); }
@@ -729,14 +788,14 @@ internal static class TextEditor {
             TextEditor.FocusNextInput(w, shift);
             return;
         }
-        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        if (panel != null && !LayerManager.SubtreeContainsSlot(panel, w.FocusedSlot)) { return; }
         if (modal != null && !LayerManager.LayerOwnsFocus(modal, w.FocusedSlot)) {
             return;
         }
         if (w.FocusedSlot >= Layer.SlotBase) {
             int id = (w.FocusedSlot - Layer.SlotBase) / 4;
             LayerEntry? le = w.FindLayerById(id);
-            if (le == null || le.Kind != LayerKind.Prompt) { return; }
+            if (le == null || le.Kind != LayerKind.Prompt || (w.FocusedSlot - Layer.SlotBase) % 4 != 3) { return; }
             if (cmdCtrl) {
                 if (keyCode == 67) { PlatformHost.SetClipboardText(le.InputText); return; }
                 if (keyCode == 88) { PlatformHost.SetClipboardText(le.InputText); le.InputText = ""; w.SyncAndPublish(); return; }
@@ -1158,10 +1217,11 @@ internal static class TextEditor {
         if (w.Closed || text == null || text == "") { return; }
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal != null && !LayerManager.LayerOwnsFocus(modal, w.FocusedSlot)) { return; }
+        if (modal == null && w.PanelSlot >= 0 && !LayerManager.SubtreeContainsSlot(w.ResolveSlot(w.PanelSlot), w.FocusedSlot)) { return; }
         if (w.FocusedSlot >= Layer.SlotBase) {
             int id = (w.FocusedSlot - Layer.SlotBase) / 4;
             LayerEntry? le = w.FindLayerById(id);
-            if (le != null && le.Kind == LayerKind.Prompt) {
+            if (le != null && le.Kind == LayerKind.Prompt && (w.FocusedSlot - Layer.SlotBase) % 4 == 3) {
                 le.ImePreedit = "";
                 le.InputText = le.InputText + text;
                 w.SyncAndPublish();

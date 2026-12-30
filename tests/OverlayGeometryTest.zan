@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Overlay;
+
+namespace Zan.Gui.Tests;
+
+internal static class OverlayGeometryTest {
+    private static bool InBounds(HitRegion hit, int width, int height) {
+        return hit.W > 0 && hit.H > 0 && hit.X >= 0 && hit.Y >= 0
+            && hit.X + hit.W <= width && hit.Y + hit.H <= height;
+    }
+
+    private static LayerKind KindForSlot(Window win, int slot) {
+        if (slot < Layer.SlotBase) { return LayerKind.Alert; }
+        int id = (slot - Layer.SlotBase) / 4;
+        for (int i = 0; i < win.ActiveLayers.Count; i = i + 1) {
+            if (win.ActiveLayers[i].Id == id) { return win.ActiveLayers[i].Kind; }
+        }
+        return LayerKind.Alert;
+    }
+
+    private static bool CheckFrame(Window win, int width, int height, int scale, bool expectTooltip) {
+        FramePacket pkt = new FramePacket(width * scale / 100, height * scale / 100, scale, win.Theme);
+        pkt.TopInsetPx = win.Theme.TitleBarH * scale / 100;
+        Layer.EmitAll(win, win.ActiveLayers, new PaintContext(pkt.Cmds), pkt.Hits, pkt, win.Theme, scale, -1);
+        int clickCount = 0;
+        int tooltipCount = 0;
+        List<HitRegion> notifyHits = new List<HitRegion>();
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind == HitKind.Tooltip) {
+                if (!InBounds(hit, pkt.WidthPx, pkt.HeightPx)) { return false; }
+                tooltipCount = tooltipCount + 1;
+                continue;
+            }
+            if (hit.Kind != HitKind.Click && hit.Kind != HitKind.Blocker && hit.Kind != HitKind.ModalBackdrop) { continue; }
+            if (!InBounds(hit, pkt.WidthPx, pkt.HeightPx)) { return false; }
+            clickCount = clickCount + 1;
+            if (KindForSlot(win, hit.SlotId) == LayerKind.Notify && (hit.SlotId - Layer.SlotBase) % 4 == 0) {
+                notifyHits.Add(hit);
+            }
+        }
+        for (int i = 0; i < notifyHits.Count; i = i + 1) {
+            HitRegion a = notifyHits[i];
+            for (int j = i + 1; j < notifyHits.Count; j = j + 1) {
+                HitRegion b = notifyHits[j];
+                bool overlap = a.X < b.X + b.W && b.X < a.X + a.W && a.Y < b.Y + b.H && b.Y < a.Y + a.H;
+                if (overlap) { return false; }
+            }
+        }
+        return clickCount >= 5 && (!expectTooltip || tooltipCount > 0);
+    }
+
+    private static bool Messages(string key, int width, int scale) {
+        Theme? theme = BuiltinThemes.Resolve(key);
+        if (theme == null) { return false; }
+        Window win = new Window();
+        win.Theme = theme;
+        Layer.Msg(win, "操作已完成，请检查导出的中文文件和 emoji ✅ 是否完整显示", 3000, "查看", () => { });
+        Layer.Toast(win, "这是一条需要在窄窗口中安全折行的长提示，末尾内容可以通过悬停查看完整文本，包含更多说明文字来验证三行上限和完整提示");
+        Layer.Notify(win, "同步完成通知标题很长", "通知正文在窄窗口里应当折行，连续通知需要保持间距并且不能越过视口，较长的附加说明会被截断并可悬停查看");
+        Layer.Notify(win, "第二条通知", "第二条通知用于验证堆叠");
+        Layer.Tips(win, width * scale / 100 - 2, win.Theme.TitleBarH * scale / 100 + 2,
+            "靠近标题栏和右边界的气泡必须自动翻转并钳制在窗口内，长内容需要保留可查看的完整提示");
+        bool ok = OverlayGeometryTest.CheckFrame(win, width, 320, scale, width <= 260);
+        win.ActiveLayers.Clear();
+        return ok;
+    }
+
+    private static bool Dialogs(string key, int scale) {
+        Theme? theme = BuiltinThemes.Resolve(key);
+        if (theme == null) { return false; }
+        Window win = new Window();
+        win.Theme = theme;
+        int confirmId = Layer.Confirm(win, "删除记录", "正文较长时保持统一边距，并在有限高度内提供滚动正文",
+            () => { }, () => { }, "删除", "返回");
+        Layer.Drawer(win, "详情", "抽屉正文", "right");
+        FramePacket pkt = new FramePacket(520 * scale / 100, 360 * scale / 100, scale, win.Theme);
+        pkt.TopInsetPx = win.Theme.TitleBarH * scale / 100;
+        Layer.EmitAll(win, win.ActiveLayers, new PaintContext(pkt.Cmds), pkt.Hits, pkt, win.Theme, scale, -1);
+        int actions = 0;
+        for (int i = 0; i < pkt.Hits.Count; i = i + 1) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind == HitKind.Click && hit.SlotId >= Layer.SlotBase
+                && (hit.SlotId - Layer.SlotBase) / 4 == confirmId
+                && ((hit.SlotId - Layer.SlotBase) % 4 == 1 || (hit.SlotId - Layer.SlotBase) % 4 == 2)) {
+                actions = actions + 1;
+            }
+            if ((hit.Kind == HitKind.Click || hit.Kind == HitKind.Blocker || hit.Kind == HitKind.ModalBackdrop)
+                && !OverlayGeometryTest.InBounds(hit, pkt.WidthPx, pkt.HeightPx)) { return false; }
+        }
+        win.ActiveLayers.Clear();
+        return actions == 2;
+    }
+
+    public static bool Run() {
+        string[] themes = new string[] { "porcelain", "obsidian" };
+        int[] scales = new int[] { 100, 125, 150, 200 };
+        int[] widths = new int[] { 260, 520 };
+        for (int ti = 0; ti < themes.Length; ti = ti + 1) {
+            for (int si = 0; si < scales.Length; si = si + 1) {
+                for (int wi = 0; wi < widths.Length; wi = wi + 1) {
+                    if (!OverlayGeometryTest.Messages(themes[ti], widths[wi], scales[si])) {
+                        Console.WriteLine("FAIL: overlay message geometry " + themes[ti] + " scale=" + scales[si].ToString() + " width=" + widths[wi].ToString());
+                        return false;
+                    }
+                }
+                if (!OverlayGeometryTest.Dialogs(themes[ti], scales[si])) {
+                    Console.WriteLine("FAIL: overlay dialog geometry " + themes[ti] + " scale=" + scales[si].ToString());
+                    return false;
+                }
+            }
+        }
+        Console.WriteLine("PASS: overlay geometry, stacking, bounds and tooltip truncation");
+        return true;
+    }
+}

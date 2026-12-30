@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 using Zan.Gui.Render;
 using Zan.Gui.Widgets;
 
@@ -23,7 +24,7 @@ public static class Layer {
                 dialogCount = dialogCount + 1;
             }
         }
-        int cascade = (dialogCount % 6) * 28;
+        int cascade = (dialogCount % 6) * 24 * win.EffectiveScale() / 100;
         entry.OffsetX = cascade;
         entry.OffsetY = cascade;
         win.AddLayerEntry(entry);
@@ -38,13 +39,15 @@ public static class Layer {
         return Layer.Push(win, e);
     }
 
-    public static int Confirm(Window win, string title, string text, Action? onYes, Action? onCancel) {
+    public static int Confirm(Window win, string title, string text, Action? onYes, Action? onCancel, string confirmText = "", string cancelText = "") {
         LayerEntry e = new LayerEntry();
         e.Kind = LayerKind.Confirm;
-        e.Title = title != "" ? title : "确认";
+        e.Title = title != "" ? title : win.Locale.Confirm;
         e.Text = text;
         e.OnYes = onYes;
         e.OnCancel = onCancel;
+        e.ConfirmText = confirmText;
+        e.CancelText = cancelText;
         return Layer.Push(win, e);
     }
 
@@ -251,6 +254,27 @@ public static class Layer {
         ctx.BorderRoundRect(x, y, w, h, rad, th.ContainerBorder());
     }
 
+    private static int MeasureLines(PaintContext ctx, List<string> lines, int font, bool bold) {
+        int width = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            int measured = ctx.MeasureText(lines[i], font, bold);
+            if (measured > width) { width = measured; }
+        }
+        return width;
+    }
+
+    private static List<string> LimitedLines(string text, int maxWidth, int font, bool bold, int maxLines, out bool truncated) {
+        List<string> lines = TextLayout.WrapLines(text, maxWidth, font, bold);
+        if (lines.Count == 0) { lines.Add(""); }
+        truncated = lines.Count > maxLines;
+        if (truncated) {
+            while (lines.Count > maxLines) { lines.RemoveAt(lines.Count - 1); }
+            int tail = maxLines - 1;
+            lines[tail] = TypographyWidget.Ellipsize(lines[tail] + "…", maxWidth, font, bold);
+        }
+        return lines;
+    }
+
     internal static void EmitAll(
         Window win,
         List<LayerEntry> entries,
@@ -269,6 +293,7 @@ public static class Layer {
         int topBase = topInset + 10 * s / 100;
         int topMsgY = topBase;
         int topRightY = topBase;
+        int msgBottom = topBase;
         int botToastY = pkt.HeightPx - 56 * s / 100;
 
         for (int i = 0; i < entries.Count; i = i + 1) {
@@ -310,6 +335,7 @@ public static class Layer {
                 int radius = 18 * s / 100;
                 int h = 36 * s / 100;
                 if (lines.Count > 1) { h += (lines.Count - 1) * lineH; }
+                if (pkt.WidthPx < 600 * s / 100 && topMsgY < topRightY) { topMsgY = topRightY; }
                 int x = (pkt.WidthPx - w) / 2;
                 Layer.EmitPanel(overlayCtx, x, topMsgY, w, h, radius, th, s, 4);
                 int lineY = topMsgY + (h - lines.Count * lineH) / 2;
@@ -323,37 +349,121 @@ public static class Layer {
                     overlayCtx.DrawText(ax, topMsgY, actionW, h, e.Title, th.Accent, font, true, true);
                     FramePacket.AddHitTo(overlayHits, HitKind.Click, ax, topMsgY, actionW, h, baseSlot + 1, -1, false);
                 }
-                topMsgY = topMsgY + h + 8 * s / 100;
+                msgBottom = topMsgY + h + 8 * s / 100;
+                topMsgY = msgBottom;
             } else if (e.Kind == LayerKind.Toast) {
-                int w = 280 * s / 100;
-                int h = 36 * s / 100;
+                int font = 13 * s / 100;
+                int edge = 8 * s / 100;
+                int pad = 12 * s / 100;
+                int maxW = pkt.WidthPx - edge * 2;
+                int cap = 360 * s / 100;
+                if (maxW > cap) { maxW = cap; }
+                if (maxW < 32 * s / 100) { continue; }
+                int textW = maxW - pad * 2;
+                if (textW < font * 2) { textW = font * 2; }
+                bool truncated = false;
+                List<string> lines = Layer.LimitedLines(e.Text, textW, font, false, 3, out truncated);
+                int lineH = font + 7 * s / 100;
+                int measuredW = Layer.MeasureLines(overlayCtx, lines, font, false);
+                if (measuredW < 96 * s / 100) { measuredW = 96 * s / 100; }
+                int w = measuredW + pad * 2;
+                if (w > maxW) { w = maxW; }
+                int h = lines.Count * lineH + pad * 2;
+                int minH = 36 * s / 100;
+                if (h < minH) { h = minH; }
+                int y = botToastY;
+                if (y + h > pkt.HeightPx - edge) { y = pkt.HeightPx - edge - h; }
+                if (y < topInset + edge) { break; }
                 int x = (pkt.WidthPx - w) / 2;
-                Layer.EmitPanel(overlayCtx, x, botToastY, w, h, h / 2, th, s, 4);
-                overlayCtx.DrawText(x + 14 * s / 100, botToastY, w - 28 * s / 100, h, e.Text, th.Text, 13 * s / 100, true, true);
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, botToastY, w, h, baseSlot, -1, false);
-                botToastY = botToastY - h - 8 * s / 100;
-            } else if (e.Kind == LayerKind.Notify) {
-                int w = 280 * s / 100;
-                int h = 68 * s / 100;
-                int x = pkt.WidthPx - w - 16 * s / 100;
-                Layer.EmitPanel(overlayCtx, x, topRightY, w, h, rad, th, s, 6);
-                overlayCtx.FillRoundRect(x + 1, topRightY + 10 * s / 100, 3 * s / 100, h - 20 * s / 100, 2, th.Accent);
-                overlayCtx.DrawText(x + 14 * s / 100, topRightY + 8 * s / 100, w - 28 * s / 100, 22 * s / 100, e.Title, th.Text, 13 * s / 100, true, false);
-                overlayCtx.DrawText(x + 14 * s / 100, topRightY + 32 * s / 100, w - 28 * s / 100, 28 * s / 100, e.Text, th.Muted, 12 * s / 100, false, false);
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, topRightY, w, h, baseSlot, -1, false);
-                topRightY = topRightY + h + 10 * s / 100;
-            } else if (e.Kind == LayerKind.Tips) {
-                int w = 220 * s / 100;
-                int h = 34 * s / 100;
-                int x = e.AnchorX + 10 * s / 100;
-                int y = e.AnchorY - h - 6 * s / 100;
-                if (x + w > pkt.WidthPx - 8) { x = pkt.WidthPx - w - 8; }
-                int minTipsY = topInset + 4 * s / 100;
-                if (y < minTipsY) { y = e.AnchorY + 18 * s / 100; }
-                if (y < minTipsY) { y = minTipsY; }
-                Layer.EmitPanel(overlayCtx, x, y, w, h, 8 * s / 100, th, s, 4);
-                overlayCtx.DrawText(x + 10 * s / 100, y, w - 20 * s / 100, h, e.Text, th.Text, 12 * s / 100, false, true);
+                Layer.EmitPanel(overlayCtx, x, y, w, h, h / 2, th, s, 4);
+                int textY = y + (h - lines.Count * lineH) / 2;
+                for (int li = 0; li < lines.Count; li = li + 1) {
+                    overlayCtx.DrawText(x + pad, textY + li * lineH, w - pad * 2, lineH, lines[li], th.Text, font, true, true);
+                }
                 FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
+                if (truncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, e.Text); }
+                botToastY = y - 8 * s / 100;
+            } else if (e.Kind == LayerKind.Notify) {
+                int edge = 8 * s / 100;
+                int pad = 14 * s / 100;
+                int titleFont = 13 * s / 100;
+                int bodyFont = 12 * s / 100;
+                int maxW = pkt.WidthPx - edge * 2;
+                int cap = 360 * s / 100;
+                if (maxW > cap) { maxW = cap; }
+                int contentW = maxW - pad * 2 - 4 * s / 100;
+                if (contentW < bodyFont * 2) { contentW = bodyFont * 2; }
+                bool bodyTruncated = false;
+                List<string> bodyLines = Layer.LimitedLines(e.Text, contentW, bodyFont, false, 3, out bodyTruncated);
+                string title = e.Title;
+                int titleW = title != "" ? overlayCtx.MeasureText(title, titleFont, true) : 0;
+                bool titleTruncated = titleW > contentW;
+                if (titleTruncated) { title = TypographyWidget.Ellipsize(title, contentW, titleFont, true); }
+                if (titleW > contentW) { titleW = contentW; }
+                int bodyW = Layer.MeasureLines(overlayCtx, bodyLines, bodyFont, false);
+                if (bodyW > contentW) { bodyW = contentW; }
+                int measuredW = titleW > bodyW ? titleW : bodyW;
+                if (measuredW < 160 * s / 100) { measuredW = 160 * s / 100; }
+                int w = measuredW + pad * 2 + 4 * s / 100;
+                if (w > maxW) { w = maxW; }
+                int lineH = bodyFont + 7 * s / 100;
+                int titleH = title != "" ? 20 * s / 100 : 0;
+                int titleGap = titleH > 0 ? 4 * s / 100 : 0;
+                int h = pad + titleH + titleGap + bodyLines.Count * lineH + pad;
+                int minH = 56 * s / 100;
+                if (h < minH) { h = minH; }
+                if (pkt.WidthPx < 600 * s / 100 && topRightY < msgBottom) { topRightY = msgBottom; }
+                int y = topRightY;
+                if (y + h > pkt.HeightPx - edge) { continue; }
+                int x = pkt.WidthPx - w - edge;
+                Layer.EmitPanel(overlayCtx, x, y, w, h, rad, th, s, 6);
+                overlayCtx.FillRoundRect(x + 1, y + 10 * s / 100, 3 * s / 100, h - 20 * s / 100, 2, th.Accent);
+                int cursorY = y + pad;
+                if (title != "") {
+                    overlayCtx.DrawText(x + pad + 4 * s / 100, cursorY, w - pad * 2 - 4 * s / 100, titleH, title, th.Text, titleFont, true, false);
+                    cursorY = cursorY + titleH + titleGap;
+                }
+                for (int li = 0; li < bodyLines.Count; li = li + 1) {
+                    overlayCtx.DrawText(x + pad + 4 * s / 100, cursorY + li * lineH, w - pad * 2 - 4 * s / 100, lineH, bodyLines[li], th.Muted, bodyFont, false, false);
+                }
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
+                if (titleTruncated || bodyTruncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, (e.Title != "" ? e.Title + "  " : "") + e.Text); }
+                topRightY = y + h + 10 * s / 100;
+            } else if (e.Kind == LayerKind.Tips) {
+                int font = 12 * s / 100;
+                int pad = 10 * s / 100;
+                int edge = 8 * s / 100;
+                int maxW = pkt.WidthPx - edge * 2;
+                int cap = 280 * s / 100;
+                if (maxW > cap) { maxW = cap; }
+                int textW = maxW - pad * 2;
+                if (textW < font * 2) { textW = font * 2; }
+                bool truncated = false;
+                List<string> lines = Layer.LimitedLines(e.Text, textW, font, false, 3, out truncated);
+                int lineH = font + 6 * s / 100;
+                int measuredW = Layer.MeasureLines(overlayCtx, lines, font, false);
+                if (measuredW < 72 * s / 100) { measuredW = 72 * s / 100; }
+                int w = measuredW + pad * 2;
+                if (w > maxW) { w = maxW; }
+                int h = lines.Count * lineH + pad * 2;
+                int minH = 34 * s / 100;
+                if (h < minH) { h = minH; }
+                int gap = 6 * s / 100;
+                int x = ControlMetrics.PopupX(e.AnchorX + 10 * s / 100, w, pkt.WidthPx, s);
+                int y = e.AnchorY - h - gap;
+                int minY = topInset + edge;
+                int maxY = pkt.HeightPx - edge - h;
+                if (y < minY) { y = e.AnchorY + 18 * s / 100; }
+                if (y > maxY) { y = maxY; }
+                if (y < minY) { y = minY; }
+                if (y + h > pkt.HeightPx || h <= 0) { continue; }
+                Layer.EmitPanel(overlayCtx, x, y, w, h, 8 * s / 100, th, s, 4);
+                int textY = y + (h - lines.Count * lineH) / 2;
+                for (int li = 0; li < lines.Count; li = li + 1) {
+                    overlayCtx.DrawText(x + pad, textY + li * lineH, w - pad * 2, lineH, lines[li], th.Text, font, false, true);
+                }
+                FramePacket.AddHitTo(overlayHits, HitKind.Click, x, y, w, h, baseSlot, -1, false);
+                if (truncated) { FramePacket.AddTooltipTo(overlayHits, x, y, w, h, e.Text); }
             } else if (e.Kind == LayerKind.ContextMenu) {
                 int menuW = 176 * s / 100;
                 int itemH = 30 * s / 100;
@@ -386,169 +496,184 @@ public static class Layer {
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, x, y, w, h, baseSlot, e.Id, false);
                 overlayCtx.Spinner(x + 28 * s / 100, y + h / 2, 10 * s / 100, 2 * s / 100, th.Accent);
                 overlayCtx.DrawText(x + 48 * s / 100, y, w - 58 * s / 100, h, e.Text, th.Text, 13 * s / 100, true, false);
-            } else if (e.Kind == LayerKind.Drawer) {
-                overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdropStrong);
-                FramePacket.AddHitTo(overlayHits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
-                int dx = 0; int dy = topInset; int dw = pkt.WidthPx; int dh = bodyH;
-                if (e.Side == "top" || e.Side == "bottom") {
-                    dh = (e.Height > 0 ? e.Height : 280) * s / 100;
-                    if (dh > bodyH - 40 * s / 100) { dh = bodyH - 40 * s / 100; }
-                    dy = e.Side == "top" ? topInset : (pkt.HeightPx - dh);
-                    overlayCtx.SetPanelSlide(panel, 0);
-                } else {
-                    dw = (e.Width > 0 ? e.Width : 320) * s / 100;
-                    if (dw > pkt.WidthPx - 40 * s / 100) { dw = pkt.WidthPx - 40 * s / 100; }
-                    dx = e.Side == "left" ? 0 : (pkt.WidthPx - dw);
-                    overlayCtx.SetPanelSlide(panel, dx == 0 ? -dw : dw);
-                }
-                Layer.EmitPanel(overlayCtx, dx, dy, dw, dh, 0, th, s, 10);
-                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, dx, dy, dw, dh, baseSlot, e.Id, false);
-                int pad = 18 * s / 100;
-                overlayCtx.DrawText(dx + pad, dy + pad, dw - pad * 2, 28 * s / 100, e.Title, th.Text, 16 * s / 100, true, false);
-                overlayCtx.FillRect(dx + pad, dy + pad + 34 * s / 100, dw - pad * 2, 1, th.ContainerBorder());
-                int btnW = 84 * s / 100;
-                int btnH = 34 * s / 100;
-                int bx = dx + dw - pad - btnW;
-                int by = dy + dh - pad - btnH;
-                Node? content = e.Content;
-                if (content != null) {
-                    int cTop = dy + pad + 42 * s / 100;
-                    int cH = by - cTop - 10 * s / 100;
-                    if (cH < 40) { cH = 40; }
-                    content.Layout(dx + pad, cTop, dw - pad * 2, cH, s);
-                    List<DrawCmd> popCmds = new List<DrawCmd>();
-                    List<HitRegion> popHits = new List<HitRegion>();
-                    PaintContext popCtx = new PaintContext(popCmds);
-                    int nativeBefore = pkt.NativeChildren.Count;
-                    WidgetPainter.EmitNode(content, overlayCtx, overlayHits, popCtx, popHits, pkt, th, s, focusedSlot);
-                    int nativeCut = overlayHits.Count;
-                    overlayCtx.MergeFrom(popCmds);
-                    for (int pi = 0; pi < popHits.Count; pi = pi + 1) { overlayHits.Add(popHits[pi]); }
-                    for (int ni = nativeBefore; ni < pkt.NativeChildren.Count; ni = ni + 1) {
-                        NativeChildRect nr = pkt.NativeChildren[ni];
-                        nr.OverlayCutoff = nativeCut;
-                        pkt.NativeChildren[ni] = nr;
-                    }
-                } else {
-                    List<string> lines = TextLayout.WrapLines(e.Text, dw - pad * 2, 13 * s / 100, false);
-                    for (int l = 0; l < lines.Count; l = l + 1) {
-                        overlayCtx.DrawText(dx + pad, dy + pad + 48 * s / 100 + l * 22 * s / 100, dw - pad * 2, 22 * s / 100, lines[l], th.Muted, 13 * s / 100, false, false);
-                    }
-                }
-                overlayCtx.FillInteractiveRoundRect(bx, by, btnW, btnH, rad / 2, th.Accent, th.AccentHover, th.AccentActive, th.TransitionMs, baseSlot + 1, -1, 11, true);
-                overlayCtx.DrawText(bx, by, btnW, btnH, "关闭", th.AccentText, 13 * s / 100, true, true);
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, bx, by, btnW, btnH, baseSlot + 1, -1, false);
             } else if (e.Kind == LayerKind.SkinDrawer) {
                 EmitSkinDrawer(win, e, overlayCtx, overlayHits, pkt, th, s, topInset, bodyH, baseSlot, panel);
             } else {
-                // Alert / Confirm / Prompt / Window（支持标题栏自由拖动、最大化/还原、自定义 Node 托管、多实例级联错位与防鼠标穿透）
-                if (e.Shade) {
-                    overlayCtx.FillRect(0, topInset, pkt.WidthPx, bodyH, th.OverlayBackdrop);
-                    FramePacket.AddHitTo(overlayHits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
-                }
-                int w = (e.Width > 0 ? e.Width : 360) * s / 100;
-                if (w > pkt.WidthPx - 40 * s / 100) { w = pkt.WidthPx - 40 * s / 100; }
-                int defH = e.Height > 0 ? e.Height : (e.Kind == LayerKind.Prompt ? 186 : 168);
-                int h = defH * s / 100;
-                if (h > bodyH - 24 * s / 100) { h = bodyH - 24 * s / 100; }
-                int x = (pkt.WidthPx - w) / 2 + e.OffsetX;
-                int y = topInset + (bodyH - h) / 2 + e.OffsetY;
-                int minDialogY = topInset + 8;
-                if (x < 8) { x = 8; }
-                if (y < minDialogY) { y = minDialogY; }
-                if (x + w > pkt.WidthPx - 8) { x = pkt.WidthPx - w - 8; }
-                if (y + h > pkt.HeightPx - 8) { y = pkt.HeightPx - h - 8; }
-                if (e.Kind == LayerKind.Window && e.Maximized) {
-                    x = 0; y = topInset; w = pkt.WidthPx; h = bodyH;
-                }
-
-                int panelRad = (e.Kind == LayerKind.Window && e.Maximized) ? 0 : (rad + 2 * s / 100);
-                Layer.EmitPanel(overlayCtx, x, y, w, h, panelRad, th, s, 8);
-                FramePacket.AddHitTo(overlayHits, HitKind.Blocker, x, y, w, h, baseSlot, e.Id, false);
-                int pad = 16 * s / 100;
-                int titleH = 38 * s / 100;
-                int closeSz = 24 * s / 100;
-                int closeX = x + w - pad - closeSz;
-                int closeY = y + (titleH - closeSz) / 2;
-                int rightBtnsW = closeSz + 6 * s / 100;
-
-                overlayCtx.FillRect(x + 2, y + titleH, w - 4, 1, th.ContainerBorder());
-                if (e.Kind == LayerKind.Window) {
-                    int maxX = closeX - closeSz - 4 * s / 100;
-                    rightBtnsW = rightBtnsW + closeSz + 4 * s / 100;
-                    overlayCtx.FillInteractiveRoundRect(maxX, closeY, closeSz, closeSz, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, baseSlot + 2, 98);
-                    int mIcon = 10 * s / 100;
-                    overlayCtx.BorderRoundRect(maxX + (closeSz - mIcon) / 2, closeY + (closeSz - mIcon) / 2, mIcon, mIcon, 2 * s / 100, th.Muted);
-                    FramePacket.AddHitTo(overlayHits, HitKind.Click, maxX, closeY, closeSz, closeSz, baseSlot + 2, 98, false);
-                }
-                overlayCtx.DrawText(x + pad, y, w - pad * 2 - rightBtnsW, titleH, e.Title, th.Text, 14 * s / 100, true, false);
-                if (e.Draggable && !e.Maximized) {
-                    FramePacket.AddHitTo(overlayHits, HitKind.LayerDrag, x, y, w - rightBtnsW - pad, titleH, baseSlot, e.Id, false);
-                }
-                overlayCtx.FillInteractiveRoundRect(closeX, closeY, closeSz, closeSz, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, baseSlot, 99);
-                int xIcon = 10 * s / 100;
-                overlayCtx.DrawPath(closeX + (closeSz - xIcon) / 2, closeY + (closeSz - xIcon) / 2, xIcon, xIcon, "close", th.Muted, false, 2 * s / 100);
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, closeX, closeY, closeSz, closeSz, baseSlot, 99, false);
-
-                int btnH = 34 * s / 100;
-                if (e.Kind == LayerKind.Prompt) {
-                    int inY = y + titleH + 16 * s / 100;
-                    int inH = 36 * s / 100;
-                    bool foc = focusedSlot == baseSlot + 3;
-                    string dispText = e.ImePreedit != "" ? (e.InputText + e.ImePreedit) : e.InputText;
-                    overlayCtx.FillRoundRect(x + pad, inY, w - pad * 2, inH, 8 * s / 100, th.InputBg);
-                    overlayCtx.BorderRoundRect(x + pad, inY, w - pad * 2, inH, 8 * s / 100, foc ? th.Accent : th.ControlBorder());
-                    overlayCtx.DrawText(x + pad + 10 * s / 100, inY, w - pad * 2 - 20 * s / 100, inH, dispText, th.Text, 13 * s / 100, false, false);
-                    if (foc) {
-                        overlayCtx.Caret(x + pad + 10 * s / 100, inY, w - pad * 2 - 20 * s / 100, inH, th.Accent, 13 * s / 100, dispText);
-                    }
-                    FramePacket.AddHitTo(overlayHits, HitKind.Input, x + pad, inY, w - pad * 2, inH, baseSlot + 3, -1, false);
-                } else if (e.Content != null) {
-                    Node content = e.Content!;
-                    int cTop = y + titleH + 10 * s / 100;
-                    // 自定义模态窗自带操作区，不再挤出第二个关闭按钮。
-                    int cH = e.Kind == LayerKind.Window && e.Shade ? y + h - pad - cTop
-                        : h - titleH - pad * 2 - btnH - 12 * s / 100;
-                    if (cH < 40) { cH = 40; }
-                    content.Layout(x + pad, cTop, w - pad * 2, cH, s);
-                    List<DrawCmd> popCmds = new List<DrawCmd>();
-                    List<HitRegion> popHits = new List<HitRegion>();
-                    PaintContext popCtx = new PaintContext(popCmds);
-                    int nativeBefore = pkt.NativeChildren.Count;
-                    WidgetPainter.EmitNode(content, overlayCtx, overlayHits, popCtx, popHits, pkt, th, s, focusedSlot);
-                    int nativeCut = overlayHits.Count;
-                    overlayCtx.MergeFrom(popCmds);
-                    for (int pi = 0; pi < popHits.Count; pi = pi + 1) { overlayHits.Add(popHits[pi]); }
-                    for (int ni = nativeBefore; ni < pkt.NativeChildren.Count; ni = ni + 1) {
-                        NativeChildRect nr = pkt.NativeChildren[ni];
-                        nr.OverlayCutoff = nativeCut;
-                        pkt.NativeChildren[ni] = nr;
-                    }
-                } else {
-                    List<string> lines = TextLayout.WrapLines(e.Text, w - pad * 2, 13 * s / 100, false);
-                    for (int l = 0; l < lines.Count && l < 3; l = l + 1) {
-                        overlayCtx.DrawText(x + pad, y + titleH + 14 * s / 100 + l * 20 * s / 100, w - pad * 2, 20 * s / 100, lines[l], th.Muted, 13 * s / 100, false, false);
-                    }
-                }
-                if (e.Kind == LayerKind.Window && e.Shade && e.Content != null) {
-                    overlayCtx.EndPanel(panel);
-                    continue;
-                }
-                int btnW = 78 * s / 100;
-                int btnY = y + h - pad - btnH;
-                int okX = x + w - pad - btnW;
-                overlayCtx.FillInteractiveRoundRect(okX, btnY, btnW, btnH, 8 * s / 100, th.Accent, th.AccentHover, th.AccentActive, th.TransitionMs, baseSlot + 1, -1, 11, true);
-                overlayCtx.DrawText(okX, btnY, btnW, btnH, e.Kind == LayerKind.Window ? "关闭" : "确定", th.AccentText, 13 * s / 100, true, true);
-                FramePacket.AddHitTo(overlayHits, HitKind.Click, okX, btnY, btnW, btnH, baseSlot + 1, -1, false);
-                if (e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Prompt) {
-                    int cancelX = okX - btnW - 10 * s / 100;
-                    overlayCtx.FillInteractiveRoundRect(cancelX, btnY, btnW, btnH, 8 * s / 100, th.BtnBg, th.BtnHover, th.BtnActive, th.TransitionMs, baseSlot + 2, -1, 10, true);
-                    overlayCtx.BorderRoundRect(cancelX, btnY, btnW, btnH, 8 * s / 100, th.ControlBorder());
-                    overlayCtx.DrawText(cancelX, btnY, btnW, btnH, "取消", th.Text, 13 * s / 100, false, true);
-                    FramePacket.AddHitTo(overlayHits, HitKind.Click, cancelX, btnY, btnW, btnH, baseSlot + 2, -1, false);
-                }
+                EmitDialog(win, e, overlayCtx, overlayHits, pkt, th, s, focusedSlot, panel, rad);
             }
             overlayCtx.EndPanel(panel);
+        }
+    }
+
+    private static void EmitDialog(Window win, LayerEntry e, PaintContext ctx, List<HitRegion> hits,
+        FramePacket pkt, Theme th, int s, int focusedSlot, int panel, int rad) {
+        int slot = SlotBase + e.Id * 4;
+        int top = pkt.TopInsetPx;
+        int viewport = pkt.HeightPx - top;
+        bool drawer = e.Kind == LayerKind.Drawer;
+        bool floating = e.Kind == LayerKind.Window;
+        bool full = floating && e.Maximized;
+        bool footer = !(floating && e.Shade && e.Content != null);
+        if (drawer || e.Shade) {
+            ctx.FillRect(0, top, pkt.WidthPx, viewport, drawer ? th.OverlayBackdropStrong : th.OverlayBackdrop);
+            FramePacket.AddHitTo(hits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, top, pkt.WidthPx, viewport, slot, -1, false);
+        }
+        int edge = 8 * s / 100;
+        int pad = 16 * s / 100;
+        int gap = 12 * s / 100;
+        int w = ControlMetrics.PopupWidth((e.Width > 0 ? e.Width : 360) * s / 100, pkt.WidthPx, s);
+        int h = viewport - 2 * edge;
+        int x = 0;
+        int y = top;
+        if (drawer) {
+            w = pkt.WidthPx;
+            h = viewport;
+            if (e.Side == "top" || e.Side == "bottom") {
+                h = ControlMetrics.DrawerSize((e.Height > 0 ? e.Height : 280) * s / 100, viewport, s);
+                if (e.Side == "bottom") { y = pkt.HeightPx - h; }
+                ctx.SetPanelSlide(panel, 0);
+            } else {
+                w = ControlMetrics.DrawerSize((e.Width > 0 ? e.Width : 320) * s / 100, pkt.WidthPx, s);
+                if (e.Side != "left") { x = pkt.WidthPx - w; }
+                ctx.SetPanelSlide(panel, x == 0 ? -w : w);
+            }
+        } else if (full) {
+            w = pkt.WidthPx;
+            h = viewport;
+        }
+        if (w <= 0 || h <= 0) { return; }
+        if (pad > w / 6) { pad = w / 6; }
+        if (pad > h / 8) { pad = h / 8; }
+        int room = w - 2 * pad;
+        int btnH = th.ResolveControlH("md") * s / 100;
+        int header = btnH + 16 * s / 100;
+        int fs = th.ResolveControlFontSize("md") * s / 100;
+        int lineH = fs + edge;
+        List<string> lines = TextLayout.WrapLines(e.Text, room, fs, false);
+        int body = e.Kind == LayerKind.Prompt ? btnH : lines.Count * lineH;
+        if (body < lineH) { body = lineH; }
+        if (!drawer && !full) {
+            int desired = e.Height > 0 ? e.Height * s / 100 : header + pad * 2 + body + gap + btnH;
+            if (desired < h) { h = desired; }
+            int baseX = (pkt.WidthPx - w) / 2;
+            int baseY = top + (viewport - h) / 2;
+            x = ControlMetrics.PopupX(baseX + e.OffsetX, w, pkt.WidthPx, s);
+            y = top + ControlMetrics.PopupX(baseY - top + e.OffsetY, h, viewport, s);
+            e.OffsetX = x - baseX;
+            e.OffsetY = y - baseY;
+        }
+        if (header + pad * 2 + gap + btnH + lineH > h) {
+            pad = pad > edge ? edge : pad;
+            gap = edge;
+            header = btnH;
+        }
+        if (header > h) { header = h; }
+        if (btnH > h - header - pad) { btnH = h - header - pad; }
+        int radius = full || drawer ? 0 : rad + 2 * s / 100;
+        EmitPanel(ctx, x, y, w, h, radius, th, s, 8);
+        FramePacket.AddHitTo(hits, HitKind.Blocker, x, y, w, h, slot, e.Id, false);
+        int closeSz = th.ResolveControlH("xs") * s / 100;
+        if (closeSz > header) { closeSz = header; }
+        if (closeSz > w - pad * 2) { closeSz = w - pad * 2; }
+        int closeX = x + w - pad - closeSz;
+        int closeY = y + (header - closeSz) / 2;
+        int right = closeX - edge;
+        if (floating && right - x - pad >= closeSz) {
+            int maxX = right - closeSz;
+            ctx.FillInteractiveRoundRect(maxX, closeY, closeSz, closeSz, 6 * s / 100, 0, th.RowHover, th.BtnActive, th.TransitionMs, slot + 2, 98);
+            int icon = closeSz / 2;
+            ctx.BorderRoundRect(maxX + (closeSz - icon) / 2, closeY + (closeSz - icon) / 2, icon, icon, 2 * s / 100, th.Muted);
+            FramePacket.AddHitTo(hits, HitKind.Click, maxX, closeY, closeSz, closeSz, slot + 2, 98, false);
+            right = maxX - edge;
+        }
+        int titleW = right - x - pad;
+        if (titleW > 0) {
+            int titleFs = th.ResolveControlFontSize("lg") * s / 100;
+            string title = TypographyWidget.Ellipsize(e.Title, titleW, titleFs, true);
+            ctx.DrawText(x + pad, y, titleW, header, title, th.Text, titleFs, true, false);
+            if (e.Draggable && !full) { FramePacket.AddHitTo(hits, HitKind.LayerDrag, x, y, right - x, header, slot, e.Id, false); }
+            if (title != e.Title) { FramePacket.AddTooltipTo(hits, x + pad, y, titleW, header, e.Title); }
+        }
+        PanelSurface.EmitClose(ctx, hits, closeX, closeY, closeSz, slot, th, s);
+        int inner = w - 2 * pad;
+        ctx.FillRect(x + pad, y + header - 1, inner, 1, th.ContainerBorder());
+        int bodyY = y + header + gap;
+        int btnY = y + h - pad - btnH;
+        int bodyH = (footer ? btnY - gap : y + h - pad) - bodyY;
+        if (bodyH > 0) {
+            if (e.Kind == LayerKind.Prompt) {
+                Node input = new Node(NodeKind.Input);
+                input.LayoutTheme = th;
+                input.Text = e.InputText;
+                input.CaretPos = input.Text.Length;
+                input.ImePreedit = e.ImePreedit;
+                input.SlotId = slot + 3;
+                input.Layout(x + pad, bodyY, inner, btnH < bodyH ? btnH : bodyH, s);
+                WidgetPainter.EmitNode(input, ctx, hits, ctx, hits, pkt, th, s, focusedSlot);
+            } else if (e.Content != null) {
+                EmitContent(e.Content!, x + pad, bodyY, inner, bodyH, ctx, hits, pkt, th, s, focusedSlot);
+            } else {
+                if (inner != room) { lines = TextLayout.WrapLines(e.Text, inner, fs, false); }
+                Node scroll = e.BodyScroll ?? new Node(NodeKind.Scroll);
+                scroll.SlotId = slot + 3;
+                e.BodyScroll = scroll;
+                PanelSurface.EmitTextBody(ctx, hits, scroll, lines, e.Text, x + pad, bodyY, inner, bodyH, fs, lineH, th.Text, th, s);
+            }
+        }
+        if (footer && btnH > 0) {
+            EmitActions(win, e, ctx, hits, pkt, x + pad, btnY, inner, btnH, s, th, focusedSlot);
+        }
+    }
+
+    private static void EmitActions(Window win, LayerEntry e, PaintContext ctx, List<HitRegion> hits, FramePacket pkt,
+        int x, int y, int width, int height, int s, Theme th, int focusedSlot) {
+        int slot = SlotBase + e.Id * 4;
+        bool pair = e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Prompt;
+        bool close = e.Kind == LayerKind.Drawer || e.Kind == LayerKind.Window;
+        Node ok = new Node(NodeKind.PrimaryButton);
+        ok.SlotId = slot + 1;
+        ok.LayoutTheme = th;
+        ok.Text = e.ConfirmText != "" ? e.ConfirmText : (close ? win.Locale.Close : win.Locale.Confirm);
+        int gap = 8 * s / 100;
+        int btnW = ok.MeasureWidth(s);
+        if (btnW < 80 * s / 100) { btnW = 80 * s / 100; }
+        if (pair) {
+            Node cancel = new Node(NodeKind.Button);
+            cancel.SlotId = slot + 2;
+            cancel.LayoutTheme = th;
+            cancel.Text = e.CancelText != "" ? e.CancelText : win.Locale.Cancel;
+            int cancelW = cancel.MeasureWidth(s);
+            if (cancelW > btnW) { btnW = cancelW; }
+            if (btnW * 2 + gap > width) { btnW = (width - gap) / 2; }
+            if (btnW <= 0) { return; }
+            cancel.Layout(x + width - btnW * 2 - gap, y, btnW, height, s);
+            WidgetPainter.EmitNode(cancel, ctx, hits, ctx, hits, pkt, th, s, focusedSlot);
+        } else if (btnW > width) { btnW = width; }
+        ok.Layout(x + width - btnW, y, btnW, height, s);
+        WidgetPainter.EmitNode(ok, ctx, hits, ctx, hits, pkt, th, s, focusedSlot);
+    }
+
+    private static void EmitContent(Node content, int x, int y, int w, int h, PaintContext ctx, List<HitRegion> hits,
+        FramePacket pkt, Theme th, int s, int focusedSlot) {
+        content.LayoutTheme = th;
+        content.Layout(x, y, w, h, s);
+        List<DrawCmd> popCmds = new List<DrawCmd>();
+        List<HitRegion> popHits = new List<HitRegion>();
+        PaintContext popCtx = new PaintContext(popCmds);
+        int nativeBefore = pkt.NativeChildren.Count;
+        int start = hits.Count;
+        ctx.SetClip(x, y, w, h);
+        WidgetPainter.EmitNode(content, ctx, hits, popCtx, popHits, pkt, th, s, focusedSlot);
+        ctx.ResetClip();
+        FramePacket.ClipHitsRange(hits, start, x, y, w, h);
+        FramePacket.ClipNativeChildrenRange(pkt.NativeChildren, nativeBefore, x, y, w, h);
+        int nativeCut = hits.Count;
+        ctx.MergeFrom(popCmds);
+        for (int pi = 0; pi < popHits.Count; pi++) { hits.Add(popHits[pi]); }
+        for (int ni = nativeBefore; ni < pkt.NativeChildren.Count; ni++) {
+            NativeChildRect nr = pkt.NativeChildren[ni];
+            nr.OverlayCutoff = nativeCut;
+            pkt.NativeChildren[ni] = nr;
         }
     }
 

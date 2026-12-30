@@ -100,9 +100,8 @@ public class FramePacket {
         }
     }
 
-    // 解决桌面原生子窗口（NSView/HWND/X11 Window）经典 Airspace 穿透问题：
-    // 1. 裁剪到客户区与自定义标题栏（TopInsetPx）之下；
-    // 2. 若任意活动浮层（Modal/Drawer/Select/ContextMenu/Popover/Layer 弹层）与子窗口相交，自动临时隐藏原生子窗口并在关闭后恢复，绝不误触发 OnDetach()。
+    // Partial overlays punch holes in a supported child. A modal backdrop
+    // intercepts input without erasing the page behind the panel.
     public void ResolveNativeChildAirspace() {
         if (this.NativeChildren.Count == 0) { return; }
         int viewTop = this.TopInsetPx > 0 ? this.TopInsetPx : 0;
@@ -126,22 +125,30 @@ public class FramePacket {
             nr.Y = ny;
             nr.W = nrr - nx;
             nr.H = nbb - ny;
+            NativeEmbed? embed = nr.Embed;
+            bool canClip = embed != null && embed.SupportsClip();
+            NativeRegion? region = null;
             int scanStart = nr.OverlayCutoff > 0 ? nr.OverlayCutoff : this.OverlayHitStart;
             for (int hi = scanStart; hi < this.Hits.Count; hi = hi + 1) {
                 HitRegion h = this.Hits[hi];
                 if (h.Kind == HitKind.ScrollArea || h.Kind == HitKind.Tooltip || h.Kind == HitKind.WindowDrag || h.Kind == HitKind.HoverArea) { continue; }
-                // 仅用于“点击空白关闭/遮罩拦截”的全视口 backdrop 不应隐藏未与浮层面板本体重叠的原生子窗口；
-                // 只有浮层面板自身的 Blocker / 选项 / 交互区域与原生子窗口实际相交时才触发 Airspace 避让隐藏。
-                if (h.Kind == HitKind.ModalBackdrop) { continue; }
-                if (h.Kind == HitKind.Blocker && h.ItemIndex < 0 && h.X <= 0 && h.Y <= viewTop && (h.X + h.W) >= viewR && (h.Y + h.H) >= viewB) { continue; }
+                // 遮罩拦截输入，只有实际面板参与区域裁剪。
+                if (h.Kind == HitKind.ModalBackdrop ||
+                    (h.Kind == HitKind.Blocker && h.ItemIndex < 0 && h.X <= 0 && h.Y <= viewTop && (h.X + h.W) >= viewR && (h.Y + h.H) >= viewB)) {
+                    if (canClip) { nr.BlockInput = true; }
+                    continue;
+                }
                 if (h.W <= 0 || h.H <= 0) { continue; }
                 if (h.Y + h.H <= viewTop) { continue; }
                 if (h.X < nrr && (h.X + h.W) > nx && h.Y < nbb && (h.Y + h.H) > ny) {
-                    nr.Visible = false;
                     nr.Occluded = true;
-                    break;
+                    if (!canClip) { nr.Visible = false; break; }
+                    if (region == null) { region = new NativeRegion(nx, ny, nr.W, nr.H); }
+                    region.Subtract(h);
+                    if (region.Empty()) { nr.Visible = false; break; }
                 }
             }
+            nr.Region = region;
             this.NativeChildren[i] = nr;
         }
     }
@@ -150,7 +157,8 @@ public class FramePacket {
         for (int i = this.NativeChildren.Count - 1; i >= 0; i = i - 1) {
             NativeChildRect nr = this.NativeChildren[i];
             if (nr.Visible && nr.W > 0 && nr.H > 0 && x >= nr.X && x < nr.X + nr.W && y >= nr.Y && y < nr.Y + nr.H) {
-                return true;
+                NativeRegion? region = nr.Region;
+                if (!nr.BlockInput && (region == null || region.Contains(x, y))) { return true; }
             }
         }
         return false;

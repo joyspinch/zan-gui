@@ -72,7 +72,7 @@ public class ShellHost : IShellHost {
     private nint fnSetLayeredWindowAttributes;
     private nint fnDwmExtendFrameIntoClientArea;
     private nint fnDwmSetWindowAttribute;
-    private nint fnGetDpiForMonitor;
+    private WindowsDpi dpi = new WindowsDpi();
     private nint fnRegGetValueW;
     private nint fnRegCreateKeyExW;
     private nint fnRegSetValueExW;
@@ -188,9 +188,7 @@ public class ShellHost : IShellHost {
             this.fnDwmExtendFrameIntoClientArea = Interop.Symbol(dwmapi, "DwmExtendFrameIntoClientArea");
             this.fnDwmSetWindowAttribute = Interop.Symbol(dwmapi, "DwmSetWindowAttribute");
         }
-        if (shcore != (nint)0) {
-            this.fnGetDpiForMonitor = Interop.Symbol(shcore, "GetDpiForMonitor");
-        }
+        this.dpi.Init(user32, gdi32, shcore);
         if (advapi32 != (nint)0) {
             this.fnRegGetValueW = Interop.Symbol(advapi32, "RegGetValueW");
             this.fnRegCreateKeyExW = Interop.Symbol(advapi32, "RegCreateKeyExW");
@@ -708,7 +706,28 @@ public class ShellHost : IShellHost {
     public void SetWindowSize(nint hwnd, int w, int h) {
         this.EnsureInit();
         if (hwnd == (nint)0 || this.fnSetWindowPos == (nint)0 || w <= 0 || h <= 0) { return; }
-        NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, 0, 0, w, h, 0x0016);
+        // Resolve the scale on the render thread after any pending move to another display.
+        int scale = this.dpi.WindowScale(hwnd);
+        int width = DisplayMetrics.ToPixels(w, scale);
+        int height = DisplayMetrics.ToPixels(h, scale);
+        int x = 0; int y = 0; int oldW = 0; int oldH = 0;
+        int flags = 0x0016;
+        if (this.dpi.monitorFromWindow != (nint)0 && this.fnGetMonitorInfoW != (nint)0
+            && this.GetWindowBounds(hwnd, out x, out y, out oldW, out oldH)) {
+            nint monitor = NativeMemory.InvokeWithCC<nint>("c", this.dpi.monitorFromWindow, hwnd, 2);
+            nint info = NativeMemory.Alloc(40);
+            if (info != (nint)0) {
+                try {
+                    Marshal.WriteInt32(info, 0, 40);
+                    if (monitor != (nint)0 && NativeMemory.InvokeWithCC<int>("c", this.fnGetMonitorInfoW, monitor, info) != 0) {
+                        WindowsDpi.FitAxis(Marshal.ReadInt32(info, 20), Marshal.ReadInt32(info, 28), ref x, ref width);
+                        WindowsDpi.FitAxis(Marshal.ReadInt32(info, 24), Marshal.ReadInt32(info, 32), ref y, ref height);
+                        flags = 0x0014;
+                    }
+                } finally { NativeMemory.Free(info); }
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, x, y, width, height, flags);
     }
 
     public bool GetWindowBounds(nint hwnd, out int x, out int y, out int w, out int h) {
@@ -761,17 +780,7 @@ public class ShellHost : IShellHost {
                 s.WorkWidth = Marshal.ReadInt32(mi, 28) - s.WorkX;
                 s.WorkHeight = Marshal.ReadInt32(mi, 32) - s.WorkY;
                 s.Primary = (Marshal.ReadInt32(mi, 36) & 1) != 0;
-                s.Scale = 100;
-                if (sh.fnGetDpiForMonitor != (nint)0) {
-                    nint dpiBuf = NativeMemory.Alloc(8);
-                    if (dpiBuf != (nint)0) {
-                        if (NativeMemory.InvokeWithCC<int>("c", sh.fnGetDpiForMonitor, hMon, 0, dpiBuf, (nint)((long)dpiBuf + 4L)) == 0) {
-                            int dpiX = Marshal.ReadInt32(dpiBuf, 0);
-                            if (dpiX >= 96 && dpiX <= 384) { s.Scale = dpiX * 100 / 96; }
-                        }
-                        NativeMemory.Free(dpiBuf);
-                    }
-                }
+                s.Scale = sh.dpi.MonitorScale(hMon);
                 target.Add(s);
             }
             NativeMemory.Free(mi);
@@ -791,7 +800,7 @@ public class ShellHost : IShellHost {
             ScreenInfo fallback = new ScreenInfo();
             fallback.Width = 1920; fallback.Height = 1080;
             fallback.WorkWidth = 1920; fallback.WorkHeight = 1040;
-            fallback.Scale = 100; fallback.Primary = true;
+            fallback.Scale = this.dpi.SystemScale(); fallback.Primary = true;
             list.Add(fallback);
         }
         return list;

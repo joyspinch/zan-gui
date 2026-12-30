@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
 using Zan.Gui.Core.Layout;
-using Zan.Gui.Native;
 using Zan.Gui.Render;
 
 namespace Zan.Gui.Widgets;
@@ -98,21 +97,37 @@ internal static class FeedbackWidget {
             int bc = (!node.Disabled && node.Expanded) ? ((st != null && st.FocusBorderColor != 0) ? st.FocusBorderColor : th.Accent) : ((st != null && st.BorderColor != 0) ? st.BorderColor : th.ControlBorder());
             ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, bc);
             int fg = node.Disabled ? ((st != null && st.DisabledColor != 0) ? st.DisabledColor : th.Muted) : NodeStyle.ResolveColor(st, th.Text);
-            ctx.DrawText(node.X + 8 * s / 100, node.Y, node.W - 16 * s / 100, node.H, node.Text != "" ? node.Text : "气泡提示", fg, NodeStyle.ResolveFontPx(st, th, 13, s), NodeStyle.IsBold(st, false), true);
+            int left = ControlMetrics.Inset(node, false, s);
+            int labelW = node.W - left - ControlMetrics.Inset(node, true, s);
+            int fs = ControlMetrics.Font(node, th, s);
+            bool bold = NodeStyle.IsBold(st, false);
+            if (labelW > 0) {
+                string label = TypographyWidget.Ellipsize(node.Text != "" ? node.Text : GuiLocale.Default().More, labelW, fs, bold);
+                ctx.DrawText(node.X + left, node.Y, labelW, node.H, label, fg, fs, bold, true);
+            }
             if (node.SlotId >= 0) {
                 FramePacket.AddHitTo(hits, HitKind.SelectToggle, node.X, node.Y, node.W, node.H, node.SlotId, -1, node.Disabled);
             }
             if (!node.Disabled && node.Expanded) {
-                int pw = Math.Min(240 * s / 100, pkt.WidthPx - 16 * s / 100);
-                if (pw < 32 * s / 100) { return true; }
-                int pad = 12 * s / 100;
-                string title = node.Columns != "" ? node.Columns : "详细信息";
-                string body = node.Placeholder != "" ? node.Placeholder : "点击外部可关闭此气泡卡片";
-                int bodyFs = th.ScaleFontPx(12, s);
-                int titleFs = th.ScaleFontPx(13, s);
-                List<string> lines = TextLayout.WrapLines(body, pw - pad * 2, bodyFs, false);
-                int lineH = bodyFs + 6 * s / 100;
-                int ph = pad * 2 + 24 * s / 100 + (lines.Count > 0 ? lines.Count : 1) * lineH;
+                int pw = ControlMetrics.PopupWidth((node.Value > 0 ? node.Value : 240) * s / 100, pkt.WidthPx, s);
+                int pad = (node.Padding > 0 ? node.Padding : 12) * s / 100;
+                int room = pw - pad * 2;
+                if (room <= 0) { return true; }
+                string title = node.Columns;
+                string body = node.Placeholder == "" && title == "" ? "点击外部可关闭此气泡卡片" : node.Placeholder;
+                int bodyFs = ControlMetrics.Font(node, th, s);
+                int titleFs = th.ResolveControlFontSize("md") * s / 100;
+                List<string> lines = TextLayout.WrapLines(body, room, bodyFs, false);
+                int lineH = st != null && st.LineHeight > 0 ? st.LineHeight * s / 100 : bodyFs + 8 * s / 100;
+                if (lineH < bodyFs) { lineH = bodyFs; }
+                int titleH = title != "" ? titleFs + 8 * s / 100 : 0;
+                int gap = title != "" && body != "" ? 4 * s / 100 : 0;
+                int ph = pad * 2 + titleH + gap + lines.Count * lineH;
+                int maxH = pkt.HeightPx - pkt.TopInsetPx - 12 * s / 100;
+                if (st != null && st.MaxHeightPx > 0) { maxH = Math.Min(maxH, st.MaxHeightPx * s / 100); }
+                if (ph > maxH) { ph = maxH; }
+                if (ph <= pad * 2 || (body == "" && title == "")) { return true; }
+                if (ph < pad * 2 + titleH + gap + lineH && body != "") { titleH = 0; gap = 0; }
                 int px = ControlMetrics.PopupX(node.X, pw, pkt.WidthPx, s);
                 int py = ControlMetrics.PopupY(node.Y, node.H, ph, pkt, s);
                 int topInset = pkt.TopInsetPx;
@@ -130,11 +145,12 @@ internal static class FeedbackWidget {
                 overlayCtx.FillRoundRect(px, py, pw, ph, r, th.Surface);
                 overlayCtx.BorderRoundRect(px, py, pw, ph, r, th.ContainerBorder());
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, px, py, pw, ph, -1, -1, false);
-                overlayCtx.DrawText(px + pad, py + pad / 2, pw - pad * 2, 22 * s / 100, title, th.Text, titleFs, true, false);
-                overlayCtx.FillRect(px + pad, py + pad / 2 + 22 * s / 100, pw - pad * 2, 1, th.ContainerBorder());
-                for (int i = 0; i < lines.Count; i = i + 1) {
-                    overlayCtx.DrawText(px + pad, py + pad / 2 + 26 * s / 100 + i * lineH, pw - pad * 2, lineH, lines[i], th.Muted, bodyFs, false, false);
+                if (titleH > 0 && titleH <= ph - pad * 2) {
+                    string shown = TypographyWidget.Ellipsize(title, room, titleFs, true);
+                    overlayCtx.DrawText(px + pad, py + pad, room, titleH, shown, th.Text, titleFs, true, false);
                 }
+                PanelSurface.EmitTextBody(overlayCtx, overlayHits, node, lines, body, px + pad, py + pad + titleH + gap,
+                    room, ph - pad * 2 - titleH - gap, bodyFs, lineH, th.Muted, th, s);
                 overlayCtx.EndPanel(panel);
             }
             return true;

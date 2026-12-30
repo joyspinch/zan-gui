@@ -47,7 +47,10 @@ public partial class Window {
     internal nint NativeHwnd;
     public bool Closed;
     internal int FocusedSlot = -1;
+    internal int PanelSlot = -1;
+    private int panelReturnFocus = -1;
     internal bool HasTickingWidgets;
+    internal int MinTickIntervalMs = 16;
     public Node? RootNode;
     public Node?[] Slots = new Node?[0];
     internal const int DynamicSlotBase = 10000;
@@ -460,25 +463,33 @@ public partial class Window {
             }
         }
         bool anyTick = Window.HasActiveTimerNode(root);
-        if (!anyTick) {
-            for (int ti = 0; ti < this.Slots.Length; ti = ti + 1) {
-                Node? tn = this.Slots[ti];
-                if (tn != null && tn.Kind == NodeKind.Custom) {
-                    CustomWidget? tcw = tn.Widget;
-                    if (tcw != null && tcw.WantsTick) { anyTick = true; break; }
+        int minTickMs = anyTick ? 16 : 250;
+        for (int ti = 0; ti < this.Slots.Length; ti = ti + 1) {
+            Node? tn = this.Slots[ti];
+            if (tn != null && tn.Kind == NodeKind.Custom) {
+                CustomWidget? tcw = tn.Widget;
+                if (tcw != null && tcw.WantsTick) {
+                    anyTick = true;
+                    int iv = tcw.TickIntervalMs > 16 ? tcw.TickIntervalMs : 16;
+                    if (iv > 250) { iv = 250; }
+                    if (iv < minTickMs) { minTickMs = iv; }
                 }
             }
         }
-        if (!anyTick) {
-            for (int ti = 0; ti < this.DynamicSlots.Count; ti = ti + 1) {
-                Node? tn = this.DynamicSlots[ti];
-                if (tn != null && tn.Kind == NodeKind.Custom) {
-                    CustomWidget? tcw = tn.Widget;
-                    if (tcw != null && tcw.WantsTick) { anyTick = true; break; }
+        for (int ti = 0; ti < this.DynamicSlots.Count; ti = ti + 1) {
+            Node? tn = this.DynamicSlots[ti];
+            if (tn != null && tn.Kind == NodeKind.Custom) {
+                CustomWidget? tcw = tn.Widget;
+                if (tcw != null && tcw.WantsTick) {
+                    anyTick = true;
+                    int iv = tcw.TickIntervalMs > 16 ? tcw.TickIntervalMs : 16;
+                    if (iv > 250) { iv = 250; }
+                    if (iv < minTickMs) { minTickMs = iv; }
                 }
             }
         }
         this.HasTickingWidgets = anyTick;
+        this.MinTickIntervalMs = anyTick ? minTickMs : 250;
         int baseS = this.Scale > 0 ? this.Scale : 200;
         int s = this.EffectiveScale();
         int wPx = this.ClientWidthPx > 0 ? this.ClientWidthPx : (this.Width * baseS / 100);
@@ -487,6 +498,7 @@ public partial class Window {
         root.LayoutTheme = this.Theme;
         root.Layout(0, titleH, wPx, hPx - titleH, s);
         FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, titleH);
+        this.TrackPanel(pkt);
         pkt.AnimatedBackdrop = this.AnimatedBackdrop;
         if (this.CustomTitleBar) {
             TitleBar.Emit(this, pkt, wPx, s);
@@ -497,6 +509,27 @@ public partial class Window {
         }
         pkt.ResolveNativeChildAirspace();
         WindowRuntime.PublishFrame(this.WindowId, pkt);
+    }
+
+    private void TrackPanel(FramePacket pkt) {
+        int slot = -1;
+        for (int i = pkt.Hits.Count - 1; i >= pkt.OverlayHitStart; i--) {
+            HitRegion hit = pkt.Hits[i];
+            if (hit.Kind != HitKind.ModalBackdrop && hit.Kind != HitKind.Blocker) { continue; }
+            Node? n = this.ResolveSlot(hit.SlotId);
+            if (n != null && (n.Kind == NodeKind.Modal || n.Kind == NodeKind.Drawer)) { slot = hit.SlotId; break; }
+        }
+        if (this.PanelSlot == slot) { return; }
+        if (this.PanelSlot < 0) { this.panelReturnFocus = this.FocusedSlot; }
+        this.PanelSlot = slot;
+        if (LayerManager.TopModalLayer(this) != null) { return; }
+        if (slot >= 0) {
+            if (!LayerManager.SubtreeContainsSlot(this.ResolveSlot(slot), this.FocusedSlot)) { TextEditor.ApplyFocusTransition(this, -1); }
+        } else {
+            Node? target = this.ResolveSlot(this.panelReturnFocus);
+            TextEditor.ApplyFocusTransition(this, target != null && target.Visible && !target.Disabled ? this.panelReturnFocus : -1);
+            this.panelReturnFocus = -1;
+        }
     }
 
     private static bool HasActiveTimerNode(Node n) {
@@ -606,6 +639,7 @@ public partial class Window {
             scrolledNode.Layout(scrolledNode.LayoutInX, scrolledNode.LayoutInY, scrolledNode.LayoutInW, scrolledNode.LayoutInH, s);
         }
         FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, titleH);
+        this.TrackPanel(pkt);
         pkt.AnimatedBackdrop = this.AnimatedBackdrop;
         if (this.CustomTitleBar) {
             TitleBar.Emit(this, pkt, wPx, s);

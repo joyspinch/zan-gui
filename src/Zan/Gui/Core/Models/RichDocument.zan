@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Gui.Core;
+
+// 富文本排版与编辑引擎：支持内联多样式解析/编辑/合并、UAX#9 双向 RTL 视觉重排与常见连字整形。
+public class RichDocument {
+    public List<RichSpan> Spans = new List<RichSpan>();
+    public bool EnableLigatures = true;
+    public bool EnableCodeLigatures;
+
+    public string PlainText() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            sb.Append(this.Spans[i].Text);
+        }
+        return sb.ToString();
+    }
+
+    public int TotalLength() {
+        int n = 0;
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            n = n + this.Spans[i].Text.Length;
+        }
+        return n;
+    }
+
+    public void Normalize() {
+        List<RichSpan> merged = new List<RichSpan>();
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            RichSpan cur = this.Spans[i];
+            if (cur.Text == null || cur.Text.Length == 0) { continue; }
+            if (merged.Count > 0 && merged[merged.Count - 1].SameStyleAs(cur)) {
+                merged[merged.Count - 1].Text = merged[merged.Count - 1].Text + cur.Text;
+            } else {
+                merged.Add(cur);
+            }
+        }
+        this.Spans = merged;
+    }
+
+    public void InsertAt(int offset, string text) {
+        if (text == null || text.Length == 0) { return; }
+        int total = this.TotalLength();
+        int pos = offset < 0 ? 0 : (offset > total ? total : offset);
+        if (this.Spans.Count == 0) {
+            RichSpan sp = new RichSpan();
+            sp.Text = text;
+            sp.IsRtl = RichTextEngine.DetectParagraphRtl(text);
+            this.Spans.Add(sp);
+            return;
+        }
+        int cur = 0;
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            RichSpan sp = this.Spans[i];
+            int len = sp.Text.Length;
+            if (pos <= cur + len) {
+                int local = pos - cur;
+                sp.Text = sp.Text.Substring(0, local) + text + sp.Text.Substring(local);
+                return;
+            }
+            cur = cur + len;
+        }
+        RichSpan last = this.Spans[this.Spans.Count - 1];
+        last.Text = last.Text + text;
+    }
+
+    public void DeleteRange(int start, int length) {
+        if (length <= 0 || this.Spans.Count == 0) { return; }
+        int s = start < 0 ? 0 : start;
+        int e = s + length;
+        int cur = 0;
+        List<RichSpan> next = new List<RichSpan>();
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            RichSpan sp = this.Spans[i];
+            int len = sp.Text.Length;
+            int spEnd = cur + len;
+            if (spEnd <= s || cur >= e) {
+                next.Add(sp);
+            } else {
+                int keepLeft = s > cur ? (s - cur) : 0;
+                int keepRightStart = e < spEnd ? (e - cur) : len;
+                string leftStr = keepLeft > 0 ? sp.Text.Substring(0, keepLeft) : "";
+                string rightStr = keepRightStart < len ? sp.Text.Substring(keepRightStart) : "";
+                string combined = leftStr + rightStr;
+                if (combined.Length > 0) {
+                    next.Add(sp.CloneWithText(combined));
+                }
+            }
+            cur = spEnd;
+        }
+        this.Spans = next;
+        this.Normalize();
+    }
+
+    public void ApplyStyle(int start, int length, bool setBold, bool boldVal, bool setItalic, bool italicVal, bool setUnderline, bool underlineVal, int color, int fontScale) {
+        if (length <= 0 || this.Spans.Count == 0) { return; }
+        int s = start < 0 ? 0 : start;
+        int e = s + length;
+        int cur = 0;
+        List<RichSpan> next = new List<RichSpan>();
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            RichSpan sp = this.Spans[i];
+            int len = sp.Text.Length;
+            int spEnd = cur + len;
+            if (spEnd <= s || cur >= e) {
+                next.Add(sp);
+            } else {
+                int midStart = s > cur ? (s - cur) : 0;
+                int midEnd = e < spEnd ? (e - cur) : len;
+                if (midStart > 0) {
+                    next.Add(sp.CloneWithText(sp.Text.Substring(0, midStart)));
+                }
+                RichSpan styled = sp.CloneWithText(sp.Text.Substring(midStart, midEnd - midStart));
+                if (setBold) { styled.Bold = boldVal; }
+                if (setItalic) { styled.Italic = italicVal; }
+                if (setUnderline) { styled.Underline = underlineVal; }
+                if (color != 0) { styled.Color = color; }
+                if (fontScale > 0) { styled.FontScale = fontScale; }
+                next.Add(styled);
+                if (midEnd < len) {
+                    next.Add(sp.CloneWithText(sp.Text.Substring(midEnd)));
+                }
+            }
+            cur = spEnd;
+        }
+        this.Spans = next;
+        this.Normalize();
+    }
+
+    public string SerializeMarkup() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < this.Spans.Count; i = i + 1) {
+            RichSpan sp = this.Spans[i];
+            string t = sp.Text;
+            if (sp.Code) { t = "`" + t + "`"; }
+            if (sp.Bold) { t = "**" + t + "**"; }
+            if (sp.Italic) { t = "*" + t + "*"; }
+            if (sp.Strike) { t = "~~" + t + "~~"; }
+            if (sp.Underline) { t = "[u]" + t + "[/u]"; }
+            if (sp.FontScale != 100 && sp.FontScale > 0) { t = "[size=" + sp.FontScale.ToString() + "]" + t + "[/size]"; }
+            if (sp.Color != 0) { t = "[color=#" + RichTextEngine.FormatHexRgb(sp.Color) + "]" + t + "[/color]"; }
+            if (sp.LinkUrl != "") { t = "[link=" + sp.LinkUrl + "]" + t + "[/link]"; }
+            sb.Append(t);
+        }
+        return sb.ToString();
+    }
+}

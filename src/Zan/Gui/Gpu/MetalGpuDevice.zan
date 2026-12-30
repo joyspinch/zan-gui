@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using Zan.Gui.Native;
 
 namespace Zan.Gui.Gpu;
 
@@ -334,10 +333,25 @@ public class MetalGpuDevice : IGpuDevice {
         }
     }
 
-    // 按窗口句柄隔离挂载 CAMetalLayer 到真实 NSWindow 的 contentView 上，支持多窗口硬件直出上屏
+    private double QueryBackingScale(nint hwnd) {
+        double scale = 0.0;
+        if ((long)hwnd >= 4096L) {
+            scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, hwnd, this.Sel("backingScaleFactor"));
+        }
+        if (scale < 1.0) {
+            nint mainScr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSScreen"), this.Sel("mainScreen"));
+            if (mainScr != (nint)0) {
+                scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, mainScr, this.Sel("backingScaleFactor"));
+            }
+        }
+        return scale >= 1.0 && scale <= 4.0 ? scale : 2.0;
+    }
+
+    // 按窗口句柄隔离挂载 CAMetalLayer 到真实 NSWindow 的 contentView 上，支持多窗口 Retina 硬件直出上屏
     private void EnsureMetalLayer(nint hwnd, int widthPx, int heightPx) {
         this.activeLayer = (nint)0;
         if ((long)hwnd < 4096L || !this.IsHardwareReady()) { return; }
+        double scaleF = this.QueryBackingScale(hwnd);
         long sizeKey = ((long)widthPx << 32) | ((long)heightPx & 0xFFFFFFFFL);
         nint existing;
         if (this.windowLayers.TryGetValue(hwnd, out existing) && existing != (nint)0) {
@@ -345,6 +359,7 @@ public class MetalGpuDevice : IGpuDevice {
             if (widthPx > 0 && heightPx > 0) {
                 long prevSize;
                 if (!this.windowSizes.TryGetValue(hwnd, out prevSize) || prevSize != sizeKey) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.Sel("setContentsScale:"), scaleF);
                     NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
                     this.windowSizes[hwnd] = sizeKey;
                 }
@@ -361,11 +376,13 @@ public class MetalGpuDevice : IGpuDevice {
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDevice:"), this.mtlDevice);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setPixelFormat:"), 80L);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setFramebufferOnly:"), 1);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setContentsScale:"), scaleF);
         if (widthPx > 0 && heightPx > 0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
             this.windowSizes[hwnd] = sizeKey;
         }
-        // Layer-hosting NSView: setLayer 必须在 setWantsLayer:YES 之前调用
+        // 先复位 wantsLayer，再按 AppKit Layer-hosting 规范依次 setLayer + setWantsLayer:YES，避免已有 layer-backed view 缩放失真
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 0);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setLayer:"), layer);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, view, this.Sel("setWantsLayer:"), 1);
         this.windowLayers[hwnd] = layer;
