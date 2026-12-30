@@ -21,6 +21,7 @@ internal static class NativeEventRouter {
     }
 
     internal static void ResetPointerDragState(RenderWindowSlot slot) {
+        slot.MenuHoverDue = 0;
         NativeEventRouter.UpdateHoverArea(slot, -1);
         slot.DraggingWindow = false;
         slot.DragLayerId = -1;
@@ -49,6 +50,8 @@ internal static class NativeEventRouter {
     public static void HandleNativeEvent(NativeEvent ev) {
         RenderWindowSlot? slot = NativeChildHost.FindSlotByHwnd(ev.Hwnd);
         if (slot == null) { return; }
+        if (ev.Kind == NativeEvent.KindKeyDown || ev.Kind == NativeEvent.KindDown
+            || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindWheel) { slot.MenuHoverDue = 0; }
         if (ev.Kind == NativeEvent.KindFocusLost) {
             if (slot.DragCustom && slot.DragSlot >= 0) {
                 LogicMsg cu = new LogicMsg();
@@ -405,11 +408,31 @@ internal static class NativeEventRouter {
                 PlatformHost.SetCursor(nextCursor);
             }
             if (nextSlot != slot.HoverSlot || nextItem != slot.HoverItem) {
+                // 只在菜单行变化时计时，斜穿相邻行进入子面板不立即切换。
+                slot.MenuHoverDue = nextSlot >= 0 && nextSlot == frame.MenuSlot && nextItem >= 0
+                    ? Stopwatch.GetMilliseconds() + 150L : 0L;
                 slot.HoverSlot = nextSlot;
                 slot.HoverItem = nextItem;
                 slot.Dirty = true;
             }
         }
+    }
+
+    internal static void DispatchMenuHover(RenderWindowSlot slot, long now) {
+        if (slot.MenuHoverDue <= 0 || now < slot.MenuHoverDue) { return; }
+        slot.MenuHoverDue = 0;
+        FramePacket? frame = slot.LatestFrame;
+        HitRegion hit;
+        if (frame == null || frame.MenuSlot < 0 || frame.MenuSlot != slot.HoverSlot
+            || !frame.HitTest(slot.LastMouseX, slot.LastMouseY, out hit) || hit.Disabled
+            || hit.SlotId != frame.MenuSlot || hit.ItemIndex != slot.HoverItem
+            || (hit.Kind != HitKind.SelectOption && hit.Kind != HitKind.TabItem)) { return; }
+        LogicMsg msg = new LogicMsg();
+        msg.Kind = 41;
+        msg.WindowId = slot.WindowId;
+        msg.A = hit.SlotId;
+        msg.B = hit.ItemIndex;
+        WindowRuntime.EnqueueLogic(msg);
     }
 
     private static void HandlePointerAction(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {

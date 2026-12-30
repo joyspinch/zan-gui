@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Widgets;
+using Zan.Gui.Native;
+using Zan.Gui.Runtime;
 
 namespace Zan.Gui.Tests;
 
@@ -96,6 +98,56 @@ public static class MenuAndFormTest {
             Console.WriteLine("FAIL: Dropdown submenu click mismatch");
             return false;
         }
+
+        // 悬停打开后再点击不能翻转关闭。键盘越过禁用项和分隔线，逐级退出。
+        w.HandleClickSlot(dd.SlotId);
+        MenuNavigation.Hover(w, dd.SlotId, 2);
+        if (dd.OpenSubmenuIndex != 2) { Console.WriteLine("FAIL hover open"); return false; }
+        w.HandleSelectList(dd.SlotId, 2);
+        MenuNavigation.Hover(w, dd.SlotId, MenuWidget.SubmenuIndexBase + 1);
+        if (dd.OpenSubmenuIndex != 2 || dd.MenuCursor != 1) { Console.WriteLine("FAIL submenu crossing"); return false; }
+        MenuNavigation.Hover(w, dd.SlotId, 0);
+        if (dd.OpenSubmenuIndex >= 0) { Console.WriteLine("FAIL sibling hover"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyUp, 0);
+        if (dd.MenuCursor != 2) { Console.WriteLine("FAIL wrap past disabled item"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyRight, 0);
+        w.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (dd.OpenSubmenuIndex != -1 || !dd.Expanded || dd.MenuCursor != 2) { Console.WriteLine("FAIL nested Esc"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyRight, 0);
+        w.HandleKeyDown(NativeEvent.KeyLeft, 0);
+        w.HandleKeyDown(NativeEvent.KeyUp, 0);
+        if (dd.MenuCursor != 0) { Console.WriteLine("FAIL skip divider"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyDown, 0);
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        pdfClicked = false;
+        w.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (dd.Expanded || !pdfClicked || ddAction != 101) { Console.WriteLine("FAIL keyboard command"); return false; }
+        MenuNavigation.Hover(w, dd.SlotId, 2);
+        if (dd.OpenSubmenuIndex >= 0) { Console.WriteLine("FAIL stale hover"); return false; }
+
+        // 长菜单必须滚动到键盘光标，在窗口右下角向左展开，Esc 逐级返回。
+        cm.Items.Clear();
+        for (int i = 0; i < 40; i++) { cm.AddMenuItem(new MenuItem(i.ToString())); }
+        cm.AddMenuItem(MenuItem.Submenu("更多格式", sub, "folder"));
+        cm.PopupX = 940; cm.PopupY = 620;
+        cm.Visible = true;
+        w.SyncAndPublish();
+        w.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        if (cm.MenuCursor != 40 || cm.ScrollY <= 0) { Console.WriteLine("FAIL scroll to last command"); return false; }
+        int parentScroll = cm.ScrollY;
+        w.HandleKeyDown(NativeEvent.KeyRight, 0);
+        FramePacket edge = FrameBuilder.Build(root, 960, 640, 100, w.Theme, -1, 0);
+        int parentX = -1; int childRight = -1;
+        foreach (HitRegion hit in edge.Hits) {
+            if (hit.Kind != HitKind.SelectOption || hit.SlotId != cm.SlotId) { continue; }
+            if (hit.ItemIndex == 40) { parentX = hit.X; }
+            if (hit.ItemIndex == MenuWidget.SubmenuIndexBase) { childRight = hit.X + hit.W; }
+        }
+        if (childRight <= 0 || childRight > parentX) { Console.WriteLine("FAIL submenu left placement"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (!cm.Visible || cm.ScrollY != parentScroll) { Console.WriteLine("FAIL restore parent scroll"); return false; }
+        w.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (cm.Visible) { Console.WriteLine("FAIL dismiss context menu"); return false; }
 
         // 验证 MenuBar 顶栏点击展开 -> 二级子菜单 -> 点击子项触发回调并收起
         w.HandleSelectList(mb.SlotId, MenuWidget.MenuBarHeaderBase + 0);

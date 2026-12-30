@@ -1,0 +1,111 @@
+using System.Collections.Generic;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Runtime;
+
+// 鼠标和键盘共用展开状态，执行命令仍由 HandleSelectList 统一分发。
+internal static class MenuNavigation {
+    internal static List<MenuItem> Items(Node node) {
+        if (node.Kind != NodeKind.MenuBar) { return MenuItem.ResolveItems(node); }
+        return node.SelectedIndex >= 0 && node.SelectedIndex < node.MenuItems.Count
+            ? node.MenuItems[node.SelectedIndex].Children : new List<MenuItem>();
+    }
+
+    private static int Step(List<MenuItem> items, int current, int dir) {
+        int count = items.Count;
+        if (current < 0 || current >= count) { current = dir > 0 ? -1 : count; }
+        for (int i = 0; i < count; i++) {
+            current = (current + dir + count) % count;
+            if (!items[current].Divider && !items[current].Disabled) { return current; }
+        }
+        return -1;
+    }
+
+    internal static void Open(Node node, int parent, bool keyboard) {
+        node.MenuKeyboard = keyboard;
+        node.MenuCursor = -1;
+        if (node.OpenSubmenuIndex == parent) { return; }
+        if (node.OpenSubmenuIndex < 0) { node.ParentMenuScrollY = node.ScrollY; }
+        node.OpenSubmenuIndex = parent;
+        node.ScrollY = parent < 0 ? node.ParentMenuScrollY : 0;
+    }
+
+    internal static void Hover(Window w, int slot, int item) {
+        if (w.Closed || slot < 0 || w.MenuSlot != slot || item < 0) { return; }
+        Node? node = w.ResolveSlot(slot);
+        if (node == null || !node.Visible || node.Disabled) { return; }
+        if (item >= MenuWidget.MenuBarHeaderBase) {
+            int header = item - MenuWidget.MenuBarHeaderBase;
+            if (node.Kind == NodeKind.MenuBar && header != node.SelectedIndex && header < node.MenuItems.Count
+                && node.MenuItems[header].Children.Count > 0) { w.HandleSelectList(slot, item); }
+            return;
+        }
+        List<MenuItem> rows = MenuNavigation.Items(node);
+        int parent = node.OpenSubmenuIndex;
+        bool redraw = node.MenuKeyboard;
+        if (item >= MenuWidget.SubmenuIndexBase) {
+            if (parent < 0 || parent >= rows.Count) { return; }
+            rows = rows[parent].Children;
+            item = item - MenuWidget.SubmenuIndexBase;
+            if (item >= rows.Count || rows[item].Disabled || rows[item].Divider) { return; }
+        } else {
+            if (item >= rows.Count || rows[item].Disabled || rows[item].Divider) { return; }
+            int next = rows[item].Children.Count > 0 ? item : -1;
+            if (parent != next) {
+                MenuNavigation.Open(node, next, false);
+                redraw = true;
+            }
+            if (next >= 0) { item = -1; }
+        }
+        node.MenuKeyboard = false;
+        node.MenuCursor = item;
+        if (redraw) { w.SyncAndPublish(); }
+    }
+
+    internal static bool Key(Window w, int key) {
+        Node? node = w.ResolveSlot(w.MenuSlot);
+        if (node == null || node.Disabled || !node.Visible) { return false; }
+        int parent = node.OpenSubmenuIndex;
+        if (key == NativeEvent.KeyTab) { InteractionRouter.CollapseAllSelects(w, -1); w.SyncAndPublish(); return true; }
+        if (key == NativeEvent.KeyEsc || key == NativeEvent.KeyLeft) {
+            if (parent >= 0) {
+                MenuNavigation.Open(node, -1, true);
+                node.MenuCursor = parent;
+            } else if (key == NativeEvent.KeyEsc) {
+                InteractionRouter.CollapseAllSelects(w, -1);
+            } else { return true; }
+            w.SyncAndPublish();
+            return true;
+        }
+        bool advance = key == NativeEvent.KeyDown || key == NativeEvent.KeyUp
+            || key == NativeEvent.KeyHome || key == NativeEvent.KeyEnd;
+        bool execute = key == NativeEvent.KeyEnter || key == NativeEvent.KeySpace;
+        // 菜单打开时，未绑定的按键（尤其是 Delete）不能落到背后的编辑器。
+        if (!advance && !execute && key != NativeEvent.KeyRight) { return true; }
+        List<MenuItem> rows = MenuNavigation.Items(node);
+        if (parent >= 0) {
+            if (parent >= rows.Count) { return true; }
+            rows = rows[parent].Children;
+        }
+        int cursor = node.MenuCursor;
+        if (advance) {
+            int dir = key == NativeEvent.KeyUp || key == NativeEvent.KeyEnd ? -1 : 1;
+            if (key == NativeEvent.KeyHome || key == NativeEvent.KeyEnd) { cursor = -1; }
+            node.MenuCursor = MenuNavigation.Step(rows, cursor, dir);
+            node.MenuKeyboard = true;
+        } else if (cursor < 0 || cursor >= rows.Count) {
+            node.MenuCursor = MenuNavigation.Step(rows, -1, 1);
+            node.MenuKeyboard = true;
+        } else if (parent < 0 && rows[cursor].Children.Count > 0) {
+            MenuNavigation.Open(node, cursor, true);
+            node.MenuCursor = MenuNavigation.Step(rows[cursor].Children, -1, 1);
+        } else if (execute) {
+            w.HandleSelectList(node.SlotId, parent < 0 ? cursor : MenuWidget.SubmenuIndexBase + cursor);
+            return true;
+        } else { return true; }
+        w.SyncAndPublish();
+        return true;
+    }
+}
