@@ -1,6 +1,4 @@
-using System;
 using System.Collections.Generic;
-using Zan.Gui.Native;
 
 namespace Zan.Gui.Core;
 
@@ -106,74 +104,7 @@ internal static class LayoutEngine {
         }
 
         // 网格布局（Grid）：标准 CSS Grid 轨道（grid-template-columns / row-gap / column-gap / grid-column: span N）
-        if (ek == NodeKind.Grid) {
-            int rowGapPx = (st != null && st.RowGap >= 0) ? (st.RowGap * scale / 100) : gapPx;
-            int colGapPx = (st != null && st.ColGap >= 0) ? (st.ColGap * scale / 100) : gapPx;
-            int totalH = NodeMeasure.MeasureGridHeight(node, w, scale);
-            bool canScroll = st == null || (!st.OverflowHidden && st.OverflowMode != 1 && st.OverflowMode != 2);
-            node.ContentHeightPx = (canScroll && totalH > h) ? totalH : h;
-            NodeMeasure.ClampScroll(node, scale);
-            int sbReserve = (canScroll && totalH > h) ? (6 * scale / 100) : 0;
-            int gridW = innerW - sbReserve;
-            if (gridW < 10) { gridW = innerW; }
-            List<int> colWs = NodeMeasure.ResolveGridColWidths(node, gridW, colGapPx, scale);
-            int cols = colWs.Count;
-            if (cols < 1) { return; }
-            int[] colXs = new int[cols];
-            int accX = innerX;
-            for (int c = 0; c < cols; c = c + 1) {
-                colXs[c] = accX;
-                accX = accX + colWs[c] + colGapPx;
-            }
-            int curY = innerY - (canScroll ? node.ScrollY : 0);
-            List<Node> rowNodes = new List<Node>();
-            List<int> rowStarts = new List<int>();
-            List<int> rowWidths = new List<int>();
-            int curCol = 0;
-            int curRowH = 0;
-            for (int i = 0; i < node.Children.Count; i = i + 1) {
-                Node ch = node.Children[i];
-                NodeStyle? chSt = ch.Style;
-                if (!ch.Visible || (chSt != null && chSt.Hidden)) { ch.W = 0; ch.H = 0; continue; }
-                int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
-                if (span > cols) { span = cols; }
-                if (curCol > 0 && curCol + span > cols) {
-                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                    }
-                    curY = curY + curRowH + rowGapPx;
-                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
-                    curCol = 0;
-                    curRowH = 0;
-                }
-                int cx = colXs[curCol];
-                int spanW = 0;
-                for (int k = 0; k < span && curCol + k < cols; k = k + 1) {
-                    spanW = spanW + colWs[curCol + k];
-                    if (k > 0) { spanW = spanW + colGapPx; }
-                }
-                int itemH = ch.MeasureHeight(spanW, scale);
-                if (itemH > curRowH) { curRowH = itemH; }
-                rowNodes.Add(ch); rowStarts.Add(cx); rowWidths.Add(spanW);
-                curCol = curCol + span;
-                if (curCol >= cols) {
-                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                    }
-                    curY = curY + curRowH + rowGapPx;
-                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
-                    curCol = 0;
-                    curRowH = 0;
-                }
-            }
-            if (rowNodes.Count > 0) {
-                for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
-                    rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
-                }
-            }
-            return;
-        }
-
+        if (LayoutGridIfMatched(node, w, h, scale, st, ek, gapPx, innerX, innerY, innerW)) { return; }
         // 选项卡（Tabs）：存在 Children 时自动将当前激活页签对应的子节点排版至内容区，其余页签置空隐藏
         if (node.Kind == NodeKind.Tabs && node.Children.Count > 0) {
             int actIdx = node.SelectedIndex >= 0 && node.SelectedIndex < node.Children.Count ? node.SelectedIndex : 0;
@@ -360,6 +291,82 @@ internal static class LayoutEngine {
         int justify = st != null ? st.JustifyContent : 0;
         int align = st != null ? st.AlignItems : 0;
 
+        LayoutFlexBox(node, x, y, w, h, scale, st, padT, padB, gapPx, innerX, innerY, innerW, innerH, horizontal, justify, align);
+    }
+
+    private static bool LayoutGridIfMatched(Node node, int w, int h, int scale, NodeStyle? st, NodeKind ek, int gapPx, int innerX, int innerY, int innerW) {
+        if (ek == NodeKind.Grid) {
+            int rowGapPx = (st != null && st.RowGap >= 0) ? (st.RowGap * scale / 100) : gapPx;
+            int colGapPx = (st != null && st.ColGap >= 0) ? (st.ColGap * scale / 100) : gapPx;
+            int totalH = NodeMeasure.MeasureGridHeight(node, w, scale);
+            bool canScroll = st == null || (!st.OverflowHidden && st.OverflowMode != 1 && st.OverflowMode != 2);
+            node.ContentHeightPx = (canScroll && totalH > h) ? totalH : h;
+            NodeMeasure.ClampScroll(node, scale);
+            int sbReserve = (canScroll && totalH > h) ? (6 * scale / 100) : 0;
+            int gridW = innerW - sbReserve;
+            if (gridW < 10) { gridW = innerW; }
+            List<int> colWs = NodeMeasure.ResolveGridColWidths(node, gridW, colGapPx, scale);
+            int cols = colWs.Count;
+            if (cols < 1) { return true; }
+            int[] colXs = new int[cols];
+            int accX = innerX;
+            for (int c = 0; c < cols; c = c + 1) {
+                colXs[c] = accX;
+                accX = accX + colWs[c] + colGapPx;
+            }
+            int curY = innerY - (canScroll ? node.ScrollY : 0);
+            List<Node> rowNodes = new List<Node>();
+            List<int> rowStarts = new List<int>();
+            List<int> rowWidths = new List<int>();
+            int curCol = 0;
+            int curRowH = 0;
+            for (int i = 0; i < node.Children.Count; i = i + 1) {
+                Node ch = node.Children[i];
+                NodeStyle? chSt = ch.Style;
+                if (!ch.Visible || (chSt != null && chSt.Hidden)) { ch.W = 0; ch.H = 0; continue; }
+                int span = (chSt != null && chSt.GridColSpan > 1) ? chSt.GridColSpan : 1;
+                if (span > cols) { span = cols; }
+                if (curCol > 0 && curCol + span > cols) {
+                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
+                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
+                    }
+                    curY = curY + curRowH + rowGapPx;
+                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
+                    curCol = 0;
+                    curRowH = 0;
+                }
+                int cx = colXs[curCol];
+                int spanW = 0;
+                for (int k = 0; k < span && curCol + k < cols; k = k + 1) {
+                    spanW = spanW + colWs[curCol + k];
+                    if (k > 0) { spanW = spanW + colGapPx; }
+                }
+                int itemH = ch.MeasureHeight(spanW, scale);
+                if (itemH > curRowH) { curRowH = itemH; }
+                rowNodes.Add(ch); rowStarts.Add(cx); rowWidths.Add(spanW);
+                curCol = curCol + span;
+                if (curCol >= cols) {
+                    for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
+                        rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
+                    }
+                    curY = curY + curRowH + rowGapPx;
+                    rowNodes.Clear(); rowStarts.Clear(); rowWidths.Clear();
+                    curCol = 0;
+                    curRowH = 0;
+                }
+            }
+            if (rowNodes.Count > 0) {
+                for (int ri = 0; ri < rowNodes.Count; ri = ri + 1) {
+                    rowNodes[ri].Layout(rowStarts[ri], curY, rowWidths[ri], curRowH, scale);
+                }
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void LayoutFlexBox(Node node, int x, int y, int w, int h, int scale, NodeStyle? st, int padT, int padB, int gapPx, int innerX, int innerY, int innerW, int innerH, bool horizontal, int justify, int align) {
         if (horizontal) {
             int flowN = 0;
             int totalFlex = 0;
