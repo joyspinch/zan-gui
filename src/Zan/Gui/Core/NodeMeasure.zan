@@ -19,18 +19,12 @@ internal static class NodeMeasure {
 
     internal static int ThemeControlH(string size, Theme? th = null) {
         if (th != null) { return th.ResolveControlH(size); }
-        if (size == "xs") { return 22; }
-        if (size == "sm") { return 26; }
-        if (size == "lg") { return 38; }
-        return 32;
+        return Theme.DefaultControlH(size);
     }
 
     internal static int ThemeControlFont(string size, Theme? th = null) {
         if (th != null) { return th.ResolveControlFontSize(size); }
-        if (size == "xs") { return 11; }
-        if (size == "sm") { return 12; }
-        if (size == "lg") { return 14; }
-        return 13;
+        return Theme.DefaultFontSize(size);
     }
 
     internal static int ThemeFontPx(int baseLogicalPx, int scale, NodeStyle? st = null, Theme? th = null) {
@@ -43,7 +37,7 @@ internal static class NodeMeasure {
     internal static int ThemeListRowH(int baseLogicalPx, int scale, Theme? th = null) {
         int s = scale > 0 ? scale : 100;
         int sm = NodeMeasure.ThemeControlH("sm", th);
-        int h = sm > 0 ? (baseLogicalPx + sm - 26) : baseLogicalPx;
+        int h = sm > 0 ? (baseLogicalPx + sm - Theme.DefaultControlH("sm")) : baseLogicalPx;
         if (h < 22) { h = 22; }
         return h * s / 100;
     }
@@ -232,10 +226,9 @@ internal static class NodeMeasure {
         if (th != null) {
             return th.ResolveFontSize(node.Size, isMuted) * s / 100;
         }
-        if (node.Size == "xs") { return 11 * s / 100; }
-        if (node.Size == "sm") { return 12 * s / 100; }
-        if (node.Size == "lg") { return 16 * s / 100; }
-        return (isMuted ? 13 : 14) * s / 100;
+        int fs = Theme.DefaultFontSize(node.Size);
+        if (isMuted && node.Size == "md") { fs = fs - 1; }
+        return fs * s / 100;
     }
 
     public static int MeasureWidth(Node node, int scale) {
@@ -261,14 +254,20 @@ internal static class NodeMeasure {
     }
 
     private static int MeasureIntrinsicWidth(Node node, int s) {
-        if (node.Kind == NodeKind.Badge || node.Kind == NodeKind.Tag) {
-            int tw = PlatformHost.MeasureTextWidth(node.Text, NodeMeasure.ThemeFontPx(12, s, node.Style, node.LayoutTheme), NodeStyle.IsBold(node.Style, node.Kind == NodeKind.Badge));
-            int extra = 22 * s / 100;
-            if (node.Icon != "") { extra = extra + 16 * s / 100; }
-            if (node.Closable) { extra = extra + 16 * s / 100; }
-            int w = tw + extra;
-            int minW = 50 * s / 100;
-            return w > minW ? w : minW;
+        if (node.Kind == NodeKind.Heading) {
+            int fs = ThemeFontPx(20, s, node.Style, node.LayoutTheme);
+            return PlatformHost.MeasureTextWidth(node.Text, fs, NodeStyle.IsBold(node.Style, true));
+        }
+        if (node.Kind == NodeKind.Badge || node.Kind == NodeKind.Tag || node.Kind == NodeKind.Link) {
+            bool link = node.Kind == NodeKind.Link;
+            int fs = ThemeFontPx(link ? 13 : 12, s, node.Style, node.LayoutTheme);
+            bool bold = NodeStyle.IsBold(node.Style, node.Kind == NodeKind.Badge || (!link && node.Variant != ""));
+            int tw = PlatformHost.MeasureTextWidth(node.Text, fs, bold);
+            int extra = ControlMetrics.LabelInset(node, false, s) + ControlMetrics.LabelInset(node, true, s);
+            int gap = ControlMetrics.LabelGap(node, s);
+            if (node.Kind != NodeKind.Badge && node.Icon != "") { extra = extra + 12 * s / 100 + gap; }
+            if (node.Kind == NodeKind.Tag && node.Closable) { extra = extra + 12 * s / 100 + gap; }
+            return tw + extra;
         }
         NodeKind ek = node.EffectiveKind();
         NodeStyle? nst = node.Style;
@@ -334,7 +333,7 @@ internal static class NodeMeasure {
             }
         }
         if (ek == NodeKind.Avatar) { return 36 * s / 100; }
-        if (ek == NodeKind.Icon) { return 24 * s / 100; }
+        if (ek == NodeKind.Icon) { return ControlMetrics.Icon(node, s); }
         if (ek == NodeKind.Select) { return 156 * s / 100; }
         if (ek == NodeKind.Dropdown) {
             string lbl = node.Text != "" ? node.Text : "更多操作";
@@ -358,11 +357,6 @@ internal static class NodeMeasure {
         if (ek == NodeKind.Popover) {
             int tw = PlatformHost.MeasureTextWidth(node.Text != "" ? node.Text : GuiLocale.Default().More, NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme), false);
             return tw + 28 * s / 100;
-        }
-        if (ek == NodeKind.Link) {
-            int tw = PlatformHost.MeasureTextWidth(node.Text, NodeMeasure.ThemeFontPx(13, s, node.Style, node.LayoutTheme), NodeStyle.IsBold(node.Style, false));
-            int extra = node.Icon != "" ? (22 * s / 100) : (8 * s / 100);
-            return tw + extra;
         }
         if (ek == NodeKind.ProgressCircle) { return 76 * s / 100; }
         if (ek == NodeKind.Rating) {
@@ -504,12 +498,19 @@ internal static class NodeMeasure {
         NodeKind ek = node.EffectiveKind();
         if (ek == NodeKind.Modal || ek == NodeKind.Toast || ek == NodeKind.Drawer || ek == NodeKind.ContextMenu || ek == NodeKind.FloatButton || ek == NodeKind.Watermark || ek == NodeKind.CommandPalette) { return 0; }
         if (node.FixedHeight > 0) { return node.FixedHeight * scale / 100; }
-        if (ek == NodeKind.Heading) { return 30 * scale / 100; }
+        if (ek == NodeKind.Heading) {
+            NodeStyle? st = node.Style;
+            if (st != null && st.LineHeight > 0) { return st.LineHeight * scale / 100; }
+            return ThemeFontPx(20, scale, st, node.LayoutTheme) + 8 * scale / 100;
+        }
         if (ek == NodeKind.Text || ek == NodeKind.Muted) {
             int fs = NodeMeasure.TextFontSize(node, scale);
             bool bold = NodeStyle.IsBold(node.Style, false);
-            int lineH = fs + 7 * scale / 100;
-            if (node.Text != "" && maxWidthPx > 60) {
+            NodeStyle? textStyle = node.Style;
+            int lineH = textStyle != null && textStyle.LineHeight > 0
+                ? textStyle.LineHeight * scale / 100 : fs + 7 * scale / 100;
+            if (textStyle != null && (textStyle.NoWrap || textStyle.TextOverflowEllipsis)) { return lineH; }
+            if (node.Text != "" && maxWidthPx > fs * 2) {
                 int tw = PlatformHost.MeasureTextWidth(node.Text, fs, bold);
                 if (tw > maxWidthPx) {
                     int estLines = (tw + maxWidthPx - 1) / maxWidthPx;
@@ -519,7 +520,7 @@ internal static class NodeMeasure {
             }
             return lineH;
         }
-        if (ek == NodeKind.Icon) { return 24 * scale / 100; }
+        if (ek == NodeKind.Icon) { return ControlMetrics.Icon(node, scale); }
         if (ek == NodeKind.Button || ek == NodeKind.PrimaryButton) {
             return NodeMeasure.ThemeControlH(node.Size, node.LayoutTheme) * scale / 100;
         }
@@ -570,14 +571,19 @@ internal static class NodeMeasure {
             return topH;
         }
         if (ek == NodeKind.Popover || ek == NodeKind.MenuBar) { return NodeMeasure.ThemeControlH("sm", node.LayoutTheme) * scale / 100; }
-        if (ek == NodeKind.Ribbon) { return (node.Expanded ? 96 : 30) * scale / 100; }
+        if (ek == NodeKind.Ribbon) {
+            int bar = ThemeControlH("md", node.LayoutTheme) * scale / 100;
+            return node.Expanded ? bar + 68 * scale / 100 : bar;
+        }
         if (ek == NodeKind.Transfer) { return 156 * scale / 100; }
         if (ek == NodeKind.Calendar) { return 212 * scale / 100; }
         if (ek == NodeKind.Progress) { return 18 * scale / 100; }
         if (ek == NodeKind.ProgressCircle) { return 76 * scale / 100; }
-        if (ek == NodeKind.Link) { return 22 * scale / 100; }
+        if (ek == NodeKind.Link || ek == NodeKind.Badge || ek == NodeKind.Tag) {
+            int fs = ThemeFontPx(ek == NodeKind.Link ? 13 : 12, scale, node.Style, node.LayoutTheme);
+            return Math.Max(ThemeControlH("xs", node.LayoutTheme) * scale / 100, fs + 8 * scale / 100);
+        }
         if (ek == NodeKind.Steps) { return 44 * scale / 100; }
-        if (ek == NodeKind.Badge || ek == NodeKind.Tag) { return 22 * scale / 100; }
         if (ek == NodeKind.Avatar) { return 36 * scale / 100; }
         if (ek == NodeKind.Image) { return 72 * scale / 100; }
         if (ek == NodeKind.Alert) { return node.Children.Count > 0 ? NodeMeasure.MeasureChildrenHeight(node, maxWidthPx, scale) : (40 * scale / 100); }
@@ -628,8 +634,9 @@ internal static class NodeMeasure {
         int maxScroll = 0;
         if (node.Kind == NodeKind.List || node.Kind == NodeKind.Tree) {
             int rowH = NodeMeasure.ThemeListRowH(30, scale, node.LayoutTheme);
-            int pad = 6 * scale / 100;
-            int contentH = node.Items.Count * rowH + pad * 2;
+            int pad = 8 * scale / 100;
+            int count = node.Kind == NodeKind.Tree ? node.VisibleTreeRows() : node.Items.Count;
+            int contentH = count * rowH + pad * 2;
             maxScroll = contentH - node.H;
         } else if (node.Kind == NodeKind.Timeline) {
             int rowH = NodeMeasure.ThemeListRowH(38, scale, node.LayoutTheme);
@@ -639,7 +646,7 @@ internal static class NodeMeasure {
         } else if (node.Kind == NodeKind.Table) {
             int headerH = NodeMeasure.ThemeListRowH(30, scale, node.LayoutTheme);
             int rowH = NodeMeasure.ThemeListRowH(28, scale, node.LayoutTheme);
-            int contentH = headerH + node.Items.Count * rowH;
+            int contentH = headerH + 5 + node.Items.Count * rowH;
             maxScroll = contentH - node.H;
         } else if (node.Kind == NodeKind.Select || node.Kind == NodeKind.Tabs) {
             maxScroll = node.ScrollMaxY;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
+using Zan.Gui.Core.Layout;
 using Zan.Gui.Native;
 using Zan.Gui.Render;
 
@@ -36,11 +37,11 @@ internal static class TypographyWidget {
     }
 
     internal static string Ellipsize(string text, int maxW, int fs, bool bold) {
-        if (text == "" || maxW <= 0) { return text; }
+        if (text == "" || maxW <= 0) { return ""; }
         if (PlatformHost.MeasureTextWidth(text, fs, bold) <= maxW) { return text; }
         int dotsW = PlatformHost.MeasureTextWidth("...", fs, bold);
         int target = maxW - dotsW;
-        if (target <= 0) { return "..."; }
+        if (target <= 0) { return target == 0 ? "..." : ""; }
         int len = text.Length;
         while (len > 0) {
             string sub = text.Substring(0, len);
@@ -68,7 +69,7 @@ internal static class TypographyWidget {
         int op = st != null ? st.Opacity : 255;
         if (node.Kind == NodeKind.Heading) {
             int fg = NodeStyle.ApplyOpacity((st != null && st.Color != 0) ? st.Color : th.Text, op);
-            int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : (20 * s / 100);
+            int fs = NodeMeasure.ThemeFontPx(20, s, st, th);
             bool b = NodeStyle.IsBold(st, true);
             bool center = st != null && st.TextAlign == 1;
             string disp = (st != null && st.TextOverflowEllipsis) ? TypographyWidget.Ellipsize(node.Text, node.W, fs, b) : node.Text;
@@ -123,6 +124,9 @@ internal static class TypographyWidget {
         if (node.Kind == NodeKind.Icon) {
             int fg = NodeStyle.ApplyOpacity((st != null && st.Color != 0) ? st.Color : th.Accent, op);
             int sz = node.W < node.H ? node.W : node.H;
+            if (node.FixedHeight <= 0 && (st == null || st.WidthPx <= 0)) {
+                sz = Math.Min(sz, ControlMetrics.Icon(node, s));
+            }
             int ix = node.X + (node.W - sz) / 2;
             int iy = node.Y + (node.H - sz) / 2;
             bool filled = node.Text == "star";
@@ -138,8 +142,14 @@ internal static class TypographyWidget {
                 ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(st.BorderColor, op));
             }
             if (node.Children.Count == 0) {
-                int fs = (st != null && st.FontSize > 0) ? (st.FontSize * s / 100) : (12 * s / 100);
-                ctx.DrawText(node.X, node.Y, node.W, node.H, node.Text, NodeStyle.ApplyOpacity(fg, op), fs, true, true);
+                int fs = NodeMeasure.ThemeFontPx(12, s, st, th);
+                int left = ControlMetrics.LabelInset(node, false, s);
+                int room = node.W - left - ControlMetrics.LabelInset(node, true, s);
+                bool bold = NodeStyle.IsBold(st, true);
+                if (room > 0) {
+                    string label = TypographyWidget.Ellipsize(node.Text, room, fs, bold);
+                    ctx.DrawText(node.X + left, node.Y, room, node.H, label, NodeStyle.ApplyOpacity(fg, op), fs, bold, true);
+                }
             }
             return true;
         }
@@ -160,15 +170,19 @@ internal static class TypographyWidget {
             }
             ctx.BorderRoundRect(node.X, node.Y, node.W, node.H, r, NodeStyle.ApplyOpacity(border, op));
             if (node.Children.Count == 0) {
-                int lx = node.X + 8 * s / 100;
-                int rx = node.X + node.W - 8 * s / 100;
-                if (node.Icon != "") {
-                    int icoSz = 11 * s / 100;
+                int lx = node.X + ControlMetrics.LabelInset(node, false, s);
+                int rx = node.X + node.W - ControlMetrics.LabelInset(node, true, s);
+                int gap = ControlMetrics.LabelGap(node, s);
+                int fs = NodeMeasure.ThemeFontPx(12, s, st, th);
+                bool bold = NodeStyle.IsBold(st, hasVar);
+                vc = NodeStyle.ApplyOpacity(node.Disabled ? th.Muted : vc, op);
+                if (node.Icon != "" && rx - lx >= 12 * s / 100) {
+                    int icoSz = 12 * s / 100;
                     ctx.DrawPath(lx, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.Icon, vc, node.Icon == "star", 1 * s / 100);
-                    lx = lx + icoSz + 4 * s / 100;
+                    lx = lx + icoSz + gap;
                 }
-                if (node.Closable && rx - lx >= 14 * s / 100) {
-                    int clSz = 10 * s / 100;
+                if (node.Closable && rx - lx >= 12 * s / 100 + gap) {
+                    int clSz = 12 * s / 100;
                     int clX = rx - clSz;
                     if (node.SlotId >= 0 && !node.Disabled) {
                         int size = 16 * s / 100;
@@ -177,31 +191,41 @@ internal static class TypographyWidget {
                     }
                     ctx.DrawPath(clX, node.Y + (node.H - clSz) / 2, clSz, clSz, "close", vc, false, 1 * s / 100);
                     if (node.SlotId >= 0 && !node.Disabled) {
-                        FramePacket.AddHitTo(hits, HitKind.ClearBtn, clX - 4 * s / 100, node.Y, clSz + 10 * s / 100, node.H, node.SlotId, -1, false);
+                        int start = Math.Max(node.X, clX - 4 * s / 100);
+                        int end = Math.Min(node.X + node.W, rx + 4 * s / 100);
+                        FramePacket.AddHitTo(hits, HitKind.ClearBtn, start, node.Y, end - start, node.H,
+                            node.SlotId, -1, false);
                     }
-                    rx = clX - 4 * s / 100;
+                    rx = clX - gap;
                 }
-                ctx.DrawText(lx, node.Y, rx - lx > 4 ? (rx - lx) : 4, node.H, node.Text, vc, 12 * s / 100, hasVar, !node.Closable && node.Icon == "");
+                if (rx > lx) {
+                    string label = TypographyWidget.Ellipsize(node.Text, rx - lx, fs, bold);
+                    ctx.DrawText(lx, node.Y, rx - lx, node.H, label, vc, fs, bold, !node.Closable && node.Icon == "");
+                }
             }
             return true;
         }
         if (node.Kind == NodeKind.Link) {
-            int fg = node.Disabled ? th.Muted : TypographyWidget.VariantInk(node.Variant, th);
+            int fg = node.Disabled ? th.Muted : NodeStyle.ResolveColor(st, TypographyWidget.VariantInk(node.Variant, th));
             if (!node.Disabled && node.SlotId >= 0) {
                 int tint = TypographyWidget.VariantColor(node.Variant, th);
                 ctx.FillInteractiveRoundRect(node.X, node.Y, node.W, node.H, 4 * s / 100, 0, NodeStyle.ApplyOpacity(tint, 22), NodeStyle.ApplyOpacity(tint, 40), th.TransitionMs, node.SlotId, -1);
                 FramePacket.AddHitTo(hits, HitKind.Click, node.X, node.Y, node.W, node.H, node.SlotId, -1, false);
             }
-            int tx = node.X + 4 * s / 100;
-            if (node.Icon != "") {
+            int tx = node.X + ControlMetrics.LabelInset(node, false, s);
+            int right = node.X + node.W - ControlMetrics.LabelInset(node, true, s);
+            if (node.Icon != "" && right - tx >= 12 * s / 100) {
                 int icoSz = 12 * s / 100;
                 ctx.DrawPath(tx, node.Y + (node.H - icoSz) / 2, icoSz, icoSz, node.Icon, fg, false, 1 * s / 100);
-                tx = tx + icoSz + 4 * s / 100;
+                tx = tx + icoSz + ControlMetrics.LabelGap(node, s);
             }
-            int tw = PlatformHost.MeasureTextWidth(node.Text, 13 * s / 100, false);
-            ctx.DrawText(tx, node.Y, node.X + node.W - tx, node.H, node.Text, fg, 13 * s / 100, false, false);
-            int ulY = node.Y + node.H - 3 * s / 100;
-            int ulW = tw < (node.X + node.W - tx) ? tw : (node.X + node.W - tx);
+            if (right <= tx) { return true; }
+            int fs = NodeMeasure.ThemeFontPx(13, s, st, th);
+            bool bold = NodeStyle.IsBold(st, false);
+            string label = TypographyWidget.Ellipsize(node.Text, right - tx, fs, bold);
+            ctx.DrawText(tx, node.Y, right - tx, node.H, label, fg, fs, bold, false);
+            int ulY = node.Y + (node.H + fs) / 2 + s / 100;
+            int ulW = Math.Min(right - tx, PlatformHost.MeasureTextWidth(label, fs, bold));
             if (ulW > 4) { ctx.FillRect(tx, ulY, ulW, 1, NodeStyle.ApplyOpacity(fg, 160)); }
             return true;
         }
