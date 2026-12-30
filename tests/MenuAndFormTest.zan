@@ -140,14 +140,64 @@ public static class MenuAndFormTest {
             return false;
         }
 
+        // 验证外部遮罩点击 (ModalBackdrop) 与失焦收起：Dropdown / Select / MenuBar / ContextMenu 均关闭且不二次翻转
+        Node sel = new Node(NodeKind.Select);
+        sel.Items.Add("选项 A");
+        sel.Items.Add("选项 B");
+        sel.Filterable = true;
+        root.Add(sel);
+        w.SyncAndPublish();
+
+        // 1) Dropdown 展开后点击外部遮罩：应关闭且保持关闭（不再二次翻转打开）
+        w.HandleClickSlot(dd.SlotId);
+        if (!dd.Expanded) { Console.WriteLine("FAIL: Dropdown reopen failed"); return false; }
+        FramePacket pktDdOpen = FrameBuilder.Build(root, 960, 640, 100, w.Theme, -1, 0);
+        HitRegion bdHr;
+        if (!pktDdOpen.HitTest(900, 600, out bdHr) || bdHr.Kind != HitKind.ModalBackdrop || bdHr.SlotId != dd.SlotId) {
+            Console.WriteLine("FAIL: Dropdown open frame missing ModalBackdrop hit");
+            return false;
+        }
+        w.HandleBackdropDismiss(dd.SlotId);
+        if (dd.Expanded) { Console.WriteLine("FAIL: Dropdown did not close on backdrop dismiss"); return false; }
+
+        // 2) Select 展开后点击外部遮罩：关闭并清空过滤文本与焦点
+        w.HandleClickSlot(sel.SlotId);
+        sel.FilterText = "A";
+        if (!sel.Expanded || w.FocusedSlot != sel.SlotId) { Console.WriteLine("FAIL: Select did not open with focus"); return false; }
+        w.HandleBackdropDismiss(sel.SlotId);
+        if (sel.Expanded || sel.FilterText != "" || w.FocusedSlot != -1) {
+            Console.WriteLine("FAIL: Select did not close cleanly on backdrop dismiss");
+            return false;
+        }
+
+        // 3) MenuBar 与 ContextMenu 在窗口失焦 (HandleFocusSlot(-1)) 时自动收起
+        w.HandleSelectList(mb.SlotId, MenuWidget.MenuBarHeaderBase + 0);
+        cm.Visible = true;
+        bool cmDismissed = false;
+        cm.OnToggle = (bool vis) => { if (!vis) { cmDismissed = true; } };
+        if (!mb.Expanded || !cm.Visible) { Console.WriteLine("FAIL: MenuBar/ContextMenu setup failed"); return false; }
+        w.HandleBackdropDismiss(cm.SlotId);
+        if (cm.Visible || !cmDismissed || mb.Expanded) {
+            Console.WriteLine("FAIL: ContextMenu backdrop dismiss failed");
+            return false;
+        }
+        w.HandleSelectList(mb.SlotId, MenuWidget.MenuBarHeaderBase + 0);
+        cm.Visible = true;
+        w.HandleFocusSlot(-1);
+        if (mb.Expanded || cm.Visible) {
+            Console.WriteLine("FAIL: Focus loss did not collapse MenuBar/ContextMenu");
+            return false;
+        }
+
         // 清理闭包引用确保 0 ARC 泄漏
         fv.Dispose();
         dd.OnSelect = null;
         dd.ClearMenuItems();
         mb.OnSelect = null;
         mb.ClearMenuItems();
+        cm.OnToggle = null;
         w.ReleaseTree();
-        Console.WriteLine("PASS: MenuAndFormTest (Dropdown+MenuBar+Submenu+ContextMenu+FormValidator=OK)");
+        Console.WriteLine("PASS: MenuAndFormTest (Dropdown+MenuBar+Submenu+ContextMenu+BackdropDismiss+FormValidator=OK)");
         return true;
     }
 }
