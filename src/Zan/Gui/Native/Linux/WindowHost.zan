@@ -62,9 +62,21 @@ public class WindowHost : IWindowHost {
     private nint fnXGetWindowProperty;
     private nint fnXChangeProperty;
     private nint fnXDeleteProperty;
+    private nint fnXConnectionNumber;
+    private nint fnPoll;
+    private nint fnPipe;
+    private nint fnRead;
+    private nint fnWrite;
+    private nint fnFcntl;
+    private nint fnClose;
     private nint fnPopen;
     private nint fnFgets;
     private nint fnPclose;
+    private int x11Fd = -1;
+    private int wakeReadFd = -1;
+    private int wakeWriteFd = -1;
+    private nint pollFds;
+    private nint wakeBuf;
     public Func<string, string, string>? OnOpenFileDialog;
     public Func<string, string, string>? OnSaveFileDialog;
     private int scale = 100;
@@ -115,6 +127,12 @@ public class WindowHost : IWindowHost {
         WindowHost.activeInstance = this;
         nint libc = Interop.Load("libc.so.6");
         if (libc != (nint)0) {
+            this.fnPoll = Interop.Symbol(libc, "poll");
+            this.fnPipe = Interop.Symbol(libc, "pipe");
+            this.fnRead = Interop.Symbol(libc, "read");
+            this.fnWrite = Interop.Symbol(libc, "write");
+            this.fnFcntl = Interop.Symbol(libc, "fcntl");
+            this.fnClose = Interop.Symbol(libc, "close");
             this.fnPopen = Interop.Symbol(libc, "popen");
             this.fnFgets = Interop.Symbol(libc, "fgets");
             this.fnPclose = Interop.Symbol(libc, "pclose");
@@ -163,10 +181,15 @@ public class WindowHost : IWindowHost {
         this.fnXGetWindowProperty = Interop.Symbol(x11, "XGetWindowProperty");
         this.fnXChangeProperty = Interop.Symbol(x11, "XChangeProperty");
         this.fnXDeleteProperty = Interop.Symbol(x11, "XDeleteProperty");
+        this.fnXConnectionNumber = Interop.Symbol(x11, "XConnectionNumber");
 
         if (this.fnXOpenDisplay == (nint)0) { return false; }
         this.dpy = NativeMemory.InvokeWithCC<nint>("c", this.fnXOpenDisplay, (nint)0);
         if (this.dpy == (nint)0) { return false; }
+        if (this.fnXConnectionNumber != (nint)0) {
+            this.x11Fd = NativeMemory.InvokeWithCC<int>("c", this.fnXConnectionNumber, this.dpy);
+        }
+        this.InitWakePipe();
         this.scale = this.DetectScale();
         this.screen = NativeMemory.InvokeWithCC<int>("c", this.fnXDefaultScreen, this.dpy);
         this.rootWin = NativeMemory.InvokeWithCC<nint>("c", this.fnXRootWindow, this.dpy, this.screen);
@@ -211,7 +234,9 @@ public class WindowHost : IWindowHost {
         if (this.evBuf != (nint)0) { NativeMemory.Free(this.evBuf); this.evBuf = (nint)0; }
         if (this.keyTextBuf != (nint)0) { NativeMemory.Free(this.keyTextBuf); this.keyTextBuf = (nint)0; }
         if (this.keysymBuf != (nint)0) { NativeMemory.Free(this.keysymBuf); this.keysymBuf = (nint)0; }
+        this.CloseWakePipe();
         this.xim.Dispose();
+        this.x11Fd = -1;
         if (this.dpy != (nint)0 && this.fnXCloseDisplay != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnXCloseDisplay, this.dpy);
             this.dpy = (nint)0;
@@ -370,9 +395,50 @@ public class WindowHost : IWindowHost {
         if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, this.dpy); }
     }
 
+    private void InitWakePipe() {
+        if (this.fnPipe == (nint)0 || this.fnPoll == (nint)0) { return; }
+        this.pollFds = NativeMemory.Alloc(16);
+        this.wakeBuf = NativeMemory.Alloc(64);
+        nint fds = NativeMemory.Alloc(8);
+        if (fds != (nint)0) {
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnPipe, fds) == 0) {
+                this.wakeReadFd = Marshal.ReadInt32(fds, 0);
+                this.wakeWriteFd = Marshal.ReadInt32(fds, 4);
+                if (this.fnFcntl != (nint)0) {
+                    // F_SETFL = 4, O_NONBLOCK = 0x800 (Linux x86_64 & aarch64)
+                    NativeMemory.InvokeWithCC<int>("c", this.fnFcntl, this.wakeReadFd, 4, 2048);
+                    NativeMemory.InvokeWithCC<int>("c", this.fnFcntl, this.wakeWriteFd, 4, 2048);
+                }
+            }
+            NativeMemory.Free(fds);
+        }
+    }
+
+    private void CloseWakePipe() {
+        if (this.wakeReadFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.wakeReadFd);
+        }
+        if (this.wakeWriteFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.wakeWriteFd);
+        }
+        this.wakeReadFd = -1;
+        this.wakeWriteFd = -1;
+        if (this.pollFds != (nint)0) { NativeMemory.Free(this.pollFds); this.pollFds = (nint)0; }
+        if (this.wakeBuf != (nint)0) { NativeMemory.Free(this.wakeBuf); this.wakeBuf = (nint)0; }
+    }
+
+    private void DrainWakePipe() {
+        if (this.wakeReadFd < 0 || this.fnRead == (nint)0 || this.wakeBuf == (nint)0) { return; }
+        while (NativeMemory.InvokeWithCC<long>("c", this.fnRead, this.wakeReadFd, this.wakeBuf, 64L) > 0L) { }
+    }
+
     public void Wake() {
         if (this.dpy != (nint)0 && this.fnXFlush != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, this.dpy);
+        }
+        if (this.wakeWriteFd >= 0 && this.fnWrite != (nint)0 && this.wakeBuf != (nint)0) {
+            Marshal.WriteByte(this.wakeBuf, 0, (byte)1);
+            NativeMemory.InvokeWithCC<long>("c", this.fnWrite, this.wakeWriteFd, this.wakeBuf, 1L);
         }
     }
 
@@ -446,12 +512,7 @@ public class WindowHost : IWindowHost {
         return 0;
     }
 
-    public List<NativeEvent> DrainEvents(int timeoutMs) {
-        this.events.Clear();
-        if (this.dpy == (nint)0 || this.evBuf == (nint)0 || this.fnXPending == (nint)0) {
-            if (timeoutMs > 0) { Thread.Sleep(timeoutMs); }
-            return this.events;
-        }
+    private bool PumpX11Events() {
         bool gotAny = false;
         while (NativeMemory.InvokeWithCC<int>("c", this.fnXPending, this.dpy) > 0) {
             gotAny = true;
@@ -526,9 +587,16 @@ public class WindowHost : IWindowHost {
                 if (evType == 4 && (btn == 4 || btn == 5)) {
                     int delta = btn == 4 ? 30 : -30;
                     if ((state & 1) != 0) {
-                        NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, win);
-                        hw.Modifiers = mods;
-                        this.events.Add(hw);
+                        int cnt = this.events.Count;
+                        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindHWheel && this.events[cnt - 1].Hwnd == win && this.events[cnt - 1].Modifiers == mods) {
+                            NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, this.events[cnt - 1].X + delta, 0, win);
+                            hw.Modifiers = mods;
+                            this.events[cnt - 1] = hw;
+                        } else {
+                            NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, delta, 0, win);
+                            hw.Modifiers = mods;
+                            this.events.Add(hw);
+                        }
                     } else {
                         int cnt = this.events.Count;
                         if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindWheel && this.events[cnt - 1].Hwnd == win && this.events[cnt - 1].Modifiers == mods) {
@@ -542,9 +610,17 @@ public class WindowHost : IWindowHost {
                         }
                     }
                 } else if (evType == 4 && (btn == 6 || btn == 7)) {
-                    NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, btn == 6 ? 30 : -30, 0, win);
-                    hw.Modifiers = mods;
-                    this.events.Add(hw);
+                    int hdelta = btn == 6 ? 30 : -30;
+                    int cnt = this.events.Count;
+                    if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindHWheel && this.events[cnt - 1].Hwnd == win && this.events[cnt - 1].Modifiers == mods) {
+                        NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, this.events[cnt - 1].X + hdelta, 0, win);
+                        hw.Modifiers = mods;
+                        this.events[cnt - 1] = hw;
+                    } else {
+                        NativeEvent hw = NativeEvent.Of(NativeEvent.KindHWheel, hdelta, 0, win);
+                        hw.Modifiers = mods;
+                        this.events.Add(hw);
+                    }
                 } else if (btn == 1) {
                     if (evType == 4) {
                         long nowMs = Stopwatch.GetMilliseconds();
@@ -603,8 +679,45 @@ public class WindowHost : IWindowHost {
                 }
             }
         }
+        return gotAny;
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.events.Clear();
+        if (this.dpy == (nint)0 || this.evBuf == (nint)0 || this.fnXPending == (nint)0) {
+            if (timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+            return this.events;
+        }
+        this.DrainWakePipe();
+        bool gotAny = this.PumpX11Events();
         ShellHost.DrainPendingEvents(this.events);
-        if (!gotAny && this.events.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+        if (!gotAny && this.events.Count == 0 && timeoutMs > 0) {
+            // 使用 poll(x11Fd, wakeReadFd, timeoutMs)：空闲 0% CPU 且鼠标/键盘/Wake <0.2ms 瞬时唤醒，消除 Thread.Sleep 延迟
+            if (this.fnPoll != (nint)0 && this.pollFds != (nint)0 && (this.x11Fd >= 0 || this.wakeReadFd >= 0)) {
+                if (this.fnXFlush != (nint)0) { NativeMemory.InvokeWithCC<int>("c", this.fnXFlush, this.dpy); }
+                int nfds = 0;
+                if (this.x11Fd >= 0) {
+                    Marshal.WriteInt32(this.pollFds, nfds * 8, this.x11Fd);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 4, (short)1);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 6, (short)0);
+                    nfds = nfds + 1;
+                }
+                if (this.wakeReadFd >= 0) {
+                    Marshal.WriteInt32(this.pollFds, nfds * 8, this.wakeReadFd);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 4, (short)1);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 6, (short)0);
+                    nfds = nfds + 1;
+                }
+                int pr = NativeMemory.InvokeWithCC<int>("c", this.fnPoll, this.pollFds, (long)nfds, timeoutMs);
+                if (pr > 0) {
+                    this.DrainWakePipe();
+                    this.PumpX11Events();
+                    ShellHost.DrainPendingEvents(this.events);
+                }
+            } else {
+                Thread.Sleep(timeoutMs);
+            }
+        }
         return this.events;
     }
 

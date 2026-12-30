@@ -17,14 +17,25 @@ public class WaylandHost : IWindowHost {
     private nint fnDisplayDispatchPending;
     private nint fnDisplayFlush;
     private nint fnDisplayRoundtrip;
+    private nint fnDisplayGetFd;
     private nint fnMemfdCreate;
     private nint fnFtruncate;
     private nint fnMmap;
     private nint fnMunmap;
     private nint fnClose;
+    private nint fnPoll;
+    private nint fnPipe;
+    private nint fnRead;
+    private nint fnWrite;
+    private nint fnFcntl;
     private nint fnPopen;
     private nint fnFgets;
     private nint fnPclose;
+    private int wlFd = -1;
+    private int wakeReadFd = -1;
+    private int wakeWriteFd = -1;
+    private nint pollFds;
+    private nint wakeBuf;
 
     private int scale = 100;
     private long nextHandle = 0x20000L;
@@ -66,6 +77,11 @@ public class WaylandHost : IWindowHost {
             this.fnMmap = Interop.Symbol(libc, "mmap");
             this.fnMunmap = Interop.Symbol(libc, "munmap");
             this.fnClose = Interop.Symbol(libc, "close");
+            this.fnPoll = Interop.Symbol(libc, "poll");
+            this.fnPipe = Interop.Symbol(libc, "pipe");
+            this.fnRead = Interop.Symbol(libc, "read");
+            this.fnWrite = Interop.Symbol(libc, "write");
+            this.fnFcntl = Interop.Symbol(libc, "fcntl");
             this.fnPopen = Interop.Symbol(libc, "popen");
             this.fnFgets = Interop.Symbol(libc, "fgets");
             this.fnPclose = Interop.Symbol(libc, "pclose");
@@ -77,9 +93,29 @@ public class WaylandHost : IWindowHost {
         this.fnDisplayDispatchPending = Interop.Symbol(this.libWl, "wl_display_dispatch_pending");
         this.fnDisplayFlush = Interop.Symbol(this.libWl, "wl_display_flush");
         this.fnDisplayRoundtrip = Interop.Symbol(this.libWl, "wl_display_roundtrip");
+        this.fnDisplayGetFd = Interop.Symbol(this.libWl, "wl_display_get_fd");
         if (this.fnDisplayConnect == (nint)0) { return false; }
         this.wlDisplay = NativeMemory.InvokeWithCC<nint>("c", this.fnDisplayConnect, (nint)0);
         if (this.wlDisplay == (nint)0) { return false; }
+        if (this.fnDisplayGetFd != (nint)0) {
+            this.wlFd = NativeMemory.InvokeWithCC<int>("c", this.fnDisplayGetFd, this.wlDisplay);
+        }
+        if (this.fnPipe != (nint)0 && this.fnPoll != (nint)0) {
+            this.pollFds = NativeMemory.Alloc(16);
+            this.wakeBuf = NativeMemory.Alloc(64);
+            nint fds = NativeMemory.Alloc(8);
+            if (fds != (nint)0) {
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnPipe, fds) == 0) {
+                    this.wakeReadFd = Marshal.ReadInt32(fds, 0);
+                    this.wakeWriteFd = Marshal.ReadInt32(fds, 4);
+                    if (this.fnFcntl != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnFcntl, this.wakeReadFd, 4, 2048);
+                        NativeMemory.InvokeWithCC<int>("c", this.fnFcntl, this.wakeWriteFd, 4, 2048);
+                    }
+                }
+                NativeMemory.Free(fds);
+            }
+        }
         if (this.fnDisplayRoundtrip != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayRoundtrip, this.wlDisplay);
         }
@@ -197,6 +233,17 @@ public class WaylandHost : IWindowHost {
         for (int i = this.wins.Count - 1; i >= 0; i = i - 1) {
             this.CloseWindow(this.wins[i]);
         }
+        if (this.wakeReadFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.wakeReadFd);
+        }
+        if (this.wakeWriteFd >= 0 && this.fnClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnClose, this.wakeWriteFd);
+        }
+        this.wakeReadFd = -1;
+        this.wakeWriteFd = -1;
+        this.wlFd = -1;
+        if (this.pollFds != (nint)0) { NativeMemory.Free(this.pollFds); this.pollFds = (nint)0; }
+        if (this.wakeBuf != (nint)0) { NativeMemory.Free(this.wakeBuf); this.wakeBuf = (nint)0; }
         if (this.wlDisplay != (nint)0 && this.fnDisplayDisconnect != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDisconnect, this.wlDisplay);
             this.wlDisplay = (nint)0;
@@ -252,19 +299,58 @@ public class WaylandHost : IWindowHost {
         this.Wake();
     }
 
+    private void DrainWakePipe() {
+        if (this.wakeReadFd < 0 || this.fnRead == (nint)0 || this.wakeBuf == (nint)0) { return; }
+        while (NativeMemory.InvokeWithCC<long>("c", this.fnRead, this.wakeReadFd, this.wakeBuf, 64L) > 0L) { }
+    }
+
     public void Wake() {
         if (this.wlDisplay != (nint)0 && this.fnDisplayFlush != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayFlush, this.wlDisplay);
+        }
+        if (this.wakeWriteFd >= 0 && this.fnWrite != (nint)0 && this.wakeBuf != (nint)0) {
+            Marshal.WriteByte(this.wakeBuf, 0, (byte)1);
+            NativeMemory.InvokeWithCC<long>("c", this.fnWrite, this.wakeWriteFd, this.wakeBuf, 1L);
         }
     }
 
     public List<NativeEvent> DrainEvents(int timeoutMs) {
         this.events.Clear();
+        this.DrainWakePipe();
         if (this.wlDisplay != (nint)0 && this.fnDisplayDispatchPending != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDispatchPending, this.wlDisplay);
         }
         ShellHost.DrainPendingEvents(this.events);
-        if (this.events.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+        if (this.events.Count == 0 && timeoutMs > 0) {
+            if (this.fnPoll != (nint)0 && this.pollFds != (nint)0 && (this.wlFd >= 0 || this.wakeReadFd >= 0)) {
+                if (this.wlDisplay != (nint)0 && this.fnDisplayFlush != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnDisplayFlush, this.wlDisplay);
+                }
+                int nfds = 0;
+                if (this.wlFd >= 0) {
+                    Marshal.WriteInt32(this.pollFds, nfds * 8, this.wlFd);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 4, (short)1);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 6, (short)0);
+                    nfds = nfds + 1;
+                }
+                if (this.wakeReadFd >= 0) {
+                    Marshal.WriteInt32(this.pollFds, nfds * 8, this.wakeReadFd);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 4, (short)1);
+                    Marshal.WriteInt16(this.pollFds, nfds * 8 + 6, (short)0);
+                    nfds = nfds + 1;
+                }
+                int pr = NativeMemory.InvokeWithCC<int>("c", this.fnPoll, this.pollFds, (long)nfds, timeoutMs);
+                if (pr > 0) {
+                    this.DrainWakePipe();
+                    if (this.wlDisplay != (nint)0 && this.fnDisplayDispatchPending != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnDisplayDispatchPending, this.wlDisplay);
+                    }
+                    ShellHost.DrainPendingEvents(this.events);
+                }
+            } else {
+                Thread.Sleep(timeoutMs);
+            }
+        }
         return this.events;
     }
 
