@@ -1,0 +1,133 @@
+using System;
+using System.IO;
+using Sample.Views;
+using Zan.Gui;
+using Zan.Gui.Components;
+using Zan.Gui.Core;
+using Zan.Gui.Render;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+// 每个样本单独构建、回放，避免同屏其他组件掩盖空输出。导出只在显式请求时启用。
+internal static class ComponentAtlasTest {
+    private static long Fingerprint(Surface surface, int w, int h, int bg, string file) {
+        Span<int> buf = new Span<int>(surface.PixelsPtr(), w * h);
+        long hash = 17L;
+        int count = 0;
+        byte[] rgb = new byte[file == "" ? 0 : w * h * 3];
+        for (int i = 0; i < w * h; i++) {
+            int px = buf[i];
+            hash = unchecked(hash * 1099511628211L + (long)px);
+            if (px != bg) { count++; }
+            if (file != "") {
+                rgb[i * 3] = (byte)((px >> 16) & 255);
+                rgb[i * 3 + 1] = (byte)((px >> 8) & 255);
+                rgb[i * 3 + 2] = (byte)(px & 255);
+            }
+        }
+        if (file != "") { File.WriteAllBytes(file, rgb); }
+        return count == 0 ? 0L : hash;
+    }
+
+    private static bool Geometry(Node n, NodeKind kind, int scale, bool alt, out int w, out int h) {
+        w = 320 * scale / 100;
+        if (kind == NodeKind.Icon || kind == NodeKind.Badge || kind == NodeKind.Avatar || kind == NodeKind.Tag
+            || kind == NodeKind.Link || kind == NodeKind.Button || kind == NodeKind.PrimaryButton) { w = n.MeasureWidth(scale); }
+        h = n.MeasureHeight(w, scale);
+        if (kind == NodeKind.Modal || kind == NodeKind.Drawer || kind == NodeKind.Watermark || kind == NodeKind.FloatButton
+            || kind == NodeKind.Toast || kind == NodeKind.ContextMenu || kind == NodeKind.CommandPalette) {
+            h = (kind == NodeKind.CommandPalette ? 256 : 144) * scale / 100;
+        }
+        if (w <= 0 || h <= 0 || w > 1024 || h > 1024) { return false; }
+        int pad = 16 * scale / 100;
+        n.Layout(pad, pad, w, h, scale);
+        if (kind == NodeKind.Scroll && alt) {
+            n.ScrollY = n.ContentHeightPx - n.H;
+            n.Layout(pad, pad, w, h, scale);
+            if (n.ScrollY <= 0 || n.Children[7].Y + n.Children[7].H != n.Y + n.H) { return false; }
+        }
+        if (kind == NodeKind.Spacer && (n.Children[1].W <= 0 || n.Children[2].X < n.Children[0].X + n.Children[0].W)) { return false; }
+        if (kind == NodeKind.Stat && (n.Kind != NodeKind.Card || n.Children.Count < 2 || n.Padding != 16 || n.Gap != 0)) { return false; }
+        if ((kind == NodeKind.Empty || kind == NodeKind.Result || kind == NodeKind.Upload)
+            && (n.Kind != NodeKind.Card || n.Children.Count == 0 || n.Padding != 12 || n.Gap != 8)) { return false; }
+        if (kind == NodeKind.PageHeader && (n.Kind != NodeKind.Row || n.Children.Count != 2 || n.Gap != 8)) { return false; }
+        if (AtlasSamples.IsLine(kind) && h != 32 * scale / 100) { return false; }
+        return true;
+    }
+
+    private static long Sample(AtlasView view, Theme th, NodeKind kind, bool alt, int scale, string name, int[] geometry, int index, bool baseline) {
+        Node n = AtlasSamples.Make(view, kind, th, alt);
+        try {
+            int w; int h;
+            if (!Geometry(n, kind, scale, alt, out w, out h)) { Console.WriteLine("FAIL geometry " + name); return 0L; }
+            int extent = w * 2048 + h;
+            if (baseline) { geometry[index] = extent; }
+            if (geometry[index] != extent) { Console.WriteLine("FAIL theme moved " + name); return 0L; }
+            int border = 32 * scale / 100;
+            FramePacket pkt = FrameBuilder.Build(n, w + border, h + border, scale, th, -1);
+            if (pkt.Cmds.Count == 0) { Console.WriteLine("FAIL empty " + name); return 0L; }
+            foreach (HitRegion hit in pkt.Hits) {
+                if (hit.W <= 0 || hit.H <= 0 || hit.X < 0 || hit.Y < 0 || hit.X + hit.W > pkt.WidthPx || hit.Y + hit.H > pkt.HeightPx) {
+                    Console.WriteLine("FAIL hit bounds " + name);
+                    return 0L;
+                }
+            }
+            if (kind == NodeKind.NativeView && pkt.NativeChildren.Count != 1) { return 0L; }
+            if (scale != 100) { return 1L; }
+            Surface surf = new Surface(pkt.WidthPx, pkt.HeightPx);
+            AnimEngine anim = new AnimEngine();
+            try {
+                CpuRenderBackend backend = new CpuRenderBackend(surf);
+                for (int pass = 0; pass < 2; pass++) {
+                    anim.BeginFrame();
+                    surf.Clear(th.Bg);
+                    FrameReplayer.Replay(backend, (nint)1, pkt, anim, -1, -1, -1, -1, -1, -1, pass * 600L, false);
+                }
+                string file = "";
+                if (Environment.GetEnvironmentVariable("ZAN_GUI_ATLAS") == "1") {
+                    file = "build/atlas/" + name + ".rgb";
+                    Console.WriteLine("ATLAS " + name + " " + w.ToString() + " " + h.ToString() + " " + pkt.Cmds.Count.ToString() + " " + pkt.Hits.Count.ToString() + " " + th.Bg.ToString());
+                }
+                return Fingerprint(surf, pkt.WidthPx, pkt.HeightPx, th.Bg, file);
+            } finally {
+                anim.Clear();
+                surf.Dispose();
+            }
+        } finally {
+            if (n.IsCompositeHost) { CompositeExpander.ClearGenerated(n); }
+        }
+    }
+
+    public static bool Run() {
+        AtlasView view = new AtlasView();
+        view.Prepare();
+        try {
+            string[] keys = BuiltinThemes.Keys();
+            int count = (int)NodeKind.CommandPalette;
+            int[] scales = new int[] { 100, 125, 150, 200 };
+            int[] geometry = new int[count * 2 * scales.Length];
+            for (int i = 0; i < keys.Length; i++) {
+                Theme? th = BuiltinThemes.Resolve(keys[i]);
+                if (th == null) { return false; }
+                for (int id = 1; id <= count; id++) {
+                    for (int d = 0; d < scales.Length; d++) {
+                        int index = ((id - 1) * scales.Length + d) * 2;
+                        string prefix = keys[i] + "-" + id.ToString();
+                        long a = Sample(view, th, (NodeKind)id, false, scales[d], prefix + "-0", geometry, index, i == 0);
+                        long b = Sample(view, th, (NodeKind)id, true, scales[d], prefix + "-1", geometry, index + 1, i == 0);
+                        if (a == 0L || b == 0L || (d == 0 && a == b)) {
+                            Console.WriteLine("FAIL component atlas " + prefix + " at " + scales[d].ToString() + "%");
+                            return false;
+                        }
+                    }
+                }
+            }
+            Console.WriteLine("PASS component atlas " + count.ToString() + " kinds x " + keys.Length.ToString()
+                + " themes x 2 samples (4 layout scales, 100% CPU pixels)");
+            return keys.Length > 0;
+        } finally {
+            view.ReleaseTree();
+        }
+    }
+}

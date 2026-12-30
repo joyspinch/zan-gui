@@ -1,6 +1,6 @@
 # Zan.Gui 组件与开发参考手册
 
-`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **85 种 `NodeKind` 组件与布局节点**、**1,000+ 矢量 SVG 图标**、**6 套产品主题与 6 套兼容主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
+`Zan.Gui` 采用单一 `Window` 基类 + 声明式 HTML/CSS 编译期视图 + 渲染/逻辑双线程 `FramePacket` 隔离架构，内置 **85 种 `NodeKind` 组件与布局节点**、**1,000+ 矢量 SVG 图标**、**7 套产品主题与 6 套兼容主题 + 运行时动态 CSS 皮肤加载**，以及跨平台原生窗口/IME/高刷/GPU 渲染管线。
 
 ---
 
@@ -164,8 +164,10 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 
 ## 三、皮肤、材质与动态 CSS 主题体系
 
-- 默认列表显示 `porcelain`、`obsidian`、`songyan`、`qijin`、`zhusha`、`slate` 六套产品皮肤。兼容主题 `liquid`、`frosted`、`yueteng`、`shanmo`、`jilan`、`xingwu` 保留旧键名和中文名，可用 `SetTheme` 直接切换。切换内置皮肤时，输入值、编辑焦点、四档字号和控件高度保持一致。应用可在 CSS 中设置 `--theme-listed`，重新生成视图后生效。
-- `PaletteTest` 对六套可选皮肤检查正文、辅助文字、徽标和按钮常用状态的前景与背景色。文字对比度至少 4.5∶1，进度条和滑块的渐变两端与轨道对比度至少 3∶1。
+- 默认列表显示 `porcelain`、`obsidian`、`songyan`、`qijin`、`zhusha`、`slate`、`qingci` 七套产品皮肤。兼容主题 `liquid`、`frosted`、`yueteng`、`shanmo`、`jilan`、`xingwu` 保留旧键名和中文名，可用 `SetTheme` 直接切换。切换内置皮肤时，输入值、编辑焦点、四档字号和控件高度保持一致。应用可在 CSS 中设置 `--theme-listed`，重新生成视图后生效。
+- 青瓷开片以 `--card-material: crackle` 启用低对比裂纹和釉面反光。输入区和按钮使用 `ceramic`，不铺裂纹。编译期和运行时主题均可选该卡片材质。
+- `stat`、`empty`、`result`、`upload` 生成卡片默认内距 12，内容间距分别为 4、8、8、8。它们和 `page-header` 都保留显式 `pad`、`gap`，包括零值。更新后请核对编译器目录中的 `zan-gui-gen` 是否与包版本一致。
+- `PaletteTest` 对七套可选皮肤检查正文、辅助文字、徽标和按钮常用状态的前景与背景色。文字对比度至少 4.5∶1，进度条和滑块的渐变两端与轨道对比度至少 3∶1。
 - **组件级材质与动效配置**：支持在 CSS 主题中独立指定 `--card-material`、`--field-material`、`--interactive-feedback`（如 `liquid`/`lacquer`/`glass`）、`--anim-btn`、`--anim-tab`、`--anim-switch` 与缓动曲线（`ease-out` / `spring-smooth` 等）。
 - 材质与尺寸分开配置。松烟竹影使用纵向墨纹，绢白朱砂使用经纬纹，岩灰使用横向拉丝。玄漆描金在卡片内侧保留静态金线，主按钮有上下明暗反射。卡片与主按钮外缘使用 `--flow-border: #C38739 #FFF2BF 6200ms`。省略周期时为 3600ms，局部 `--flow-border: none` 可关闭。显式背景或边框优先于主题流光。禁用与加载中的按钮不播放流光。CSS 八位色写作 `#RRGGBBAA`，Zan 颜色整数为 `0xAARRGGBB`。
 - `win.OpenSkinDrawer()` 打开换肤抽屉。标题与关闭按钮固定，正文包含动效开关和皮肤列表。可用宽度不足时双列变单列，超高时滚动。Tab 和 Shift+Tab 在关闭、开关与列表间循环，方向键、Home、End、PageUp 和 PageDown 移动焦点，回车或空格确认，Esc 关闭。焦点边框和当前选中标记分开显示。标题和动效文案可在 `GuiLocale` 配置。
@@ -199,11 +201,22 @@ Layer.Msg、Layer.Toast、Layer.Notify 和 Layer.Tips 按文字自然宽度计�
 ```bash
 bash build.sh
 ```
-包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、无头回归、皮肤交互测试与 **12 套内置主题和 1 套运行时 CSS 主题的代表性场景回放**（100% 和 150% 缩放）（`tests/VisualRegressionMatrixTest.zan`）。
+包含严格空检查（`--strict-null`）、ARC 零泄漏检测（`--arc-guard --check-leaks`）、无头回归、皮肤交互测试与 **13 套内置主题和 1 套运行时 CSS 主题的代表性场景回放**（100% 和 150% 缩放）（`tests/VisualRegressionMatrixTest.zan`）。
 
-`tests/DataNavigationTest.zan` 检查六类数据和导航组件在六套可选主题、四档尺寸、四种缩放下的 576 组尺寸与字号组合。另测步骤条余数像素、时间轴末行和组合控件重新展开后的显式配置。同时检查表头分界像素、滚动末行、折叠分支、窄窗菜单、分页上限和连续翻页时的事件槽回收。
+`tests/fixtures/atlas/ComponentAtlasTest.zan` 在 macOS 上切换到模拟宿主前运行。85 种节点 × 7 套产品皮肤 × 两组输入 × 四档缩放共 4,760 组，核对外框尺寸跨主题一致、命中区域有效。100% 下另回放 1,190 张 CPU 样本，检查非空和成对差异。输入可能只改变文案或配置。Spacer 观察所在行，NativeView 观察占位与嵌入记录。兼容主题不参加逐项矩阵。
 
-另对 `ControlSpacingTest.LineKinds()` 中 20 种单行控件逐个回放。六套可选主题各跑四档尺寸及 100%、125%、150%、200% 缩放，共 1,920 组。每组检查正常态非空、重复绘制一致、禁用态有差异且无光标或删除图标。该检查只比较同次运行的输出，仍需人工检查排版和对比度。
+从包根导出原始样本（其他平台需可用的平台字体）。每条 `ATLAS` 记录依次为样本名、节点宽高、命令数、命中数、背景色。文件为逐行 RGB8，宽高各加 32 像素，四边各留 16 像素。
+
+```bash
+mkdir -p build/atlas
+ZAN_GUI_ATLAS=1 build/gui_headless_test > build/atlas.tsv
+```
+
+`tests/ShadowTransitionTest.zan` 检查按钮、卡片和 Custom 宿主阴影纵向偏移、反向恢复、零值和脏区边界，并验证只配按下色的渐变容器。宿主 CSS 在内容裁剪前绘制，外阴影不扩大命中范围。自绘内容仍受裁剪，祖先裁剪依旧有效。共享间距和字号按物理像素就近舍入，等分轨道按累计边界分配。当前字重绘制仍为常规和粗体两档。
+
+`tests/DataNavigationTest.zan` 检查六类数据和导航组件在七套可选主题、四档尺寸、四种缩放下的 672 组尺寸与字号组合。另测步骤条余数像素、时间轴末行和组合控件重新展开后的显式配置。同时检查表头分界像素、滚动末行、折叠分支、窄窗菜单、分页上限和连续翻页时的事件槽回收。
+
+另对 `ControlSpacingTest.LineKinds()` 中 20 种单行控件逐个回放。七套可选主题各跑四档尺寸及 100%、125%、150%、200% 缩放，共 2,240 组。每组检查正常态非空、重复绘制一致、禁用态有差异且无光标或删除图标。该检查只比较同次运行的输出，仍需人工检查排版和对比度。
 
 ### 性能基准（`-O2`）
 ```bash

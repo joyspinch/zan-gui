@@ -1,0 +1,145 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Render;
+using Zan.Gui.Widgets;
+
+namespace Zan.Gui.Tests;
+
+internal static class ShadowTransitionTest {
+    private static Node Styled(NodeKind kind) {
+        Node n = new Node(kind);
+        n.SlotId = 2;
+        NodeStyle st = new NodeStyle();
+        st.Bg = unchecked((int)0xFFFFFFFFU);
+        st.HoverBg = st.Bg;
+        st.ActiveBg = unchecked((int)0xFFBBD2FFU);
+        st.ShadowColor = unchecked((int)0xA0000000U);
+        st.ShadowBlur = 4;
+        st.ShadowOffsetY = -6;
+        st.HoverShadowBlur = 4;
+        st.HoverShadowOffsetY = 6;
+        st.HoverShadowColor = st.ShadowColor;
+        st.TransitionMs = 200;
+        n.Style = st;
+        n.Layout(32, 32, 64, 32, 100);
+        return n;
+    }
+
+    // 同色同模糊，只有 Y 方向变化。按实际回放的暗部重心判断移动方向。
+    private static long Moment(Surface surface, CpuRenderBackend backend, FramePacket pkt, AnimEngine anim, int slot, long tick) {
+        anim.BeginFrame();
+        surface.Clear(unchecked((int)0xFFFFFFFFU));
+        FrameReplayer.Replay(backend, (nint)1, pkt, anim, slot, -1, -1, -1, -1, -1, tick, false);
+        Span<int> pixels = new Span<int>(surface.PixelsPtr(), 128 * 96);
+        long sum = 0L;
+        for (int y = 0; y < 96; y++) {
+            if (y >= 32 && y < 64) { continue; }
+            sum += (long)(2 * y - 95) * (long)(255 - (pixels[y * 128 + 64] & 255));
+        }
+        return sum;
+    }
+
+    private static bool Sweep(NodeKind kind, Theme th) {
+        Node n = Styled(kind);
+        if (kind == NodeKind.Custom) {
+            CustomWidget widget = new CustomWidget();
+            widget.WantsHover = true;
+            n.Widget = widget;
+        }
+        FramePacket pkt = FrameBuilder.Build(n, 128, 96, 100, th, -1);
+        bool shadow = false;
+        bool clip = false;
+        foreach (DrawCmd cmd in pkt.Cmds) {
+            if (cmd.Kind == DrawCmdKind.SetClip) { clip = true; }
+            if (cmd.Kind != DrawCmdKind.DropShadow) { continue; }
+            int x0; int y0 = 0; int x1; int y1 = 0;
+            if (clip || !cmd.Hoverable || cmd.GradientEnd != -6 || cmd.HoverShadowOffsetY != 6
+                || !DirtyRegion.CmdBounds(cmd, 100, out x0, out y0, out x1, out y1) || y0 > 22 || y1 < 74) { return false; }
+            DrawCmd changed = cmd;
+            changed.HoverShadowOffsetY = 0;
+            if (DirtyRegion.CmdEquals(changed, cmd)) { return false; }
+            shadow = true;
+        }
+        if (!shadow) { return false; }
+        if (kind == NodeKind.Custom) {
+            HitRegion hit;
+            if (!clip || !pkt.HitTest(48, 48, out hit) || hit.Kind != HitKind.Custom || (hit.ItemIndex & 1) == 0
+                || HitRegion.FeedbackIndex(hit.Kind, hit.ItemIndex) != -1 || pkt.HitTest(48, 27, out hit)) { return false; }
+        }
+        Surface surf = new Surface(128, 96);
+        CpuRenderBackend backend = new CpuRenderBackend(surf);
+        AnimEngine anim = new AnimEngine();
+        try {
+            long first = Moment(surf, backend, pkt, anim, -1, 0L);
+            long start = Moment(surf, backend, pkt, anim, 2, 10L);
+            long mid = Moment(surf, backend, pkt, anim, 2, 60L);
+            long last = Moment(surf, backend, pkt, anim, 2, 220L);
+            long reverse = Moment(surf, backend, pkt, anim, -1, 230L);
+            long end = Moment(surf, backend, pkt, anim, -1, 440L);
+            if (first >= 0L || last <= 0L || first != start || mid <= start || mid >= last
+                || last != reverse || end != first) { return false; }
+        } finally {
+            anim.Clear();
+            surf.Dispose();
+        }
+        NodeStyle? style = n.Style;
+        if (style == null) { return false; }
+        style.HoverShadowOffsetY = 0;
+        FramePacket zero = FrameBuilder.Build(n, 160, 120, 125, th, -1);
+        bool zeroTarget = false;
+        foreach (DrawCmd cmd in zero.Cmds) {
+            if (cmd.Kind == DrawCmdKind.DropShadow && cmd.GradientEnd == -8 && cmd.HoverShadowOffsetY == 0) { zeroTarget = true; }
+        }
+        if (!zeroTarget) { return false; }
+        n.Disabled = true;
+        FramePacket disabled = FrameBuilder.Build(n, 128, 96, 100, th, -1);
+        foreach (DrawCmd cmd in disabled.Cmds) { if (cmd.Hoverable) { return false; } }
+        return true;
+    }
+
+    private static bool PressOnly(NodeKind kind, Theme th) {
+        Node n = Styled(kind);
+        NodeStyle? st = n.Style;
+        if (st == null) { return false; }
+        st.HoverBg = 0;
+        st.HoverShadowBlur = 0;
+        st.BgEnd = unchecked((int)0xFFFFEECCU);
+        FramePacket pkt = FrameBuilder.Build(n, 128, 96, 100, th, -1);
+        HitRegion hit;
+        if (!pkt.HitTest(64, 48, out hit) || hit.SlotId != 2) { return false; }
+        Surface surf = new Surface(128, 96);
+        CpuRenderBackend backend = new CpuRenderBackend(surf);
+        AnimEngine anim = new AnimEngine();
+        try {
+            Span<int> buf = new Span<int>(surf.PixelsPtr(), 128 * 96);
+            int rest = 0;
+            for (int i = 0; i < 6; i++) {
+                anim.BeginFrame();
+                surf.Clear(0);
+                FrameReplayer.Replay(backend, (nint)1, pkt, anim, i == 0 ? -1 : 2, -1,
+                    i == 2 || i == 3 ? 2 : -1, -1, 64, 48, i * 400L, false);
+                int center = buf[48 * 128 + 64];
+                if (i == 0) { rest = center; }
+                if ((i == 1 || i == 5) && center != rest) { return false; }
+                if (i == 3 && (center == rest || center != st.ActiveBg)) { return false; }
+            }
+        } finally {
+            anim.Clear();
+            surf.Dispose();
+        }
+        return true;
+    }
+
+    internal static bool Run() {
+        Theme th = new Theme();
+        foreach (NodeKind k in new NodeKind[] { NodeKind.Button, NodeKind.Card, NodeKind.Custom }) {
+            if (!Sweep(k, th)) { Console.WriteLine("FAIL shadow transition " + k.ToString()); return false; }
+        }
+        foreach (NodeKind k in new NodeKind[] { NodeKind.Card, NodeKind.Row, NodeKind.Column, NodeKind.Grid, NodeKind.Wrap, NodeKind.Scroll, NodeKind.Custom }) {
+            if (!PressOnly(k, th)) { Console.WriteLine("FAIL press-only style " + k.ToString()); return false; }
+        }
+        Console.WriteLine("PASS signed hover offsets, reverse, dirty bounds and custom host clip");
+        return true;
+    }
+}
