@@ -91,25 +91,42 @@ internal static class NativeChildHost {
         for (int i = slot.AttachedEmbeds.Count - 1; i >= 0; i = i - 1) {
             NativeEmbed oldEmb = slot.AttachedEmbeds[i];
             bool keepEmb = false;
-            for (int j = 0; j < desired.Count; j = j + 1) {
-                if (desired[j].Embed == oldEmb) { keepEmb = true; break; }
+            if (!oldEmb.Disposed) {
+                for (int j = 0; j < desired.Count; j = j + 1) {
+                    if (desired[j].Embed == oldEmb) { keepEmb = true; break; }
+                }
             }
             if (!keepEmb) {
-                if (oldEmb.Attached) {
-                    NativeChildHost.ResetClip(oldEmb);
-                    oldEmb.OnDetach();
-                    oldEmb.Attached = false;
-                    oldEmb.NativeDispatcher = null;
-                    oldEmb.ParentHandle = (nint)0;
-                    oldEmb.LastVisible = true;
+                if (oldEmb.KeepAlive && !oldEmb.Disposed) {
+                    if (oldEmb.Attached) {
+                        NativeChildHost.ResetClip(oldEmb);
+                        if (oldEmb.LastVisible) {
+                            oldEmb.LastVisible = false;
+                            oldEmb.OnVisibilityChanged(false);
+                        }
+                    }
+                } else {
+                    if (oldEmb.Attached) {
+                        NativeChildHost.ResetClip(oldEmb);
+                        oldEmb.OnDetach();
+                        oldEmb.Attached = false;
+                        oldEmb.NativeDispatcher = null;
+                        oldEmb.ParentHandle = (nint)0;
+                        oldEmb.LastVisible = true;
+                    }
+                    slot.AttachedEmbeds.RemoveAt(i);
                 }
-                slot.AttachedEmbeds.RemoveAt(i);
             }
         }
         for (int j = 0; j < desired.Count; j = j + 1) {
             NativeChildRect nr = desired[j];
             NativeEmbed? emb = nr.Embed;
             if (emb != null) {
+                if (emb.Disposed) {
+                    nr.Handle = (nint)0;
+                    desired[j] = nr;
+                    continue;
+                }
                 if (nr.RetainOnly && !emb.Attached && emb.Handle == (nint)0) { continue; }
                 if (!emb.Attached) {
                     emb.Attached = true;
@@ -152,13 +169,28 @@ internal static class NativeChildHost {
                 if (desired[j].Handle == oldH) { keep = true; break; }
             }
             if (!keep) {
-                PlatformHost.DetachNativeChild(slot.Hwnd, oldH);
-                slot.AttachedChildren.RemoveAt(i);
-                slot.SyncedChildX.RemoveAt(i);
-                slot.SyncedChildY.RemoveAt(i);
-                slot.SyncedChildW.RemoveAt(i);
-                slot.SyncedChildH.RemoveAt(i);
-                slot.SyncedChildVisible.RemoveAt(i);
+                bool keepAliveHidden = false;
+                for (int k = 0; k < slot.AttachedEmbeds.Count; k = k + 1) {
+                    NativeEmbed ae = slot.AttachedEmbeds[k];
+                    if (ae.KeepAlive && !ae.Disposed && ae.Handle == oldH) {
+                        keepAliveHidden = true;
+                        break;
+                    }
+                }
+                if (keepAliveHidden) {
+                    if (slot.SyncedChildVisible[i]) {
+                        slot.SyncedChildVisible[i] = false;
+                        PlatformHost.SyncNativeChild(slot.Hwnd, oldH, slot.SyncedChildX[i], slot.SyncedChildY[i], slot.SyncedChildW[i], slot.SyncedChildH[i], false);
+                    }
+                } else {
+                    PlatformHost.DetachNativeChild(slot.Hwnd, oldH);
+                    slot.AttachedChildren.RemoveAt(i);
+                    slot.SyncedChildX.RemoveAt(i);
+                    slot.SyncedChildY.RemoveAt(i);
+                    slot.SyncedChildW.RemoveAt(i);
+                    slot.SyncedChildH.RemoveAt(i);
+                    slot.SyncedChildVisible.RemoveAt(i);
+                }
             }
         }
         for (int j = 0; j < desired.Count; j = j + 1) {

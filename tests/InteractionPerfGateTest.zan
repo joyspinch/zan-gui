@@ -31,6 +31,33 @@ internal class GateTickOverlayWidget : CustomWidget {
     }
 }
 
+internal class GateNativeEmbed : NativeEmbed {
+    public int AttachCount;
+    public int DetachCount;
+    public int ResizeCount;
+    public int HideCount;
+    public int ShowCount;
+    public bool CurVisible = true;
+
+    public override void OnAttach(nint parentHandle, int x, int y, int w, int h) {
+        this.AttachCount = this.AttachCount + 1;
+    }
+
+    public override void OnResize(int x, int y, int w, int h) {
+        this.ResizeCount = this.ResizeCount + 1;
+    }
+
+    public override void OnVisibilityChanged(bool visible) {
+        this.CurVisible = visible;
+        if (visible) { this.ShowCount = this.ShowCount + 1; }
+        else { this.HideCount = this.HideCount + 1; }
+    }
+
+    public override void OnDetach() {
+        this.DetachCount = this.DetachCount + 1;
+    }
+}
+
 // Wave 1 交互性能与浮层回归门禁：
 // 1) LogicDispatcher 定时休眠间隔门禁（250ms 不得塌缩回 16ms 忙等）
 // 2) DirtyTracker 悬停/静止局部脏区收窄门禁（局部脏区 < 10% 全窗，静止返回 0 零重绘）
@@ -165,12 +192,101 @@ internal static class InteractionPerfGateTest {
         return ok;
     }
 
+    private static bool CheckNativeEmbedKeepAliveGate() {
+        Theme theme = new Theme();
+        Window win = new Window();
+        win.Closed = true;
+        RenderWindowSlot slot = new RenderWindowSlot(99, win, (nint)99, 800, 600, true);
+        GateNativeEmbed emb = new GateNativeEmbed();
+
+        // 1) 首次渲染挂载
+        Node tab1Root = new Node(NodeKind.Column);
+        Node nv = new Node(NodeKind.NativeView);
+        nv.Embed = emb;
+        nv.Flex = 1;
+        tab1Root.Add(nv);
+        LayoutEngine.Layout(tab1Root, 0, 0, 800, 600, 100);
+        FramePacket pkt1 = FrameBuilder.Build(tab1Root, 800, 600, 100, theme, -1, 0);
+        NativeChildHost.SyncNativeChildren(slot, pkt1.NativeChildren);
+        if (emb.AttachCount != 1 || emb.DetachCount != 0 || !emb.Attached) {
+            Console.WriteLine("FAIL: NativeEmbed initial attach failed: attach=" + emb.AttachCount.ToString() + " detach=" + emb.DetachCount.ToString());
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        // 2) 动态切 Tab（直接替换/重建整棵树，NativeView 移出渲染树）：必须仅隐藏、不触发 OnDetach
+        Node tab2Root = new Node(NodeKind.Column);
+        Node txt = new Node(NodeKind.Text);
+        txt.Text = "Tab 2 Content";
+        tab2Root.Add(txt);
+        LayoutEngine.Layout(tab2Root, 0, 0, 800, 600, 100);
+        FramePacket pkt2 = FrameBuilder.Build(tab2Root, 800, 600, 100, theme, -1, 0);
+        NativeChildHost.SyncNativeChildren(slot, pkt2.NativeChildren);
+        if (emb.DetachCount != 0 || !emb.Attached || emb.CurVisible || emb.HideCount != 1) {
+            Console.WriteLine("FAIL: NativeEmbed detached on tab switch: detach=" + emb.DetachCount.ToString() + " vis=" + emb.CurVisible.ToString() + " hide=" + emb.HideCount.ToString());
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        // 3) 切回 Tab 1（且窗口尺寸变更）：必须直接恢复显示并触发 OnResize，绝不重新 OnAttach
+        LayoutEngine.Layout(tab1Root, 0, 0, 960, 640, 100);
+        FramePacket pkt3 = FrameBuilder.Build(tab1Root, 960, 640, 100, theme, -1, 0);
+        NativeChildHost.SyncNativeChildren(slot, pkt3.NativeChildren);
+        if (emb.AttachCount != 1 || emb.DetachCount != 0 || !emb.CurVisible || emb.ShowCount != 1 || emb.ResizeCount != 1) {
+            Console.WriteLine("FAIL: NativeEmbed re-show failed: attach=" + emb.AttachCount.ToString() + " detach=" + emb.DetachCount.ToString() + " show=" + emb.ShowCount.ToString() + " resize=" + emb.ResizeCount.ToString());
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        // 4) Collapse 折叠与展开：同样不得触发 OnDetach
+        Node colRoot = new Node(NodeKind.Collapse);
+        colRoot.Text = "Browser Section";
+        colRoot.Expanded = false;
+        colRoot.Add(nv);
+        LayoutEngine.Layout(colRoot, 0, 0, 960, 640, 100);
+        FramePacket pktCol = FrameBuilder.Build(colRoot, 960, 640, 100, theme, -1, 0);
+        NativeChildHost.SyncNativeChildren(slot, pktCol.NativeChildren);
+        if (emb.DetachCount != 0 || emb.CurVisible) {
+            Console.WriteLine("FAIL: NativeEmbed detached on Collapse fold: detach=" + emb.DetachCount.ToString());
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        // 5) 宿主窗口关闭（DetachAllNativeChildren）：必须干净触发 OnDetach 防止泄漏
+        NativeChildHost.DetachAllNativeChildren(slot);
+        if (emb.DetachCount != 1 || emb.Attached) {
+            Console.WriteLine("FAIL: NativeEmbed did not detach on window close: detach=" + emb.DetachCount.ToString());
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        // 6) 显式 Disposed = true（如 WebView.Destroy）：下一帧必须立即卸载
+        GateNativeEmbed emb2 = new GateNativeEmbed();
+        Node nv2 = new Node(NodeKind.NativeView);
+        nv2.Embed = emb2;
+        nv2.Flex = 1;
+        Node root2 = new Node(NodeKind.Column);
+        root2.Add(nv2);
+        LayoutEngine.Layout(root2, 0, 0, 800, 600, 100);
+        FramePacket pkt4 = FrameBuilder.Build(root2, 800, 600, 100, theme, -1, 0);
+        NativeChildHost.SyncNativeChildren(slot, pkt4.NativeChildren);
+        emb2.Disposed = true;
+        NativeChildHost.SyncNativeChildren(slot, pkt4.NativeChildren);
+        slot.Surface.Dispose();
+        if (emb2.AttachCount != 1 || emb2.DetachCount != 1 || emb2.Attached) {
+            Console.WriteLine("FAIL: Disposed NativeEmbed did not detach: attach=" + emb2.AttachCount.ToString() + " detach=" + emb2.DetachCount.ToString());
+            return false;
+        }
+        return true;
+    }
+
     public static bool Run() {
         if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
         if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
         if (!InteractionPerfGateTest.CheckOverlayZOrderGate()) { return false; }
         if (!InteractionPerfGateTest.CheckSurfaceDirtyRectGate()) { return false; }
-        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract)");
+        if (!InteractionPerfGateTest.CheckNativeEmbedKeepAliveGate()) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive)");
         return true;
     }
 }
