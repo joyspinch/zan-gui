@@ -73,7 +73,7 @@ internal static class VisualRegressionMatrixTest {
         r5.Add(wiz);
         root.Add(r5);
 
-        Node al = new Node(NodeKind.Alert); al.Text = "所有组件已完成跨皮肤与多状态回归检查"; al.Variant = "info";
+        Node al = new Node(NodeKind.Alert); al.Text = "系统将在保存后同步数据"; al.Variant = "info";
         root.Add(al);
 
         return root;
@@ -152,6 +152,54 @@ internal static class VisualRegressionMatrixTest {
         return true;
     }
 
+    // 每个单行控件单独回放，避免同屏的其他组件遮掩空白输出。
+    private static bool VerifyLineControls(Theme theme, string key) {
+        NodeKind[] kinds = ControlSpacingTest.LineKinds();
+        AnimEngine anim = new AnimEngine();
+        foreach (int scale in new int[] { 100, 125, 150, 200 }) {
+            int pad = 8 * scale / 100;
+            int w = 320 * scale / 100 + pad * 2;
+            foreach (string size in new string[] { "xs", "sm", "md", "lg" }) {
+                int h = theme.ResolveControlH(size) * scale / 100 + pad * 2;
+                Surface surf = new Surface(w, h);
+                CpuRenderBackend backend = new CpuRenderBackend(surf);
+                foreach (NodeKind kind in kinds) {
+                    Node node = ControlSpacingTest.Sample(kind, theme, size);
+                    node.Layout(pad, pad, w - 2 * pad, h - 2 * pad, scale);
+                    FramePacket pkt = FrameBuilder.Build(node, w, h, scale, theme, -1);
+                    long first = 0L;
+                    for (int pass = 0; pass < 3; pass++) {
+                        if (pass == 2) {
+                            node.Disabled = true;
+                            pkt = FrameBuilder.Build(node, w, h, scale, theme, node.SlotId);
+                            foreach (DrawCmd cmd in pkt.Cmds) {
+                                if (cmd.Kind == DrawCmdKind.Caret || (cmd.Kind == DrawCmdKind.DrawPath && cmd.Text == "close")) {
+                                    Console.WriteLine("FAIL disabled action " + kind.ToString());
+                                    surf.Dispose();
+                                    return false;
+                                }
+                            }
+                        }
+                        surf.Clear(theme.Bg);
+                        anim.Clear();
+                        anim.BeginFrame();
+                        FrameReplayer.Replay(backend, (nint)1, pkt, anim, -1, -1, -1, -1, 0, 0, 100L, false);
+                        int changed = 0;
+                        long hash = HashSurface(surf, w, h, theme.Bg, out changed);
+                        if (changed < 16 || (pass == 1 && hash != first) || (pass == 2 && hash == first)) {
+                            Console.WriteLine("FAIL control render " + kind.ToString() + " " + key + " " + size + " " + scale.ToString() + " pass " + pass.ToString());
+                            surf.Dispose();
+                            return false;
+                        }
+                        first = hash;
+                    }
+                }
+                surf.Dispose();
+            }
+        }
+        return true;
+    }
+
     internal static bool Run(MainWindow win) {
         string[] builtinKeys = win.GetCssThemeKeys();
         List<string> allKeys = new List<string>();
@@ -162,6 +210,7 @@ internal static class VisualRegressionMatrixTest {
                 Console.WriteLine("FAIL visual matrix missing theme: " + builtinKeys[i]);
                 return false;
             }
+            if (!VerifyLineControls(t, builtinKeys[i])) { return false; }
             allKeys.Add(builtinKeys[i]);
             allThemes.Add(t);
         }

@@ -8,11 +8,81 @@ namespace Zan.Gui.Widgets;
 
 // 文本输入原子组件（Input / Password / Textarea / InputOtp）。
 internal static class TextInputWidget {
-    internal static void EmitClearButton(PaintContext ctx, int cx, int cy, int size, int icon, int slotId, int s, Theme th) {
+    // 先登记整框，再登记清除按钮，保证逆序命中时子操作优先。返回正文右侧的总预留宽度。
+    internal static int EmitFieldActions(Node node, PaintContext ctx, List<HitRegion> hits, HitKind kind,
+        Theme th, int s, int boxH, int left, int right, bool hasValue) {
+        if (node.SlotId < 0) { return right; }
+        FramePacket.AddHitTo(hits, kind, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
+        if (!node.Clearable || !hasValue || node.Disabled || node.ReadOnly) { return right; }
+
+        int size = ControlMetrics.Icon(node, s);
+        int limit = boxH - 4 * s / 100;
+        if (size > limit) { size = limit; }
+        int gap = ControlMetrics.IconGap(node, s);
+        int reserve = right + size + gap;
+        if (size < 4 || node.W - left - reserve < ControlMetrics.Font(node, th, s)) { return right; }
+
+        int cx = node.X + node.W - right - size + size / 2;
+        int cy = node.Y + boxH / 2;
+        int icon = size * 5 / 8;
         int item = HitRegion.FeedbackIndex(HitKind.ClearBtn, -1);
         ctx.FillInteractiveRoundRect(cx - size / 2, cy - size / 2, size, size, size / 2,
-            th.RowHover, th.RowSelected, th.BtnActive, th.TransitionMs, slotId, item);
+            th.RowHover, th.RowSelected, th.BtnActive, th.TransitionMs, node.SlotId, item);
         ctx.DrawPath(cx - icon / 2, cy - icon / 2, icon, icon, "close", th.Text, false, 2 * s / 100);
+        int margin = gap / 2;
+        if (margin > right) { margin = right; }
+        FramePacket.AddHitTo(hits, HitKind.ClearBtn, cx - size / 2 - margin, node.Y,
+            size + margin * 2, boxH, node.SlotId, -1, false);
+        return reserve;
+    }
+
+    // 多选和标签输入共用单行标签布局。为剩余项计数留位，不创建被裁掉的删除热区。
+    internal static int EmitTags(Node node, PaintContext ctx, List<HitRegion> hits, Theme th, int s,
+        int boxH, int x, int end, int removeBase) {
+        bool multi = node.Kind == NodeKind.Select;
+        bool removable = node.SlotId >= 0 && !node.Disabled && !node.ReadOnly;
+        int count = multi ? node.SelectedIndices.Count : node.Items.Count;
+        int gap = 4 * s / 100;
+        int pad = 8 * s / 100;
+        int height = boxH - 2 * gap;
+        int font = ControlMetrics.Font(node, th, s) - 2 * s / 100;
+        if (font < th.ScaleFontPx(11, s)) { font = th.ScaleFontPx(11, s); }
+        if (height < font + 2 * s / 100) { height = font + 2 * s / 100; }
+        if (height > boxH) { height = boxH; }
+        int y = node.Y + (boxH - height) / 2;
+        int icon = ControlMetrics.Icon(node, s) * 5 / 8;
+        if (icon > height) { icon = height; }
+        int action = removable ? icon + gap : 0;
+        int color = node.Disabled ? NodeStyle.ResolveFieldText(node.Style, th, true, false) : th.Accent;
+        int bg = node.Disabled ? th.TrackBg : th.RowSelected;
+        int radius = 4 * s / 100;
+        for (int i = 0; i < count && x < end; i++) {
+            int idx = multi ? node.SelectedIndices[i] : i;
+            if (idx < 0 || idx >= node.Items.Count) { continue; }
+            string label = node.Items[idx];
+            int tw = PlatformHost.MeasureTextWidth(label, font, false);
+            int width = tw + pad * 2 + action;
+            int remain = count - i;
+            int reserve = remain > 1 ? gap + PlatformHost.MeasureTextWidth("+" + (remain - 1).ToString(), font, true) + 2 * gap : 0;
+            if (x + width + reserve > end) {
+                string more = "+" + remain.ToString();
+                int moreW = PlatformHost.MeasureTextWidth(more, font, true) + 2 * gap;
+                if (x + moreW > end) { break; }
+                ctx.FillRoundRect(x, y, moreW, height, radius, bg);
+                ctx.DrawText(x, y, moreW, height, more, color, font, true, true);
+                return x + moreW + gap;
+            }
+            ctx.FillRoundRect(x, y, width, height, radius, bg);
+            ctx.DrawText(x + pad, y, tw, height, label, color, font, false, false);
+            if (removable) {
+                int closeX = x + width - pad - icon;
+                int item = removeBase + idx;
+                ctx.DrawPath(closeX, y + (height - icon) / 2, icon, icon, "close", color, false, 2 * s / 100);
+                FramePacket.AddHitTo(hits, HitKind.SelectOption, closeX - gap, y, action + pad, height, node.SlotId, item, false);
+            }
+            x = x + width + gap;
+        }
+        return x;
     }
 
     internal static void EmitErrorText(Node node, PaintContext ctx, Theme th, int s, int boxH) {
@@ -55,7 +125,7 @@ internal static class TextInputWidget {
         int focusedSlot
     ) {
         if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password) {
-            bool focused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+            bool focused = !node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot;
             bool hasErr = node.ErrorText != null && node.ErrorText != "";
             int errH = ControlMetrics.ErrorHeight(node, s);
             int boxH = node.H - errH;
@@ -103,18 +173,9 @@ internal static class TextInputWidget {
                 int cntFs = th.ScaleFontPx(11, s);
                 int cw = PlatformHost.MeasureTextWidth(cntStr, cntFs, false) + 6 * s / 100;
                 ctx.DrawText(node.X + node.W - rightOff - cw, node.Y, cw, boxH, cntStr, th.Muted, cntFs, false, true);
-                rightOff = rightOff + cw + 4 * s / 100;
+                rightOff = rightOff + cw + ControlMetrics.IconGap(node, s);
             }
-            int clearBtnX = -1;
-            int clearBtnW = 0;
-            if (node.Clearable && hasText && !node.Disabled && !node.ReadOnly && node.W - leftOff - rightOff >= 38 * s / 100) {
-                int clSz = 11 * s / 100;
-                int btnSz = 20 * s / 100;
-                clearBtnX = node.X + node.W - rightOff - btnSz;
-                clearBtnW = btnSz;
-                TextInputWidget.EmitClearButton(ctx, clearBtnX + btnSz / 2, node.Y + boxH / 2, 16 * s / 100, clSz, node.SlotId, s, th);
-                rightOff = rightOff + btnSz + 4 * s / 100;
-            }
+            rightOff = TextInputWidget.EmitFieldActions(node, ctx, hits, HitKind.Input, th, s, boxH, leftOff, rightOff, hasText);
             int textX = node.X + leftOff;
             int textW = node.W - leftOff - rightOff;
             if (textW < 10) { textW = 10; }
@@ -184,12 +245,6 @@ internal static class TextInputWidget {
             ctx.ResetClip();
             if (hasErr && errH > 0) {
                 TextInputWidget.EmitErrorText(node, ctx, th, s, boxH);
-            }
-            if (node.SlotId >= 0) {
-                FramePacket.AddHitTo(hits, HitKind.Input, node.X, node.Y, node.W, boxH, node.SlotId, -1, node.Disabled);
-                if (clearBtnX >= 0) {
-                    FramePacket.AddHitTo(hits, HitKind.ClearBtn, clearBtnX, node.Y, clearBtnW + 4 * s / 100, boxH, node.SlotId, -1, false);
-                }
             }
             return true;
         }
@@ -322,16 +377,17 @@ internal static class TextInputWidget {
             int r = NodeStyle.ResolveRadius(st, rad, s);
             int focusCol = st != null && st.FocusBorderColor != 0 ? st.FocusBorderColor : th.Accent;
             int count = NodeMeasure.OtpDigits(node);
-            int width = NodeMeasure.OtpWidth(count, s);
+            int width = NodeMeasure.OtpWidth(node, s);
             if (width > node.W) { width = node.W; }
-            int gap = NodeMeasure.OtpGap(s);
-            if (gap > width / (4 * count)) { gap = width / (4 * count); }
+            int gap = ControlMetrics.IconGap(node, s);
+            int maxGap = (width - count * 12 * s / 100) / (count - 1);
+            if (gap > maxGap) { gap = maxGap > 0 ? maxGap : 0; }
             int cells = width - gap * (count - 1);
             int minSide = cells / count;
             if (minSide > node.H) { minSide = node.H; }
             if (minSide < 6) { return true; }
             if (r > minSide / 2) { r = minSide / 2; }
-            int fontPx = NodeStyle.ResolveFontPx(st, th, 16, s);
+            int fontPx = ControlMetrics.Font(node, th, s);
             if (fontPx > minSide - 4) { fontPx = minSide - 4; }
             bool otpBold = NodeStyle.IsBold(st, true);
             string cur = node.Text != null ? node.Text : "";
