@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Zan.Gui.Core;
 using Zan.Gui.Core.Layout;
+using Zan.Gui.Native;
 
 namespace Zan.Gui.Widgets;
 
@@ -25,11 +26,11 @@ internal static class SelectWidget {
         int r = NodeStyle.ResolveRadius(st, rad, s);
         int durMs = (st != null && st.TransitionMs >= 0) ? st.TransitionMs : th.ResolveBtnMs();
         if (node.Kind == NodeKind.Select) {
-            EmitSelect(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, st, r, durMs);
+            EmitSelect(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot, st, r, durMs);
             return true;
         }
         if (node.Kind == NodeKind.Cascader) {
-            EmitCascader(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, st, r, durMs);
+            EmitCascader(node, ctx, hits, overlayCtx, overlayHits, pkt, th, s, rad, focusedSlot, st, r, durMs);
             return true;
         }
         return false;
@@ -38,14 +39,15 @@ internal static class SelectWidget {
     private static void EmitSelect(
         Node node, PaintContext ctx, List<HitRegion> hits,
         PaintContext overlayCtx, List<HitRegion> overlayHits, FramePacket pkt,
-        Theme th, int s, int rad, NodeStyle? st, int r, int durMs
+        Theme th, int s, int rad, int focusedSlot, NodeStyle? st, int r, int durMs
     ) {
         bool hasErr = node.ErrorText != null && node.ErrorText != "";
         int errH = ControlMetrics.ErrorHeight(node, s);
         int boxH = node.H - errH;
         if (boxH < PixelGrid.Scale(20, s)) { boxH = node.H; errH = 0; }
         bool isOpen = !node.Disabled && node.Expanded;
-        int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, isOpen);
+        bool focused = isOpen || (!node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot && !node.PointerFocused);
+        int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused);
         int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
         int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
         PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
@@ -55,7 +57,7 @@ internal static class SelectWidget {
             ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, boxBg);
         }
         PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
-        ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, isOpen, hasErr));
+        ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused, hasErr));
         List<int>? selIdx = node.RawSelectedIndices;
         List<string>? items = node.RawItems;
         int itemCount = items != null ? items.Count : 0;
@@ -127,8 +129,30 @@ internal static class SelectWidget {
                 overlayCtx.BorderRoundRect(fx, fy, fw, fh, PixelGrid.Scale(6, s), th.Accent);
                 int sIco = PixelGrid.Scale(12, s);
                 overlayCtx.DrawPath(fx + PixelGrid.Scale(6, s), fy + (fh - sIco) / 2, sIco, sIco, "search", th.Accent, false, PixelGrid.Scale(1, s));
-                string ftxt = (node.FilterText != null && node.FilterText != "") ? node.FilterText : "输入筛选...";
-                overlayCtx.DrawText(fx + PixelGrid.Scale(22, s), fy, fw - PixelGrid.Scale(26, s), fh, ftxt, (node.FilterText != null && node.FilterText != "") ? th.Text : th.Muted, th.ScaleFontPx(12, s), false, false);
+                bool hasFilter = node.FilterText != null && node.FilterText != "";
+                bool filterFocused = node.SlotId >= 0 && node.SlotId == focusedSlot;
+                bool hasPreedit = filterFocused && node.ImePreedit != null && node.ImePreedit != "";
+                int filterFs = th.ScaleFontPx(12, s);
+                int ftx = fx + PixelGrid.Scale(22, s);
+                int ftw = fw - PixelGrid.Scale(26, s);
+                string ftxt = hasFilter ? node.FilterText : (hasPreedit ? "" : "输入筛选...");
+                if (ftxt != "") {
+                    overlayCtx.DrawText(ftx, fy, ftw, fh, ftxt, hasFilter ? th.Text : th.Muted, filterFs, false, false);
+                }
+                if (filterFocused) {
+                    string pref = hasFilter ? node.FilterText : "";
+                    if (hasPreedit) {
+                        int preX = ftx + (pref != "" ? PlatformHost.MeasureTextWidth(pref, filterFs, false) : 0);
+                        int preW = PlatformHost.MeasureTextWidth(node.ImePreedit, filterFs, false) + PixelGrid.Scale(4, s);
+                        int preH = PixelGrid.Scale(18, s);
+                        int preY = fy + (fh - preH) / 2;
+                        overlayCtx.FillRoundRect(preX, preY, preW, preH, PixelGrid.Scale(3, s), NodeStyle.ApplyOpacity(th.Accent, 42));
+                        overlayCtx.DrawText(preX + 2, fy, preW, fh, node.ImePreedit, th.Accent, filterFs, false, false);
+                        overlayCtx.FillRect(preX, preY + preH - 1, preW, 2, th.Accent);
+                    } else {
+                        overlayCtx.Caret(ftx, fy, ftw, fh, th.Accent, filterFs, pref, false);
+                    }
+                }
                 listTop = my + filterBarH + PixelGrid.Scale(2, s);
             }
             int listAreaH = my + menuH - listTop - PixelGrid.Scale(4, s);
@@ -183,14 +207,15 @@ internal static class SelectWidget {
     private static void EmitCascader(
         Node node, PaintContext ctx, List<HitRegion> hits,
         PaintContext overlayCtx, List<HitRegion> overlayHits, FramePacket pkt,
-        Theme th, int s, int rad, NodeStyle? st, int r, int durMs
+        Theme th, int s, int rad, int focusedSlot, NodeStyle? st, int r, int durMs
     ) {
         bool hasErr = node.ErrorText != null && node.ErrorText != "";
         int errH = ControlMetrics.ErrorHeight(node, s);
         int boxH = node.H - errH;
         if (boxH < PixelGrid.Scale(20, s)) { boxH = node.H; errH = 0; }
         bool isOpen = !node.Disabled && node.Expanded;
-        int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, isOpen);
+        bool focused = isOpen || (!node.Disabled && node.SlotId >= 0 && node.SlotId == focusedSlot && !node.PointerFocused);
+        int boxBg = NodeStyle.ResolveFieldBg(st, th, node.Disabled, focused);
         int hoverBg = (st != null && st.HoverBg != 0) ? st.HoverBg : th.BtnHover;
         int activeBg = (st != null && st.ActiveBg != 0) ? st.ActiveBg : th.BtnActive;
         PanelSurface.EmitFieldMaterialBackdrop(ctx, node.X, node.Y, node.W, boxH, r, th, s);
@@ -200,7 +225,7 @@ internal static class SelectWidget {
             ctx.FillRoundRect(node.X, node.Y, node.W, boxH, r, boxBg);
         }
         PanelSurface.EmitFieldMaterialOverlay(ctx, node.X, node.Y, node.W, boxH, r, th, s, st);
-        ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, isOpen, hasErr));
+        ctx.BorderRoundRect(node.X, node.Y, node.W, boxH, r, NodeStyle.ResolveFieldBorder(st, th, node.Disabled, focused, hasErr));
         List<string>? items = node.RawItems;
         int itemCount = items != null ? items.Count : 0;
         bool hasSel = items != null && node.SelectedIndex >= 0 && node.SelectedIndex < itemCount;

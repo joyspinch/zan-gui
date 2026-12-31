@@ -348,7 +348,211 @@ public static class FormExtraTest {
         tabs.OnTabAdd = null;
         slider.OnChange = null;
         w.ReleaseTree();
-        Console.WriteLine("PASS: FormExtraTest (MultiSelect+AutoComplete+DateRangePicker+TreeSelect+TagInput+CommandPalette+TabsCloseAdd+SliderRange+ErrorText+PopupBlocker=OK)");
+        if (!FormExtraTest.VerifyFocusStateRegression()) { return false; }
+        Console.WriteLine("PASS: FormExtraTest (MultiSelect+AutoComplete+DateRangePicker+TreeSelect+TagInput+CommandPalette+TabsCloseAdd+SliderRange+ErrorText+PopupBlocker+FocusState=OK)");
+        return true;
+    }
+
+    private static bool VerifyFocusStateRegression() {
+        Window wf = new Window();
+        wf.Show = false;
+        Node root = new Node(NodeKind.Column);
+
+        Node inp = new Node(NodeKind.Input);
+        inp.Text = "hello world";
+        inp.Clearable = true;
+        root.Add(inp);
+
+        Node sel = new Node(NodeKind.Select);
+        sel.Items.Add("Alpha");
+        sel.Items.Add("Beta");
+        sel.Items.Add("Gamma");
+        root.Add(sel);
+
+        Node fsel = new Node(NodeKind.Select);
+        fsel.Filterable = true;
+        fsel.Items.Add("Apple");
+        fsel.Items.Add("Apricot");
+        fsel.Items.Add("Banana");
+        fsel.Items.Add("Avocado");
+        root.Add(fsel);
+
+        Node dp = new Node(NodeKind.DatePicker);
+        root.Add(dp);
+
+        Node dd = new Node(NodeKind.Dropdown);
+        dd.Text = "操作";
+        dd.Items.Add("导入");
+        dd.Items.Add("导出");
+        root.Add(dd);
+
+        Node tabs = new Node(NodeKind.Tabs);
+        tabs.Items.Add("A");
+        tabs.Items.Add("B");
+        root.Add(tabs);
+
+        wf.SetRoot(root);
+        wf.SyncAndPublish();
+
+        // 1. Input 选中文本并存在 IME 预编辑 -> 点击普通 Select 必须失焦、清选区、清 IME 并把焦点转移到 Select
+        wf.HandleInputClick(inp.SlotId, inp.X + 8, inp.Y + 8);
+        inp.SelAnchor = 0;
+        inp.CaretPos = 5;
+        wf.HandleImePreedit("ni");
+        if (wf.FocusedSlot != inp.SlotId || !inp.HasSelection() || inp.ImePreedit != "ni") {
+            Console.WriteLine("FAIL: FocusState setup failed");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleClickSlot(sel.SlotId);
+        if (wf.FocusedSlot != sel.SlotId || !sel.Expanded || !sel.PointerFocused || inp.HasSelection() || inp.ImePreedit != "") {
+            Console.WriteLine("FAIL: Clicking Select did not blur Input cleanly");
+            wf.ReleaseTree();
+            return false;
+        }
+        // 选择条目关闭后 PointerFocused 仍为 true（不会残留键盘焦点态）
+        wf.HandleSelectList(sel.SlotId, 1);
+        if (sel.Expanded || sel.SelectedIndex != 1 || !sel.PointerFocused) {
+            Console.WriteLine("FAIL: Select close state mismatch");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        // 2. 筛选型 Select: IME 预编辑 + 过滤 + Down/Up/Home/End + Enter 确认高亮项 + Esc 收起
+        wf.HandleClickSlot(fsel.SlotId);
+        if (!fsel.Expanded || wf.FocusedSlot != fsel.SlotId) {
+            Console.WriteLine("FAIL: Filterable Select did not open/focus");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleImePreedit("a");
+        if (fsel.ImePreedit != "a") {
+            Console.WriteLine("FAIL: Filterable Select did not accept IME preedit");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleTextInput("a");
+        if (fsel.FilterText != "a" || fsel.ImePreedit != "") {
+            Console.WriteLine("FAIL: Filterable Select text commit did not clear IME");
+            wf.ReleaseTree();
+            return false;
+        }
+        // 匹配项为 [0:Apple, 1:Apricot, 2:Banana, 3:Avocado] -> 按两次 Down 高亮 Apricot(1)，按 End 到 Avocado(3)，按 Up 到 Banana(2)，Enter 选中 2
+        wf.HandleKeyDown(NativeEvent.KeyDown, 0);
+        wf.HandleKeyDown(NativeEvent.KeyDown, 0);
+        if (fsel.SelectedIndex != 1) {
+            Console.WriteLine("FAIL: Filterable Select KeyDown mismatch: " + fsel.SelectedIndex.ToString());
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleKeyDown(NativeEvent.KeyEnd, 0);
+        if (fsel.SelectedIndex != 3) {
+            Console.WriteLine("FAIL: Filterable Select KeyEnd mismatch: " + fsel.SelectedIndex.ToString());
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleKeyDown(NativeEvent.KeyUp, 0);
+        wf.HandleKeyDown(NativeEvent.KeyEnter, 0);
+        if (fsel.Expanded || fsel.SelectedIndex != 2 || fsel.FilterText != "") {
+            Console.WriteLine("FAIL: Filterable Select Enter highlight mismatch: sel=" + fsel.SelectedIndex.ToString());
+            wf.ReleaseTree();
+            return false;
+        }
+        // 验证带 IME 预编辑与焦点光标的筛选框可以正常构帧
+        wf.HandleClickSlot(fsel.SlotId);
+        wf.HandleImePreedit("zh");
+        FramePacket pktFsel = FrameBuilder.Build(root, 960, 720, 100, wf.Theme, fsel.SlotId, 0);
+        if (pktFsel.Cmds.Count < 8) {
+            Console.WriteLine("FAIL: Filterable Select IME frame build failed");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (fsel.Expanded || fsel.ImePreedit != "" || fsel.FilterText != "") {
+            Console.WriteLine("FAIL: Filterable Select Esc did not clean state");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        // 3. Input 聚焦 -> 点击 DatePicker / Dropdown / Tabs / ClearBtn 均正常切换焦点并清除旧 IME
+        wf.HandleInputClick(inp.SlotId, inp.X + 8, inp.Y + 8);
+        wf.HandleImePreedit("abc");
+        wf.HandleClickSlot(dp.SlotId);
+        if (wf.FocusedSlot != dp.SlotId || !dp.Expanded || inp.ImePreedit != "") {
+            Console.WriteLine("FAIL: DatePicker click did not transfer focus from Input");
+            wf.ReleaseTree();
+            return false;
+        }
+        // 按 Tab 离开展开的 DatePicker -> 自动收起 DatePicker 并进入 Dropdown（键盘焦点 PointerFocused=false）
+        wf.HandleKeyDown(NativeEvent.KeyTab, 0);
+        if (dp.Expanded || wf.FocusedSlot != dd.SlotId || dd.PointerFocused) {
+            Console.WriteLine("FAIL: Tab from DatePicker to Dropdown mismatch");
+            wf.ReleaseTree();
+            return false;
+        }
+        // Dropdown 键盘 Space 展开、Esc 收起
+        wf.HandleKeyDown(NativeEvent.KeySpace, 0);
+        if (!dd.Expanded) {
+            Console.WriteLine("FAIL: Dropdown Space did not expand");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (dd.Expanded) {
+            Console.WriteLine("FAIL: Dropdown Esc did not collapse");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        // 4. Tabs 点击切换焦点，不保留 Input 焦点
+        wf.HandleInputClick(inp.SlotId, inp.X + 8, inp.Y + 8);
+        wf.HandleSelectList(tabs.SlotId, 1);
+        if (wf.FocusedSlot != tabs.SlotId || tabs.SelectedIndex != 1) {
+            Console.WriteLine("FAIL: Tabs click did not move focus");
+            wf.ReleaseTree();
+            return false;
+        }
+        // ClearBtn 点击 Input 清空按钮应将焦点切到 Input 并清空内容
+        wf.HandleClearSlot(inp.SlotId);
+        if (wf.FocusedSlot != inp.SlotId || inp.Text != "") {
+            Console.WriteLine("FAIL: ClearBtn did not focus and clear Input");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        // 5. 程序化展开的 Select（无焦点）按 Esc 也能收起
+        wf.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (wf.FocusedSlot != -1) {
+            Console.WriteLine("FAIL: Input Esc did not blur");
+            wf.ReleaseTree();
+            return false;
+        }
+        sel.Expanded = true;
+        wf.HandleKeyDown(NativeEvent.KeyEsc, 0);
+        if (sel.Expanded) {
+            Console.WriteLine("FAIL: Programmatically opened Select did not close on Esc");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        // 6. Layer 模态层打开时收起弹层并清旧 IME，关闭后正确恢复焦点
+        wf.HandleInputClick(inp.SlotId, inp.X + 8, inp.Y + 8);
+        wf.HandleImePreedit("pre");
+        sel.Expanded = true;
+        int lid = Layer.Alert(wf, "提示", "内容");
+        if (sel.Expanded || inp.ImePreedit != "" || wf.FocusedSlot == inp.SlotId) {
+            Console.WriteLine("FAIL: Layer open did not collapse popup or clear IME");
+            wf.ReleaseTree();
+            return false;
+        }
+        wf.CloseLayerById(lid);
+        if (wf.FocusedSlot != inp.SlotId) {
+            Console.WriteLine("FAIL: Layer close did not restore focus to Input");
+            wf.ReleaseTree();
+            return false;
+        }
+
+        wf.ReleaseTree();
         return true;
     }
 }
