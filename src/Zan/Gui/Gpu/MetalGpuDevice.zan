@@ -29,6 +29,7 @@ public class MetalGpuDevice : IGpuDevice {
     private int uploadedAtlasVer = -1;
     private Dictionary<nint, nint> windowLayers = new Dictionary<nint, nint>();
     private Dictionary<nint, long> windowSizes = new Dictionary<nint, long>();
+    private Dictionary<nint, int> windowScales = new Dictionary<nint, int>();
     private nint activeLayer;
 
     private nint fnCreateDevice;
@@ -60,6 +61,8 @@ public class MetalGpuDevice : IGpuDevice {
     private nint selPresentDrawable;
     private nint selCommit;
     private nint selSetDrawableSize;
+    private nint selSetContentsScale;
+    private nint selBackingScaleFactor;
     private nint selReplaceRegion;
     private nint clsRenderPassDescriptor;
 
@@ -243,6 +246,8 @@ public class MetalGpuDevice : IGpuDevice {
         this.selPresentDrawable = this.Sel("presentDrawable:");
         this.selCommit = this.Sel("commit");
         this.selSetDrawableSize = this.Sel("setDrawableSize:");
+        this.selSetContentsScale = this.Sel("setContentsScale:");
+        this.selBackingScaleFactor = this.Sel("backingScaleFactor");
         this.selReplaceRegion = this.Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
         this.clsRenderPassDescriptor = this.Cls("MTLRenderPassDescriptor");
     }
@@ -336,12 +341,12 @@ public class MetalGpuDevice : IGpuDevice {
     private double QueryBackingScale(nint hwnd) {
         double scale = 0.0;
         if ((long)hwnd >= 4096L) {
-            scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, hwnd, this.Sel("backingScaleFactor"));
+            scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, hwnd, this.selBackingScaleFactor);
         }
         if (scale < 1.0) {
             nint mainScr = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.Cls("NSScreen"), this.Sel("mainScreen"));
             if (mainScr != (nint)0) {
-                scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, mainScr, this.Sel("backingScaleFactor"));
+                scale = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, mainScr, this.selBackingScaleFactor);
             }
         }
         return scale >= 1.0 && scale <= 4.0 ? scale : 2.0;
@@ -352,16 +357,21 @@ public class MetalGpuDevice : IGpuDevice {
         this.activeLayer = (nint)0;
         if ((long)hwnd < 4096L || !this.IsHardwareReady()) { return; }
         double scaleF = this.QueryBackingScale(hwnd);
+        int scalePct = (int)(scaleF * 100.0 + 0.5);
         long sizeKey = ((long)widthPx << 32) | ((long)heightPx & 0xFFFFFFFFL);
         nint existing;
         if (this.windowLayers.TryGetValue(hwnd, out existing) && existing != (nint)0) {
             this.activeLayer = existing;
             if (widthPx > 0 && heightPx > 0) {
                 long prevSize;
-                if (!this.windowSizes.TryGetValue(hwnd, out prevSize) || prevSize != sizeKey) {
-                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.Sel("setContentsScale:"), scaleF);
+                int prevScale;
+                bool sizeChanged = !this.windowSizes.TryGetValue(hwnd, out prevSize) || prevSize != sizeKey;
+                bool scaleChanged = !this.windowScales.TryGetValue(hwnd, out prevScale) || prevScale != scalePct;
+                if (sizeChanged || scaleChanged) {
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.selSetContentsScale, scaleF);
                     NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, existing, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
                     this.windowSizes[hwnd] = sizeKey;
+                    this.windowScales[hwnd] = scalePct;
                 }
             }
             return;
@@ -376,7 +386,8 @@ public class MetalGpuDevice : IGpuDevice {
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setDevice:"), this.mtlDevice);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setPixelFormat:"), 80L);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setFramebufferOnly:"), 1);
-        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.Sel("setContentsScale:"), scaleF);
+        NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.selSetContentsScale, scaleF);
+        this.windowScales[hwnd] = scalePct;
         if (widthPx > 0 && heightPx > 0) {
             NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, layer, this.selSetDrawableSize, (double)widthPx, (double)heightPx);
             this.windowSizes[hwnd] = sizeKey;
@@ -588,6 +599,7 @@ public class MetalGpuDevice : IGpuDevice {
             this.windowLayers.Remove(hwnd);
         }
         this.windowSizes.Remove(hwnd);
+        this.windowScales.Remove(hwnd);
     }
 
     public void Dispose() {
@@ -622,6 +634,7 @@ public class MetalGpuDevice : IGpuDevice {
         }
         this.windowLayers.Clear();
         this.windowSizes.Clear();
+        this.windowScales.Clear();
         this.activeLayer = (nint)0;
         this.frameSlot = 0;
         this.uploadedAtlasVer = -1;

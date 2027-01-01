@@ -16,6 +16,11 @@ public class Node {
 
     // 前 31 项兼容 Value 位图，之后只为实际折叠的分支保存有序下标。
     private List<int>? extraFolds;
+    private int treeFoldVer = 0;
+    private int cachedTreeVisCount = -1;
+    private int cachedTreeItemCount = -1;
+    private int cachedTreeValue = 0;
+    private int cachedTreeFoldVer = -1;
 
     public bool TreeCollapsed(int index) {
         List<string>? it = this.items;
@@ -29,7 +34,11 @@ public class Node {
         if (this.Kind != NodeKind.Tree || !this.TreeBranch(index)) { return; }
         if (index < 31) {
             int mask = 1 << index;
-            this.Value = collapsed ? this.Value | mask : this.Value & (~mask);
+            int nextVal = collapsed ? this.Value | mask : this.Value & (~mask);
+            if (nextVal != this.Value) {
+                this.Value = nextVal;
+                this.treeFoldVer = this.treeFoldVer + 1;
+            }
             return;
         }
         List<int>? folds = this.extraFolds;
@@ -41,8 +50,14 @@ public class Node {
         int pos = 0;
         while (pos < folds.Count && folds[pos] < index) { pos++; }
         if (pos < folds.Count && folds[pos] == index) {
-            if (!collapsed) { folds.RemoveAt(pos); }
-        } else if (collapsed) { folds.Insert(pos, index); }
+            if (!collapsed) {
+                folds.RemoveAt(pos);
+                this.treeFoldVer = this.treeFoldVer + 1;
+            }
+        } else if (collapsed) {
+            folds.Insert(pos, index);
+            this.treeFoldVer = this.treeFoldVer + 1;
+        }
     }
 
     // 原始下标与可见行号互换，跳过折叠子树，不构造全量行号数组。
@@ -77,7 +92,22 @@ public class Node {
 
     internal int VisibleTreeRows() {
         List<string>? it = this.items;
-        return it == null ? 0 : this.TreeIndex(it.Count, true);
+        if (it == null) { return 0; }
+        int cnt = it.Count;
+        List<int>? folds = this.extraFolds;
+        if (this.Value == 0 && (folds == null || folds.Count == 0)) { return cnt; }
+        if (this.cachedTreeVisCount >= 0
+            && this.cachedTreeItemCount == cnt
+            && this.cachedTreeValue == this.Value
+            && this.cachedTreeFoldVer == this.treeFoldVer) {
+            return this.cachedTreeVisCount;
+        }
+        int vis = this.TreeIndex(cnt, true);
+        this.cachedTreeVisCount = vis;
+        this.cachedTreeItemCount = cnt;
+        this.cachedTreeValue = this.Value;
+        this.cachedTreeFoldVer = this.treeFoldVer;
+        return vis;
     }
 
     internal bool TreeBranch(int index) {
@@ -107,6 +137,8 @@ public class Node {
     public int Gap = 8;
     public int Flex;
     public int FixedHeight;
+    // Row 响应式自动折行堆叠阈值（逻辑 dp）：>0 表示容器内宽小于该值时自动转为纵向堆叠；<0 禁用自动堆叠；0 在移动端窄屏下对多列重型 Row 自动堆叠。
+    public int StackBelowDp;
     public bool Disabled;
     public bool Checked;
     public bool Borderless;
@@ -139,8 +171,18 @@ public class Node {
     public bool Addable;
     public bool ShowCount;
     public int MaxLength;
+    public int KeyboardType;
     public string FilterText = "";
     public NodeStyle? Style;
+
+    // Select 筛选结果与多选查表缓存，避免大列表每帧重复扫描。
+    internal string CachedSelectFilterQuery = "";
+    internal int CachedSelectFilterItemCount = -1;
+    internal List<int>? CachedSelectMatches;
+    private Dictionary<int, bool>? cachedSelectedSet;
+    private int cachedSelCount = -1;
+    private int cachedSelFirst = -1;
+    private int cachedSelLast = -1;
 
     // 全部 8 个集合字段按需懒分配，避免简单叶子节点（Text/Icon/Box 等）构造时白白分配 8 个空 List。
     private List<string>? items;
@@ -150,7 +192,12 @@ public class Node {
             if (v == null) { v = new List<string>(); this.items = v; }
             return v;
         }
-        set { this.items = value; }
+        set {
+            this.items = value;
+            this.cachedTreeVisCount = -1;
+            this.CachedSelectMatches = null;
+            this.CachedSelectFilterItemCount = -1;
+        }
     }
     internal List<string>? RawItems { get { return this.items; } }
     internal int ItemCount { get { List<string>? v = this.items; return v != null ? v.Count : 0; } }
@@ -181,7 +228,11 @@ public class Node {
             if (v == null) { v = new List<int>(); this.selectedIndices = v; }
             return v;
         }
-        set { this.selectedIndices = value; }
+        set {
+            this.selectedIndices = value;
+            this.cachedSelectedSet = null;
+            this.cachedSelCount = -1;
+        }
     }
     internal List<int>? RawSelectedIndices { get { return this.selectedIndices; } }
 
@@ -253,6 +304,7 @@ public class Node {
     public NativeEmbed? Embed;
     public ImageData? Image;
     internal Theme? LayoutTheme;
+    internal FoldState LayoutFold;
 
     // Countdown / NumberAnimation / Wizard 运行时状态
     public bool Active;
@@ -424,11 +476,28 @@ public class Node {
     public bool IsItemSelected(int idx) {
         if (this.MultiSelect) {
             List<int>? sel = this.selectedIndices;
-            if (sel == null) { return false; }
-            for (int i = 0; i < sel.Count; i = i + 1) {
-                if (sel[i] == idx) { return true; }
+            if (sel == null || sel.Count == 0) { return false; }
+            int cnt = sel.Count;
+            if (cnt <= 16) {
+                for (int i = 0; i < cnt; i = i + 1) {
+                    if (sel[i] == idx) { return true; }
+                }
+                return false;
             }
-            return false;
+            int first = sel[0];
+            int last = sel[cnt - 1];
+            Dictionary<int, bool>? set = this.cachedSelectedSet;
+            if (set == null || this.cachedSelCount != cnt || this.cachedSelFirst != first || this.cachedSelLast != last) {
+                set = new Dictionary<int, bool>();
+                for (int i = 0; i < cnt; i = i + 1) {
+                    set[sel[i]] = true;
+                }
+                this.cachedSelectedSet = set;
+                this.cachedSelCount = cnt;
+                this.cachedSelFirst = first;
+                this.cachedSelLast = last;
+            }
+            return set.ContainsKey(idx);
         }
         return idx == this.SelectedIndex;
     }

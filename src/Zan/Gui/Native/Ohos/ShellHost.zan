@@ -1,0 +1,97 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Ohos;
+
+/// <summary>
+/// HarmonyOS (OHOS) system shell host: bridges runtime permissions, local notifications,
+/// SMS compose, URL launch, and app settings to ArkTS Index.ets callbacks (zero #if inside dir).
+/// </summary>
+public class ShellHost : DefaultShellHost {
+    private static readonly object PermLock = new object();
+    private static readonly Dictionary<int, Action<int>> PendingPerms = new Dictionary<int, Action<int>>();
+    private static int NextReqId = 1;
+
+    public static Func<string, int>? OnCheckPermission;
+    public static Action<int, string>? OnRequestPermission;
+    public static Func<string, string, bool>? OnShowNotification;
+    public static Func<string, string, bool>? OnComposeSms;
+    public static Func<string, bool>? OnOpenUrl;
+    public static Func<bool>? OnOpenAppSettings;
+
+    public static void DispatchPermissionResult(int reqId, int status) {
+        Action<int>? cb = null;
+        lock (ShellHost.PermLock) {
+            if (ShellHost.PendingPerms.ContainsKey(reqId)) {
+                cb = ShellHost.PendingPerms[reqId];
+                ShellHost.PendingPerms.Remove(reqId);
+            }
+        }
+        if (cb != null) { cb(status); }
+    }
+
+    public static string MapPermission(int permCode) {
+        if (permCode == 1) { return "ohos.permission.NOTIFICATION_CONTROLLER"; }
+        if (permCode == 2 || permCode == 3 || permCode == 4) { return "ohos.permission.ACCESS_BLUETOOTH"; }
+        if (permCode == 5) { return "ohos.permission.SEND_MESSAGES"; }
+        if (permCode == 6) { return "ohos.permission.RECEIVE_SMS"; }
+        if (permCode == 7) { return "ohos.permission.APPROXIMATELY_LOCATION"; }
+        if (permCode == 8) { return "ohos.permission.LOCATION_IN_BACKGROUND"; }
+        if (permCode == 9) { return "ohos.permission.CAMERA"; }
+        if (permCode == 10) { return "ohos.permission.MICROPHONE"; }
+        if (permCode == 11) { return "ohos.permission.READ_IMAGEVIDEO"; }
+        if (permCode == 12) { return "ohos.permission.READ_MEDIA"; }
+        if (permCode == 13) { return "ohos.permission.READ_CONTACTS"; }
+        if (permCode == 14) { return "ohos.permission.READ_CALENDAR"; }
+        if (permCode == 15) { return "ohos.permission.ACCESS_BIOMETRIC"; }
+        return "";
+    }
+
+    public int CheckPermission(int permCode) {
+        string perm = ShellHost.MapPermission(permCode);
+        Func<string, int>? cb = ShellHost.OnCheckPermission;
+        if (perm.Length == 0 || cb == null) { return 0; }
+        return cb(perm);
+    }
+
+    public void RequestPermission(int permCode, Action<int>? onResult) {
+        string perm = ShellHost.MapPermission(permCode);
+        Action<int, string>? cb = ShellHost.OnRequestPermission;
+        if (perm.Length == 0 || cb == null) {
+            if (onResult != null) { onResult(4); }
+            return;
+        }
+        int reqId = 0;
+        lock (ShellHost.PermLock) {
+            reqId = ShellHost.NextReqId;
+            ShellHost.NextReqId = ShellHost.NextReqId + 1;
+            if (onResult != null) { ShellHost.PendingPerms[reqId] = onResult; }
+        }
+        cb(reqId, perm);
+    }
+
+    public override void ShowNotification(nint ownerHwnd, string title, string body) {
+        Func<string, string, bool>? cb = ShellHost.OnShowNotification;
+        if (cb != null) { cb(title != null ? title : "", body != null ? body : ""); }
+    }
+
+    public bool SendSms(string phone, string message) {
+        return false; // HarmonyOS requires system-level privilege for silent SMS; use ComposeSms.
+    }
+
+    public bool ComposeSms(string phone, string message) {
+        Func<string, string, bool>? cb = ShellHost.OnComposeSms;
+        return cb != null ? cb(phone != null ? phone : "", message != null ? message : "") : false;
+    }
+
+    public override bool OpenUrl(string url) {
+        Func<string, bool>? cb = ShellHost.OnOpenUrl;
+        return cb != null && url != null && url.Length > 0 ? cb(url) : false;
+    }
+
+    public bool OpenAppSettings() {
+        Func<bool>? cb = ShellHost.OnOpenAppSettings;
+        return cb != null ? cb() : false;
+    }
+}

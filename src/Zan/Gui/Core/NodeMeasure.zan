@@ -10,18 +10,23 @@ internal static class NodeMeasure {
     // 父容器可能在子树第一次布局之前就读取固有尺寸。
     internal static void InheritTheme(Node node) {
         Theme? theme = node.LayoutTheme;
-        if (theme == null) { return; }
+        FoldState fold = node.LayoutFold;
         List<Node>? ch = node.RawChildren;
         if (ch == null) { return; }
         for (int i = 0; i < ch.Count; i = i + 1) {
             Node child = ch[i];
-            if (child.LayoutTheme != theme) { child.LayoutTheme = theme; }
+            if (theme != null && child.LayoutTheme != theme) { child.LayoutTheme = theme; }
+            if (!child.LayoutFold.EqualsState(fold)) { child.LayoutFold = fold; }
         }
     }
 
     internal static int ThemeControlH(string size, Theme? th = null) {
-        if (th != null) { return th.ResolveControlH(size); }
-        return Theme.DefaultControlH(size);
+        int h = th != null ? th.ResolveControlH(size) : Theme.DefaultControlH(size);
+        if (PlatformHost.IsMobile()) {
+            int floor = size == "xs" ? 28 : (size == "sm" ? 36 : (size == "lg" ? 48 : 42));
+            if (h < floor) { h = floor; }
+        }
+        return h;
     }
 
     internal static int ThemeControlFont(string size, Theme? th = null) {
@@ -92,6 +97,13 @@ internal static class NodeMeasure {
         int min = (bar < 4 ? 4 : bar) + 2 * (PixelGrid.Scale(3, scale));
         int hit = PixelGrid.Scale(14, scale);
         return hit > min ? hit : min;
+    }
+
+    internal static int ScrollbarTouchHitExtent(int scale) {
+        int hit = ScrollbarHitExtent(scale);
+        if (!PlatformHost.IsMobile()) { return hit; }
+        int mobile = PixelGrid.Scale(28, scale);
+        return mobile > hit ? mobile : hit;
     }
 
     internal static int DataViewHeight(Node node, int scale, Theme? theme) {
@@ -239,7 +251,44 @@ internal static class NodeMeasure {
         st.CachedGridColWidths = null;
     }
 
-    // 解析标准 CSS grid-template-columns 轨道（px / % / fr / auto / repeat() / minmax()），无模板时退回等分列数。
+    private static int[]? TryResolveAutoGridCols(string rawTpl, int gridW, int colGapPx, int scale) {
+        string low = rawTpl.Trim().ToLower();
+        if ((!low.StartsWith("repeat(auto-fit,") && !low.StartsWith("repeat(auto-fill,")) || !low.EndsWith(")")) {
+            return null;
+        }
+        int comma = low.IndexOf(',');
+        if (comma < 0) { return null; }
+        string pat = low.Substring(comma + 1, low.Length - comma - 2).Trim();
+        int minDp = 0;
+        if (pat.StartsWith("minmax(") && pat.EndsWith(")")) {
+            string inner = pat.Substring(7, pat.Length - 8);
+            int c2 = inner.IndexOf(',');
+            if (c2 > 0) {
+                string lo = inner.Substring(0, c2).Trim();
+                if (lo.EndsWith("px")) { minDp = NodeMeasure.ParseScaledInt(lo.Substring(0, lo.Length - 2), 1); }
+                else { minDp = NodeMeasure.ParseScaledInt(lo, 1); }
+            }
+        } else if (pat.EndsWith("px")) {
+            minDp = NodeMeasure.ParseScaledInt(pat.Substring(0, pat.Length - 2), 1);
+        }
+        if (minDp < 24) { minDp = 120; }
+        int minPx = PixelGrid.Scale(minDp, scale);
+        if (minPx < 1) { minPx = 1; }
+        int cols = (gridW + colGapPx) / (minPx + colGapPx);
+        if (cols < 1) { cols = 1; }
+        if (cols > 12) { cols = 12; }
+        int[] widths = new int[cols];
+        int avail = gridW - colGapPx * (cols - 1);
+        if (avail < 0) { avail = 0; }
+        int cellW = avail / cols;
+        int extra = avail % cols;
+        for (int c = 0; c < cols; c = c + 1) {
+            widths[c] = cellW + (c < extra ? 1 : 0);
+        }
+        return widths;
+    }
+
+    // 解析标准 CSS grid-template-columns 轨道（px / % / fr / auto / repeat(auto-fit|auto-fill) / minmax()），无模板时退回等分列数。
     internal static int[] ResolveGridColWidths(Node node, int gridW, int colGapPx, int scale) {
         NodeStyle? st = node.Style;
         string rawTpl = (st != null && st.GridTemplateCols != null) ? st.GridTemplateCols : "";
@@ -248,6 +297,8 @@ internal static class NodeMeasure {
         int[]? vals = null;
         int[]? minLogical = null;
         if (st != null && rawTpl.Length > 0) {
+            int[]? autoCols = NodeMeasure.TryResolveAutoGridCols(rawTpl, gridW, colGapPx, scale);
+            if (autoCols != null) { return autoCols; }
             NodeMeasure.EnsureGridTrackCache(st, rawTpl);
             int[]? cached = st.CachedGridColWidths;
             if (cached != null && st.CachedGridW == gridW && st.CachedGridGap == colGapPx && st.CachedGridScale == scale) {
@@ -260,6 +311,12 @@ internal static class NodeMeasure {
         }
         if (n == 0 || kinds == null || vals == null || minLogical == null) {
             int cols = NodeMeasure.ParseGridCols(node);
+            if (PlatformHost.IsMobile() && cols > 1 && gridW > 0) {
+                int minCellPx = PixelGrid.Scale(110, scale);
+                while (cols > 1 && (gridW - colGapPx * (cols - 1)) / cols < minCellPx) {
+                    cols = cols - 1;
+                }
+            }
             int[] eqWidths = new int[cols];
             int avail = gridW - colGapPx * (cols - 1);
             if (avail < 0) { avail = 0; }
@@ -728,6 +785,12 @@ internal static class NodeMeasure {
         NodeStyle? hst = node.Style;
         bool isRowH = ek == NodeKind.Row || ek == NodeKind.Split || ((ek == NodeKind.Column || ek == NodeKind.Card) && hst != null && hst.FlexDirection == 1);
         if (ek == NodeKind.Row && hst != null && hst.FlexDirection == 2) { isRowH = false; }
+        if (isRowH && ek == NodeKind.Row) {
+            BoxInsets rowEdges = BoxInsets.Resolve(node, scale);
+            int rowInnerW = maxWidthPx - rowEdges.Left - rowEdges.Right;
+            if (rowInnerW < 0) { rowInnerW = 0; }
+            if (LayoutEngine.ShouldStackRow(node, rowInnerW, scale)) { isRowH = false; }
+        }
         if (isRowH) {
             int maxH = 0;
             List<Node>? rowCh = node.RawChildren;

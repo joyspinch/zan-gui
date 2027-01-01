@@ -1,0 +1,284 @@
+#if WASM32
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Wasm;
+
+// WASM32 浏览器 Canvas 窗口宿主：对接 toolchain/wasm32/web/zan-gui-worker.js 与 zan-gui-page.js。
+public class WindowHost : IWindowHost {
+    private WasmDevice dev = new WasmDevice();
+    private TextRasterizer text = new TextRasterizer();
+    private bool ready;
+    private bool hostDriven;
+    private nint activeWindow = (nint)1;
+    private int widthPx = 1280;
+    private int heightPx = 720;
+    private int scale = 100;
+    private string clipBuf = "";
+    private int lastCaretX = -1;
+    private int lastCaretY = -1;
+    private nint readBuf;
+    private nint rgbaBuf;
+    private int rgbaCap;
+    private List<NativeEvent> drained = new List<NativeEvent>();
+
+    public bool Init() {
+        if (this.ready) { return true; }
+        this.ready = true;
+        this.readBuf = NativeMemory.Alloc(WasmDevice.MaxRecordBytes);
+        if (this.dev.Open()) {
+            this.dev.Send(WasmDevice.OpHello, 1, 0, 0, 0, 0, 0, (nint)0, 0);
+            // 吸收启动前宿主注入的 DPI / RESIZE / LAYOUT 种子记录
+            this.ReadPendingRecords(false);
+        }
+        return true;
+    }
+
+    public void Shutdown() {
+        this.dev.Close();
+        if (this.readBuf != (nint)0) { NativeMemory.Free(this.readBuf); this.readBuf = (nint)0; }
+        if (this.rgbaBuf != (nint)0) { NativeMemory.Free(this.rgbaBuf); this.rgbaBuf = (nint)0; this.rgbaCap = 0; }
+        this.ready = false;
+    }
+
+    public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
+        this.Init();
+        if (title != null && title != "") {
+            this.dev.SendText(WasmDevice.OpSetTitle, 0, 0, title);
+        }
+        if (widthPt > 0 && heightPt > 0) {
+            this.dev.Send(WasmDevice.OpWindowSize, widthPt, heightPt, 0, 0, 0, 0, (nint)0, 0);
+        }
+        return this.activeWindow;
+    }
+
+    public void ShowWindow(nint hwnd) { }
+    public void HideWindow(nint hwnd) { }
+    public void CloseWindow(nint hwnd) {
+        this.dev.Send(WasmDevice.OpClose, 0, 0, 0, 0, 0, 0, (nint)0, 0);
+    }
+
+    public int ClientWidthPx(nint hwnd) { return this.widthPx; }
+    public int ClientHeightPx(nint hwnd) { return this.heightPx; }
+    public int ScaleOf(nint hwnd) { return this.scale; }
+    public bool IsHostDriven() { return this.hostDriven; }
+    public void YieldToHost() { this.dev.Send(WasmDevice.OpHostYield, 0, 0, 0, 0, 0, 0, (nint)0, 0); }
+
+    public void Present(nint hwnd, Surface surface) {
+        if (!this.dev.IsOpen() || surface == null) { return; }
+        int sw = surface.Width();
+        int sh = surface.Height();
+        nint srcPtr = surface.PixelsPtr();
+        if (sw <= 0 || sh <= 0 || srcPtr == (nint)0) { return; }
+
+        int x0 = 0;
+        int y0 = 0;
+        int rw = sw;
+        int rh = sh;
+        if (surface.HasDirtyRect()) {
+            x0 = surface.DirtyX0();
+            y0 = surface.DirtyY0();
+            rw = surface.DirtyX1() - x0;
+            rh = surface.DirtyY1() - y0;
+            if (rw <= 0 || rh <= 0) { return; }
+        }
+
+        int need = rw * rh * 4;
+        if (this.rgbaBuf == (nint)0 || this.rgbaCap < need) {
+            if (this.rgbaBuf != (nint)0) { NativeMemory.Free(this.rgbaBuf); }
+            this.rgbaBuf = NativeMemory.Alloc(need);
+            this.rgbaCap = this.rgbaBuf != (nint)0 ? need : 0;
+        }
+        if (this.rgbaBuf == (nint)0) { return; }
+
+        // Surface 内部为小端 ARGB32（内存序 B,G,R,A）；浏览器 ImageData 为 RGBA（R,G,B,A）
+        Span<int> src = new Span<int>(srcPtr, sw * sh);
+        Span<int> dst = new Span<int>(this.rgbaBuf, rw * rh);
+        if (x0 == 0 && y0 == 0 && rw == sw && rh == sh) {
+            int total = sw * sh;
+            for (int i = 0; i < total; i = i + 1) {
+                int p = src[i];
+                int r = (p >> 16) & 255;
+                int g = (p >> 8) & 255;
+                int b = p & 255;
+                dst[i] = unchecked((int)0xFF000000U) | (b << 16) | (g << 8) | r;
+            }
+        } else {
+            for (int ry = 0; ry < rh; ry = ry + 1) {
+                int sRow = (y0 + ry) * sw + x0;
+                int dRow = ry * rw;
+                for (int rx = 0; rx < rw; rx = rx + 1) {
+                    int p = src[sRow + rx];
+                    int r = (p >> 16) & 255;
+                    int g = (p >> 8) & 255;
+                    int b = p & 255;
+                    dst[dRow + rx] = unchecked((int)0xFF000000U) | (b << 16) | (g << 8) | r;
+                }
+            }
+        }
+
+        this.dev.Send(WasmDevice.OpPresentRect, x0, y0, rw, rh, 0, 0, this.rgbaBuf, need);
+        this.dev.Send(WasmDevice.OpPresentCommit, sw, sh, 0, 0, 0, 0, (nint)0, 0);
+
+        if (PlatformHost.ImeCaretX != this.lastCaretX || PlatformHost.ImeCaretY != this.lastCaretY) {
+            this.lastCaretX = PlatformHost.ImeCaretX;
+            this.lastCaretY = PlatformHost.ImeCaretY;
+            this.dev.Send(WasmDevice.OpImeCaret, this.lastCaretX, this.lastCaretY, 0, 0, 0, 0, (nint)0, 0);
+        }
+    }
+
+    public void SendDrawBatch(int widthPx, int heightPx, int cmdCount, nint dataPtr, int byteLen) {
+        if (!this.dev.IsOpen() || dataPtr == (nint)0 || byteLen <= 0) { return; }
+        this.dev.Send(WasmDevice.OpDrawBatch, widthPx, heightPx, cmdCount, this.scale, 0, 0, dataPtr, byteLen);
+        if (PlatformHost.ImeCaretX != this.lastCaretX || PlatformHost.ImeCaretY != this.lastCaretY) {
+            this.lastCaretX = PlatformHost.ImeCaretX;
+            this.lastCaretY = PlatformHost.ImeCaretY;
+            this.dev.Send(WasmDevice.OpImeCaret, this.lastCaretX, this.lastCaretY, 0, 0, 0, 0, (nint)0, 0);
+        }
+    }
+
+    public void Wake() { }
+
+    private void ReadPendingRecords(bool emitEvents) {
+        if (!this.dev.IsOpen() || this.readBuf == (nint)0) { return; }
+        int n = this.dev.Read(this.readBuf, WasmDevice.MaxRecordBytes);
+        int at = 0;
+        while (at + WasmDevice.HeaderBytes <= n) {
+            int kind = Marshal.ReadInt32(this.readBuf, at);
+            int x = Marshal.ReadInt32(this.readBuf, at + 4);
+            int y = Marshal.ReadInt32(this.readBuf, at + 8);
+            int button = Marshal.ReadInt32(this.readBuf, at + 12);
+            int code = Marshal.ReadInt32(this.readBuf, at + 16);
+            int mods = Marshal.ReadInt32(this.readBuf, at + 20);
+            int plen = Marshal.ReadInt32(this.readBuf, at + 28);
+            if (plen < 0) { plen = 0; }
+            int recSize = WasmDevice.HeaderBytes + ((plen + 3) & ~3);
+            if (at + recSize > n) { break; }
+            string? rawPayload = plen > 0 ? Marshal.PtrToStringUtf8(this.readBuf + (nint)(at + WasmDevice.HeaderBytes), plen) : "";
+            string payload = rawPayload != null ? rawPayload : "";
+            at = at + recSize;
+
+            if (kind == WasmDevice.RecHostDriven) {
+                this.hostDriven = code != 0;
+                continue;
+            }
+            if (kind == WasmDevice.RecDpi) {
+                if (code >= 50 && code != this.scale) {
+                    this.scale = code;
+                    if (emitEvents && this.widthPx > 0 && this.heightPx > 0) {
+                        this.drained.Add(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.activeWindow));
+                    }
+                }
+                continue;
+            }
+            if (kind == WasmDevice.RecClipboard) {
+                this.clipBuf = payload;
+                continue;
+            }
+            if (kind == WasmDevice.EvResize) {
+                if (x > 0 && y > 0) {
+                    this.widthPx = x;
+                    this.heightPx = y;
+                    if (emitEvents) {
+                        this.drained.Add(NativeEvent.Of(NativeEvent.KindResize, x, y, this.activeWindow));
+                    }
+                }
+                continue;
+            }
+            if (!emitEvents) { continue; }
+            if (kind == WasmDevice.EvMove) {
+                NativeEvent ev = NativeEvent.Of(NativeEvent.KindMove, x, y, this.activeWindow);
+                ev.Modifiers = mods;
+                this.drained.Add(ev);
+            } else if (kind == WasmDevice.EvDown) {
+                int evKind = button == 1 ? NativeEvent.KindRightDown : NativeEvent.KindDown;
+                NativeEvent ev = NativeEvent.Of(evKind, x, y, this.activeWindow);
+                ev.Modifiers = mods;
+                this.drained.Add(ev);
+            } else if (kind == WasmDevice.EvUp) {
+                if (button == 0) {
+                    NativeEvent ev = NativeEvent.Of(NativeEvent.KindUp, x, y, this.activeWindow);
+                    ev.Modifiers = mods;
+                    this.drained.Add(ev);
+                }
+            } else if (kind == WasmDevice.EvKeyDown) {
+                int vk = code;
+                if (vk >= 112 && vk <= 123) { vk = NativeEvent.KeyF1 + (vk - 112); }
+                this.drained.Add(NativeEvent.KeyMod(vk, mods, this.activeWindow));
+            } else if (kind == WasmDevice.EvWheel) {
+                int evKind = (mods & NativeEvent.ModShift) != 0 ? NativeEvent.KindHWheel : NativeEvent.KindWheel;
+                NativeEvent ev = NativeEvent.Of(evKind, x, y, this.activeWindow);
+                ev.KeyCode = code;
+                ev.Modifiers = mods;
+                this.drained.Add(ev);
+            } else if (kind == WasmDevice.EvClose) {
+                this.drained.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, this.activeWindow));
+            } else if (kind == WasmDevice.RecFocus && code == 0) {
+                this.drained.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, this.activeWindow));
+            } else if (kind == WasmDevice.RecComposition) {
+                this.drained.Add(NativeEvent.ImePreeditOf(payload, this.activeWindow));
+            } else if (kind == WasmDevice.RecText) {
+                if (payload != "") {
+                    this.drained.Add(NativeEvent.TextOf(payload, this.activeWindow));
+                }
+            } else if (kind == WasmDevice.RecTheme) {
+                this.drained.Add(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, code, 0, this.activeWindow));
+            }
+        }
+    }
+
+    public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.drained.Clear();
+        if (!this.dev.IsOpen()) { return this.drained; }
+        this.ReadPendingRecords(true);
+        if (this.drained.Count == 0 && timeoutMs > 0) {
+            this.dev.Poll(timeoutMs);
+            this.ReadPendingRecords(true);
+        }
+        return this.drained;
+    }
+
+    public int MeasureTextWidth(string text, int fontSize, bool bold) {
+        return this.text.MeasureWidth(text, fontSize, bold);
+    }
+
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        this.text.DrawText(surface, x, y, maxW, maxH, text, argb, fontSize, bold, centered);
+    }
+
+    public void SyncNativeChild(nint parentHwnd, nint childHandle, int xPx, int yPx, int wPx, int hPx, bool visible) { }
+    public void DetachNativeChild(nint parentHwnd, nint childHandle) { }
+
+    public string GetClipboardText() { return this.clipBuf; }
+    public void SetClipboardText(string text) {
+        string val = text != null ? text : "";
+        this.clipBuf = val;
+        this.dev.SendText(WasmDevice.OpClipboardSet, 0, 0, val);
+    }
+
+    public string OpenFileDialog(string title, string filter) { return ""; }
+    public string SaveFileDialog(string title, string defaultName) { return ""; }
+
+    public void SetCursor(int cursorKind) {
+        this.dev.Send(WasmDevice.OpSetCursor, cursorKind, 0, 0, 0, 0, 0, (nint)0, 0);
+    }
+
+    public void MinimizeWindow(nint hwnd) { }
+    public void ToggleMaximizeWindow(nint hwnd) { }
+    public void MoveWindowBy(nint hwnd, int dxPx, int dyPx) { }
+
+    [Export("zan_gui_step")]
+    public static int ExportStep() {
+        Func<int>? fn = PlatformHost.OnHostStep;
+        if (fn == null) { return 0; }
+        return fn();
+    }
+
+    [Export("zan_gui_shutdown")]
+    public static void ExportShutdown() {
+        Action? fn = PlatformHost.OnHostShutdown;
+        if (fn != null) { fn(); }
+    }
+}
+#endif

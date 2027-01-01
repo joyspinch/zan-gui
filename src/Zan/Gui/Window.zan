@@ -19,6 +19,7 @@ public partial class Window {
     internal const int SysSlotMinimize = 9903;
     internal const int SysSlotMaximize = 9904;
     internal const int SysSlotClose = 9905;
+    internal const int SysSlotFollowSystem = 9906;
 
     public string Title = "Zan Window";
     public int Width = 520;
@@ -36,6 +37,8 @@ public partial class Window {
     public int MaxWidth;
     public int MaxHeight;
     public bool FollowSystemTheme;
+    public string LightThemeKey = "porcelain";
+    public string DarkThemeKey = "obsidian";
     public string ActiveThemeKey = "porcelain";
     public Node? TitleBarNode;
     // 使用整行标题栏内容，宿主负责提供最小化和关闭按钮。
@@ -50,6 +53,15 @@ public partial class Window {
     internal int PanelSlot = -1;
     internal int MenuSlot = -1;
     private int panelReturnFocus = -1;
+    private int lastKeyboardInsetPx;
+    private int lastScrolledFocusSlot = -1;
+    private WindowBreakpoint lastBreakpoint = WindowBreakpoint.Expanded;
+    private bool hasBreakpoint;
+    private bool lastLandscape;
+    private bool hasOrientation;
+    private FoldState lastFoldState = FoldState.Flat();
+    private bool hasFoldStateOverride;
+    private FoldState foldStateOverride = FoldState.Flat();
     internal bool HasTickingWidgets;
     internal int MinTickIntervalMs = 16;
     public Node? RootNode;
@@ -113,6 +125,21 @@ public partial class Window {
         stageNode.Flex = 1;
         root.Add(stageNode);
         this.RootNode = root;
+    }
+
+    public Node? BuildHeadlessRoot() {
+        if (this.RootNode == null) {
+            this.BuildGeneratedView();
+        }
+        this.SyncGeneratedState();
+        Node? root = this.RootNode;
+        if (root != null) {
+            Action<Node> release = (child) => { this.UnregisterDynamicSubtree(child); };
+            CompositeExpander.ExpandTree(root, this.Locale, release);
+            root.LayoutTheme = this.Theme;
+            root.LayoutFold = this.CurrentFoldState();
+        }
+        return root;
     }
 
     private void RegisterDynamicSlots(Node node, int contextParent = -1) {
@@ -278,6 +305,11 @@ public partial class Window {
     protected virtual bool OnClosing() { return true; }
     protected virtual void OnClose() { }
     protected virtual void OnSystemThemeChanged(bool isDark) { }
+    protected virtual void OnBreakpointChanged(WindowBreakpoint previous, WindowBreakpoint current) { }
+    protected virtual void OnOrientationChanged(bool landscape) { }
+    protected virtual void OnFoldStateChanged(FoldState previous, FoldState current) { }
+    protected virtual void OnLifecycleChanged(bool resumed) { }
+    protected virtual bool OnBackPressed() { return false; }
 
     public bool BindShortcut(string combo, Action handler) { return this.Shortcuts.Bind(combo, handler); }
     public bool UnbindShortcut(string combo) { return this.Shortcuts.Unbind(combo); }
@@ -287,13 +319,42 @@ public partial class Window {
         this.OnError(ex);
     }
 
+    public string ResolveSystemThemeKey(bool isDark) {
+        string key = isDark ? this.DarkThemeKey : this.LightThemeKey;
+        if (key == null || key == "") {
+            key = isDark ? "obsidian" : "porcelain";
+        }
+        return key;
+    }
+
+    public void SetFollowSystemTheme(bool enabled) {
+        this.FollowSystemTheme = enabled;
+        if (enabled) {
+            this.SetTheme(this.ResolveSystemThemeKey(PlatformHost.IsSystemDarkMode()));
+        } else if (!this.Closed) {
+            this.SyncAndPublish();
+        }
+    }
+
+    public void ToggleFollowSystemTheme() {
+        this.SetFollowSystemTheme(!this.FollowSystemTheme);
+    }
+
     internal void MountOnLogicThread() {
         if (this.RootNode == null) {
             this.BuildGeneratedView();
         }
         if (this.FollowSystemTheme) {
-            this.SetTheme(PlatformHost.IsSystemDarkMode() ? "dark" : "light");
+            string sysKey = this.ResolveSystemThemeKey(PlatformHost.IsSystemDarkMode());
+            Theme? sysTheme = this.ResolveThemeForKey(sysKey);
+            this.Theme = sysTheme != null ? sysTheme : new Theme();
+            this.ActiveThemeKey = sysKey;
         }
+        this.lastBreakpoint = this.Breakpoint();
+        this.hasBreakpoint = true;
+        this.lastLandscape = this.IsLandscape();
+        this.hasOrientation = true;
+        this.lastFoldState = this.CurrentFoldState();
         try { this.OnLoad(); }
         catch (Exception ex) { this.OnError(ex); }
         this.SyncAndPublish();
@@ -327,11 +388,39 @@ public partial class Window {
     internal void HandleSystemThemeChanged(bool isDark) {
         if (this.Closed) { return; }
         if (this.FollowSystemTheme) {
-            this.SetTheme(isDark ? "dark" : "light");
+            this.SetTheme(this.ResolveSystemThemeKey(isDark));
         }
         try { this.OnSystemThemeChanged(isDark); }
         catch (Exception ex) { this.OnError(ex); }
         if (!this.Closed) { this.SyncAndPublish(); }
+    }
+
+    internal void HandleFoldStateChanged() {
+        if (this.Closed) { return; }
+        FoldState cur = this.CurrentFoldState();
+        if (!cur.EqualsState(this.lastFoldState)) {
+            FoldState prev = this.lastFoldState;
+            this.lastFoldState = cur;
+            try { this.OnFoldStateChanged(prev, cur); }
+            catch (Exception ex) { this.OnError(ex); }
+        }
+        if (!this.Closed) { this.SyncAndPublish(); }
+    }
+
+    internal void HandleLifecycleChanged(bool resumed) {
+        if (this.Closed) { return; }
+        try { this.OnLifecycleChanged(resumed); }
+        catch (Exception ex) { this.OnError(ex); }
+        if (resumed && !this.Closed) { this.SyncAndPublish(); }
+    }
+
+    internal bool HandleBackPressed() {
+        if (this.Closed) { return false; }
+        bool handled = false;
+        try { handled = this.OnBackPressed(); }
+        catch (Exception ex) { this.OnError(ex); }
+        if (handled && !this.Closed) { this.SyncAndPublish(); }
+        return handled;
     }
 
     // ---- 统一 Layer 弹层生命周期转发（实现已独立到 Overlay/LayerManager.zan） ----
@@ -393,6 +482,8 @@ public partial class Window {
     internal void HandleCustomMouseUp(int slotId, int x, int y, int btn, int mods, bool fireClick) { InteractionRouter.HandleCustomMouseUp(this, slotId, x, y, btn, mods, fireClick); }
     internal void HandleCustomDoubleClick(int slotId, int x, int y, int mods) { InteractionRouter.HandleCustomDoubleClick(this, slotId, x, y, mods); }
     internal void HandleCustomWheel(int slotId, int x, int y, int dx, int dy, int mods) { InteractionRouter.HandleCustomWheel(this, slotId, x, y, dx, dy, mods); }
+    internal void HandleCustomTouchPointer(int slotId, int pointerId, int phase, int x, int y) { InteractionRouter.HandleCustomTouchPointer(this, slotId, pointerId, phase, x, y); }
+    internal void HandleCustomPinchZoom(int slotId, double scaleFactor, int centerX, int centerY) { InteractionRouter.HandleCustomPinchZoom(this, slotId, scaleFactor, centerX, centerY); }
     internal void HandleStepDelta(int slotId, int delta) { InteractionRouter.HandleStepDelta(this, slotId, delta); }
     internal void HandleClearSlot(int slotId) { InteractionRouter.HandleClearSlot(this, slotId); }
     internal void HandlePopupNav(int slotId, int delta) { InteractionRouter.HandlePopupNav(this, slotId, delta); }
@@ -431,7 +522,38 @@ public partial class Window {
         this.ClientWidthPx = wPx;
         this.ClientHeightPx = hPx;
         this.Scale = scale > 0 ? scale : 200;
+        this.NotifyBreakpointIfChanged();
+        this.NotifyOrientationIfChanged();
         this.SyncAndPublish();
+    }
+
+    private void NotifyBreakpointIfChanged() {
+        WindowBreakpoint cur = this.Breakpoint();
+        if (!this.hasBreakpoint) {
+            this.lastBreakpoint = cur;
+            this.hasBreakpoint = true;
+            return;
+        }
+        if (cur != this.lastBreakpoint) {
+            WindowBreakpoint prev = this.lastBreakpoint;
+            this.lastBreakpoint = cur;
+            try { this.OnBreakpointChanged(prev, cur); }
+            catch (Exception ex) { this.OnError(ex); }
+        }
+    }
+
+    private void NotifyOrientationIfChanged() {
+        bool cur = this.IsLandscape();
+        if (!this.hasOrientation) {
+            this.lastLandscape = cur;
+            this.hasOrientation = true;
+            return;
+        }
+        if (cur != this.lastLandscape) {
+            this.lastLandscape = cur;
+            try { this.OnOrientationChanged(cur); }
+            catch (Exception ex) { this.OnError(ex); }
+        }
     }
 
     internal void ReleaseTree() {
@@ -550,14 +672,29 @@ public partial class Window {
         int s = this.EffectiveScale();
         int wPx = this.ClientWidthPx > 0 ? this.ClientWidthPx : (this.Width * baseS / 100);
         int hPx = this.ClientHeightPx > 0 ? this.ClientHeightPx : (this.Height * baseS / 100);
+        int safeTop = 0; int safeBottom = 0; int safeLeft = 0; int safeRight = 0;
+        PlatformHost.GetSafeAreaInsets(this.NativeHwnd, out safeTop, out safeBottom, out safeLeft, out safeRight);
+        int kbInset = PlatformHost.GetKeyboardInsetPx(this.NativeHwnd);
+        int bottomInset = kbInset > safeBottom ? kbInset : safeBottom;
         int titleH = this.CustomTitleBar ? (PixelGrid.Scale(this.Theme.TitleBarH, s)) : 0;
+        int topInset = safeTop + titleH;
+        int contentW = wPx - safeLeft - safeRight;
+        if (contentW < 1) { contentW = 1; }
+        int contentH = hPx - topInset - bottomInset;
+        if (contentH < 1) { contentH = 1; }
         root.LayoutTheme = this.Theme;
-        root.Layout(0, titleH, wPx, hPx - titleH, s);
-        FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, titleH, this.ScratchOverlayCmds, this.ScratchOverlayHits);
+        root.LayoutFold = this.CurrentFoldState();
+        root.Layout(safeLeft, topInset, contentW, contentH, s);
+        if (kbInset > 0 && this.FocusedSlot >= 0 && (kbInset != this.lastKeyboardInsetPx || this.FocusedSlot != this.lastScrolledFocusSlot)) {
+            this.EnsureFocusedVisibleInScroll(root, this.FocusedSlot, s);
+        }
+        this.lastKeyboardInsetPx = kbInset;
+        this.lastScrolledFocusSlot = kbInset > 0 ? this.FocusedSlot : -1;
+        FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, topInset, this.ScratchOverlayCmds, this.ScratchOverlayHits);
         this.TrackPanel(pkt);
         pkt.AnimatedBackdrop = this.AnimatedBackdrop;
         if (this.CustomTitleBar) {
-            TitleBar.Emit(this, pkt, wPx, s);
+            TitleBar.Emit(this, pkt, wPx, s, safeTop, safeLeft, safeRight);
         }
         if (this.ActiveLayers.Count > 0) {
             PaintContext layerCtx = new PaintContext(pkt.Cmds);
@@ -565,6 +702,44 @@ public partial class Window {
         }
         pkt.ResolveNativeChildAirspace();
         WindowRuntime.PublishFrame(this.WindowId, pkt);
+    }
+
+    private Node? FindNearestScrollAncestor(Node node, int targetSlot, Node? bestScroll) {
+        if (!node.Visible) { return null; }
+        if (node.SlotId == targetSlot) { return bestScroll; }
+        Node? nextBest = node.ScrollMaxY > 0 ? node : bestScroll;
+        List<Node>? ch = node.RawChildren;
+        if (ch == null) { return null; }
+        for (int i = 0; i < ch.Count; i = i + 1) {
+            Node? found = this.FindNearestScrollAncestor(ch[i], targetSlot, nextBest);
+            if (found != null) { return found; }
+        }
+        return null;
+    }
+
+    private void EnsureFocusedVisibleInScroll(Node root, int focusedSlot, int scale) {
+        Node? focused = this.ResolveSlot(focusedSlot);
+        if (focused == null || !focused.Visible) { return; }
+        Node? scroll = this.FindNearestScrollAncestor(root, focusedSlot, null);
+        if (scroll == null || scroll.ScrollMaxY <= 0) { return; }
+        int margin = PixelGrid.Scale(12, scale);
+        int viewTop = scroll.Y + margin;
+        int viewBot = scroll.Y + scroll.H - margin;
+        int delta = 0;
+        if (focused.Y + focused.H > viewBot) {
+            delta = (focused.Y + focused.H) - viewBot;
+        } else if (focused.Y < viewTop) {
+            delta = focused.Y - viewTop;
+        }
+        if (delta == 0) { return; }
+        int prev = scroll.ScrollY;
+        scroll.ScrollY = prev + delta;
+        scroll.ClampScroll(scale);
+        if (scroll.ScrollY != prev && scroll.LayoutInW > 0 && scroll.LayoutInH > 0) {
+            scroll.LayoutTheme = this.Theme;
+            scroll.LayoutFold = root.LayoutFold;
+            scroll.Layout(scroll.LayoutInX, scroll.LayoutInY, scroll.LayoutInW, scroll.LayoutInH, scale);
+        }
     }
 
     private void TrackPanel(FramePacket pkt) {
@@ -699,19 +874,24 @@ public partial class Window {
         int s = this.EffectiveScale();
         int wPx = this.ClientWidthPx > 0 ? this.ClientWidthPx : (this.Width * baseS / 100);
         int hPx = this.ClientHeightPx > 0 ? this.ClientHeightPx : (this.Height * baseS / 100);
+        int safeTop = 0; int safeBottom = 0; int safeLeft = 0; int safeRight = 0;
+        PlatformHost.GetSafeAreaInsets(this.NativeHwnd, out safeTop, out safeBottom, out safeLeft, out safeRight);
         int titleH = this.CustomTitleBar ? (PixelGrid.Scale(this.Theme.TitleBarH, s)) : 0;
+        int topInset = safeTop + titleH;
         NodeKind ek = scrolledNode.EffectiveKind();
         bool isVirtualLeaf = ek == NodeKind.List || ek == NodeKind.Table || ek == NodeKind.Tree || ek == NodeKind.Textarea || ek == NodeKind.Timeline || ek == NodeKind.Select;
         root.LayoutTheme = this.Theme;
+        root.LayoutFold = this.CurrentFoldState();
         if (!isVirtualLeaf && scrolledNode.LayoutInW > 0 && scrolledNode.LayoutInH > 0) {
             scrolledNode.LayoutTheme = this.Theme;
+            scrolledNode.LayoutFold = root.LayoutFold;
             scrolledNode.Layout(scrolledNode.LayoutInX, scrolledNode.LayoutInY, scrolledNode.LayoutInW, scrolledNode.LayoutInH, s);
         }
-        FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, titleH, this.ScratchOverlayCmds, this.ScratchOverlayHits);
+        FramePacket pkt = FrameBuilder.Build(root, wPx, hPx, s, this.Theme, this.FocusedSlot, topInset, this.ScratchOverlayCmds, this.ScratchOverlayHits);
         this.TrackPanel(pkt);
         pkt.AnimatedBackdrop = this.AnimatedBackdrop;
         if (this.CustomTitleBar) {
-            TitleBar.Emit(this, pkt, wPx, s);
+            TitleBar.Emit(this, pkt, wPx, s, safeTop, safeLeft, safeRight);
         }
         if (this.ActiveLayers.Count > 0) {
             PaintContext layerCtx = new PaintContext(pkt.Cmds);
@@ -819,6 +999,7 @@ public partial class Window {
     public void SetClipboardImage(byte[] rgba, int w, int h) { PlatformHost.SetClipboardImage(rgba, w, h); }
     public string[] GetClipboardFiles() { return PlatformHost.GetClipboardFiles(); }
     public void SetClipboardFiles(string[] paths) { PlatformHost.SetClipboardFiles(paths); }
+    public bool StartFileDrag(string[] paths) { return WindowRuntime.RunStartFileDrag(this.WindowId, paths); }
     public string OpenFileDialog(string title = "打开文件", string filter = "") { return WindowRuntime.RunOpenFileDialog(title, filter); }
     public string SaveFileDialog(string title = "保存文件", string defaultName = "") { return WindowRuntime.RunSaveFileDialog(title, defaultName); }
     public string OpenFolderDialog(string title = "选择文件夹") { return WindowRuntime.RunOpenFolderDialog(title); }
@@ -864,6 +1045,43 @@ public partial class Window {
     public int LayoutHeight() {
         return this.ClientHeightPx > 0 ? DisplayMetrics.ToLogical(this.ClientHeightPx, this.EffectiveScale()) : this.Height;
     }
+
+    public WindowBreakpoint Breakpoint() {
+        int wDp = this.LayoutWidth();
+        if (wDp < 600) { return WindowBreakpoint.Compact; }
+        if (wDp < 840) { return WindowBreakpoint.Medium; }
+        return WindowBreakpoint.Expanded;
+    }
+
+    public bool IsCompact() { return this.Breakpoint() == WindowBreakpoint.Compact; }
+    public bool IsMedium() { return this.Breakpoint() == WindowBreakpoint.Medium; }
+    public bool IsExpanded() { return this.Breakpoint() == WindowBreakpoint.Expanded; }
+    public bool IsLandscape() { return this.LayoutWidth() > this.LayoutHeight(); }
+
+    public FoldState CurrentFoldState() {
+        if (this.hasFoldStateOverride) { return this.foldStateOverride; }
+        int posture = 0; int hx = 0; int hy = 0; int hw = 0; int hh = 0;
+        bool sep = false; bool horiz = false;
+        PlatformHost.GetFoldState(this.NativeHwnd, out posture, out hx, out hy, out hw, out hh, out sep, out horiz);
+        FoldPosture fp = posture == 3 ? FoldPosture.Tabletop : (posture == 2 ? FoldPosture.Book : (posture == 1 ? FoldPosture.HalfOpened : FoldPosture.Flat));
+        return FoldState.Of(fp, hx, hy, hw, hh, sep, horiz);
+    }
+
+    public void SetFoldStateOverride(FoldState state) {
+        this.hasFoldStateOverride = true;
+        this.foldStateOverride = state;
+        this.HandleFoldStateChanged();
+    }
+
+    public void ClearFoldStateOverride() {
+        this.hasFoldStateOverride = false;
+        this.foldStateOverride = FoldState.Flat();
+        this.HandleFoldStateChanged();
+    }
+
+    public bool IsHalfOpened() { return this.CurrentFoldState().IsHalfOpened(); }
+    public bool IsTabletop() { return this.CurrentFoldState().IsTabletop(); }
+    public bool IsBookPosture() { return this.CurrentFoldState().IsBook(); }
 
     // Window size is in design units. GetBounds and SetPosition retain native desktop coordinates.
     public void SetSize(int w, int h) {

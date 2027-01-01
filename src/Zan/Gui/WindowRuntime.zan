@@ -15,6 +15,9 @@ namespace Zan.Gui;
 public static class WindowRuntime {
     internal static object logicLock = new object();
     internal static List<LogicMsg> logicQueue = new List<LogicMsg>();
+    internal static List<LogicMsg> inlineSpare = new List<LogicMsg>();
+    internal static long inlineExpireMs;
+    internal static long inlineTickMs;
     internal static nint logicSignal;
     internal static bool logicSignaled;
 
@@ -36,7 +39,11 @@ public static class WindowRuntime {
     }
     internal static GpuRenderBackend? ownedGpuBackend;
     internal static IGpuDevice? ownedGpuDevice;
+    internal static HostVectorBackend? ownedVectorBackend;
     internal static Window? rootWindow;
+    internal static int hostAnimLevel = 3;
+    internal static long hostLastRenderMs = 0;
+    internal static bool hostSingleThread = false;
 
     // 注入自定义渲染后端（例如 Metal / D3D12 / Vulkan GPU 后端或 3D 游戏引擎 HUD 渲染器）；
     // 传 null 则自动回退到内置零依赖高性能 CpuRenderBackend。
@@ -76,6 +83,11 @@ public static class WindowRuntime {
         WindowRuntime.rootWindow = root;
         WindowRuntime.running = true;
         WindowRuntime.logicDone = false;
+        if (WindowRuntime.customBackend == null && PlatformHost.PreferHostVectorBackend()) {
+            HostVectorBackend vb = new HostVectorBackend();
+            WindowRuntime.ownedVectorBackend = vb;
+            WindowRuntime.customBackend = vb;
+        }
 
         int rootId = WindowRuntime.AllocWindowId();
         root.WindowId = rootId;
@@ -102,27 +114,49 @@ public static class WindowRuntime {
         WindowRuntime.logicSignal = Semaphore.Create(0, 1);
         WindowRuntime.logicSignaled = false;
 
-        Thread.Start(() => { LogicDispatcher.RunLoop(); });
+        bool singleThread = PlatformHost.IsSingleThreaded();
+        if (!singleThread) {
+            Thread.Start(() => { LogicDispatcher.RunLoop(); });
+        } else {
+            WindowRuntime.logicThreadId = Thread.CurrentId();
+        }
 
         LogicMsg mount = new LogicMsg();
         mount.Kind = LogicMsg.KindMount;
         mount.WindowId = rootId;
         mount.Win = root;
         WindowRuntime.EnqueueLogic(mount);
+        if (singleThread) { LogicDispatcher.StepInline(); }
 
         PlatformHost.OnModalTick = () => {
+            if (singleThread) { LogicDispatcher.StepInline(); }
             WindowRuntime.ApplyPendingFrames();
             WindowRuntime.RenderAllWindows();
         };
         PlatformHost.OnLiveResize = (nint rh, int rw, int rhh) => {
             NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindResize, rw, rhh, rh));
+            if (singleThread) { LogicDispatcher.StepInline(); }
             WindowRuntime.ApplyPendingFrames();
-            WindowRuntime.RenderAllWindows();
+            WindowRuntime.RenderAllWindows(false);
         };
+        // 宿主非阻塞驱动模式（微信/抖音小程序、小游戏、无 SharedArrayBuffer 浏览器主线程）：
+        // 首帧立即完成渲染后返回，后续由宿主 rAF / 触摸事件调用 zan_gui_step() 推进。
+        if (PlatformHost.IsHostDriven()) {
+            WindowRuntime.hostSingleThread = singleThread;
+            WindowRuntime.hostAnimLevel = 3;
+            WindowRuntime.hostLastRenderMs = 0;
+            PlatformHost.OnHostStep = () => { return WindowRuntime.StepHostDriven(); };
+            PlatformHost.OnHostShutdown = () => { WindowRuntime.ShutdownHostDriven(); };
+            WindowRuntime.StepHostDriven();
+            PlatformHost.YieldToHost();
+            return;
+        }
+
         // 四级动态帧率：0 = 静止休眠(0% CPU), 1 = 仅光标闪烁(2fps/500ms), 2 = 氛围背景慢频(20fps/50ms), 3 = 自适应高刷满帧(60/120/144/240Hz)
         int animLevel = 3;
         long lastRenderMs = 0;
         while (WindowRuntime.running && WindowRuntime.renderSlots.Count > 0) {
+            if (singleThread) { LogicDispatcher.StepInline(); }
             NativeChildHost.ProcessRenderCommands();
             if (WindowRuntime.renderSlots.Count == 0) { break; }
             WindowRuntime.ApplyPendingFrames();
@@ -153,18 +187,27 @@ public static class WindowRuntime {
                 }
             }
             for (int i = 0; i < WindowRuntime.renderSlots.Count; i++) {
-                long due = WindowRuntime.renderSlots[i].MenuHoverDue;
+                RenderWindowSlot rs = WindowRuntime.renderSlots[i];
+                long due = rs.MenuHoverDue;
                 if (due > 0 && due - nowLoop < waitMs) { waitMs = due > nowLoop ? (int)(due - nowLoop) : 0; }
+                long lpDue = rs.LongPressDue;
+                if (lpDue > 0 && lpDue - nowLoop < waitMs) { waitMs = lpDue > nowLoop ? (int)(lpDue - nowLoop) : 0; }
+                if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && waitMs > activeFrameMs) { waitMs = activeFrameMs; }
             }
             List<NativeEvent> evs = PlatformHost.DrainEvents(waitMs);
             for (int i = 0; i < evs.Count; i = i + 1) {
                 NativeEventRouter.HandleNativeEvent(evs[i]);
             }
+            if (singleThread) { LogicDispatcher.StepInline(); }
             WindowRuntime.ApplyPendingFrames();
             long nowRender = Stopwatch.GetMilliseconds();
             for (int i = 0; i < WindowRuntime.renderSlots.Count; i++) {
-                NativeEventRouter.DispatchMenuHover(WindowRuntime.renderSlots[i], nowRender);
+                RenderWindowSlot rs = WindowRuntime.renderSlots[i];
+                NativeEventRouter.DispatchMenuHover(rs, nowRender);
+                NativeEventRouter.DispatchLongPress(rs, nowRender);
+                NativeEventRouter.DispatchTouchFling(rs, nowRender);
             }
+            if (singleThread) { LogicDispatcher.StepInline(); }
             bool hasDirty = WindowRuntime.HasDirtyWindow();
             long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
             if (hasDirty || animLevel > 0) {
@@ -176,14 +219,77 @@ public static class WindowRuntime {
             }
         }
 
+        WindowRuntime.FinishRun(singleThread);
+    }
+
+    // 非阻塞单步推进（供小程序 / 小游戏 / 无 SAB 浏览器宿主通过 zan_gui_step 调用）。
+    // 返回建议的下一帧等待毫秒数（0=立即可绘, 16/50/250/500=节流间隔, -1=窗口已关闭）。
+    public static int StepHostDriven() {
+        if (!WindowRuntime.running || WindowRuntime.renderSlots.Count == 0) {
+            if (WindowRuntime.running) { WindowRuntime.FinishRun(WindowRuntime.hostSingleThread); }
+            return -1;
+        }
+        bool singleThread = WindowRuntime.hostSingleThread;
+        if (singleThread) { LogicDispatcher.StepInline(); }
+        NativeChildHost.ProcessRenderCommands();
+        if (WindowRuntime.renderSlots.Count == 0) {
+            WindowRuntime.FinishRun(singleThread);
+            return -1;
+        }
+        WindowRuntime.ApplyPendingFrames();
+        List<NativeEvent> evs = PlatformHost.DrainEvents(0);
+        for (int i = 0; i < evs.Count; i = i + 1) {
+            NativeEventRouter.HandleNativeEvent(evs[i]);
+        }
+        if (singleThread) { LogicDispatcher.StepInline(); }
+        WindowRuntime.ApplyPendingFrames();
+        long nowRender = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            RenderWindowSlot rs = WindowRuntime.renderSlots[i];
+            NativeEventRouter.DispatchMenuHover(rs, nowRender);
+            NativeEventRouter.DispatchLongPress(rs, nowRender);
+            NativeEventRouter.DispatchTouchFling(rs, nowRender);
+        }
+        if (singleThread) { LogicDispatcher.StepInline(); }
+        bool hasDirty = WindowRuntime.HasDirtyWindow();
+        int animLevel = WindowRuntime.hostAnimLevel;
+        nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
+        long dirtyStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, true);
+        long smoothStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, false);
+        long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
+        if (hasDirty || animLevel > 0) {
+            if (hasDirty || WindowRuntime.hostLastRenderMs == 0 || (nowRender - WindowRuntime.hostLastRenderMs) >= minStep) {
+                WindowRuntime.hostLastRenderMs = nowRender;
+                animLevel = WindowRuntime.RenderAllWindows();
+                WindowRuntime.hostAnimLevel = animLevel;
+            }
+        }
+        if (!WindowRuntime.running || WindowRuntime.renderSlots.Count == 0) {
+            WindowRuntime.FinishRun(singleThread);
+            return -1;
+        }
+        if (WindowRuntime.HasDirtyWindow()) { return 0; }
+        return animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+    }
+
+    public static void ShutdownHostDriven() {
+        if (!WindowRuntime.running) { return; }
+        WindowRuntime.FinishRun(WindowRuntime.hostSingleThread);
+    }
+
+    private static void FinishRun(bool singleThread) {
         PlatformHost.OnModalTick = null;
         PlatformHost.OnLiveResize = null;
         WindowRuntime.running = false;
-        WindowRuntime.WakeLogic();
-        int waitMs = 0;
-        while (!WindowRuntime.logicDone && waitMs < 500) {
-            Thread.Sleep(5);
-            waitMs = waitMs + 5;
+        if (singleThread) {
+            LogicDispatcher.ShutdownInline();
+        } else {
+            WindowRuntime.WakeLogic();
+            int waitMs = 0;
+            while (!WindowRuntime.logicDone && waitMs < 500) {
+                Thread.Sleep(5);
+                waitMs = waitMs + 5;
+            }
         }
         if (WindowRuntime.logicSignal != (nint)0) {
             Semaphore.Destroy(WindowRuntime.logicSignal);
@@ -208,6 +314,12 @@ public static class WindowRuntime {
         if (ownedDev != null) {
             ownedDev.Dispose();
             WindowRuntime.ownedGpuDevice = null;
+        }
+        HostVectorBackend? ownedVb = WindowRuntime.ownedVectorBackend;
+        if (ownedVb != null) {
+            if (WindowRuntime.customBackend == ownedVb) { WindowRuntime.customBackend = null; }
+            ownedVb.Dispose();
+            WindowRuntime.ownedVectorBackend = null;
         }
         TextMaskCache.Clear();
         VectorPath.ClearCache();
@@ -385,7 +497,7 @@ public static class WindowRuntime {
     }
 
     internal static string RunOpenFileDialog(string title, string filter) {
-        if (!WindowRuntime.running) { return PlatformHost.OpenFileDialog(title, filter); }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.OpenFileDialog(title, filter); }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 4;
         cmd.Title = title != null ? title : "";
@@ -406,7 +518,7 @@ public static class WindowRuntime {
     }
 
     internal static string RunSaveFileDialog(string title, string defaultName) {
-        if (!WindowRuntime.running) { return PlatformHost.SaveFileDialog(title, defaultName); }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.SaveFileDialog(title, defaultName); }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 5;
         cmd.Title = title != null ? title : "";
@@ -554,28 +666,28 @@ public static class WindowRuntime {
     }
 
     internal static bool RunRegisterGlobalHotkey(int winId, int id, int keyCode, int modifiers) {
-        if (!WindowRuntime.running) { return PlatformHost.RegisterGlobalHotkey((nint)0, id, keyCode, modifiers); }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.RegisterGlobalHotkey((nint)0, id, keyCode, modifiers); }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 24; cmd.WindowId = winId; cmd.IntA = id; cmd.IntB = keyCode; cmd.IntC = modifiers;
         return WindowRuntime.RunSyncBoolCmd(cmd);
     }
 
     internal static void RequestUnregisterGlobalHotkey(int winId, int id) {
-        if (!WindowRuntime.running) { PlatformHost.UnregisterGlobalHotkey((nint)0, id); return; }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { PlatformHost.UnregisterGlobalHotkey((nint)0, id); return; }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 25; cmd.WindowId = winId; cmd.IntA = id;
         WindowRuntime.PostRenderCmd(cmd);
     }
 
     internal static string RunOpenFolderDialog(string title) {
-        if (!WindowRuntime.running) { return PlatformHost.OpenFolderDialog(title); }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.OpenFolderDialog(title); }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 26; cmd.Title = title != null ? title : "";
         return WindowRuntime.RunSyncStringCmd(cmd);
     }
 
     internal static string[] RunOpenFilesDialog(string title, string filter) {
-        if (!WindowRuntime.running) { return PlatformHost.OpenFilesDialog(title, filter); }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.OpenFilesDialog(title, filter); }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 27; cmd.Title = title != null ? title : ""; cmd.Arg = filter != null ? filter : "";
         WindowRuntime.PostRenderCmd(cmd);
@@ -591,9 +703,17 @@ public static class WindowRuntime {
     }
 
     internal static bool RunPrintSurface(int winId, string jobName) {
-        if (!WindowRuntime.running) { return false; }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return false; }
         RenderCmd cmd = new RenderCmd();
         cmd.Kind = 28; cmd.WindowId = winId; cmd.Title = jobName != null ? jobName : "Zan Document";
+        return WindowRuntime.RunSyncBoolCmd(cmd);
+    }
+
+    internal static bool RunStartFileDrag(int winId, string[] paths) {
+        if (paths == null || paths.Length == 0) { return false; }
+        if (!WindowRuntime.running || PlatformHost.IsSingleThreaded()) { return PlatformHost.StartFileDrag((nint)0, paths); }
+        RenderCmd cmd = new RenderCmd();
+        cmd.Kind = 30; cmd.WindowId = winId; cmd.StrArr = paths;
         return WindowRuntime.RunSyncBoolCmd(cmd);
     }
 
@@ -627,12 +747,16 @@ public static class WindowRuntime {
     // 支持默认零依赖 CpuRenderBackend 与任意外部注入的 GPU / 游戏 HUD IRenderBackend。
     internal static bool HasDirtyWindow() {
         for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
-            if (WindowRuntime.renderSlots[i].Dirty) { return true; }
+            if (WindowRuntime.renderSlots[i].Dirty || WindowRuntime.renderSlots[i].PendingChildSync) { return true; }
         }
         return false;
     }
 
     internal static int RenderAllWindows() {
+        return WindowRuntime.RenderAllWindows(true);
+    }
+
+    internal static int RenderAllWindows(bool syncNativeChildren) {
         long tickMs = Stopwatch.GetMilliseconds();
         int level = 0;
         for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
@@ -640,7 +764,13 @@ public static class WindowRuntime {
             FramePacket? pkt = slot.LatestFrame;
             if (pkt == null) { continue; }
             int contLevel = FrameReplayer.ContinuousAnimLevel(pkt);
-            if (!slot.Dirty && !slot.Anim.ActiveThisFrame && contLevel == 0) { continue; }
+            if (!slot.Dirty && !slot.Anim.ActiveThisFrame && contLevel == 0) {
+                if (syncNativeChildren && slot.PendingChildSync) {
+                    slot.PendingChildSync = false;
+                    NativeChildHost.SyncNativeChildren(slot, pkt.NativeChildren);
+                }
+                continue;
+            }
             slot.Dirty = false;
             slot.Anim.BeginFrame();
             if (contLevel > level) { level = contLevel; }
@@ -694,7 +824,12 @@ public static class WindowRuntime {
                 slot.PrevAnimActive = slot.Anim.ActiveThisFrame;
             }
             if (slot.Anim.ActiveThisFrame) { level = 3; }
-            NativeChildHost.SyncNativeChildren(slot, pkt.NativeChildren);
+            if (syncNativeChildren) {
+                slot.PendingChildSync = false;
+                NativeChildHost.SyncNativeChildren(slot, pkt.NativeChildren);
+            } else {
+                slot.PendingChildSync = true;
+            }
         }
         return level;
     }

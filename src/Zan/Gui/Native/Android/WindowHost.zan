@@ -5,9 +5,29 @@ using Zan.Gui.Native;
 
 namespace Zan.Gui.Native.Android;
 
-// Android NDK (ANativeWindow + ALooper) 原生窗口与嵌入 Surface 同步宿主（目录内零 #if）。
+// Android NDK (ANativeWindow + ALooper + android_native_app_glue) 原生窗口与输入宿主（目录内零 #if）。
 public class WindowHost : IWindowHost {
+    private const nint SlotHwnd = (nint)1;
+    private const int AppCmdInitWindow = 1;
+    private const int AppCmdTermWindow = 2;
+    private const int AppCmdWindowResized = 3;
+    private const int AppCmdWindowRedrawNeeded = 4;
+    private const int AppCmdContentRectChanged = 5;
+    private const int AppCmdLostFocus = 7;
+    private const int AppCmdConfigChanged = 8;
+    private const int AppCmdResume = 11;
+    private const int AppCmdPause = 13;
+    private const int AppCmdDestroy = 15;
+    private const int InputTypeKey = 1;
+    private const int InputTypeMotion = 2;
+
     private bool ready;
+    private bool destroyRequested;
+    private nint androidApp;
+    private nint fnAndroidCurrentApp;
+    private nint fnAndroidBind;
+    private nint fnAndroidDensity;
+    private nint fnAndroidPoll;
     private nint fnWindowWidth;
     private nint fnWindowHeight;
     private nint fnSetBuffersGeometry;
@@ -15,21 +35,69 @@ public class WindowHost : IWindowHost {
     private nint fnWindowUnlockAndPost;
     private nint fnLooperForThread;
     private nint fnLooperWake;
+    private nint fnInputGetType;
+    private nint fnMotionGetAction;
+    private nint fnMotionGetPointerCount;
+    private nint fnMotionGetPointerId;
+    private nint fnMotionGetX;
+    private nint fnMotionGetY;
+    private nint fnKeyGetAction;
+    private nint fnKeyGetKeyCode;
+    private nint fnKeyGetMetaState;
     private nint activeWindow;
     private nint looper;
     private nint lockBuf;
     private int widthPx = 1080;
     private int heightPx = 2340;
     private int scale = 300;
+    private nint javaVm;
+    private nint activityObj;
+    private nint imeClass;
+    private nint mImeShow;
+    private nint mImeShowTyped;
+    private nint mImeHide;
+    private nint jniScratch;
     private object qLock = new object();
     private List<NativeEvent> queued = new List<NativeEvent>();
     private List<NativeEvent> drained = new List<NativeEvent>();
     public Action<nint, int, int, int, int, bool>? OnSyncChildView;
     public Action<nint>? OnDetachChildView;
 
+    public static WindowHost? Current;
+    public int KeyboardInsetPx;
+    public int SafeTopPx;
+    public int SafeBottomPx;
+    public int SafeLeftPx;
+    public int SafeRightPx;
+    private bool safeAreaExplicit;
+    public int FoldPostureValue;
+    public int HingeX;
+    public int HingeY;
+    public int HingeW;
+    public int HingeH;
+    public bool HingeSeparating;
+    public bool HingeHorizontal;
+    private bool systemDarkMode;
+    public Func<bool>? OnIsSystemDarkMode;
+    public Func<string>? OnGetClipboard;
+    public Action<string>? OnSetClipboard;
+    public Func<string, string, string>? OnOpenFileDialog;
+    public Func<string, string, string>? OnSaveFileDialog;
+    public Action<bool>? OnShowSoftKeyboard;
+    public Action<bool, int>? OnShowSoftKeyboardTyped;
+    private string clipBuf = "";
+
     public bool Init() {
         if (this.ready) { return true; }
         this.ready = true;
+        WindowHost.Current = this;
+        this.LoadAndroidSymbols();
+        this.BindNativeActivity();
+        this.lockBuf = NativeMemory.Alloc(64);
+        return true;
+    }
+
+    private void LoadAndroidSymbols() {
         nint lib = Interop.Load("libandroid.so");
         if (lib != (nint)0) {
             this.fnWindowWidth = Interop.Symbol(lib, "ANativeWindow_getWidth");
@@ -39,30 +107,426 @@ public class WindowHost : IWindowHost {
             this.fnWindowUnlockAndPost = Interop.Symbol(lib, "ANativeWindow_unlockAndPost");
             this.fnLooperForThread = Interop.Symbol(lib, "ALooper_forThread");
             this.fnLooperWake = Interop.Symbol(lib, "ALooper_wake");
+            this.fnInputGetType = Interop.Symbol(lib, "AInputEvent_getType");
+            this.fnMotionGetAction = Interop.Symbol(lib, "AMotionEvent_getAction");
+            this.fnMotionGetPointerCount = Interop.Symbol(lib, "AMotionEvent_getPointerCount");
+            this.fnMotionGetPointerId = Interop.Symbol(lib, "AMotionEvent_getPointerId");
+            this.fnMotionGetX = Interop.Symbol(lib, "AMotionEvent_getX");
+            this.fnMotionGetY = Interop.Symbol(lib, "AMotionEvent_getY");
+            this.fnKeyGetAction = Interop.Symbol(lib, "AKeyEvent_getAction");
+            this.fnKeyGetKeyCode = Interop.Symbol(lib, "AKeyEvent_getKeyCode");
+            this.fnKeyGetMetaState = Interop.Symbol(lib, "AKeyEvent_getMetaState");
             if (this.fnLooperForThread != (nint)0) {
                 this.looper = NativeMemory.InvokeWithCC<nint>("c", this.fnLooperForThread);
             }
         }
-        this.lockBuf = NativeMemory.Alloc(64);
-        return true;
+        nint selfLib = Interop.Load("libmain.so");
+        if (selfLib != (nint)0) {
+            this.fnAndroidCurrentApp = Interop.Symbol(selfLib, "zan_android_current_app");
+            this.fnAndroidBind = Interop.Symbol(selfLib, "zan_android_bind");
+            this.fnAndroidDensity = Interop.Symbol(selfLib, "zan_android_density");
+            this.fnAndroidPoll = Interop.Symbol(selfLib, "zan_android_poll");
+        }
+    }
+
+    private void BindNativeActivity() {
+        if (this.fnAndroidCurrentApp == (nint)0 || this.fnAndroidBind == (nint)0) { return; }
+        this.androidApp = NativeMemory.InvokeWithCC<nint>("c", this.fnAndroidCurrentApp);
+        if (this.androidApp == (nint)0) { return; }
+        nint act = Marshal.ReadIntPtr(this.androidApp, 24);
+        if (act != (nint)0) {
+            this.javaVm = Marshal.ReadIntPtr(act, 8);
+            this.activityObj = Marshal.ReadIntPtr(act, 24);
+            TextRasterizer.AttachJvm(this.javaVm);
+            this.InitImeBridge();
+            this.RefreshSystemAppearance(false);
+            this.RefreshSafeAreaFromWindowInsets();
+        }
+        this.scale = this.ReadDensityScale();
+        nint boundLooper = NativeMemory.InvokeWithCC<nint>("c", this.fnAndroidBind,
+            this.androidApp, (nint)WindowHost.OnActivityCommand, (nint)WindowHost.OnInputEvent);
+        if (boundLooper != (nint)0) { this.looper = boundLooper; }
+    }
+
+    private nint GetJniEnv() {
+        if (this.javaVm == (nint)0) { return (nint)0; }
+        if (this.jniScratch == (nint)0) { this.jniScratch = NativeMemory.Alloc(64); }
+        if (this.jniScratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(this.javaVm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(this.jniScratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, this.javaVm, this.jniScratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(this.jniScratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(this.jniScratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, this.javaVm, this.jniScratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(this.jniScratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private static nint JniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void JniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 17), env);
+        }
+    }
+
+    private static void OnJniImeCommit(nint env, nint cls, nint jstr) {
+        WindowHost? inst = WindowHost.Current;
+        if (inst == null || env == (nint)0 || jstr == (nint)0) { return; }
+        nint fnGet = WindowHost.JniFn(env, 169);
+        nint fnRel = WindowHost.JniFn(env, 170);
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", fnGet, env, jstr, (nint)0);
+        if (utf == (nint)0) { return; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            if (s == null || s == "") { return; }
+            if (s == "\b") {
+                inst.PushEvent(NativeEvent.KeyMod(NativeEvent.KeyBackspace, 0, WindowHost.SlotHwnd));
+            } else {
+                inst.PushTextInput(s);
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", fnRel, env, jstr, utf);
+        }
+    }
+
+    private static void OnJniImeComposing(nint env, nint cls, nint jstr) {
+        WindowHost? inst = WindowHost.Current;
+        if (inst == null || env == (nint)0) { return; }
+        if (jstr == (nint)0) { inst.PushImePreedit(""); return; }
+        nint fnGet = WindowHost.JniFn(env, 169);
+        nint fnRel = WindowHost.JniFn(env, 170);
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", fnGet, env, jstr, (nint)0);
+        if (utf == (nint)0) { return; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            inst.PushImePreedit(s != null ? s : "");
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", fnRel, env, jstr, utf);
+        }
+    }
+
+    private static void OnJniImeHeight(nint env, nint cls, int heightPx) {
+        WindowHost? inst = WindowHost.Current;
+        if (inst != null) { inst.SetKeyboardInset(heightPx); }
+    }
+
+    private static void OnJniFoldState(nint env, nint cls, int posture, int hx, int hy, int hw, int hh, int separating, int horizontal) {
+        WindowHost? inst = WindowHost.Current;
+        if (inst != null) { inst.SetFoldState(posture, hx, hy, hw, hh, separating != 0, horizontal != 0); }
+    }
+
+    private void InitImeBridge() {
+        if (this.javaVm == (nint)0 || this.activityObj == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 19), env, 24) != 0) { return; }
+        try {
+            nint actCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, this.activityObj);
+            if (actCls == (nint)0) { return; }
+            nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+            nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+            nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, actCls, pGetCl, pGetClSig);
+            Marshal.FreeHGlobal(pGetCl);
+            Marshal.FreeHGlobal(pGetClSig);
+            WindowHost.JniClearEx(env);
+            if (mGetCl == (nint)0) { return; }
+
+            nint loader = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, this.activityObj, mGetCl, this.jniScratch);
+            WindowHost.JniClearEx(env);
+            if (loader == (nint)0) { return; }
+
+            nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, loader);
+            nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+            nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+            nint mLoad = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, loaderCls, pLoad, pLoadSig);
+            Marshal.FreeHGlobal(pLoad);
+            Marshal.FreeHGlobal(pLoadSig);
+            WindowHost.JniClearEx(env);
+            if (mLoad == (nint)0) { return; }
+
+            nint pClsName = Marshal.StringToHGlobalUtf8("dev.zan.app.ZanIme");
+            nint jClsName = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 167), env, pClsName);
+            Marshal.FreeHGlobal(pClsName);
+            if (jClsName == (nint)0) { return; }
+
+            Marshal.WriteIntPtr(this.jniScratch, 16, jClsName);
+            nint localImeCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, loader, mLoad, this.jniScratch + (nint)16);
+            WindowHost.JniClearEx(env);
+            if (localImeCls == (nint)0) { return; }
+
+            nint pShow = Marshal.StringToHGlobalUtf8("show");
+            nint pHide = Marshal.StringToHGlobalUtf8("hide");
+            nint pActSig = Marshal.StringToHGlobalUtf8("(Landroid/app/Activity;)V");
+            nint pTypedSig = Marshal.StringToHGlobalUtf8("(Landroid/app/Activity;I)V");
+            this.mImeShow = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 113), env, localImeCls, pShow, pActSig);
+            WindowHost.JniClearEx(env);
+            this.mImeShowTyped = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 113), env, localImeCls, pShow, pTypedSig);
+            WindowHost.JniClearEx(env);
+            this.mImeHide = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 113), env, localImeCls, pHide, pActSig);
+            WindowHost.JniClearEx(env);
+            Marshal.FreeHGlobal(pShow);
+            Marshal.FreeHGlobal(pHide);
+            Marshal.FreeHGlobal(pActSig);
+            Marshal.FreeHGlobal(pTypedSig);
+
+            nint methods = NativeMemory.Alloc(72);
+            nint n1 = Marshal.StringToHGlobalUtf8("zanCommit");
+            nint s1 = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)V");
+            nint n2 = Marshal.StringToHGlobalUtf8("zanSetComposing");
+            nint s2 = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)V");
+            nint n3 = Marshal.StringToHGlobalUtf8("zanHeight");
+            nint s3 = Marshal.StringToHGlobalUtf8("(I)V");
+            if (methods != (nint)0) {
+                Marshal.WriteIntPtr(methods, 0, n1);
+                Marshal.WriteIntPtr(methods, 8, s1);
+                Marshal.WriteIntPtr(methods, 16, (nint)WindowHost.OnJniImeCommit);
+                Marshal.WriteIntPtr(methods, 24, n2);
+                Marshal.WriteIntPtr(methods, 32, s2);
+                Marshal.WriteIntPtr(methods, 40, (nint)WindowHost.OnJniImeComposing);
+                Marshal.WriteIntPtr(methods, 48, n3);
+                Marshal.WriteIntPtr(methods, 56, s3);
+                Marshal.WriteIntPtr(methods, 64, (nint)WindowHost.OnJniImeHeight);
+                NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 215), env, localImeCls, methods, 3);
+                WindowHost.JniClearEx(env);
+                NativeMemory.Free(methods);
+            }
+            Marshal.FreeHGlobal(n1); Marshal.FreeHGlobal(s1);
+            Marshal.FreeHGlobal(n2); Marshal.FreeHGlobal(s2);
+            Marshal.FreeHGlobal(n3); Marshal.FreeHGlobal(s3);
+
+            nint foldMethod = NativeMemory.Alloc(24);
+            nint nf = Marshal.StringToHGlobalUtf8("zanFoldState");
+            nint sf = Marshal.StringToHGlobalUtf8("(IIIIIIZZ)V");
+            if (foldMethod != (nint)0) {
+                Marshal.WriteIntPtr(foldMethod, 0, nf);
+                Marshal.WriteIntPtr(foldMethod, 8, sf);
+                Marshal.WriteIntPtr(foldMethod, 16, (nint)WindowHost.OnJniFoldState);
+                NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 215), env, localImeCls, foldMethod, 1);
+                WindowHost.JniClearEx(env);
+                NativeMemory.Free(foldMethod);
+            }
+            Marshal.FreeHGlobal(nf); Marshal.FreeHGlobal(sf);
+
+            this.imeClass = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 21), env, localImeCls);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private int ReadDensityScale() {
+        if (this.androidApp == (nint)0 || this.fnAndroidDensity == (nint)0) { return this.scale; }
+        int dpi = NativeMemory.InvokeWithCC<int>("c", this.fnAndroidDensity, this.androidApp);
+        if (dpi <= 0) { return this.scale; }
+        int s = dpi * 100 / 160;
+        if (s < 100) { s = 100; }
+        if (s > 600) { s = 600; }
+        return s;
+    }
+
+    private static void OnActivityCommand(int cmd, nint win) {
+        WindowHost? inst = WindowHost.Current;
+        if (inst != null) { inst.HandleActivityCommand(cmd, win); }
+    }
+
+    private static int OnInputEvent(nint ev) {
+        WindowHost? inst = WindowHost.Current;
+        return inst != null ? inst.HandleInputEvent(ev) : 0;
+    }
+
+    private void HandleActivityCommand(int cmd, nint win) {
+        if (cmd == WindowHost.AppCmdInitWindow) {
+            if (win != (nint)0) {
+                this.RefreshSafeAreaFromWindowInsets();
+                this.AttachHostWindow(win, this.ReadDensityScale());
+            }
+        } else if (cmd == WindowHost.AppCmdTermWindow) {
+            this.activeWindow = (nint)0;
+        } else if (cmd == WindowHost.AppCmdWindowResized || cmd == WindowHost.AppCmdContentRectChanged || cmd == WindowHost.AppCmdConfigChanged) {
+            this.scale = this.ReadDensityScale();
+            if (cmd == WindowHost.AppCmdConfigChanged) {
+                this.RefreshSystemAppearance(true);
+            }
+            this.RefreshSafeAreaFromWindowInsets();
+            nint target = win != (nint)0 ? win : this.activeWindow;
+            if (target != (nint)0) {
+                this.SyncWindowMetrics(target, true);
+            }
+        } else if (cmd == WindowHost.AppCmdWindowRedrawNeeded) {
+            if (this.activeWindow != (nint)0) {
+                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, WindowHost.SlotHwnd));
+            }
+        } else if (cmd == WindowHost.AppCmdLostFocus) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchCancel, 0, 0, WindowHost.SlotHwnd));
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, WindowHost.SlotHwnd));
+        } else if (cmd == WindowHost.AppCmdPause) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchCancel, 0, 0, WindowHost.SlotHwnd));
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindLifecycle, 0, 0, WindowHost.SlotHwnd));
+        } else if (cmd == WindowHost.AppCmdResume) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindLifecycle, 1, 0, WindowHost.SlotHwnd));
+        } else if (cmd == WindowHost.AppCmdDestroy) {
+            this.destroyRequested = true;
+            this.activeWindow = (nint)0;
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindClose, 0, 0, WindowHost.SlotHwnd));
+        }
+    }
+
+    private void SyncWindowMetrics(nint nativeWindow, bool alwaysEmit) {
+        if (nativeWindow == (nint)0 || this.fnWindowWidth == (nint)0 || this.fnWindowHeight == (nint)0) { return; }
+        int w = NativeMemory.InvokeWithCC<int>("c", this.fnWindowWidth, nativeWindow);
+        int h = NativeMemory.InvokeWithCC<int>("c", this.fnWindowHeight, nativeWindow);
+        if (w > 0 && h > 0) {
+            bool changed = w != this.widthPx || h != this.heightPx;
+            this.widthPx = w;
+            this.heightPx = h;
+            if (changed || alwaysEmit) {
+                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, w, h, WindowHost.SlotHwnd));
+            }
+        }
+    }
+
+    private int HandleInputEvent(nint ev) {
+        if (ev == (nint)0 || this.fnInputGetType == (nint)0) { return 0; }
+        int evType = NativeMemory.InvokeWithCC<int>("c", this.fnInputGetType, ev);
+        if (evType == WindowHost.InputTypeMotion) {
+            return this.HandleMotionEvent(ev);
+        }
+        if (evType == WindowHost.InputTypeKey) {
+            return this.HandleKeyEvent(ev);
+        }
+        return 0;
+    }
+
+    private int ReadPointerId(nint ev, int idx) {
+        if (this.fnMotionGetPointerId == (nint)0) { return idx; }
+        return NativeMemory.InvokeWithCC<int>("c", this.fnMotionGetPointerId, ev, (nint)idx);
+    }
+
+    private int HandleMotionEvent(nint ev) {
+        if (this.fnMotionGetAction == (nint)0 || this.fnMotionGetX == (nint)0 || this.fnMotionGetY == (nint)0) { return 0; }
+        int rawAction = NativeMemory.InvokeWithCC<int>("c", this.fnMotionGetAction, ev);
+        int action = rawAction & 255;
+        int ptrIdx = (rawAction >> 8) & 255;
+        int count = this.fnMotionGetPointerCount != (nint)0 ? NativeMemory.InvokeWithCC<int>("c", this.fnMotionGetPointerCount, ev) : 1;
+        if (count < 1) { count = 1; }
+        if (action == 0 || action == 5) {
+            int idx = ptrIdx < count ? ptrIdx : 0;
+            int pid = this.ReadPointerId(ev, idx);
+            int x = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetX, ev, (nint)idx);
+            int y = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetY, ev, (nint)idx);
+            this.PushEvent(NativeEvent.Touch(NativeEvent.KindTouchDown, pid, x, y, WindowHost.SlotHwnd));
+            return 1;
+        }
+        if (action == 2) {
+            int lim = count < 8 ? count : 8;
+            for (int i = 0; i < lim; i = i + 1) {
+                int pid = this.ReadPointerId(ev, i);
+                int x = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetX, ev, (nint)i);
+                int y = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetY, ev, (nint)i);
+                this.PushEvent(NativeEvent.Touch(NativeEvent.KindTouchMove, pid, x, y, WindowHost.SlotHwnd));
+            }
+            return 1;
+        }
+        if (action == 1 || action == 6) {
+            int idx = ptrIdx < count ? ptrIdx : 0;
+            int pid = this.ReadPointerId(ev, idx);
+            int x = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetX, ev, (nint)idx);
+            int y = (int)NativeMemory.InvokeWithCC<float>("c", this.fnMotionGetY, ev, (nint)idx);
+            this.PushEvent(NativeEvent.Touch(NativeEvent.KindTouchUp, pid, x, y, WindowHost.SlotHwnd));
+            return 1;
+        }
+        if (action == 3) {
+            this.PushEvent(NativeEvent.Touch(NativeEvent.KindTouchCancel, 0, 0, 0, WindowHost.SlotHwnd));
+            return 1;
+        }
+        return 0;
+    }
+
+    private int HandleKeyEvent(nint ev) {
+        if (this.fnKeyGetAction == (nint)0 || this.fnKeyGetKeyCode == (nint)0) { return 0; }
+        int action = NativeMemory.InvokeWithCC<int>("c", this.fnKeyGetAction, ev);
+        if (action != 0) { return 0; }
+        int kc = NativeMemory.InvokeWithCC<int>("c", this.fnKeyGetKeyCode, ev);
+        int meta = this.fnKeyGetMetaState != (nint)0 ? NativeMemory.InvokeWithCC<int>("c", this.fnKeyGetMetaState, ev) : 0;
+        int mods = 0;
+        if ((meta & 1) != 0) { mods = mods | NativeEvent.ModShift; }
+        if ((meta & 2) != 0) { mods = mods | NativeEvent.ModAlt; }
+        if ((meta & 4096) != 0) { mods = mods | NativeEvent.ModCmdCtrl; }
+
+        int mapped = WindowHost.MapAndroidKey(kc);
+        if (mapped > 0) {
+            this.PushEvent(NativeEvent.KeyMod(mapped, mods, WindowHost.SlotHwnd));
+            if (mapped == NativeEvent.KeySpace && (mods & NativeEvent.ModCmdCtrl) == 0) {
+                this.PushEvent(NativeEvent.TextOf(" ", WindowHost.SlotHwnd));
+            }
+            return 1;
+        }
+        string? ch = WindowHost.MapAndroidAsciiText(kc, (mods & NativeEvent.ModShift) != 0);
+        if (ch != null && ch.Length > 0) {
+            int ascii = (int)ch[0];
+            this.PushEvent(NativeEvent.KeyMod(ascii, mods, WindowHost.SlotHwnd));
+            if ((mods & NativeEvent.ModCmdCtrl) == 0) {
+                this.PushEvent(NativeEvent.TextOf(ch, WindowHost.SlotHwnd));
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int MapAndroidKey(int kc) {
+        if (kc == 4 || kc == 111) { return NativeEvent.KeyEsc; }
+        if (kc == 67) { return NativeEvent.KeyBackspace; }
+        if (kc == 112) { return NativeEvent.KeyDelete; }
+        if (kc == 66 || kc == 160) { return NativeEvent.KeyEnter; }
+        if (kc == 61) { return NativeEvent.KeyTab; }
+        if (kc == 62) { return NativeEvent.KeySpace; }
+        if (kc == 19) { return NativeEvent.KeyUp; }
+        if (kc == 20) { return NativeEvent.KeyDown; }
+        if (kc == 21) { return NativeEvent.KeyLeft; }
+        if (kc == 22) { return NativeEvent.KeyRight; }
+        if (kc == 92) { return NativeEvent.KeyPageUp; }
+        if (kc == 93) { return NativeEvent.KeyPageDown; }
+        if (kc == 122) { return NativeEvent.KeyHome; }
+        if (kc == 123) { return NativeEvent.KeyEnd; }
+        return 0;
+    }
+
+    private static string? MapAndroidAsciiText(int kc, bool shift) {
+        if (kc >= 7 && kc <= 16) {
+            int d = kc - 7;
+            return d.ToString();
+        }
+        if (kc >= 29 && kc <= 54) {
+            int code = (shift ? 65 : 97) + (kc - 29);
+            char c = (char)code;
+            return c.ToString();
+        }
+        return null;
     }
 
     public void Shutdown() {
+        if (this.androidApp != (nint)0 && this.fnAndroidBind != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", this.fnAndroidBind, this.androidApp, (nint)0, (nint)0);
+        }
         if (this.lockBuf != (nint)0) { NativeMemory.Free(this.lockBuf); this.lockBuf = (nint)0; }
         this.activeWindow = (nint)0;
+        this.androidApp = (nint)0;
+        if (WindowHost.Current == this) { WindowHost.Current = null; }
     }
 
     public void AttachHostWindow(nint nativeWindow, int densityScale) {
         this.activeWindow = nativeWindow;
         if (densityScale >= 100) { this.scale = densityScale; }
-        if (nativeWindow != (nint)0 && this.fnWindowWidth != (nint)0 && this.fnWindowHeight != (nint)0) {
-            int w = NativeMemory.InvokeWithCC<int>("c", this.fnWindowWidth, nativeWindow);
-            int h = NativeMemory.InvokeWithCC<int>("c", this.fnWindowHeight, nativeWindow);
-            if (w > 0 && h > 0) {
-                this.widthPx = w;
-                this.heightPx = h;
-                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, w, h, nativeWindow));
-            }
+        if (nativeWindow != (nint)0) {
+            this.SyncWindowMetrics(nativeWindow, true);
         }
     }
 
@@ -73,7 +537,13 @@ public class WindowHost : IWindowHost {
 
     public nint CreateWindow(string title, int widthPt, int heightPt, bool showNow, int offsetX, int offsetY) {
         this.Init();
-        return this.activeWindow != (nint)0 ? this.activeWindow : (nint)1;
+        if (this.androidApp != (nint)0 && this.activeWindow == (nint)0 && this.fnAndroidPoll != (nint)0) {
+            for (int i = 0; i < 40; i = i + 1) {
+                if (this.activeWindow != (nint)0 || this.destroyRequested) { break; }
+                NativeMemory.InvokeWithCC<int>("c", this.fnAndroidPoll, this.androidApp, 50);
+            }
+        }
+        return WindowHost.SlotHwnd;
     }
 
     public void ShowWindow(nint hwnd) { }
@@ -101,11 +571,19 @@ public class WindowHost : IWindowHost {
         int bh = Marshal.ReadInt32(this.lockBuf, 4);
         int stride = Marshal.ReadInt32(this.lockBuf, 8);
         nint dst = Marshal.ReadIntPtr(this.lockBuf, 16);
-        if (dst != (nint)0 && stride >= sw) {
+        if (dst != (nint)0 && stride >= sw && bw > 0 && bh > 0) {
             int cw = sw < bw ? sw : bw;
             int ch = sh < bh ? sh : bh;
+            Span<int> srcSpan = new Span<int>(src, sw * sh);
+            Span<int> dstSpan = new Span<int>(dst, stride * bh);
+            int maskAg = unchecked((int)0xFF00FF00U);
             for (int y = 0; y < ch; y = y + 1) {
-                NativeMemory.Copy(dst + (nint)(y * stride * 4), src + (nint)(y * sw * 4), cw * 4);
+                int sRow = y * sw;
+                int dRow = y * stride;
+                for (int x = 0; x < cw; x = x + 1) {
+                    int p = srcSpan[sRow + x];
+                    dstSpan[dRow + x] = (p & maskAg) | ((p & 255) << 16) | ((p >> 16) & 255);
+                }
             }
         }
         NativeMemory.InvokeWithCC<int>("c", this.fnWindowUnlockAndPost, anw);
@@ -118,12 +596,25 @@ public class WindowHost : IWindowHost {
     }
 
     public List<NativeEvent> DrainEvents(int timeoutMs) {
+        if (this.androidApp != (nint)0 && this.fnAndroidPoll != (nint)0 && !this.destroyRequested) {
+            bool empty;
+            lock (this.qLock) { empty = this.queued.Count == 0; }
+            if (empty) {
+                int waitMs = timeoutMs > 0 ? timeoutMs : 0;
+                NativeMemory.InvokeWithCC<int>("c", this.fnAndroidPoll, this.androidApp, waitMs);
+            }
+            for (int i = 0; i < 32; i = i + 1) {
+                if (this.destroyRequested) { break; }
+                int ident = NativeMemory.InvokeWithCC<int>("c", this.fnAndroidPoll, this.androidApp, 0);
+                if (ident <= 0) { break; }
+            }
+        }
         this.drained.Clear();
         lock (this.qLock) {
             for (int i = 0; i < this.queued.Count; i = i + 1) { this.drained.Add(this.queued[i]); }
             this.queued.Clear();
         }
-        if (this.drained.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+        if (this.androidApp == (nint)0 && this.drained.Count == 0 && timeoutMs > 0) { Thread.Sleep(timeoutMs); }
         return this.drained;
     }
 
@@ -145,31 +636,309 @@ public class WindowHost : IWindowHost {
         if (cb != null && childHandle != (nint)0) { cb(childHandle); }
     }
 
-    public static WindowHost? Current;
-    public int KeyboardInsetPx;
-    public Func<string>? OnGetClipboard;
-    public Action<string>? OnSetClipboard;
-    public Func<string, string, string>? OnOpenFileDialog;
-    public Func<string, string, string>? OnSaveFileDialog;
-    public Action<bool>? OnShowSoftKeyboard;
+    public void SetSafeAreaInsets(int topPx, int bottomPx, int leftPx, int rightPx) {
+        int t = topPx > 0 ? topPx : 0;
+        int b = bottomPx > 0 ? bottomPx : 0;
+        int l = leftPx > 0 ? leftPx : 0;
+        int r = rightPx > 0 ? rightPx : 0;
+        this.safeAreaExplicit = true;
+        bool changed = t != this.SafeTopPx || b != this.SafeBottomPx || l != this.SafeLeftPx || r != this.SafeRightPx;
+        this.SafeTopPx = t;
+        this.SafeBottomPx = b;
+        this.SafeLeftPx = l;
+        this.SafeRightPx = r;
+        if (changed) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, WindowHost.SlotHwnd));
+        }
+    }
+
+    public void GetSafeAreaInsets(out int topPx, out int bottomPx, out int leftPx, out int rightPx) {
+        topPx = this.SafeTopPx;
+        bottomPx = this.SafeBottomPx;
+        leftPx = this.SafeLeftPx;
+        rightPx = this.SafeRightPx;
+    }
+
+    public void SetFoldState(int posture, int hingeX, int hingeY, int hingeW, int hingeH, bool separating, bool horizontal) {
+        int p = posture >= 0 && posture <= 3 ? posture : 0;
+        int hx = hingeX > 0 ? hingeX : 0;
+        int hy = hingeY > 0 ? hingeY : 0;
+        int hw = hingeW > 0 ? hingeW : 0;
+        int hh = hingeH > 0 ? hingeH : 0;
+        bool changed = p != this.FoldPostureValue || hx != this.HingeX || hy != this.HingeY || hw != this.HingeW || hh != this.HingeH || separating != this.HingeSeparating || horizontal != this.HingeHorizontal;
+        this.FoldPostureValue = p;
+        this.HingeX = hx;
+        this.HingeY = hy;
+        this.HingeW = hw;
+        this.HingeH = hh;
+        this.HingeSeparating = separating;
+        this.HingeHorizontal = horizontal;
+        if (changed) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindFoldStateChanged, p, 0, WindowHost.SlotHwnd));
+        }
+    }
+
+    public void GetFoldState(out int posture, out int hingeX, out int hingeY, out int hingeW, out int hingeH, out bool separating, out bool horizontal) {
+        posture = this.FoldPostureValue;
+        hingeX = this.HingeX;
+        hingeY = this.HingeY;
+        hingeW = this.HingeW;
+        hingeH = this.HingeH;
+        separating = this.HingeSeparating;
+        horizontal = this.HingeHorizontal;
+    }
+
+    public bool IsSystemDarkMode() {
+        Func<bool>? cb = this.OnIsSystemDarkMode;
+        if (cb != null) { return cb(); }
+        return this.systemDarkMode;
+    }
+
+    public void PushSystemThemeChanged(bool isDark) {
+        this.systemDarkMode = isDark;
+        this.PushEvent(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, isDark ? 1 : 0, 0, WindowHost.SlotHwnd));
+    }
+
+    private void RefreshSystemAppearance(bool notifyOnChange) {
+        if (this.javaVm == (nint)0 || this.activityObj == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0 || this.jniScratch == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 19), env, 16) != 0) { return; }
+        try {
+            nint actCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, this.activityObj);
+            if (actCls == (nint)0) { return; }
+            nint pGetRes = Marshal.StringToHGlobalUtf8("getResources");
+            nint pGetResSig = Marshal.StringToHGlobalUtf8("()Landroid/content/res/Resources;");
+            nint mGetRes = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, actCls, pGetRes, pGetResSig);
+            Marshal.FreeHGlobal(pGetRes);
+            Marshal.FreeHGlobal(pGetResSig);
+            WindowHost.JniClearEx(env);
+            if (mGetRes == (nint)0) { return; }
+
+            nint res = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, this.activityObj, mGetRes, this.jniScratch);
+            WindowHost.JniClearEx(env);
+            if (res == (nint)0) { return; }
+
+            nint resCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, res);
+            nint pGetCfg = Marshal.StringToHGlobalUtf8("getConfiguration");
+            nint pGetCfgSig = Marshal.StringToHGlobalUtf8("()Landroid/content/res/Configuration;");
+            nint mGetCfg = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, resCls, pGetCfg, pGetCfgSig);
+            Marshal.FreeHGlobal(pGetCfg);
+            Marshal.FreeHGlobal(pGetCfgSig);
+            WindowHost.JniClearEx(env);
+            if (mGetCfg == (nint)0) { return; }
+
+            nint cfg = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, res, mGetCfg, this.jniScratch);
+            WindowHost.JniClearEx(env);
+            if (cfg == (nint)0) { return; }
+
+            nint cfgCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, cfg);
+            nint pUiMode = Marshal.StringToHGlobalUtf8("uiMode");
+            nint pIntSig = Marshal.StringToHGlobalUtf8("I");
+            nint fUiMode = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 94), env, cfgCls, pUiMode, pIntSig);
+            Marshal.FreeHGlobal(pUiMode);
+            Marshal.FreeHGlobal(pIntSig);
+            WindowHost.JniClearEx(env);
+            if (fUiMode == (nint)0) { return; }
+
+            int uiMode = NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 100), env, cfg, fUiMode);
+            WindowHost.JniClearEx(env);
+            bool dark = (uiMode & 48) == 32;
+            if (dark != this.systemDarkMode) {
+                this.systemDarkMode = dark;
+                if (notifyOnChange) {
+                    this.PushEvent(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, dark ? 1 : 0, 0, WindowHost.SlotHwnd));
+                }
+            }
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private int CallIntMethod0(nint env, nint obj, nint cls, string name) {
+        nint pName = Marshal.StringToHGlobalUtf8(name);
+        nint pSig = Marshal.StringToHGlobalUtf8("()I");
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, cls, pName, pSig);
+        Marshal.FreeHGlobal(pName);
+        Marshal.FreeHGlobal(pSig);
+        WindowHost.JniClearEx(env);
+        if (mid == (nint)0) { return 0; }
+        int val = NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 51), env, obj, mid, this.jniScratch);
+        WindowHost.JniClearEx(env);
+        return val > 0 ? val : 0;
+    }
+
+    private nint CallObjMethod0(nint env, nint obj, nint cls, string name, string sig) {
+        nint pName = Marshal.StringToHGlobalUtf8(name);
+        nint pSig = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, cls, pName, pSig);
+        Marshal.FreeHGlobal(pName);
+        Marshal.FreeHGlobal(pSig);
+        WindowHost.JniClearEx(env);
+        if (mid == (nint)0) { return (nint)0; }
+        nint res = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, obj, mid, this.jniScratch);
+        WindowHost.JniClearEx(env);
+        return res;
+    }
+
+    private void RefreshSafeAreaFromWindowInsets() {
+        if (this.safeAreaExplicit || this.javaVm == (nint)0 || this.activityObj == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0 || this.jniScratch == (nint)0) { return; }
+        bool gotInsets = false;
+        if (NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 19), env, 32) == 0) {
+            try {
+                nint actCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, this.activityObj);
+                nint win = actCls != (nint)0 ? this.CallObjMethod0(env, this.activityObj, actCls, "getWindow", "()Landroid/view/Window;") : (nint)0;
+                nint winCls = win != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, win) : (nint)0;
+                nint decor = winCls != (nint)0 ? this.CallObjMethod0(env, win, winCls, "getDecorView", "()Landroid/view/View;") : (nint)0;
+                nint decorCls = decor != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, decor) : (nint)0;
+                nint insets = decorCls != (nint)0 ? this.CallObjMethod0(env, decor, decorCls, "getRootWindowInsets", "()Landroid/view/WindowInsets;") : (nint)0;
+                if (insets != (nint)0) {
+                    nint inCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, insets);
+                    int t = this.CallIntMethod0(env, insets, inCls, "getSystemWindowInsetTop");
+                    int b = this.CallIntMethod0(env, insets, inCls, "getSystemWindowInsetBottom");
+                    int l = this.CallIntMethod0(env, insets, inCls, "getSystemWindowInsetLeft");
+                    int r = this.CallIntMethod0(env, insets, inCls, "getSystemWindowInsetRight");
+                    nint cutout = this.CallObjMethod0(env, insets, inCls, "getDisplayCutout", "()Landroid/view/DisplayCutout;");
+                    if (cutout != (nint)0) {
+                        nint cutCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, cutout);
+                        int ct = this.CallIntMethod0(env, cutout, cutCls, "getSafeInsetTop");
+                        int cb = this.CallIntMethod0(env, cutout, cutCls, "getSafeInsetBottom");
+                        int cl = this.CallIntMethod0(env, cutout, cutCls, "getSafeInsetLeft");
+                        int cr = this.CallIntMethod0(env, cutout, cutCls, "getSafeInsetRight");
+                        if (ct > t) { t = ct; }
+                        if (cb > b) { b = cb; }
+                        if (cl > l) { l = cl; }
+                        if (cr > r) { r = cr; }
+                    }
+                    if (t > 0 || b > 0 || l > 0 || r > 0) {
+                        this.SafeTopPx = t;
+                        this.SafeBottomPx = b;
+                        this.SafeLeftPx = l;
+                        this.SafeRightPx = r;
+                        gotInsets = true;
+                    }
+                }
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 20), env, (nint)0);
+            }
+        }
+        if (!gotInsets) {
+            this.RefreshDefaultSafeArea();
+        }
+    }
+
+    private void RefreshDefaultSafeArea() {
+        if (this.safeAreaExplicit || this.javaVm == (nint)0 || this.activityObj == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0 || this.jniScratch == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 19), env, 24) != 0) { return; }
+        try {
+            nint actCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, this.activityObj);
+            if (actCls == (nint)0) { return; }
+            nint pGetRes = Marshal.StringToHGlobalUtf8("getResources");
+            nint pGetResSig = Marshal.StringToHGlobalUtf8("()Landroid/content/res/Resources;");
+            nint mGetRes = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, actCls, pGetRes, pGetResSig);
+            Marshal.FreeHGlobal(pGetRes);
+            Marshal.FreeHGlobal(pGetResSig);
+            WindowHost.JniClearEx(env);
+            if (mGetRes == (nint)0) { return; }
+
+            nint res = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 36), env, this.activityObj, mGetRes, this.jniScratch);
+            WindowHost.JniClearEx(env);
+            if (res == (nint)0) { return; }
+
+            nint resCls = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 31), env, res);
+            nint pGetId = Marshal.StringToHGlobalUtf8("getIdentifier");
+            nint pGetIdSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
+            nint mGetId = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, resCls, pGetId, pGetIdSig);
+            Marshal.FreeHGlobal(pGetId);
+            Marshal.FreeHGlobal(pGetIdSig);
+
+            nint pGetDim = Marshal.StringToHGlobalUtf8("getDimensionPixelSize");
+            nint pGetDimSig = Marshal.StringToHGlobalUtf8("(I)I");
+            nint mGetDim = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 33), env, resCls, pGetDim, pGetDimSig);
+            Marshal.FreeHGlobal(pGetDim);
+            Marshal.FreeHGlobal(pGetDimSig);
+            WindowHost.JniClearEx(env);
+            if (mGetId == (nint)0 || mGetDim == (nint)0) { return; }
+
+            nint pDimen = Marshal.StringToHGlobalUtf8("dimen");
+            nint pAndroid = Marshal.StringToHGlobalUtf8("android");
+            nint jDimen = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 167), env, pDimen);
+            nint jAndroid = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 167), env, pAndroid);
+            Marshal.FreeHGlobal(pDimen);
+            Marshal.FreeHGlobal(pAndroid);
+            if (jDimen == (nint)0 || jAndroid == (nint)0) { return; }
+
+            int topPx = this.ReadAndroidDimenPx(env, res, mGetId, mGetDim, "status_bar_height", jDimen, jAndroid);
+            int botPx = this.ReadAndroidDimenPx(env, res, mGetId, mGetDim, "navigation_bar_height", jDimen, jAndroid);
+            if (topPx > 0) { this.SafeTopPx = topPx; }
+            if (botPx > 0) { this.SafeBottomPx = botPx; }
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private int ReadAndroidDimenPx(nint env, nint res, nint mGetId, nint mGetDim, string name, nint jDimen, nint jAndroid) {
+        nint pName = Marshal.StringToHGlobalUtf8(name);
+        nint jName = NativeMemory.InvokeWithCC<nint>("c", WindowHost.JniFn(env, 167), env, pName);
+        Marshal.FreeHGlobal(pName);
+        if (jName == (nint)0) { return 0; }
+        Marshal.WriteIntPtr(this.jniScratch, 16, jName);
+        Marshal.WriteIntPtr(this.jniScratch, 24, jDimen);
+        Marshal.WriteIntPtr(this.jniScratch, 32, jAndroid);
+        int id = NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 51), env, res, mGetId, this.jniScratch + (nint)16);
+        WindowHost.JniClearEx(env);
+        if (id <= 0) { return 0; }
+        Marshal.WriteInt32(this.jniScratch, 16, id);
+        int px = NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 51), env, res, mGetDim, this.jniScratch + (nint)16);
+        WindowHost.JniClearEx(env);
+        return px > 0 ? px : 0;
+    }
 
     public void SetKeyboardInset(int insetPx) {
-        this.KeyboardInsetPx = insetPx > 0 ? insetPx : 0;
+        int next = insetPx > 0 ? insetPx : 0;
+        if (next == this.KeyboardInsetPx) { return; }
+        this.KeyboardInsetPx = next;
+        this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, WindowHost.SlotHwnd));
     }
 
     public void ShowSoftKeyboard(bool show) {
-        Action<bool>? cb = this.OnShowSoftKeyboard;
-        if (cb != null) { cb(show); }
+        this.ShowSoftKeyboard(show, SoftKeyboardType.Default);
     }
 
-    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindDown, xPx, yPx, this.activeWindow)); }
-    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindMove, xPx, yPx, this.activeWindow)); }
-    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindUp, xPx, yPx, this.activeWindow)); }
-    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.activeWindow)); }
-    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.activeWindow)); }
-    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.activeWindow)); }
+    public void ShowSoftKeyboard(bool show, int keyboardType) {
+        Action<bool, int>? tcb = this.OnShowSoftKeyboardTyped;
+        if (tcb != null) { tcb(show, keyboardType); return; }
+        Action<bool>? cb = this.OnShowSoftKeyboard;
+        if (cb != null) { cb(show); return; }
+        if (this.imeClass == (nint)0 || this.activityObj == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0 || this.jniScratch == (nint)0) { return; }
+        if (show && this.mImeShowTyped != (nint)0) {
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteInt32(this.jniScratch, 40, keyboardType);
+            NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 143), env, this.imeClass, this.mImeShowTyped, this.jniScratch + (nint)32);
+            WindowHost.JniClearEx(env);
+            return;
+        }
+        nint mid = show ? this.mImeShow : this.mImeHide;
+        if (mid == (nint)0) { return; }
+        Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+        NativeMemory.InvokeWithCC<int>("c", WindowHost.JniFn(env, 143), env, this.imeClass, mid, this.jniScratch + (nint)32);
+        WindowHost.JniClearEx(env);
+    }
 
-    private string clipBuf = "";
+    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchDown, xPx, yPx, WindowHost.SlotHwnd)); }
+    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchMove, xPx, yPx, WindowHost.SlotHwnd)); }
+    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchUp, xPx, yPx, WindowHost.SlotHwnd)); }
+    public void PushTouchCancel() { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchCancel, 0, 0, WindowHost.SlotHwnd)); }
+    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, WindowHost.SlotHwnd)); }
+    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, WindowHost.SlotHwnd)); }
+    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, WindowHost.SlotHwnd)); }
+
     public string GetClipboardText() {
         Func<string>? cb = this.OnGetClipboard;
         if (cb != null) {

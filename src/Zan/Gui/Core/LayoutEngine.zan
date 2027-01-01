@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Zan.Gui.Core.Layout;
+using Zan.Gui.Native;
 
 namespace Zan.Gui.Core;
 
@@ -162,21 +163,47 @@ internal static class LayoutEngine {
             return;
         }
 
-        // 可拖拽双栏分割（Split）：优先按 SplitRatio（15..85）分配左右宽度
+        // 可拖拽双栏分割（Split）：优先感知折叠屏铰链/折痕避让，否则按 SplitRatio（15..85）分配左右宽度
         if (node.Kind == NodeKind.Split && chList != null && chList.Count == 2) {
+            Node leftNode = chList[0];
+            Node rightNode = chList[1];
+            FoldState fold = node.LayoutFold;
+            if (fold.HasHinge() && fold.IsSeparating) {
+                int minPane = PixelGrid.Scale(120, scale);
+                if (fold.HingeHorizontal) {
+                    int hTop = fold.HingeY;
+                    int hBot = fold.HingeY + fold.HingeH;
+                    if (hTop > innerY + minPane && hBot < innerY + innerH - minPane) {
+                        int topH = hTop - innerY;
+                        int botH = innerY + innerH - hBot;
+                        leftNode.Layout(innerX, innerY, innerW, topH, scale);
+                        rightNode.Layout(innerX, hBot, innerW, botH, scale);
+                        return;
+                    }
+                } else {
+                    int hLeft = fold.HingeX;
+                    int hRight = fold.HingeX + fold.HingeW;
+                    if (hLeft > innerX + minPane && hRight < innerX + innerW - minPane) {
+                        int leftW = hLeft - innerX;
+                        int rightW = innerX + innerW - hRight;
+                        leftNode.Layout(innerX, innerY, leftW, innerH, scale);
+                        rightNode.Layout(hRight, innerY, rightW, innerH, scale);
+                        return;
+                    }
+                }
+            }
             int ratio = node.SplitRatio;
             if (ratio < 15) { ratio = 15; }
             if (ratio > 85) { ratio = 85; }
             int availSplit = innerW - gapPx;
             if (availSplit < 20) { availSplit = 20; }
-            Node leftNode = chList[0];
-            Node rightNode = chList[1];
             NodeStyle? left = leftNode.Style;
             NodeStyle? right = rightNode.Style;
             int minLeft = left != null ? PixelGrid.Scale(left.MinWidthPx, scale) : 0;
             int minRight = right != null ? PixelGrid.Scale(right.MinWidthPx, scale) : 0;
-            // 两栏的最小宽度无法同时满足时，改为上下排列，各自保留滚动区域。
-            if (minLeft + minRight > availSplit) {
+            bool stackByDp = node.StackBelowDp > 0 && DisplayMetrics.ToLogical(innerW, scale > 0 ? scale : 100) < node.StackBelowDp;
+            // 两栏的最小宽度无法同时满足或触发 StackBelowDp 时，改为上下排列，各自保留滚动区域。
+            if (stackByDp || minLeft + minRight > availSplit) {
                 int topH = innerH > gapPx ? (innerH - gapPx) / 2 : 0;
                 leftNode.Layout(innerX, innerY, innerW, topH, scale);
                 rightNode.Layout(innerX, innerY + topH + gapPx, innerW, topH, scale);
@@ -195,6 +222,7 @@ internal static class LayoutEngine {
             || ek == NodeKind.Button || ek == NodeKind.PrimaryButton || ek == NodeKind.Badge || ek == NodeKind.Tag;
         if (st != null && st.FlexDirection == 1) { horizontal = true; }
         else if (st != null && st.FlexDirection == 2) { horizontal = false; }
+        if (horizontal && LayoutEngine.ShouldStackRow(node, innerW, scale)) { horizontal = false; }
 
         int justify = st != null ? st.JustifyContent : 0;
         int align = st != null ? st.AlignItems : 0;
@@ -343,6 +371,31 @@ internal static class LayoutEngine {
         }
 
         return false;
+    }
+
+    internal static bool ShouldStackRow(Node node, int innerW, int scale) {
+        if (node.EffectiveKind() != NodeKind.Row) { return false; }
+        if (node.StackBelowDp < 0) { return false; }
+        int s = scale > 0 ? scale : 100;
+        int logicalW = DisplayMetrics.ToLogical(innerW, s);
+        if (node.StackBelowDp > 0) {
+            return logicalW > 0 && logicalW < node.StackBelowDp;
+        }
+        if (!PlatformHost.IsMobile()) { return false; }
+        if (logicalW <= 0 || logicalW >= 520) { return false; }
+        List<Node>? ch = node.RawChildren;
+        if (ch == null || ch.Count < 2) { return false; }
+        int heavyCount = 0;
+        for (int i = 0; i < ch.Count; i = i + 1) {
+            Node c = ch[i];
+            NodeStyle? cst = c.Style;
+            if (!c.Visible || (cst != null && cst.Hidden)) { continue; }
+            NodeKind ck = c.EffectiveKind();
+            if (ck == NodeKind.Column || ck == NodeKind.Card || ck == NodeKind.Scroll || ck == NodeKind.Grid || ck == NodeKind.List || ck == NodeKind.Table || ck == NodeKind.Tree || ck == NodeKind.Textarea) {
+                heavyCount = heavyCount + 1;
+            }
+        }
+        return heavyCount >= 2;
     }
 
     // 保留前后翻页和当前页，空间不足时从离当前页最远的一端依次收起。

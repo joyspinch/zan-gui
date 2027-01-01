@@ -32,6 +32,7 @@ public class WindowHost : IWindowHost {
     public bool Init() {
         if (this.ready) { return this.fnMsgSend != (nint)0; }
         this.ready = true;
+        WindowHost.Current = this;
         nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
         nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
         nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
@@ -57,6 +58,7 @@ public class WindowHost : IWindowHost {
         this.presentLayer = (nint)0;
         this.uiView = (nint)0;
         this.uiWindow = (nint)0;
+        if (WindowHost.Current == this) { WindowHost.Current = null; }
     }
 
     private nint Sel(string name) {
@@ -82,6 +84,7 @@ public class WindowHost : IWindowHost {
         if (wPx > 0) { this.widthPx = wPx; }
         if (hPx > 0) { this.heightPx = hPx; }
         if (scalePct >= 100) { this.scale = scalePct; }
+        if (!this.safeAreaExplicit) { this.RefreshSafeAreaFromUiKit(); }
         this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, win));
     }
 
@@ -176,15 +179,150 @@ public class WindowHost : IWindowHost {
 
     public static WindowHost? Current;
     public int KeyboardInsetPx;
+    public int SafeTopPx;
+    public int SafeBottomPx;
+    public int SafeLeftPx;
+    public int SafeRightPx;
+    private bool safeAreaExplicit;
+    public int FoldPostureValue;
+    public int HingeX;
+    public int HingeY;
+    public int HingeW;
+    public int HingeH;
+    public bool HingeSeparating;
+    public bool HingeHorizontal;
+    public Func<bool>? OnIsSystemDarkMode;
     public Func<string, string, string>? OnOpenFileDialog;
     public Func<string, string, string>? OnSaveFileDialog;
     public Action<bool>? OnShowSoftKeyboard;
+    public Action<bool, int>? OnShowSoftKeyboardTyped;
+
+    public void SetSafeAreaInsets(int topPx, int bottomPx, int leftPx, int rightPx) {
+        int t = topPx > 0 ? topPx : 0;
+        int b = bottomPx > 0 ? bottomPx : 0;
+        int l = leftPx > 0 ? leftPx : 0;
+        int r = rightPx > 0 ? rightPx : 0;
+        this.safeAreaExplicit = true;
+        bool changed = t != this.SafeTopPx || b != this.SafeBottomPx || l != this.SafeLeftPx || r != this.SafeRightPx;
+        this.SafeTopPx = t;
+        this.SafeBottomPx = b;
+        this.SafeLeftPx = l;
+        this.SafeRightPx = r;
+        if (changed && this.widthPx > 0 && this.heightPx > 0) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.uiWindow));
+        }
+    }
+
+    public void RefreshSafeArea() {
+        this.safeAreaExplicit = false;
+        if (this.RefreshSafeAreaFromUiKit() && this.widthPx > 0 && this.heightPx > 0) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.uiWindow));
+        }
+    }
+
+    private bool RefreshSafeAreaFromUiKit() {
+        if (!this.Init() || this.fnMsgSend == (nint)0 || this.fnGetClass == (nint)0) { return false; }
+        nint target = this.uiView != (nint)0 ? this.uiView : this.uiWindow;
+        if (target == (nint)0) { return false; }
+        nint nsVal = this.Send1(target, "valueForKey:", this.NsStr("safeAreaInsets"));
+        if (nsVal == (nint)0) { return false; }
+        nint buf = NativeMemory.Alloc(32);
+        if (buf == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(buf, 0, 32);
+            this.Send1(nsVal, "getValue:", buf);
+            Span<double> edges = new Span<double>(buf, 4);
+            double mul = (double)(this.scale > 0 ? this.scale : 100) / 100.0;
+            int t = edges[0] > 0.0 ? (int)(edges[0] * mul + 0.5) : 0;
+            int l = edges[1] > 0.0 ? (int)(edges[1] * mul + 0.5) : 0;
+            int b = edges[2] > 0.0 ? (int)(edges[2] * mul + 0.5) : 0;
+            int r = edges[3] > 0.0 ? (int)(edges[3] * mul + 0.5) : 0;
+            bool changed = t != this.SafeTopPx || b != this.SafeBottomPx || l != this.SafeLeftPx || r != this.SafeRightPx;
+            this.SafeTopPx = t;
+            this.SafeBottomPx = b;
+            this.SafeLeftPx = l;
+            this.SafeRightPx = r;
+            return changed;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+
+    public void GetSafeAreaInsets(out int topPx, out int bottomPx, out int leftPx, out int rightPx) {
+        topPx = this.SafeTopPx;
+        bottomPx = this.SafeBottomPx;
+        leftPx = this.SafeLeftPx;
+        rightPx = this.SafeRightPx;
+    }
+
+    public void SetFoldState(int posture, int hingeX, int hingeY, int hingeW, int hingeH, bool separating, bool horizontal) {
+        int p = posture >= 0 && posture <= 3 ? posture : 0;
+        int hx = hingeX > 0 ? hingeX : 0;
+        int hy = hingeY > 0 ? hingeY : 0;
+        int hw = hingeW > 0 ? hingeW : 0;
+        int hh = hingeH > 0 ? hingeH : 0;
+        bool changed = p != this.FoldPostureValue || hx != this.HingeX || hy != this.HingeY || hw != this.HingeW || hh != this.HingeH || separating != this.HingeSeparating || horizontal != this.HingeHorizontal;
+        this.FoldPostureValue = p;
+        this.HingeX = hx;
+        this.HingeY = hy;
+        this.HingeW = hw;
+        this.HingeH = hh;
+        this.HingeSeparating = separating;
+        this.HingeHorizontal = horizontal;
+        if (changed) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindFoldStateChanged, p, 0, this.uiWindow));
+        }
+    }
+
+    public void GetFoldState(out int posture, out int hingeX, out int hingeY, out int hingeW, out int hingeH, out bool separating, out bool horizontal) {
+        posture = this.FoldPostureValue;
+        hingeX = this.HingeX;
+        hingeY = this.HingeY;
+        hingeW = this.HingeW;
+        hingeH = this.HingeH;
+        separating = this.HingeSeparating;
+        horizontal = this.HingeHorizontal;
+    }
+
+    public bool IsSystemDarkMode() {
+        Func<bool>? cb = this.OnIsSystemDarkMode;
+        if (cb != null) { return cb(); }
+        if (this.Init() && this.fnMsgSend != (nint)0) {
+            nint tc = this.uiWindow != (nint)0 ? this.Send0(this.uiWindow, "traitCollection") : (nint)0;
+            if (tc == (nint)0 && this.fnGetClass != (nint)0) {
+                nint scrCls = this.Cls("UIScreen");
+                nint scr = scrCls != (nint)0 ? this.Send0(scrCls, "mainScreen") : (nint)0;
+                tc = scr != (nint)0 ? this.Send0(scr, "traitCollection") : (nint)0;
+            }
+            if (tc != (nint)0) {
+                long style = (long)this.Send0(tc, "userInterfaceStyle");
+                return style == 2L;
+            }
+        }
+        return false;
+    }
+
+    public void PushSystemThemeChanged(bool isDark) {
+        this.PushEvent(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, isDark ? 1 : 0, 0, this.uiWindow));
+    }
 
     public void SetKeyboardInset(int insetPx) {
-        this.KeyboardInsetPx = insetPx > 0 ? insetPx : 0;
+        int next = insetPx > 0 ? insetPx : 0;
+        if (next != this.KeyboardInsetPx) {
+            this.KeyboardInsetPx = next;
+            if (this.widthPx > 0 && this.heightPx > 0) {
+                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.uiWindow));
+            }
+        }
     }
 
     public void ShowSoftKeyboard(bool show) {
+        this.ShowSoftKeyboard(show, SoftKeyboardType.Default);
+    }
+
+    public void ShowSoftKeyboard(bool show, int keyboardType) {
+        Action<bool, int>? tcb = this.OnShowSoftKeyboardTyped;
+        if (tcb != null) { tcb(show, keyboardType); return; }
         Action<bool>? cb = this.OnShowSoftKeyboard;
         if (cb != null) { cb(show); return; }
         if (!show && this.uiWindow != (nint)0 && this.fnMsgSend != (nint)0) {
@@ -192,12 +330,14 @@ public class WindowHost : IWindowHost {
         }
     }
 
-    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindDown, xPx, yPx, this.uiWindow)); }
-    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindMove, xPx, yPx, this.uiWindow)); }
-    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindUp, xPx, yPx, this.uiWindow)); }
-    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.uiWindow)); }
-    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.uiWindow)); }
-    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.uiWindow)); }
+    private nint EventHwnd() { return this.uiWindow != (nint)0 ? this.uiWindow : (nint)1; }
+    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchDown, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchMove, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchUp, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchCancel() { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchCancel, 0, 0, this.EventHwnd())); }
+    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.EventHwnd())); }
+    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.EventHwnd())); }
+    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.EventHwnd())); }
 
     private string clipBuf = "";
     public string GetClipboardText() {

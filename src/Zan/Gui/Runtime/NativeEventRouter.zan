@@ -22,6 +22,22 @@ internal static class NativeEventRouter {
 
     internal static void ResetPointerDragState(RenderWindowSlot slot) {
         slot.MenuHoverDue = 0;
+        slot.TouchActive = false;
+        slot.TouchDirectDrag = false;
+        slot.TouchLongPressFired = false;
+        slot.TouchScrollAxis = 0;
+        slot.TouchLastMoveMs = 0L;
+        slot.TouchVelX = 0.0;
+        slot.TouchVelY = 0.0;
+        slot.FlingVelX = 0.0;
+        slot.FlingVelY = 0.0;
+        slot.FlingLastMs = 0L;
+        slot.LongPressDue = 0;
+        slot.TouchPtrCount = 0;
+        slot.PrimaryTouchPtrId = -1;
+        slot.MultiTouchCustomSlot = -1;
+        slot.PinchCustomSlot = -1;
+        slot.PinchPrevDist = 0.0;
         NativeEventRouter.UpdateHoverArea(slot, -1);
         slot.DraggingWindow = false;
         slot.DragLayerId = -1;
@@ -59,7 +75,7 @@ internal static class NativeEventRouter {
     public static void HandleNativeEvent(NativeEvent ev) {
         RenderWindowSlot? slot = NativeChildHost.FindSlotByHwnd(ev.Hwnd);
         if (slot == null) { return; }
-        if (ev.Kind == NativeEvent.KindKeyDown || ev.Kind == NativeEvent.KindDown
+        if (ev.Kind == NativeEvent.KindKeyDown || ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindTouchDown
             || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindWheel) { slot.MenuHoverDue = 0; }
         if (ev.Kind == NativeEvent.KindFocusLost) {
             if (slot.DragCustom && slot.DragSlot >= 0) {
@@ -122,8 +138,34 @@ internal static class NativeEventRouter {
             WindowRuntime.EnqueueLogic(st);
             return;
         }
+        if (ev.Kind == NativeEvent.KindFoldStateChanged) {
+            LogicMsg fs = new LogicMsg();
+            fs.Kind = LogicMsg.KindFoldStateChanged;
+            fs.WindowId = slot.WindowId;
+            WindowRuntime.EnqueueLogic(fs);
+            return;
+        }
+        if (ev.Kind == NativeEvent.KindLifecycle) {
+            if (ev.X == 0) {
+                NativeEventRouter.CancelTouchPendingPress(slot);
+                NativeEventRouter.ResetPointerDragState(slot);
+            } else {
+                slot.PrevFrame = null;
+                slot.Dirty = true;
+            }
+            LogicMsg lc = new LogicMsg();
+            lc.Kind = LogicMsg.KindLifecycle;
+            lc.WindowId = slot.WindowId;
+            lc.A = ev.X;
+            WindowRuntime.EnqueueLogic(lc);
+            return;
+        }
         if (ev.Kind == NativeEvent.KindResize) {
-            slot.Surface.Resize(ev.X, ev.Y);
+            if (WindowRuntime.customBackend == null) {
+                slot.Surface.Resize(ev.X, ev.Y);
+            }
+            slot.PrevFrame = null;
+            slot.Dirty = true;
             LogicMsg rm = new LogicMsg();
             rm.Kind = 3;
             rm.WindowId = slot.WindowId;
@@ -168,6 +210,11 @@ internal static class NativeEventRouter {
         }
         FramePacket? frame = slot.LatestFrame;
         if (frame == null) { return; }
+        if (ev.Kind == NativeEvent.KindTouchDown || ev.Kind == NativeEvent.KindTouchMove
+            || ev.Kind == NativeEvent.KindTouchUp || ev.Kind == NativeEvent.KindTouchCancel) {
+            NativeEventRouter.HandleTouchEvent(ev, slot, frame);
+            return;
+        }
         if (slot.Anim.BlocksPointer(ev.X, ev.Y)) {
             if (ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindDoubleClick) { return; }
         }
@@ -389,6 +436,468 @@ internal static class NativeEventRouter {
         msg.A = hit.SlotId;
         msg.B = hit.ItemIndex;
         WindowRuntime.EnqueueLogic(msg);
+    }
+
+    private static void CancelTouchPendingPress(RenderWindowSlot slot) {
+        if (slot.DragCustom && slot.DragSlot >= 0) {
+            LogicMsg cu = new LogicMsg();
+            cu.Kind = LogicMsg.KindCustomMouseUp;
+            cu.WindowId = slot.WindowId;
+            cu.A = slot.DragSlot;
+            cu.B = -1;
+            cu.C = -1;
+            cu.D = 0;
+            cu.Text = "";
+            WindowRuntime.EnqueueLogic(cu);
+        }
+        slot.DragCustom = false;
+        slot.DragInput = false;
+        slot.DragReorderSlot = -1;
+        slot.DragReorderFrom = -1;
+        slot.DragReorderActive = false;
+        slot.DragSlot = -1;
+        if (slot.PressSlot >= 0) {
+            slot.PressSlot = -1;
+            slot.PressItem = -1;
+            slot.Dirty = true;
+        }
+    }
+
+    private static void ClearTouchHover(RenderWindowSlot slot) {
+        NativeEventRouter.UpdateHoverArea(slot, -1);
+        if (slot.HoverSlot >= 0 || slot.HoverItem >= 0) {
+            if (slot.HoverSlot >= 0) {
+                LogicMsg lv = new LogicMsg();
+                lv.Kind = 35;
+                lv.WindowId = slot.WindowId;
+                lv.A = slot.HoverSlot;
+                lv.Text = "leave";
+                WindowRuntime.EnqueueLogic(lv);
+            }
+            slot.HoverSlot = -1;
+            slot.HoverItem = -1;
+            slot.Dirty = true;
+        }
+    }
+
+    internal static void DispatchLongPress(RenderWindowSlot slot, long now) {
+        if (!slot.TouchActive || slot.TouchLongPressFired || slot.TouchScrollAxis != 0
+            || slot.LongPressDue <= 0L || now < slot.LongPressDue) { return; }
+        slot.LongPressDue = 0L;
+        slot.TouchLongPressFired = true;
+        NativeEventRouter.CancelTouchPendingPress(slot);
+        FramePacket? frame = slot.LatestFrame;
+        if (frame != null) {
+            NativeEventRouter.HandleRightDown(
+                NativeEvent.Of(NativeEvent.KindRightDown, slot.TouchStartX, slot.TouchStartY, slot.Hwnd),
+                slot,
+                frame
+            );
+        }
+    }
+
+    internal static bool DispatchTouchFling(RenderWindowSlot slot, long nowMs) {
+        double vx = slot.FlingVelX;
+        double vy = slot.FlingVelY;
+        if (vx == 0.0 && vy == 0.0) { return false; }
+        if (slot.TouchActive) {
+            slot.FlingVelX = 0.0;
+            slot.FlingVelY = 0.0;
+            slot.FlingLastMs = 0L;
+            return false;
+        }
+        FramePacket? frame = slot.LatestFrame;
+        if (frame == null) {
+            slot.FlingVelX = 0.0;
+            slot.FlingVelY = 0.0;
+            slot.FlingLastMs = 0L;
+            return false;
+        }
+        long prevMs = slot.FlingLastMs;
+        if (prevMs <= 0L || nowMs <= prevMs) {
+            slot.FlingLastMs = nowMs;
+            return true;
+        }
+        double dt = (double)(nowMs - prevMs) / 1000.0;
+        if (dt > 0.05) { dt = 0.05; }
+        slot.FlingLastMs = nowMs;
+        double decay = Math.Exp(-4.2 * dt);
+        double avgVx = vx * (1.0 + decay) * 0.5;
+        double avgVy = vy * (1.0 + decay) * 0.5;
+        int stepX = (int)(avgVx * dt + (avgVx >= 0.0 ? 0.5 : -0.5));
+        int stepY = (int)(avgVy * dt + (avgVy >= 0.0 ? 0.5 : -0.5));
+        vx = vx * decay;
+        vy = vy * decay;
+        double stopThresh = 45.0;
+        if (vx > -stopThresh && vx < stopThresh) { vx = 0.0; }
+        if (vy > -stopThresh && vy < stopThresh) { vy = 0.0; }
+        slot.FlingVelX = vx;
+        slot.FlingVelY = vy;
+        if (stepX != 0 || stepY != 0) {
+            int savedX = slot.LastMouseX;
+            int savedY = slot.LastMouseY;
+            slot.LastMouseX = slot.FlingAnchorX;
+            slot.LastMouseY = slot.FlingAnchorY;
+            if (stepY != 0) {
+                NativeEventRouter.HandleWheelEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, stepY, slot.Hwnd), slot, frame, false);
+            }
+            if (stepX != 0) {
+                NativeEventRouter.HandleWheelEvent(NativeEvent.Of(NativeEvent.KindHWheel, stepX, 0, slot.Hwnd), slot, frame, true);
+            }
+            slot.LastMouseX = savedX;
+            slot.LastMouseY = savedY;
+        }
+        if (vx == 0.0 && vy == 0.0) {
+            slot.FlingLastMs = 0L;
+            return false;
+        }
+        return true;
+    }
+
+    private static void UpsertTouchPointer(RenderWindowSlot slot, int pointerId, int x, int y) {
+        for (int i = 0; i < slot.TouchPtrCount; i = i + 1) {
+            if (slot.TouchPtrIds[i] == pointerId) {
+                slot.TouchPtrX[i] = x;
+                slot.TouchPtrY[i] = y;
+                return;
+            }
+        }
+        if (slot.TouchPtrCount < slot.TouchPtrIds.Length) {
+            int idx = slot.TouchPtrCount;
+            slot.TouchPtrIds[idx] = pointerId;
+            slot.TouchPtrX[idx] = x;
+            slot.TouchPtrY[idx] = y;
+            slot.TouchPtrCount = idx + 1;
+        }
+    }
+
+    private static void RemoveTouchPointer(RenderWindowSlot slot, int pointerId) {
+        for (int i = 0; i < slot.TouchPtrCount; i = i + 1) {
+            if (slot.TouchPtrIds[i] == pointerId) {
+                int last = slot.TouchPtrCount - 1;
+                for (int j = i; j < last; j = j + 1) {
+                    slot.TouchPtrIds[j] = slot.TouchPtrIds[j + 1];
+                    slot.TouchPtrX[j] = slot.TouchPtrX[j + 1];
+                    slot.TouchPtrY[j] = slot.TouchPtrY[j + 1];
+                }
+                slot.TouchPtrCount = last;
+                return;
+            }
+        }
+    }
+
+    private static double ComputePinchDistance(RenderWindowSlot slot) {
+        if (slot.TouchPtrCount < 2) { return 0.0; }
+        double dx = (double)(slot.TouchPtrX[1] - slot.TouchPtrX[0]);
+        double dy = (double)(slot.TouchPtrY[1] - slot.TouchPtrY[0]);
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private static void EnqueueCustomTouchPointer(RenderWindowSlot slot, int targetSlot, int pointerId, int phase, int x, int y) {
+        LogicMsg tm = new LogicMsg();
+        tm.Kind = LogicMsg.KindCustomTouchPointer;
+        tm.WindowId = slot.WindowId;
+        tm.A = targetSlot;
+        tm.B = x;
+        tm.C = y;
+        tm.D = pointerId;
+        tm.Text = phase.ToString();
+        WindowRuntime.EnqueueLogic(tm);
+    }
+
+    private static void HandleTouchEvent(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
+        if (ev.Kind == NativeEvent.KindTouchCancel) {
+            if (slot.MultiTouchCustomSlot >= 0) {
+                NativeEventRouter.EnqueueCustomTouchPointer(slot, slot.MultiTouchCustomSlot, ev.PointerId, 3, ev.X, ev.Y);
+            }
+            NativeEventRouter.CancelTouchPendingPress(slot);
+            NativeEventRouter.ResetPointerDragState(slot);
+            return;
+        }
+        if (ev.Kind == NativeEvent.KindTouchDown) {
+            NativeEventRouter.UpsertTouchPointer(slot, ev.PointerId, ev.X, ev.Y);
+            if (slot.TouchPtrCount >= 2) {
+                if (slot.MultiTouchCustomSlot >= 0) {
+                    NativeEventRouter.EnqueueCustomTouchPointer(slot, slot.MultiTouchCustomSlot, ev.PointerId, 0, ev.X, ev.Y);
+                    if (slot.TouchPtrCount == 2 && slot.PinchCustomSlot < 0) {
+                        int mx = (slot.TouchPtrX[0] + slot.TouchPtrX[1]) / 2;
+                        int my = (slot.TouchPtrY[0] + slot.TouchPtrY[1]) / 2;
+                        HitRegion phr;
+                        if (frame.HitTest(mx, my, out phr) && !phr.Disabled && phr.Kind == HitKind.Custom && (phr.ItemIndex & 256) != 0) {
+                            slot.PinchCustomSlot = phr.SlotId;
+                            slot.PinchPrevDist = NativeEventRouter.ComputePinchDistance(slot);
+                        }
+                    }
+                    return;
+                }
+                if (slot.TouchPtrCount == 2 && slot.PinchCustomSlot < 0) {
+                    int mx = (slot.TouchPtrX[0] + slot.TouchPtrX[1]) / 2;
+                    int my = (slot.TouchPtrY[0] + slot.TouchPtrY[1]) / 2;
+                    HitRegion phr;
+                    bool pinchHit = frame.HitTest(mx, my, out phr) && !phr.Disabled && phr.Kind == HitKind.Custom && (phr.ItemIndex & 256) != 0;
+                    if (!pinchHit) {
+                        pinchHit = frame.HitTest(slot.TouchPtrX[0], slot.TouchPtrY[0], out phr) && !phr.Disabled && phr.Kind == HitKind.Custom && (phr.ItemIndex & 256) != 0;
+                    }
+                    if (pinchHit) {
+                        NativeEventRouter.CancelTouchPendingPress(slot);
+                        slot.TouchActive = false;
+                        slot.TouchDirectDrag = false;
+                        slot.TouchScrollAxis = 0;
+                        slot.LongPressDue = 0L;
+                        slot.PinchCustomSlot = phr.SlotId;
+                        slot.PinchPrevDist = NativeEventRouter.ComputePinchDistance(slot);
+                    }
+                }
+                return;
+            }
+            slot.PrimaryTouchPtrId = ev.PointerId;
+            slot.FlingVelX = 0.0;
+            slot.FlingVelY = 0.0;
+            slot.FlingLastMs = 0L;
+            slot.TouchVelX = 0.0;
+            slot.TouchVelY = 0.0;
+            slot.TouchLastMoveMs = 0L;
+            if (slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
+            if (frame.HitVisibleNativeChild(ev.X, ev.Y)) {
+                LogicMsg blur = new LogicMsg();
+                blur.Kind = 6;
+                blur.WindowId = slot.WindowId;
+                blur.A = -1;
+                WindowRuntime.EnqueueLogic(blur);
+                return;
+            }
+            HitRegion hr;
+            bool hit = frame.HitTest(ev.X, ev.Y, out hr) && !hr.Disabled;
+            if (hit && hr.Kind == HitKind.Custom && (hr.ItemIndex & 8) != 0) {
+                slot.MultiTouchCustomSlot = hr.SlotId;
+                LogicMsg cfm = new LogicMsg();
+                cfm.Kind = LogicMsg.KindFocus;
+                cfm.WindowId = slot.WindowId;
+                cfm.A = hr.SlotId;
+                WindowRuntime.EnqueueLogic(cfm);
+                NativeEventRouter.EnqueueCustomTouchPointer(slot, hr.SlotId, ev.PointerId, 0, ev.X, ev.Y);
+                return;
+            }
+            bool directDrag = hit && (
+                hr.Kind == HitKind.Slider
+                || hr.Kind == HitKind.SplitDrag
+                || hr.Kind == HitKind.ScrollbarTrack
+                || hr.Kind == HitKind.HScrollbarTrack
+                || hr.Kind == HitKind.TableColResize
+                || hr.Kind == HitKind.LayerDrag
+                || hr.Kind == HitKind.WindowDrag
+                || (hr.Kind == HitKind.Custom && (hr.ItemIndex & 4) == 0)
+            );
+            slot.TouchActive = true;
+            slot.TouchDirectDrag = directDrag;
+            slot.TouchLongPressFired = false;
+            slot.TouchScrollAxis = 0;
+            slot.TouchStartX = ev.X;
+            slot.TouchStartY = ev.Y;
+            slot.TouchLastX = ev.X;
+            slot.TouchLastY = ev.Y;
+            slot.LongPressDue = directDrag ? 0L : (Stopwatch.GetMilliseconds() + 500L);
+            NativeEventRouter.HandlePointerMove(NativeEvent.Of(NativeEvent.KindMove, ev.X, ev.Y, ev.Hwnd), slot, frame);
+            NativeEventRouter.HandlePointerDown(NativeEvent.Of(NativeEvent.KindDown, ev.X, ev.Y, ev.Hwnd), slot, frame);
+            return;
+        }
+        if (ev.Kind == NativeEvent.KindTouchMove) {
+            NativeEventRouter.UpsertTouchPointer(slot, ev.PointerId, ev.X, ev.Y);
+            if (slot.PinchCustomSlot >= 0 && slot.TouchPtrCount >= 2) {
+                double dist = NativeEventRouter.ComputePinchDistance(slot);
+                int mx = (slot.TouchPtrX[0] + slot.TouchPtrX[1]) / 2;
+                int my = (slot.TouchPtrY[0] + slot.TouchPtrY[1]) / 2;
+                if (slot.PinchPrevDist >= 10.0 && dist >= 10.0) {
+                    double factor = dist / slot.PinchPrevDist;
+                    if (factor > 1.008 || factor < 0.992) {
+                        slot.PinchPrevDist = dist;
+                        int scaleMilli = (int)(factor * 1000.0 + 0.5);
+                        if (scaleMilli < 200) { scaleMilli = 200; }
+                        if (scaleMilli > 5000) { scaleMilli = 5000; }
+                        LogicMsg pm = new LogicMsg();
+                        pm.Kind = LogicMsg.KindCustomPinchZoom;
+                        pm.WindowId = slot.WindowId;
+                        pm.A = slot.PinchCustomSlot;
+                        pm.B = mx;
+                        pm.C = my;
+                        pm.D = scaleMilli;
+                        WindowRuntime.EnqueueLogic(pm);
+                    }
+                } else if (dist >= 10.0) {
+                    slot.PinchPrevDist = dist;
+                }
+                if (slot.MultiTouchCustomSlot >= 0) {
+                    NativeEventRouter.EnqueueCustomTouchPointer(slot, slot.MultiTouchCustomSlot, ev.PointerId, 1, ev.X, ev.Y);
+                }
+                return;
+            }
+            if (slot.MultiTouchCustomSlot >= 0) {
+                NativeEventRouter.EnqueueCustomTouchPointer(slot, slot.MultiTouchCustomSlot, ev.PointerId, 1, ev.X, ev.Y);
+                return;
+            }
+            if (slot.PrimaryTouchPtrId >= 0 && ev.PointerId != slot.PrimaryTouchPtrId) { return; }
+            if (!slot.TouchActive || slot.TouchLongPressFired) { return; }
+            if (slot.TouchDirectDrag) {
+                slot.TouchLastX = ev.X;
+                slot.TouchLastY = ev.Y;
+                NativeEventRouter.HandlePointerMove(NativeEvent.Of(NativeEvent.KindMove, ev.X, ev.Y, ev.Hwnd), slot, frame);
+                return;
+            }
+            int dx = ev.X - slot.TouchStartX;
+            int dyTotal = ev.Y - slot.TouchStartY;
+            int absDx = dx < 0 ? -dx : dx;
+            int absDy = dyTotal < 0 ? -dyTotal : dyTotal;
+            int scale = frame.Scale > 0 ? frame.Scale : 100;
+            int slop = scale * 10 / 100;
+            if (slop < 12) { slop = 12; }
+            if (slot.TouchScrollAxis == 0 && (absDy > slop || absDx > slop)) {
+                slot.LongPressDue = 0L;
+                frame.HitScrollAreasInto(slot.TouchStartX, slot.TouchStartY, slot.ScratchScrollSlots);
+                HitRegion thr;
+                bool customScroll = frame.HitTest(slot.TouchStartX, slot.TouchStartY, out thr)
+                    && !thr.Disabled && thr.Kind == HitKind.Custom && (thr.ItemIndex & 4) != 0;
+                if (slot.ScratchScrollSlots.Count > 0 || customScroll) {
+                    NativeEventRouter.CancelTouchPendingPress(slot);
+                    slot.TouchScrollAxis = absDy >= absDx ? 1 : 2;
+                    slot.TouchLastX = ev.X;
+                    slot.TouchLastY = ev.Y;
+                    slot.LastMouseX = ev.X;
+                    slot.LastMouseY = ev.Y;
+                    slot.TouchLastMoveMs = Stopwatch.GetMilliseconds();
+                    slot.TouchVelX = 0.0;
+                    slot.TouchVelY = 0.0;
+                } else {
+                    slot.TouchDirectDrag = true;
+                    slot.TouchLastX = ev.X;
+                    slot.TouchLastY = ev.Y;
+                    NativeEventRouter.HandlePointerMove(NativeEvent.Of(NativeEvent.KindMove, ev.X, ev.Y, ev.Hwnd), slot, frame);
+                    return;
+                }
+            }
+            if (slot.TouchScrollAxis == 1) {
+                int stepDy = ev.Y - slot.TouchLastY;
+                long nowMs = Stopwatch.GetMilliseconds();
+                long dtMs = slot.TouchLastMoveMs > 0L ? (nowMs - slot.TouchLastMoveMs) : 16L;
+                if (dtMs < 4L) { dtMs = 4L; }
+                if (dtMs <= 120L && stepDy != 0) {
+                    double instVy = (double)stepDy * 1000.0 / (double)dtMs;
+                    if (instVy > 4800.0) { instVy = 4800.0; }
+                    if (instVy < -4800.0) { instVy = -4800.0; }
+                    slot.TouchVelY = slot.TouchVelY * 0.45 + instVy * 0.55;
+                } else if (dtMs > 120L) {
+                    slot.TouchVelY = 0.0;
+                }
+                slot.TouchLastMoveMs = nowMs;
+                slot.TouchLastX = ev.X;
+                slot.TouchLastY = ev.Y;
+                slot.LastMouseX = ev.X;
+                slot.LastMouseY = ev.Y;
+                if (stepDy != 0) {
+                    NativeEventRouter.HandleWheelEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, stepDy, ev.Hwnd), slot, frame, false);
+                }
+            } else if (slot.TouchScrollAxis == 2) {
+                int stepDx = ev.X - slot.TouchLastX;
+                long nowMs = Stopwatch.GetMilliseconds();
+                long dtMs = slot.TouchLastMoveMs > 0L ? (nowMs - slot.TouchLastMoveMs) : 16L;
+                if (dtMs < 4L) { dtMs = 4L; }
+                if (dtMs <= 120L && stepDx != 0) {
+                    double instVx = (double)stepDx * 1000.0 / (double)dtMs;
+                    if (instVx > 4800.0) { instVx = 4800.0; }
+                    if (instVx < -4800.0) { instVx = -4800.0; }
+                    slot.TouchVelX = slot.TouchVelX * 0.45 + instVx * 0.55;
+                } else if (dtMs > 120L) {
+                    slot.TouchVelX = 0.0;
+                }
+                slot.TouchLastMoveMs = nowMs;
+                slot.TouchLastX = ev.X;
+                slot.TouchLastY = ev.Y;
+                slot.LastMouseX = ev.X;
+                slot.LastMouseY = ev.Y;
+                if (stepDx != 0) {
+                    NativeEventRouter.HandleWheelEvent(NativeEvent.Of(NativeEvent.KindHWheel, stepDx, 0, ev.Hwnd), slot, frame, true);
+                }
+            } else {
+                slot.TouchLastX = ev.X;
+                slot.TouchLastY = ev.Y;
+                slot.LastMouseX = ev.X;
+                slot.LastMouseY = ev.Y;
+            }
+            return;
+        }
+        if (ev.Kind == NativeEvent.KindTouchUp) {
+            NativeEventRouter.RemoveTouchPointer(slot, ev.PointerId);
+            if (slot.PinchCustomSlot >= 0 && slot.TouchPtrCount < 2) {
+                slot.PinchCustomSlot = -1;
+                slot.PinchPrevDist = 0.0;
+            }
+            if (slot.MultiTouchCustomSlot >= 0) {
+                NativeEventRouter.EnqueueCustomTouchPointer(slot, slot.MultiTouchCustomSlot, ev.PointerId, 2, ev.X, ev.Y);
+                if (slot.TouchPtrCount == 0) {
+                    slot.MultiTouchCustomSlot = -1;
+                    slot.PrimaryTouchPtrId = -1;
+                }
+                return;
+            }
+            if (slot.PrimaryTouchPtrId >= 0 && ev.PointerId != slot.PrimaryTouchPtrId) { return; }
+            if (slot.TouchPtrCount == 0) { slot.PrimaryTouchPtrId = -1; }
+            bool wasActive = slot.TouchActive;
+            int scrollAxis = slot.TouchScrollAxis;
+            bool wasScrolling = scrollAxis != 0;
+            bool wasLongPress = slot.TouchLongPressFired;
+            bool wasDirectDrag = slot.TouchDirectDrag;
+            long nowUpMs = Stopwatch.GetMilliseconds();
+            if (wasScrolling && slot.TouchLastMoveMs > 0L && (nowUpMs - slot.TouchLastMoveMs) <= 90L) {
+                if (scrollAxis == 1 && (slot.TouchVelY >= 120.0 || slot.TouchVelY <= -120.0)) {
+                    slot.FlingVelY = slot.TouchVelY;
+                    slot.FlingVelX = 0.0;
+                    slot.FlingAnchorX = ev.X;
+                    slot.FlingAnchorY = ev.Y;
+                    slot.FlingLastMs = nowUpMs;
+                } else if (scrollAxis == 2 && (slot.TouchVelX >= 120.0 || slot.TouchVelX <= -120.0)) {
+                    slot.FlingVelX = slot.TouchVelX;
+                    slot.FlingVelY = 0.0;
+                    slot.FlingAnchorX = ev.X;
+                    slot.FlingAnchorY = ev.Y;
+                    slot.FlingLastMs = nowUpMs;
+                }
+            }
+            slot.TouchActive = false;
+            slot.TouchDirectDrag = false;
+            slot.TouchLongPressFired = false;
+            slot.TouchScrollAxis = 0;
+            slot.TouchVelX = 0.0;
+            slot.TouchVelY = 0.0;
+            slot.TouchLastMoveMs = 0L;
+            slot.LongPressDue = 0L;
+            if (wasActive && !wasScrolling && !wasLongPress) {
+                NativeEventRouter.HandlePointerMove(NativeEvent.Of(NativeEvent.KindMove, ev.X, ev.Y, ev.Hwnd), slot, frame);
+                NativeEventRouter.HandlePointerUp(NativeEvent.Of(NativeEvent.KindUp, ev.X, ev.Y, ev.Hwnd), slot, frame);
+                if (!wasDirectDrag) {
+                    long nowMs = Stopwatch.GetMilliseconds();
+                    int tdx = ev.X - slot.LastTapX;
+                    int tdy = ev.Y - slot.LastTapY;
+                    if (tdx < 0) { tdx = -tdx; }
+                    if (tdy < 0) { tdy = -tdy; }
+                    int scale = frame.Scale > 0 ? frame.Scale : 100;
+                    int tapSlop = scale * 24 / 100;
+                    if (tapSlop < 24) { tapSlop = 24; }
+                    if (slot.LastTapMs > 0L && (nowMs - slot.LastTapMs) <= 350L && tdx <= tapSlop && tdy <= tapSlop) {
+                        slot.LastTapMs = 0L;
+                        NativeEventRouter.HandleDoubleClick(NativeEvent.Of(NativeEvent.KindDoubleClick, ev.X, ev.Y, ev.Hwnd), slot, frame);
+                    } else {
+                        slot.LastTapMs = nowMs;
+                        slot.LastTapX = ev.X;
+                        slot.LastTapY = ev.Y;
+                    }
+                } else {
+                    slot.LastTapMs = 0L;
+                }
+            } else {
+                slot.LastTapMs = 0L;
+            }
+            NativeEventRouter.ClearTouchHover(slot);
+            return;
+        }
     }
 
     private static void HandlePointerDown(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {

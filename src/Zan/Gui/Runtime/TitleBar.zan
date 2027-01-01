@@ -29,28 +29,42 @@ internal static class TitleBar {
         popHits.Clear();
     }
 
-    public static void Emit(Window w, FramePacket pkt, int wPx, int s) {
+    public static void Emit(Window w, FramePacket pkt, int wPx, int s, int safeTopPx = 0, int safeLeftPx = 0, int safeRightPx = 0) {
         Theme th = w.Theme;
+        int topY = safeTopPx > 0 ? safeTopPx : 0;
+        int leftInset = safeLeftPx > 0 ? safeLeftPx : 0;
+        int rightInset = safeRightPx > 0 ? safeRightPx : 0;
+        int contentRight = wPx - rightInset;
+        if (contentRight < leftInset + 1) { contentRight = leftInset + 1; }
         int titleH = PixelGrid.Scale(th.TitleBarH, s);
         PaintContext ctx = new PaintContext(pkt.Cmds);
+        if (topY > 0) {
+            if (th.BackdropBlur > 0) {
+                ctx.BackdropBlur(0, 0, wPx, topY, 0, PixelGrid.Scale(th.BackdropBlur, s));
+            }
+            ctx.FillRect(0, 0, wPx, topY, th.Surface);
+        }
         Node? full = w.TitleBarNode;
         if (w.FullTitleBarContent && full != null) {
-            FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, 0, 0, wPx, titleH, Window.SysSlotTitleDrag, -1, false);
-            full.Layout(0, 0, wPx, titleH, s);
+            if (!PlatformHost.IsWeb() && !PlatformHost.IsMobile()) {
+                FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, leftInset, topY, contentRight - leftInset, titleH, Window.SysSlotTitleDrag, -1, false);
+            }
+            full.Layout(leftInset, topY, contentRight - leftInset, titleH, s);
             TitleBar.EmitContent(w, full, ctx, pkt, th, s, w.FocusedSlot);
             return;
         }
         if (th.BackdropBlur > 0) {
-            ctx.BackdropBlur(0, 0, wPx, titleH, 0, PixelGrid.Scale(th.BackdropBlur, s));
+            ctx.BackdropBlur(0, topY, wPx, titleH, 0, PixelGrid.Scale(th.BackdropBlur, s));
         }
-        ctx.FillRect(0, 0, wPx, titleH, th.Surface);
-        ctx.FillRect(0, titleH - 1, wPx, 1, th.ContainerBorder());
+        ctx.FillRect(0, topY, wPx, titleH, th.Surface);
+        ctx.FillRect(0, topY + titleH - 1, wPx, 1, th.ContainerBorder());
 
         bool isMac = PlatformHost.IsMacOS();
+        bool isWebOrMobile = PlatformHost.IsWeb() || PlatformHost.IsMobile();
         bool showPills = w.ShowSystemTitleBarPills;
         int padR = PixelGrid.Scale(12, s);
         int pillH = PixelGrid.Scale(24, s);
-        int pillY = (titleH - pillH) / 2;
+        int pillY = topY + (titleH - pillH) / 2;
         int skinW = pillH;
         int animW = pillH;
         int pillR = PixelGrid.Scale(6, s);
@@ -62,10 +76,19 @@ internal static class TitleBar {
         int titleX = 0;
         int rightEdge = 0;
 
-        if (isMac) {
+        if (isWebOrMobile) {
+            // 浏览器与移动端（Android / iOS / HarmonyOS）无需桌面端最小化/最大化/关闭按钮及窗口拖拽区，并避让横屏左右刘海安全区
+            skinX = contentRight - padR - skinW;
+            animX = skinX - PixelGrid.Scale(6, s) - animW;
+            rightEdge = showPills ? (animX - PixelGrid.Scale(8, s)) : (contentRight - padR);
+            int dotR = PixelGrid.Scale(3, s);
+            int leftPad = leftInset + PixelGrid.Scale(14, s);
+            ctx.FillCircle(leftPad + dotR, topY + titleH / 2, dotR, th.Accent);
+            titleX = leftPad + dotR * 2 + PixelGrid.Scale(8, s);
+        } else if (isMac) {
             int macR = PixelGrid.Scale(6, s);
             int macGap = PixelGrid.Scale(20, s);
-            int macCy = titleH / 2;
+            int macCy = topY + titleH / 2;
             int c1X = PixelGrid.Scale(18, s);
             int c2X = c1X + macGap;
             int c3X = c2X + macGap;
@@ -104,12 +127,12 @@ internal static class TitleBar {
             dragW = rightEdge - dragX;
             titleX = dragX + PixelGrid.Scale(4, s);
             if (dragW > 20) {
-                FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, dragX, 0, dragW, titleH, Window.SysSlotTitleDrag, -1, false);
+                FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, dragX, topY, dragW, titleH, Window.SysSlotTitleDrag, -1, false);
             }
         } else {
             int btnSz = PixelGrid.Scale(26, s);
             int btnGap = PixelGrid.Scale(4, s);
-            int btnY = (titleH - btnSz) / 2;
+            int btnY = topY + (titleH - btnSz) / 2;
             int closeX = wPx - padR - btnSz;
             int maxX = closeX - btnGap - btnSz;
             int minX = maxX - btnGap - btnSz;
@@ -120,15 +143,15 @@ internal static class TitleBar {
             dragX = 0;
             dragW = rightEdge;
             if (dragW > 20) {
-                FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, 0, 0, dragW, titleH, Window.SysSlotTitleDrag, -1, false);
+                FramePacket.AddHitTo(pkt.Hits, HitKind.WindowDrag, 0, topY, dragW, titleH, Window.SysSlotTitleDrag, -1, false);
             }
             int dotR = PixelGrid.Scale(3, s);
             int leftPad = PixelGrid.Scale(14, s);
-            ctx.FillCircle(leftPad + dotR, titleH / 2, dotR, th.Accent);
+            ctx.FillCircle(leftPad + dotR, topY + titleH / 2, dotR, th.Accent);
             titleX = leftPad + dotR * 2 + PixelGrid.Scale(8, s);
 
             if (showPills) {
-                ctx.FillRect(sepX, (titleH - PixelGrid.Scale(14, s)) / 2, 1, PixelGrid.Scale(14, s), th.ContainerBorder());
+                ctx.FillRect(sepX, topY + (titleH - PixelGrid.Scale(14, s)) / 2, 1, PixelGrid.Scale(14, s), th.ContainerBorder());
             }
             int ctlIcon = PixelGrid.Scale(10, s);
             int ctlR = PixelGrid.Scale(6, s);
@@ -150,13 +173,13 @@ internal static class TitleBar {
         int availTitleW = rightEdge - titleX;
         if (availTitleW > 20) {
             if (!hasCustom) {
-                ctx.DrawText(titleX, 0, availTitleW, titleH, w.Title, th.Text, fontPx, true, false);
+                ctx.DrawText(titleX, topY, availTitleW, titleH, w.Title, th.Text, fontPx, true, false);
             } else {
                 int measuredTitle = w.Title != "" ? (PlatformHost.MeasureTextWidth(w.Title, fontPx, true) + PixelGrid.Scale(6, s)) : 0;
                 int maxTitleW = availTitleW * 45 / 100;
                 int drawTitleW = measuredTitle < maxTitleW ? measuredTitle : maxTitleW;
                 if (drawTitleW > 12) {
-                    ctx.DrawText(titleX, 0, drawTitleW, titleH, w.Title, th.Text, fontPx, true, false);
+                    ctx.DrawText(titleX, topY, drawTitleW, titleH, w.Title, th.Text, fontPx, true, false);
                 }
                 int slotX = titleX + (drawTitleW > 0 ? (drawTitleW + PixelGrid.Scale(10, s)) : 0);
                 int slotW = rightEdge - slotX;
@@ -166,7 +189,7 @@ internal static class TitleBar {
                     tb.LayoutTheme = th;
                     int prefH = tb.MeasureHeight(slotW, s);
                     int slotH = prefH > 0 && prefH < maxSlotH ? prefH : maxSlotH;
-                    int slotY = (titleH - slotH) / 2;
+                    int slotY = topY + (titleH - slotH) / 2;
                     tb.Layout(slotX, slotY, slotW, slotH, s);
                     TitleBar.EmitContent(w, tb, ctx, pkt, th, s, w.FocusedSlot);
                 }

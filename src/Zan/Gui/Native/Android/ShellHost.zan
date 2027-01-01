@@ -1,0 +1,310 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Android;
+
+/// <summary>
+/// Android system shell host: bridges runtime permissions, local notifications, SMS,
+/// URL launch, and app settings to dev.zan.app.ZanSystem via JNI (zero #if inside platform dir).
+/// </summary>
+public class ShellHost : DefaultShellHost {
+    private static readonly object PermLock = new object();
+    private static readonly Dictionary<int, Action<int>> PendingPerms = new Dictionary<int, Action<int>>();
+    private static int NextReqId = 1;
+
+    private bool jniBound;
+    private nint javaVm;
+    private nint activityObj;
+    private nint sysClass;
+    private nint mCheckPerm;
+    private nint mReqPerm;
+    private nint mShowNotif;
+    private nint mSendSms;
+    private nint mComposeSms;
+    private nint mOpenUrl;
+    private nint mOpenSettings;
+    private nint jniScratch;
+
+    private static nint JniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void JniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 17), env);
+        }
+    }
+
+    private static void OnJniPermissionResult(nint env, nint cls, int reqId, int status) {
+        Action<int>? cb = null;
+        lock (ShellHost.PermLock) {
+            if (ShellHost.PendingPerms.ContainsKey(reqId)) {
+                cb = ShellHost.PendingPerms[reqId];
+                ShellHost.PendingPerms.Remove(reqId);
+            }
+        }
+        if (cb != null) { cb(status); }
+    }
+
+    private nint GetJniEnv() {
+        if (this.javaVm == (nint)0) { return (nint)0; }
+        if (this.jniScratch == (nint)0) { this.jniScratch = NativeMemory.Alloc(96); }
+        if (this.jniScratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(this.javaVm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(this.jniScratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, this.javaVm, this.jniScratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(this.jniScratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(this.jniScratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, this.javaVm, this.jniScratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(this.jniScratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private bool EnsureBridge() {
+        if (this.jniBound) { return this.sysClass != (nint)0; }
+        this.jniBound = true;
+        nint selfLib = Interop.Load("libmain.so");
+        if (selfLib == (nint)0) { return false; }
+        nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+        if (fnCurApp == (nint)0) { return false; }
+        nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+        if (app == (nint)0) { return false; }
+        nint act = Marshal.ReadIntPtr(app, 24);
+        if (act == (nint)0) { return false; }
+        this.javaVm = Marshal.ReadIntPtr(act, 8);
+        this.activityObj = Marshal.ReadIntPtr(act, 24);
+        if (this.javaVm == (nint)0 || this.activityObj == (nint)0) { return false; }
+
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 32) != 0) { return false; }
+        try {
+            nint actCls = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 31), env, this.activityObj);
+            if (actCls == (nint)0) { return false; }
+            nint mGetCl = ShellHost.GetMethod(env, actCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+            if (mGetCl == (nint)0) { return false; }
+            nint loader = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 36), env, this.activityObj, mGetCl, this.jniScratch);
+            ShellHost.JniClearEx(env);
+            if (loader == (nint)0) { return false; }
+            nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 31), env, loader);
+            nint mLoad = ShellHost.GetMethod(env, loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+            if (mLoad == (nint)0) { return false; }
+
+            nint jName = ShellHost.NewJString(env, "dev.zan.app.ZanSystem");
+            if (jName == (nint)0) { return false; }
+            Marshal.WriteIntPtr(this.jniScratch, 16, jName);
+            nint localCls = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 36), env, loader, mLoad, this.jniScratch + (nint)16);
+            ShellHost.JniClearEx(env);
+            if (localCls == (nint)0) { return false; }
+
+            this.mCheckPerm = ShellHost.GetStaticMethod(env, localCls, "checkPermission", "(Landroid/app/Activity;Ljava/lang/String;)I");
+            this.mReqPerm = ShellHost.GetStaticMethod(env, localCls, "requestPermission", "(Landroid/app/Activity;ILjava/lang/String;)V");
+            this.mShowNotif = ShellHost.GetStaticMethod(env, localCls, "showNotification", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z");
+            this.mSendSms = ShellHost.GetStaticMethod(env, localCls, "sendSms", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z");
+            this.mComposeSms = ShellHost.GetStaticMethod(env, localCls, "composeSms", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z");
+            this.mOpenUrl = ShellHost.GetStaticMethod(env, localCls, "openUrl", "(Landroid/app/Activity;Ljava/lang/String;)Z");
+            this.mOpenSettings = ShellHost.GetStaticMethod(env, localCls, "openAppSettings", "(Landroid/app/Activity;)Z");
+
+            nint regBuf = NativeMemory.Alloc(24);
+            nint nCb = Marshal.StringToHGlobalUtf8("zanPermissionResult");
+            nint sCb = Marshal.StringToHGlobalUtf8("(II)V");
+            if (regBuf != (nint)0) {
+                Marshal.WriteIntPtr(regBuf, 0, nCb);
+                Marshal.WriteIntPtr(regBuf, 8, sCb);
+                Marshal.WriteIntPtr(regBuf, 16, (nint)ShellHost.OnJniPermissionResult);
+                NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 215), env, localCls, regBuf, 1);
+                ShellHost.JniClearEx(env);
+                NativeMemory.Free(regBuf);
+            }
+            Marshal.FreeHGlobal(nCb);
+            Marshal.FreeHGlobal(sCb);
+
+            this.sysClass = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 21), env, localCls);
+            return this.sysClass != (nint)0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private static nint GetMethod(nint env, nint cls, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 33), env, cls, pN, pS);
+        Marshal.FreeHGlobal(pN);
+        Marshal.FreeHGlobal(pS);
+        ShellHost.JniClearEx(env);
+        return mid;
+    }
+
+    private static nint GetStaticMethod(nint env, nint cls, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 113), env, cls, pN, pS);
+        Marshal.FreeHGlobal(pN);
+        Marshal.FreeHGlobal(pS);
+        ShellHost.JniClearEx(env);
+        return mid;
+    }
+
+    private static nint NewJString(nint env, string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        nint j = NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 167), env, p);
+        Marshal.FreeHGlobal(p);
+        ShellHost.JniClearEx(env);
+        return j;
+    }
+
+    public static string MapPermission(int permCode) {
+        if (permCode == 1) { return "android.permission.POST_NOTIFICATIONS"; }
+        if (permCode == 2 || permCode == 3) { return "android.permission.BLUETOOTH_SCAN"; }
+        if (permCode == 4) { return "android.permission.BLUETOOTH_CONNECT"; }
+        if (permCode == 5) { return "android.permission.SEND_SMS"; }
+        if (permCode == 6) { return "android.permission.READ_SMS"; }
+        if (permCode == 7) { return "android.permission.ACCESS_FINE_LOCATION"; }
+        if (permCode == 8) { return "android.permission.ACCESS_BACKGROUND_LOCATION"; }
+        if (permCode == 9) { return "android.permission.CAMERA"; }
+        if (permCode == 10) { return "android.permission.RECORD_AUDIO"; }
+        if (permCode == 11) { return "android.permission.READ_MEDIA_IMAGES"; }
+        if (permCode == 12) { return "android.permission.READ_EXTERNAL_STORAGE"; }
+        if (permCode == 13) { return "android.permission.READ_CONTACTS"; }
+        if (permCode == 14) { return "android.permission.READ_CALENDAR"; }
+        if (permCode == 15) { return "android.permission.USE_BIOMETRIC"; }
+        return "";
+    }
+
+    public int CheckPermission(int permCode) {
+        string perm = ShellHost.MapPermission(permCode);
+        if (perm.Length == 0 || !this.EnsureBridge() || this.mCheckPerm == (nint)0) { return 0; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return 0; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) { return 0; }
+        try {
+            nint jPerm = ShellHost.NewJString(env, perm);
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteIntPtr(this.jniScratch, 40, jPerm);
+            int res = NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 131), env, this.sysClass, this.mCheckPerm, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+            return res;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    public void RequestPermission(int permCode, Action<int>? onResult) {
+        string perm = ShellHost.MapPermission(permCode);
+        if (perm.Length == 0 || !this.EnsureBridge() || this.mReqPerm == (nint)0) {
+            if (onResult != null) { onResult(4); }
+            return;
+        }
+        int reqId = 0;
+        lock (ShellHost.PermLock) {
+            reqId = ShellHost.NextReqId;
+            ShellHost.NextReqId = ShellHost.NextReqId + 1;
+            if (onResult != null) { ShellHost.PendingPerms[reqId] = onResult; }
+        }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) {
+            ShellHost.OnJniPermissionResult((nint)0, (nint)0, reqId, 2);
+            return;
+        }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) {
+            ShellHost.OnJniPermissionResult((nint)0, (nint)0, reqId, 2);
+            return;
+        }
+        try {
+            nint jPerm = ShellHost.NewJString(env, perm);
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteInt32(this.jniScratch, 40, reqId);
+            Marshal.WriteInt32(this.jniScratch, 44, 0);
+            Marshal.WriteIntPtr(this.jniScratch, 48, jPerm);
+            NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 143), env, this.sysClass, this.mReqPerm, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    public override void ShowNotification(nint ownerHwnd, string title, string body) {
+        if (!this.EnsureBridge() || this.mShowNotif == (nint)0) { return; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) { return; }
+        try {
+            nint jTitle = ShellHost.NewJString(env, title);
+            nint jBody = ShellHost.NewJString(env, body);
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteIntPtr(this.jniScratch, 40, jTitle);
+            Marshal.WriteIntPtr(this.jniScratch, 48, jBody);
+            NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 119), env, this.sysClass, this.mShowNotif, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    public bool SendSms(string phone, string message) {
+        return this.CallBoolStr2(this.mSendSms, phone, message);
+    }
+
+    public bool ComposeSms(string phone, string message) {
+        return this.CallBoolStr2(this.mComposeSms, phone, message);
+    }
+
+    public override bool OpenUrl(string url) {
+        if (url == null || url.Length == 0 || !this.EnsureBridge() || this.mOpenUrl == (nint)0) { return false; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) { return false; }
+        try {
+            nint jUrl = ShellHost.NewJString(env, url);
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteIntPtr(this.jniScratch, 40, jUrl);
+            int ok = NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 119), env, this.sysClass, this.mOpenUrl, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+            return ok != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    public bool OpenAppSettings() {
+        if (!this.EnsureBridge() || this.mOpenSettings == (nint)0) { return false; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) { return false; }
+        try {
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            int ok = NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 119), env, this.sysClass, this.mOpenSettings, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+            return ok != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private bool CallBoolStr2(nint mid, string a, string b) {
+        if (!this.EnsureBridge() || mid == (nint)0) { return false; }
+        nint env = this.GetJniEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 19), env, 16) != 0) { return false; }
+        try {
+            nint jA = ShellHost.NewJString(env, a);
+            nint jB = ShellHost.NewJString(env, b);
+            Marshal.WriteIntPtr(this.jniScratch, 32, this.activityObj);
+            Marshal.WriteIntPtr(this.jniScratch, 40, jA);
+            Marshal.WriteIntPtr(this.jniScratch, 48, jB);
+            int ok = NativeMemory.InvokeWithCC<int>("c", ShellHost.JniFn(env, 119), env, this.sysClass, mid, this.jniScratch + (nint)32);
+            ShellHost.JniClearEx(env);
+            return ok != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", ShellHost.JniFn(env, 20), env, (nint)0);
+        }
+    }
+}

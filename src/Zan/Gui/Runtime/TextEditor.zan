@@ -10,6 +10,14 @@ namespace Zan.Gui.Runtime;
 
 // 文本输入、光标选区、剪贴板、撤销、Tab 焦点切换与 IME 预编辑处理器。
 internal static class TextEditor {
+    internal static int ResolveKeyboardType(Node? node) {
+        if (node == null) { return SoftKeyboardType.Default; }
+        if (node.KeyboardType > 0) { return node.KeyboardType; }
+        if (node.Kind == NodeKind.InputOtp) { return SoftKeyboardType.Number; }
+        if (node.Kind == NodeKind.Password) { return SoftKeyboardType.Password; }
+        return SoftKeyboardType.Default;
+    }
+
     internal static void ApplyFocusTransition(Window w, int nextSlot) {
         if (w.FocusedSlot == nextSlot) { return; }
         if (w.FocusedSlot >= Layer.SlotBase) {
@@ -48,6 +56,25 @@ internal static class TextEditor {
                 try { ncw.OnFocus(); }
                 catch (Exception ex) { w.NotifyError(ex); }
             }
+        }
+        if (PlatformHost.IsMobile()) {
+            bool wantIme = false;
+            int kbType = SoftKeyboardType.Default;
+            if (nextSlot >= Layer.SlotBase) {
+                int nid = (nextSlot - Layer.SlotBase) / 4;
+                LayerEntry? nle = w.FindLayerById(nid);
+                if (nle != null && nle.Kind == LayerKind.Prompt && (nextSlot - Layer.SlotBase) % 4 == 3) {
+                    wantIme = true;
+                }
+            } else if (next != null && !next.Disabled && !next.ReadOnly) {
+                NodeKind nk = next.Kind;
+                wantIme = nk == NodeKind.Input || nk == NodeKind.Password || nk == NodeKind.Textarea
+                    || nk == NodeKind.InputOtp || nk == NodeKind.AutoComplete || nk == NodeKind.TagInput
+                    || (nk == NodeKind.Select && next.Filterable && next.Expanded)
+                    || (nk == NodeKind.CommandPalette && next.Expanded);
+                if (wantIme) { kbType = TextEditor.ResolveKeyboardType(next); }
+            }
+            PlatformHost.SetSoftKeyboard(wantIme, kbType);
         }
     }
 
@@ -188,6 +215,18 @@ internal static class TextEditor {
         for (int i = 0; i < ch.Count; i = i + 1) {
             TextEditor.CollectSubtreeFocusables(ch[i], dst);
         }
+    }
+
+    internal static int FindFirstFocusable(Node? root) {
+        if (root == null || !root.Visible) { return -1; }
+        if (root.SlotId >= 0 && TextEditor.IsKeyboardFocusable(root)) { return root.SlotId; }
+        List<Node>? ch = root.RawChildren;
+        if (ch == null) { return -1; }
+        for (int i = 0; i < ch.Count; i = i + 1) {
+            int found = TextEditor.FindFirstFocusable(ch[i]);
+            if (found >= 0) { return found; }
+        }
+        return -1;
     }
 
     internal static void FocusNextInput(Window w, bool reverse) {
@@ -863,7 +902,10 @@ internal static class TextEditor {
             return;
         }
         Node? node = w.ResolveSlot(w.FocusedSlot);
-        if (node == null || node.Disabled) { return; }
+        if (node == null || node.Disabled) {
+            if (keyCode == NativeEvent.KeyEsc) { w.HandleBackPressed(); }
+            return;
+        }
         if (node.Kind == NodeKind.Custom) {
             CustomWidget? cw = node.Widget;
             if (cw != null) {

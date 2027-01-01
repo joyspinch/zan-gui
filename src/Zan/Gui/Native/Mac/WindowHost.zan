@@ -48,6 +48,8 @@ public class WindowHost : IWindowHost {
     private List<NativeEvent> events = new List<NativeEvent>();
     private nint primaryWin;
     private nint openDelegate;
+    private nint lastMouseEvent;
+    private nint dragSource;
     private List<string> pendingDocuments = new List<string>();
     private bool lastDarkKnown;
     private bool lastDarkMode;
@@ -369,6 +371,14 @@ public class WindowHost : IWindowHost {
         if (this.imeView != (nint)0) {
             this.Send0(this.imeView, "release");
             this.imeView = (nint)0;
+        }
+        if (this.lastMouseEvent != (nint)0) {
+            this.Send0(this.lastMouseEvent, "release");
+            this.lastMouseEvent = (nint)0;
+        }
+        if (this.dragSource != (nint)0) {
+            this.Send0(this.dragSource, "release");
+            this.dragSource = (nint)0;
         }
         if (this.scratchBuf != (nint)0) {
             NativeMemory.Free(this.scratchBuf);
@@ -726,6 +736,10 @@ public class WindowHost : IWindowHost {
     }
 
     private void HandleMacMouseEvent(nint ev, long evType, nint win, WinRecord rec) {
+        if (evType == 1L || evType == 6L) {
+            if (this.lastMouseEvent != (nint)0) { this.Send0(this.lastMouseEvent, "release"); }
+            this.lastMouseEvent = this.Send0(ev, "retain");
+        }
         double lx = 0.0; double ly = 0.0;
         if (!this.ReadPoint(ev, "locationInWindow", out lx, out ly)) { return; }
         double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
@@ -1229,5 +1243,85 @@ public class WindowHost : IWindowHost {
         double nx = wx + (double)dxPx / s;
         double ny = wy - (double)dyPx / s;
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, hwnd, this.Sel("setFrameOrigin:"), nx, ny);
+    }
+
+    private static long OnDraggingSourceMask(nint self, nint cmd, nint session, long context) {
+        return 1L; // NSDragOperationCopy
+    }
+
+    private void EnsureDragSource() {
+        if (this.dragSource != (nint)0 || this.fnGetClass == (nint)0 || this.fnMsgSend == (nint)0) { return; }
+        nint cls = this.Cls("ZanDragSource");
+        if (cls == (nint)0 && this.fnObjcAllocClass != (nint)0 && this.fnClassAddMethod != (nint)0 && this.fnObjcRegClass != (nint)0) {
+            nint nsObj = this.Cls("NSObject");
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanDragSource");
+            try {
+                if (nsObj != (nint)0 && clsName != (nint)0) {
+                    cls = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcAllocClass, nsObj, clsName, 0L);
+                    if (cls != (nint)0) {
+                        this.AddObjcMethod(cls, "draggingSession:sourceOperationMaskForDraggingContext:", (nint)WindowHost.OnDraggingSourceMask, "Q@:@q");
+                        if (this.fnObjcGetProtocol != (nint)0 && this.fnClassAddProtocol != (nint)0) {
+                            nint pName = Marshal.StringToHGlobalUtf8("NSDraggingSource");
+                            if (pName != (nint)0) {
+                                nint proto = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcGetProtocol, pName);
+                                if (proto != (nint)0) {
+                                    NativeMemory.InvokeWithCC<int>("c", this.fnClassAddProtocol, cls, proto);
+                                }
+                                Marshal.FreeHGlobal(pName);
+                            }
+                        }
+                        NativeMemory.InvokeWithCC<int>("c", this.fnObjcRegClass, cls);
+                    }
+                }
+            } finally {
+                if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+            }
+        }
+        if (cls != (nint)0) {
+            this.dragSource = this.Send0(this.Send0(cls, "alloc"), "init");
+        }
+    }
+
+    // 发起 macOS AppKit 原生文件拖出（NSDraggingSession -> Finder / 桌面 / 其他应用）。
+    internal bool StartMacFileDrag(nint hwnd, string[] paths) {
+        if (!this.ready || this.fnMsgSend == (nint)0 || paths == null || paths.Length == 0) { return false; }
+        nint targetWin = hwnd != (nint)0 ? hwnd : this.primaryWin;
+        WinRecord? rec = this.FindWin(targetWin);
+        if (rec == null || rec.ContentView == (nint)0 || this.lastMouseEvent == (nint)0) { return false; }
+        nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
+        try {
+            this.EnsureDragSource();
+            if (this.dragSource == (nint)0) { return false; }
+            nint items = this.Send0(this.Cls("NSMutableArray"), "array");
+            nint ws = this.Send0(this.Cls("NSWorkspace"), "sharedWorkspace");
+            nint dragItemCls = this.Cls("NSDraggingItem");
+            nint urlCls = this.Cls("NSURL");
+            if (items == (nint)0 || dragItemCls == (nint)0 || urlCls == (nint)0) { return false; }
+            double lx = 40.0; double ly = 40.0;
+            this.ReadPoint(this.lastMouseEvent, "locationInWindow", out lx, out ly);
+            for (int i = 0; i < paths.Length; i = i + 1) {
+                string p = paths[i];
+                if (p == null || p == "") { continue; }
+                nint nsPath = this.NsStr(p);
+                nint url = this.Send1(urlCls, "fileURLWithPath:", nsPath);
+                if (url == (nint)0) { continue; }
+                nint item = this.Send1(this.Send0(dragItemCls, "alloc"), "initWithPasteboardWriter:", url);
+                if (item != (nint)0) {
+                    nint icon = ws != (nint)0 ? this.Send1(ws, "iconForFile:", nsPath) : (nint)0;
+                    double fx = lx - 16.0 + (double)(i % 6) * 6.0;
+                    double fy = ly - 16.0 - (double)(i % 6) * 6.0;
+                    NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, item, this.Sel("setDraggingFrame:contents:"), NsRect.Of(fx, fy, 32.0, 32.0), icon);
+                    this.Send1(items, "addObject:", item);
+                    this.Send0(item, "release");
+                }
+            }
+            long cnt = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, items, this.Sel("count"));
+            if (cnt <= 0L) { return false; }
+            nint session = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, rec.ContentView,
+                this.Sel("beginDraggingSessionWithItems:event:source:"), items, this.lastMouseEvent, this.dragSource);
+            return session != (nint)0;
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", this.fnPoolPop, pool);
+        }
     }
 }

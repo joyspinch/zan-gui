@@ -11,6 +11,8 @@ using Zan.Gui.Native.Ohos;
 using Zan.Gui.Native.Ios;
 #elif LINUX
 using Zan.Gui.Native.Linux;
+#elif WASM32
+using Zan.Gui.Native.Wasm;
 #endif
 
 namespace Zan.Gui.Native;
@@ -18,18 +20,20 @@ namespace Zan.Gui.Native;
 // 全包唯一一处平台条件编译入口（支持 Mac / Win / Linux / Android / OHOS / iOS 六端 + Mock 无头测试）；
 // 各平台实现目录内部零 #if。
 public static class PlatformHost {
-#if LINUX
+#if LINUX && !ANDROID && !OHOS
     private static IWindowHost active = WaylandHost.ShouldPreferWayland() ? (IWindowHost)new WaylandHost() : (IWindowHost)new WindowHost();
 #else
     private static IWindowHost active = new WindowHost();
 #endif
-#if MACOS || WINDOWS || LINUX
+#if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS) || ANDROID || IOS || OHOS
     private static IShellHost shell = new ShellHost();
 #else
     private static IShellHost shell = new DefaultShellHost();
 #endif
     public static Action? OnModalTick;
     public static Action<nint, int, int>? OnLiveResize;
+    public static Func<int>? OnHostStep;
+    public static Action? OnHostShutdown;
     public static int ImeCaretX;
     public static int ImeCaretY;
     public static int ImeCaretH;
@@ -46,10 +50,123 @@ public static class PlatformHost {
     public static bool IsWindows() { return false; }
 #endif
 
-#if LINUX
+#if LINUX && !ANDROID && !OHOS
     public static bool IsLinux() { return true; }
 #else
     public static bool IsLinux() { return false; }
+#endif
+
+#if ANDROID || IOS || OHOS
+    public static bool IsMobile() { return true; }
+    public static void SetSoftKeyboard(bool show) {
+        PlatformHost.SetSoftKeyboard(show, SoftKeyboardType.Default);
+    }
+    public static void SetSoftKeyboard(bool show, int keyboardType) {
+        WindowHost? cur = WindowHost.Current;
+        if (cur != null) { cur.ShowSoftKeyboard(show, keyboardType); }
+    }
+    public static void GetSafeAreaInsets(nint hwnd, out int topPx, out int bottomPx, out int leftPx, out int rightPx) {
+        WindowHost? cur = WindowHost.Current;
+        if (cur != null) {
+            cur.GetSafeAreaInsets(out topPx, out bottomPx, out leftPx, out rightPx);
+            return;
+        }
+        topPx = 0; bottomPx = 0; leftPx = 0; rightPx = 0;
+    }
+    public static int GetKeyboardInsetPx(nint hwnd) {
+        WindowHost? cur = WindowHost.Current;
+        return cur != null ? cur.KeyboardInsetPx : 0;
+    }
+    public static void GetFoldState(nint hwnd, out int posture, out int hingeX, out int hingeY, out int hingeW, out int hingeH, out bool separating, out bool horizontal) {
+        WindowHost? cur = WindowHost.Current;
+        if (cur != null) {
+            cur.GetFoldState(out posture, out hingeX, out hingeY, out hingeW, out hingeH, out separating, out horizontal);
+            return;
+        }
+        posture = 0; hingeX = 0; hingeY = 0; hingeW = 0; hingeH = 0; separating = false; horizontal = false;
+    }
+    public static int CheckPermission(int permCode) {
+        if (PlatformHost.shell is ShellHost) {
+            return ((ShellHost)PlatformHost.shell).CheckPermission(permCode);
+        }
+        return 0;
+    }
+    public static void RequestPermission(int permCode, Action<int>? onResult) {
+        if (PlatformHost.shell is ShellHost) {
+            ((ShellHost)PlatformHost.shell).RequestPermission(permCode, onResult);
+            return;
+        }
+        if (onResult != null) { onResult(4); }
+    }
+    public static bool SendSms(string phone, string message) {
+        if (PlatformHost.shell is ShellHost) {
+            return ((ShellHost)PlatformHost.shell).SendSms(phone, message);
+        }
+        return false;
+    }
+    public static bool ComposeSms(string phone, string message) {
+        if (PlatformHost.shell is ShellHost) {
+            return ((ShellHost)PlatformHost.shell).ComposeSms(phone, message);
+        }
+        return false;
+    }
+    public static bool OpenAppSettings() {
+        if (PlatformHost.shell is ShellHost) {
+            return ((ShellHost)PlatformHost.shell).OpenAppSettings();
+        }
+        return false;
+    }
+#else
+    public static bool IsMobile() { return false; }
+    public static void SetSoftKeyboard(bool show) { }
+    public static void SetSoftKeyboard(bool show, int keyboardType) { }
+    public static void GetSafeAreaInsets(nint hwnd, out int topPx, out int bottomPx, out int leftPx, out int rightPx) {
+        topPx = 0; bottomPx = 0; leftPx = 0; rightPx = 0;
+    }
+    public static int GetKeyboardInsetPx(nint hwnd) { return 0; }
+    public static void GetFoldState(nint hwnd, out int posture, out int hingeX, out int hingeY, out int hingeW, out int hingeH, out bool separating, out bool horizontal) {
+        posture = 0; hingeX = 0; hingeY = 0; hingeW = 0; hingeH = 0; separating = false; horizontal = false;
+    }
+    public static int CheckPermission(int permCode) {
+        if (permCode == 5 || permCode == 6) { return 4; }
+        return 1;
+    }
+    public static void RequestPermission(int permCode, Action<int>? onResult) {
+        if (onResult != null) { onResult(PlatformHost.CheckPermission(permCode)); }
+    }
+    public static bool SendSms(string phone, string message) { return false; }
+    public static bool ComposeSms(string phone, string message) { return false; }
+    public static bool OpenAppSettings() { return false; }
+#endif
+
+#if WASM32
+    public static bool IsWeb() { return true; }
+    public static bool IsSingleThreaded() { return true; }
+    public static bool PreferHostVectorBackend() { return true; }
+    public static bool IsHostDriven() {
+        if (PlatformHost.active is WindowHost) {
+            return ((WindowHost)PlatformHost.active).IsHostDriven();
+        }
+        return false;
+    }
+
+    public static void YieldToHost() {
+        if (PlatformHost.active is WindowHost) {
+            ((WindowHost)PlatformHost.active).YieldToHost();
+        }
+    }
+    public static void SendDrawBatch(int widthPx, int heightPx, int cmdCount, nint dataPtr, int byteLen) {
+        if (PlatformHost.active is WindowHost) {
+            ((WindowHost)PlatformHost.active).SendDrawBatch(widthPx, heightPx, cmdCount, dataPtr, byteLen);
+        }
+    }
+#else
+    public static bool IsWeb() { return false; }
+    public static bool IsSingleThreaded() { return false; }
+    public static bool PreferHostVectorBackend() { return false; }
+    public static bool IsHostDriven() { return false; }
+    public static void YieldToHost() { }
+    public static void SendDrawBatch(int widthPx, int heightPx, int cmdCount, nint dataPtr, int byteLen) { }
 #endif
 
     public static void Use(IWindowHost host) {
@@ -146,11 +263,19 @@ public static class PlatformHost {
     public static void SetClipboardImage(byte[] rgba, int w, int h) { PlatformHost.shell.SetClipboardImage(rgba, w, h); }
     public static string[] GetClipboardFiles() { return PlatformHost.shell.GetClipboardFiles(); }
     public static void SetClipboardFiles(string[] paths) { PlatformHost.shell.SetClipboardFiles(paths); }
+    public static bool StartFileDrag(nint hwnd, string[] paths) { return PlatformHost.shell.StartFileDrag(hwnd, paths); }
     public static bool PrintSurface(nint hwnd, Surface surface, string jobName) {
         return PlatformHost.shell.PrintSurface(hwnd, surface, jobName);
     }
 
+#if ANDROID || IOS || OHOS
+    public static bool IsSystemDarkMode() {
+        WindowHost? cur = WindowHost.Current;
+        return cur != null ? cur.IsSystemDarkMode() : false;
+    }
+#else
     public static bool IsSystemDarkMode() { return PlatformHost.shell.IsSystemDarkMode(); }
+#endif
     public static void SetWindowAppearance(nint hwnd, bool dark) { PlatformHost.shell.SetWindowAppearance(hwnd, dark); }
     public static bool OpenUrl(string url) { return PlatformHost.shell.OpenUrl(url); }
     public static bool SetAutoStart(string appName, string execPath, bool enabled) { return PlatformHost.shell.SetAutoStart(appName, execPath, enabled); }

@@ -1,0 +1,108 @@
+#if WASM32
+using System;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Wasm;
+
+// WASM 轻量文字度量器（零 FreeType 依赖）：
+// 浏览器端通过 HTML DOM + 系统字体（PingFang SC / 微软雅黑 / system-ui）原生渲染文字，
+// WASM 侧仅需快速准确的 UTF-8 码点宽度估算用于布局与光标命中，彻底免除字体文件下载与 FreeType 静态库体积。
+public class TextRasterizer {
+    private static int DecodeUtf8(string text, int idx, out uint cp) {
+        int b0 = ((int)text[idx]) & 255;
+        if (b0 < 128) {
+            cp = (uint)b0;
+            return 1;
+        }
+        int len = text.Length;
+        if ((b0 & 224) == 192 && idx + 1 < len) {
+            int b1 = ((int)text[idx + 1]) & 255;
+            if ((b1 & 192) == 128) {
+                cp = (uint)(((b0 & 31) << 6) | (b1 & 63));
+                return 2;
+            }
+        }
+        if ((b0 & 240) == 224 && idx + 2 < len) {
+            int b1 = ((int)text[idx + 1]) & 255;
+            int b2 = ((int)text[idx + 2]) & 255;
+            if ((b1 & 192) == 128 && (b2 & 192) == 128) {
+                cp = (uint)(((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63));
+                return 3;
+            }
+        }
+        if ((b0 & 248) == 240 && idx + 3 < len) {
+            int b1 = ((int)text[idx + 1]) & 255;
+            int b2 = ((int)text[idx + 2]) & 255;
+            int b3 = ((int)text[idx + 3]) & 255;
+            if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
+                cp = (uint)(((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63));
+                return 4;
+            }
+        }
+        cp = (uint)b0;
+        return 1;
+    }
+
+    private static int CharAdvanceMilli(uint cp) {
+        if (cp == 32U) { return 300; }
+        if (cp < 128U) {
+            if (cp == 105U || cp == 108U || cp == 73U || cp == 106U || cp == 116U || cp == 102U
+                || cp == 114U || cp == 46U || cp == 44U || cp == 58U || cp == 59U || cp == 33U
+                || cp == 124U || cp == 39U || cp == 40U || cp == 41U || cp == 91U || cp == 93U) {
+                return 340;
+            }
+            if (cp == 109U || cp == 119U || cp == 77U || cp == 87U || cp == 64U || cp == 37U) {
+                return 840;
+            }
+            if (cp >= 48U && cp <= 57U) { return 570; }
+            if (cp >= 65U && cp <= 90U) { return 670; }
+            if (cp >= 97U && cp <= 122U) { return 540; }
+            return 520;
+        }
+        if (cp == 183U || cp == 176U || cp == 215U) { return 420; }
+        // CJK / 全角字符
+        if ((cp >= 0x2E80U && cp <= 0x9FFFU) || (cp >= 0xF900U && cp <= 0xFAFFU)
+            || (cp >= 0xFF00U && cp <= 0xFF60U) || (cp >= 0x3000U && cp <= 0x30FFU)
+            || (cp >= 0xAC00U && cp <= 0xD7AFU)) {
+            return 1000;
+        }
+        return 600;
+    }
+
+    public int MeasureWidth(string text, int fontSize, bool bold) {
+        if (text == null || text == "" || fontSize <= 0) { return 0; }
+        long sumMilli = 0L;
+        int i = 0;
+        while (i < text.Length) {
+            uint cp = 0U;
+            i = i + TextRasterizer.DecodeUtf8(text, i, out cp);
+            sumMilli = sumMilli + (long)TextRasterizer.CharAdvanceMilli(cp);
+        }
+        if (bold) { sumMilli = sumMilli * 105L / 100L; }
+        return (int)((sumMilli * (long)fontSize + 500L) / 1000L);
+    }
+
+    // 仅在显式调用离屏软件 Surface 绘制时触发的轻量占位（浏览器正常路径由 HTML DOM 渲染原生系统字体）
+    public void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
+        if (surface.PixelsPtr() == (nint)0 || text == null || text == "" || fontSize <= 0) { return; }
+        int totalW = centered ? this.MeasureWidth(text, fontSize, bold) : 0;
+        int penX = centered ? (x + (maxW - totalW) / 2) : x;
+        int glyphH = fontSize * 7 / 10;
+        if (glyphH < 4) { glyphH = 4; }
+        int topY = y + (maxH - glyphH) / 2;
+        int i = 0;
+        while (i < text.Length) {
+            uint cp = 0U;
+            i = i + TextRasterizer.DecodeUtf8(text, i, out cp);
+            int adv = (TextRasterizer.CharAdvanceMilli(cp) * fontSize + 500) / 1000;
+            if (adv < 2) { adv = 2; }
+            if (cp != 32U) {
+                int bw = adv > 2 ? adv - 1 : adv;
+                surface.FillRect(penX, topY, bw, glyphH, argb);
+            }
+            penX = penX + adv;
+            if (penX >= x + maxW) { break; }
+        }
+    }
+}
+#endif

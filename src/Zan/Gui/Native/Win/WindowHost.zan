@@ -34,6 +34,7 @@ public class WindowHost : IWindowHost {
     private nint fnSetCapture;
     private nint fnReleaseCapture;
     private nint fnSystemParametersInfoW;
+    private nint fnGetMonitorInfoW;
     private nint fnGetSystemMetrics;
     private nint fnSetWindowPos;
     private nint fnBeginPaint;
@@ -88,6 +89,8 @@ public class WindowHost : IWindowHost {
 
     private nint msgBuf;
     private nint rectBuf;
+    private nint clientRectBuf;
+    private nint monitorInfoBuf;
     private nint dibHeader;
     private nint bitsOutBuf;
     private nint charBuf;
@@ -111,6 +114,7 @@ public class WindowHost : IWindowHost {
     private nint primaryHwnd;
     private string clipFallback = "";
     private bool inSizeMove;
+    private bool inLiveResize;
     private bool dwmVsyncBroken;
     private int dwmFastCount;
     private long desiredCursorIdc = 32512L;
@@ -154,6 +158,7 @@ public class WindowHost : IWindowHost {
         this.fnSetCapture = Interop.Symbol(user32, "SetCapture");
         this.fnReleaseCapture = Interop.Symbol(user32, "ReleaseCapture");
         this.fnSystemParametersInfoW = Interop.Symbol(user32, "SystemParametersInfoW");
+        this.fnGetMonitorInfoW = Interop.Symbol(user32, "GetMonitorInfoW");
         this.fnGetSystemMetrics = Interop.Symbol(user32, "GetSystemMetrics");
         this.fnSetWindowPos = Interop.Symbol(user32, "SetWindowPos");
         this.fnBeginPaint = Interop.Symbol(user32, "BeginPaint");
@@ -237,6 +242,8 @@ public class WindowHost : IWindowHost {
         }
         this.msgBuf = NativeMemory.Alloc(48);
         this.rectBuf = NativeMemory.Alloc(16);
+        this.clientRectBuf = NativeMemory.Alloc(16);
+        this.monitorInfoBuf = NativeMemory.Alloc(40);
         this.dibHeader = NativeMemory.Alloc(40);
         this.bitsOutBuf = NativeMemory.Alloc(8);
         this.charBuf = NativeMemory.Alloc(8);
@@ -274,6 +281,8 @@ public class WindowHost : IWindowHost {
         }
         if (this.msgBuf != (nint)0) { NativeMemory.Free(this.msgBuf); this.msgBuf = (nint)0; }
         if (this.rectBuf != (nint)0) { NativeMemory.Free(this.rectBuf); this.rectBuf = (nint)0; }
+        if (this.clientRectBuf != (nint)0) { NativeMemory.Free(this.clientRectBuf); this.clientRectBuf = (nint)0; }
+        if (this.monitorInfoBuf != (nint)0) { NativeMemory.Free(this.monitorInfoBuf); this.monitorInfoBuf = (nint)0; }
         if (this.dibHeader != (nint)0) { NativeMemory.Free(this.dibHeader); this.dibHeader = (nint)0; }
         if (this.bitsOutBuf != (nint)0) { NativeMemory.Free(this.bitsOutBuf); this.bitsOutBuf = (nint)0; }
         if (this.charBuf != (nint)0) { NativeMemory.Free(this.charBuf); this.charBuf = (nint)0; }
@@ -460,6 +469,34 @@ public class WindowHost : IWindowHost {
         return (nint)1;
     }
 
+    private bool TryGetWorkArea(nint hwnd, out int workL, out int workT, out int workR, out int workB) {
+        workL = 0; workT = 0; workR = 0; workB = 0;
+        if (hwnd != (nint)0 && this.dpi.monitorFromWindow != (nint)0 && this.fnGetMonitorInfoW != (nint)0 && this.monitorInfoBuf != (nint)0) {
+            nint hMon = NativeMemory.InvokeWithCC<nint>("c", this.dpi.monitorFromWindow, hwnd, 2);
+            if (hMon != (nint)0) {
+                NativeMemory.Fill(this.monitorInfoBuf, 0, 40);
+                Marshal.WriteInt32(this.monitorInfoBuf, 0, 40);
+                if (NativeMemory.InvokeWithCC<int>("c", this.fnGetMonitorInfoW, hMon, this.monitorInfoBuf) != 0) {
+                    workL = Marshal.ReadInt32(this.monitorInfoBuf, 20);
+                    workT = Marshal.ReadInt32(this.monitorInfoBuf, 24);
+                    workR = Marshal.ReadInt32(this.monitorInfoBuf, 28);
+                    workB = Marshal.ReadInt32(this.monitorInfoBuf, 32);
+                    if (workR > workL && workB > workT) { return true; }
+                }
+            }
+        }
+        if (this.fnSystemParametersInfoW != (nint)0 && this.rectBuf != (nint)0) {
+            if (NativeMemory.InvokeWithCC<int>("c", this.fnSystemParametersInfoW, 0x0030, 0, this.rectBuf, 0) != 0) {
+                workL = Marshal.ReadInt32(this.rectBuf, 0);
+                workT = Marshal.ReadInt32(this.rectBuf, 4);
+                workR = Marshal.ReadInt32(this.rectBuf, 8);
+                workB = Marshal.ReadInt32(this.rectBuf, 12);
+                if (workR > workL && workB > workT) { return true; }
+            }
+        }
+        return false;
+    }
+
     private void HandleWmGetMinMaxInfo(nint hwnd, nint lp) {
         int sc = this.ScaleOf(hwnd);
         int minW = 480; int minH = 360; int maxW = 0; int maxH = 0;
@@ -468,8 +505,17 @@ public class WindowHost : IWindowHost {
             if (minW <= 0) { minW = 160; }
             if (minH <= 0) { minH = 120; }
         }
-        Marshal.WriteInt32(lp, 24, DisplayMetrics.ToPixels(minW, sc));
-        Marshal.WriteInt32(lp, 28, DisplayMetrics.ToPixels(minH, sc));
+        int minWPx = DisplayMetrics.ToPixels(minW, sc);
+        int minHPx = DisplayMetrics.ToPixels(minH, sc);
+        int wl; int wt; int wr; int wb;
+        if (this.TryGetWorkArea(hwnd, out wl, out wt, out wr, out wb)) {
+            int workW = wr - wl;
+            int workH = wb - wt;
+            if (workW > 320 && minWPx > workW - 16) { minWPx = workW - 16; }
+            if (workH > 240 && minHPx > workH - 16) { minHPx = workH - 16; }
+        }
+        Marshal.WriteInt32(lp, 24, minWPx);
+        Marshal.WriteInt32(lp, 28, minHPx);
         if (maxW > 0) { Marshal.WriteInt32(lp, 32, DisplayMetrics.ToPixels(maxW, sc)); }
         if (maxH > 0) { Marshal.WriteInt32(lp, 36, DisplayMetrics.ToPixels(maxH, sc)); }
     }
@@ -488,30 +534,48 @@ public class WindowHost : IWindowHost {
             this.lastH[idx] = nh;
             this.lastScale[idx] = this.ScaleOf(hwnd);
             Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
-            if (liveResize != null) { liveResize(hwnd, nw, nh); }
-            else { this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, hwnd)); }
+            if (liveResize != null && !this.inLiveResize) {
+                this.inLiveResize = true;
+                try { liveResize(hwnd, nw, nh); }
+                finally { this.inLiveResize = false; }
+            } else {
+                this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, nw, nh, hwnd));
+            }
         }
     }
 
-    private void HandleWmDpiChanged(nint hwnd, nint lp) {
+    private void HandleWmDpiChanged(nint hwnd, nint wp, nint lp) {
         int rl = Marshal.ReadInt32(lp, 0);
         int rt = Marshal.ReadInt32(lp, 4);
         int nw = Marshal.ReadInt32(lp, 8) - rl;
         int nh = Marshal.ReadInt32(lp, 12) - rt;
+        int newDpi = (int)((long)wp & 0xFFFFL);
+        int newScale = (newDpi >= 96 && newDpi <= 480) ? (newDpi * 100 + 48) / 96 : this.ScaleOf(hwnd);
         if (nw > 0 && nh > 0 && this.fnSetWindowPos != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, rl, rt, nw, nh, 0x0214);
+            bool prevLive = this.inLiveResize;
+            this.inLiveResize = true;
+            try {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSetWindowPos, hwnd, (nint)0, rl, rt, nw, nh, 0x0214);
+            } finally {
+                this.inLiveResize = prevLive;
+            }
             int cw = this.ClientWidthPx(hwnd);
             int ch = this.ClientHeightPx(hwnd);
             int idx = this.FindWindowIndex(hwnd);
             if (idx >= 0) {
                 if (cw > 0) { this.lastW[idx] = cw; }
                 if (ch > 0) { this.lastH[idx] = ch; }
-                this.lastScale[idx] = this.ScaleOf(hwnd);
+                this.lastScale[idx] = newScale;
             }
             if (cw > 0 && ch > 0) {
                 Action<nint, int, int>? liveResize = PlatformHost.OnLiveResize;
-                if (liveResize != null) { liveResize(hwnd, cw, ch); }
-                else { this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, cw, ch, hwnd)); }
+                if (liveResize != null && !this.inLiveResize) {
+                    this.inLiveResize = true;
+                    try { liveResize(hwnd, cw, ch); }
+                    finally { this.inLiveResize = false; }
+                } else {
+                    this.pendingEvents.Add(NativeEvent.Of(NativeEvent.KindResize, cw, ch, hwnd));
+                }
             }
         }
     }
@@ -579,7 +643,7 @@ public class WindowHost : IWindowHost {
             return (nint)0;
         }
         if (msg == 0x0005) { this.HandleWmSize(hwnd, wp, lp); return (nint)0; }
-        if (msg == 0x02E0 && lp != (nint)0) { this.HandleWmDpiChanged(hwnd, lp); return (nint)0; }
+        if (msg == 0x02E0 && lp != (nint)0) { this.HandleWmDpiChanged(hwnd, wp, lp); return (nint)0; }
         if (msg == 0x0020 && (int)((long)lp & 0xFFFFL) == 1) {
             this.ApplyNativeCursor(this.desiredCursorIdc);
             return (nint)1;
@@ -649,23 +713,18 @@ public class WindowHost : IWindowHost {
             int targetH = DisplayMetrics.ToPixels(heightPt, winScale);
             int posX = 120 + offsetX;
             int posY = 80 + offsetY;
-            if (this.fnSystemParametersInfoW != (nint)0 && this.rectBuf != (nint)0) {
-                if (NativeMemory.InvokeWithCC<int>("c", this.fnSystemParametersInfoW, 0x0030, 0, this.rectBuf, 0) != 0) {
-                    int workL = Marshal.ReadInt32(this.rectBuf, 0);
-                    int workT = Marshal.ReadInt32(this.rectBuf, 4);
-                    int workR = Marshal.ReadInt32(this.rectBuf, 8);
-                    int workB = Marshal.ReadInt32(this.rectBuf, 12);
-                    int workW = workR - workL;
-                    int workH = workB - workT;
-                    if (workW > 400 && targetW > workW - 24) { targetW = workW - 24; }
-                    if (workH > 320 && targetH > workH - 24) { targetH = workH - 24; }
-                    posX = workL + (workW - targetW) / 2 + offsetX;
-                    posY = workT + (workH - targetH) / 2 + offsetY;
-                    if (posX < workL + 8) { posX = workL + 8; }
-                    if (posY < workT + 8) { posY = workT + 8; }
-                    if (posX + targetW > workR - 8) { posX = workR - targetW - 8; }
-                    if (posY + targetH > workB - 8) { posY = workB - targetH - 8; }
-                }
+            int workL; int workT; int workR; int workB;
+            if (this.TryGetWorkArea(hwnd, out workL, out workT, out workR, out workB)) {
+                int workW = workR - workL;
+                int workH = workB - workT;
+                if (workW > 400 && targetW > workW - 24) { targetW = workW - 24; }
+                if (workH > 320 && targetH > workH - 24) { targetH = workH - 24; }
+                posX = workL + (workW - targetW) / 2 + offsetX;
+                posY = workT + (workH - targetH) / 2 + offsetY;
+                if (posX < workL + 8) { posX = workL + 8; }
+                if (posY < workT + 8) { posY = workT + 8; }
+                if (posX + targetW > workR - 8) { posX = workR - targetW - 8; }
+                if (posY + targetH > workB - 8) { posY = workB - targetH - 8; }
             }
             this.hwnds.Add(hwnd);
             this.lastSurfaces.Add(null);
@@ -743,15 +802,15 @@ public class WindowHost : IWindowHost {
     }
 
     public int ClientWidthPx(nint hwnd) {
-        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.rectBuf == (nint)0) { return 0; }
-        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.rectBuf) == 0) { return 0; }
-        return Marshal.ReadInt32(this.rectBuf, 8) - Marshal.ReadInt32(this.rectBuf, 0);
+        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.clientRectBuf == (nint)0) { return 0; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.clientRectBuf) == 0) { return 0; }
+        return Marshal.ReadInt32(this.clientRectBuf, 8) - Marshal.ReadInt32(this.clientRectBuf, 0);
     }
 
     public int ClientHeightPx(nint hwnd) {
-        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.rectBuf == (nint)0) { return 0; }
-        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.rectBuf) == 0) { return 0; }
-        return Marshal.ReadInt32(this.rectBuf, 12) - Marshal.ReadInt32(this.rectBuf, 4);
+        if (hwnd == (nint)0 || this.fnGetClientRect == (nint)0 || this.clientRectBuf == (nint)0) { return 0; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnGetClientRect, hwnd, this.clientRectBuf) == 0) { return 0; }
+        return Marshal.ReadInt32(this.clientRectBuf, 12) - Marshal.ReadInt32(this.clientRectBuf, 4);
     }
 
     public int ScaleOf(nint hwnd) {

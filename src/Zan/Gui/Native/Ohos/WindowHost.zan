@@ -13,6 +13,10 @@ public class WindowHost : IWindowHost {
     private nint fnGetBufferHandle;
     private nint fnMmap;
     private nint fnMunmap;
+    private nint fnCreateCutoutInfo;
+    private nint fnDestroyCutoutInfo;
+    private nint fnIsFoldable;
+    private nint fnGetFoldDisplayMode;
     private nint activeWindow;
     private int widthPx = 1260;
     private int heightPx = 2720;
@@ -26,8 +30,10 @@ public class WindowHost : IWindowHost {
     public bool Init() {
         if (this.ready) { return true; }
         this.ready = true;
+        WindowHost.Current = this;
         nint nw = Interop.Load("libnative_window.so");
         nint libc = Interop.Load("libc.so");
+        nint dm = Interop.Load("libnative_display_manager.so");
         if (nw != (nint)0) {
             this.fnRequestBuffer = Interop.Symbol(nw, "OH_NativeWindow_NativeWindowRequestBuffer");
             this.fnFlushBuffer = Interop.Symbol(nw, "OH_NativeWindow_NativeWindowFlushBuffer");
@@ -37,11 +43,18 @@ public class WindowHost : IWindowHost {
             this.fnMmap = Interop.Symbol(libc, "mmap");
             this.fnMunmap = Interop.Symbol(libc, "munmap");
         }
+        if (dm != (nint)0) {
+            this.fnCreateCutoutInfo = Interop.Symbol(dm, "OH_NativeDisplayManager_CreateDefaultDisplayCutoutInfo");
+            this.fnDestroyCutoutInfo = Interop.Symbol(dm, "OH_NativeDisplayManager_DestroyDefaultDisplayCutoutInfo");
+            this.fnIsFoldable = Interop.Symbol(dm, "OH_NativeDisplayManager_IsFoldable");
+            this.fnGetFoldDisplayMode = Interop.Symbol(dm, "OH_NativeDisplayManager_GetFoldDisplayMode");
+        }
         return true;
     }
 
     public void Shutdown() {
         this.activeWindow = (nint)0;
+        if (WindowHost.Current == this) { WindowHost.Current = null; }
     }
 
     public void AttachNativeWindow(nint ohWindow, int wPx, int hPx, int densityScale) {
@@ -49,6 +62,7 @@ public class WindowHost : IWindowHost {
         if (wPx > 0) { this.widthPx = wPx; }
         if (hPx > 0) { this.heightPx = hPx; }
         if (densityScale >= 100) { this.scale = densityScale; }
+        this.RefreshDisplayCutoutAndFold();
         this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, ohWindow));
     }
 
@@ -142,27 +156,192 @@ public class WindowHost : IWindowHost {
 
     public static WindowHost? Current;
     public int KeyboardInsetPx;
+    public int SafeTopPx;
+    public int SafeBottomPx;
+    public int SafeLeftPx;
+    public int SafeRightPx;
+    private bool safeAreaExplicit;
+    public int FoldPostureValue;
+    public int HingeX;
+    public int HingeY;
+    public int HingeW;
+    public int HingeH;
+    public bool HingeSeparating;
+    public bool HingeHorizontal;
+    private bool foldStateExplicit;
+    public bool SystemDarkMode;
+    public Func<bool>? OnIsSystemDarkMode;
     public Func<string>? OnGetClipboard;
     public Action<string>? OnSetClipboard;
     public Func<string, string, string>? OnOpenFileDialog;
     public Func<string, string, string>? OnSaveFileDialog;
     public Action<bool>? OnShowSoftKeyboard;
+    public Action<bool, int>? OnShowSoftKeyboardTyped;
+
+    public void SetSafeAreaInsets(int topPx, int bottomPx, int leftPx, int rightPx) {
+        int t = topPx > 0 ? topPx : 0;
+        int b = bottomPx > 0 ? bottomPx : 0;
+        int l = leftPx > 0 ? leftPx : 0;
+        int r = rightPx > 0 ? rightPx : 0;
+        this.safeAreaExplicit = true;
+        bool changed = t != this.SafeTopPx || b != this.SafeBottomPx || l != this.SafeLeftPx || r != this.SafeRightPx;
+        this.SafeTopPx = t;
+        this.SafeBottomPx = b;
+        this.SafeLeftPx = l;
+        this.SafeRightPx = r;
+        if (changed && this.widthPx > 0 && this.heightPx > 0) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.activeWindow));
+        }
+    }
+
+    public void RefreshDisplayMetrics() {
+        this.safeAreaExplicit = false;
+        this.foldStateExplicit = false;
+        this.RefreshDisplayCutoutAndFold();
+        if (this.widthPx > 0 && this.heightPx > 0) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.activeWindow));
+        }
+    }
+
+    private void RefreshDisplayCutoutAndFold() {
+        if (!this.safeAreaExplicit && this.fnCreateCutoutInfo != (nint)0 && this.widthPx > 0 && this.heightPx > 0) {
+            nint outBox = NativeMemory.Alloc(8);
+            if (outBox != (nint)0) {
+                try {
+                    Marshal.WriteIntPtr(outBox, 0, (nint)0);
+                    int rc = NativeMemory.InvokeWithCC<int>("c", this.fnCreateCutoutInfo, outBox);
+                    nint info = Marshal.ReadIntPtr(outBox, 0);
+                    if (rc == 0 && info != (nint)0) {
+                        try {
+                            int rectCount = Marshal.ReadInt32(info, 0);
+                            nint rectsPtr = Marshal.ReadIntPtr(info, 8);
+                            int t = 0; int b = 0; int l = 0; int r = 0;
+                            if (rectsPtr != (nint)0 && rectCount > 0 && rectCount <= 16) {
+                                for (int i = 0; i < rectCount; i = i + 1) {
+                                    int off = i * 16;
+                                    int rx = Marshal.ReadInt32(rectsPtr, off);
+                                    int ry = Marshal.ReadInt32(rectsPtr, off + 4);
+                                    int rw = Marshal.ReadInt32(rectsPtr, off + 8);
+                                    int rh = Marshal.ReadInt32(rectsPtr, off + 12);
+                                    if (rw <= 0 || rh <= 0) { continue; }
+                                    if (ry < this.heightPx / 4 && ry + rh > t) { t = ry + rh; }
+                                    else if (ry + rh > this.heightPx * 3 / 4 && (this.heightPx - ry) > b) { b = this.heightPx - ry; }
+                                    if (rx < this.widthPx / 4 && rx + rw > l && rh > rw) { l = rx + rw; }
+                                    else if (rx + rw > this.widthPx * 3 / 4 && (this.widthPx - rx) > r && rh > rw) { r = this.widthPx - rx; }
+                                }
+                            }
+                            this.SafeTopPx = t;
+                            this.SafeBottomPx = b;
+                            this.SafeLeftPx = l;
+                            this.SafeRightPx = r;
+                        } finally {
+                            if (this.fnDestroyCutoutInfo != (nint)0) {
+                                NativeMemory.InvokeWithCC<int>("c", this.fnDestroyCutoutInfo, info);
+                            }
+                        }
+                    }
+                } finally {
+                    NativeMemory.Free(outBox);
+                }
+            }
+        }
+        if (!this.foldStateExplicit && this.fnIsFoldable != (nint)0 && this.fnGetFoldDisplayMode != (nint)0) {
+            int foldable = NativeMemory.InvokeWithCC<int>("c", this.fnIsFoldable);
+            if (foldable != 0) {
+                nint modeBox = NativeMemory.Alloc(8);
+                if (modeBox != (nint)0) {
+                    try {
+                        Marshal.WriteInt32(modeBox, 0, 0);
+                        int rc = NativeMemory.InvokeWithCC<int>("c", this.fnGetFoldDisplayMode, modeBox);
+                        if (rc == 0) {
+                            int mode = Marshal.ReadInt32(modeBox, 0);
+                            this.FoldPostureValue = mode == 3 ? 1 : 0;
+                        }
+                    } finally {
+                        NativeMemory.Free(modeBox);
+                    }
+                }
+            }
+        }
+    }
+
+    public void GetSafeAreaInsets(out int topPx, out int bottomPx, out int leftPx, out int rightPx) {
+        topPx = this.SafeTopPx;
+        bottomPx = this.SafeBottomPx;
+        leftPx = this.SafeLeftPx;
+        rightPx = this.SafeRightPx;
+    }
+
+    public void SetFoldState(int posture, int hingeX, int hingeY, int hingeW, int hingeH, bool separating, bool horizontal) {
+        int p = posture >= 0 && posture <= 3 ? posture : 0;
+        int hx = hingeX > 0 ? hingeX : 0;
+        int hy = hingeY > 0 ? hingeY : 0;
+        int hw = hingeW > 0 ? hingeW : 0;
+        int hh = hingeH > 0 ? hingeH : 0;
+        this.foldStateExplicit = true;
+        bool changed = p != this.FoldPostureValue || hx != this.HingeX || hy != this.HingeY || hw != this.HingeW || hh != this.HingeH || separating != this.HingeSeparating || horizontal != this.HingeHorizontal;
+        this.FoldPostureValue = p;
+        this.HingeX = hx;
+        this.HingeY = hy;
+        this.HingeW = hw;
+        this.HingeH = hh;
+        this.HingeSeparating = separating;
+        this.HingeHorizontal = horizontal;
+        if (changed) {
+            this.PushEvent(NativeEvent.Of(NativeEvent.KindFoldStateChanged, p, 0, this.activeWindow));
+        }
+    }
+
+    public void GetFoldState(out int posture, out int hingeX, out int hingeY, out int hingeW, out int hingeH, out bool separating, out bool horizontal) {
+        posture = this.FoldPostureValue;
+        hingeX = this.HingeX;
+        hingeY = this.HingeY;
+        hingeW = this.HingeW;
+        hingeH = this.HingeH;
+        separating = this.HingeSeparating;
+        horizontal = this.HingeHorizontal;
+    }
+
+    public bool IsSystemDarkMode() {
+        Func<bool>? cb = this.OnIsSystemDarkMode;
+        if (cb != null) { return cb(); }
+        return this.SystemDarkMode;
+    }
+
+    public void PushSystemThemeChanged(bool isDark) {
+        this.SystemDarkMode = isDark;
+        this.PushEvent(NativeEvent.Of(NativeEvent.KindSystemThemeChanged, isDark ? 1 : 0, 0, this.activeWindow));
+    }
 
     public void SetKeyboardInset(int insetPx) {
-        this.KeyboardInsetPx = insetPx > 0 ? insetPx : 0;
+        int next = insetPx > 0 ? insetPx : 0;
+        if (next != this.KeyboardInsetPx) {
+            this.KeyboardInsetPx = next;
+            if (this.widthPx > 0 && this.heightPx > 0) {
+                this.PushEvent(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.activeWindow));
+            }
+        }
     }
 
     public void ShowSoftKeyboard(bool show) {
+        this.ShowSoftKeyboard(show, SoftKeyboardType.Default);
+    }
+
+    public void ShowSoftKeyboard(bool show, int keyboardType) {
+        Action<bool, int>? tcb = this.OnShowSoftKeyboardTyped;
+        if (tcb != null) { tcb(show, keyboardType); return; }
         Action<bool>? cb = this.OnShowSoftKeyboard;
         if (cb != null) { cb(show); }
     }
 
-    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindDown, xPx, yPx, this.activeWindow)); }
-    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindMove, xPx, yPx, this.activeWindow)); }
-    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindUp, xPx, yPx, this.activeWindow)); }
-    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.activeWindow)); }
-    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.activeWindow)); }
-    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.activeWindow)); }
+    private nint EventHwnd() { return this.activeWindow != (nint)0 ? this.activeWindow : (nint)1; }
+    public void PushTouchDown(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchDown, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchMove(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchMove, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchUp(int xPx, int yPx) { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchUp, xPx, yPx, this.EventHwnd())); }
+    public void PushTouchCancel() { this.PushEvent(NativeEvent.Of(NativeEvent.KindTouchCancel, 0, 0, this.EventHwnd())); }
+    public void PushScrollGesture(int deltaY) { this.PushEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, deltaY, this.EventHwnd())); }
+    public void PushTextInput(string text) { this.PushEvent(NativeEvent.TextOf(text, this.EventHwnd())); }
+    public void PushImePreedit(string preedit) { this.PushEvent(NativeEvent.ImePreeditOf(preedit, this.EventHwnd())); }
 
     private string clipBuf = "";
     public string GetClipboardText() {

@@ -1,0 +1,232 @@
+using System;
+using System.Text;
+using Zan.Gui.Native;
+
+namespace Zan.Gui.Native.Ios;
+
+/// <summary>
+/// iOS system shell host via Objective-C runtime: local notifications (UserNotifications),
+/// runtime permission checks/prompts (AVFoundation, CoreLocation, CoreBluetooth, Photos,
+/// Contacts, EventKit), SMS composer (sms:), URL launch, and app settings (zero #if inside dir).
+/// </summary>
+public class ShellHost : DefaultShellHost {
+    private bool loaded;
+    private nint fnGetClass;
+    private nint fnSelReg;
+    private nint fnMsgSend;
+    private int notifSeq = 1;
+
+    private bool EnsureObjC() {
+        if (this.loaded) { return this.fnMsgSend != (nint)0; }
+        this.loaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        this.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        this.fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        this.fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+        Interop.Load("/System/Library/Frameworks/UserNotifications.framework/UserNotifications");
+        Interop.Load("/System/Library/Frameworks/AVFoundation.framework/AVFoundation");
+        Interop.Load("/System/Library/Frameworks/CoreLocation.framework/CoreLocation");
+        Interop.Load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth");
+        Interop.Load("/System/Library/Frameworks/Photos.framework/Photos");
+        Interop.Load("/System/Library/Frameworks/Contacts.framework/Contacts");
+        Interop.Load("/System/Library/Frameworks/EventKit.framework/EventKit");
+        return this.fnMsgSend != (nint)0;
+    }
+
+    private nint Cls(string name) {
+        if (this.fnGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        nint c = NativeMemory.InvokeWithCC<nint>("c", this.fnGetClass, p);
+        Marshal.FreeHGlobal(p);
+        return c;
+    }
+
+    private nint Sel(string name) {
+        if (this.fnSelReg == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        nint s = NativeMemory.InvokeWithCC<nint>("c", this.fnSelReg, p);
+        Marshal.FreeHGlobal(p);
+        return s;
+    }
+
+    private nint Send0(nint obj, string sel) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel));
+    }
+
+    private nint Send1(nint obj, string sel, nint a1) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel), a1);
+    }
+
+    private nint Send2(nint obj, string sel, nint a1, nint a2) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel), a1, a2);
+    }
+
+    private nint Send3(nint obj, string sel, nint a1, nint a2, nint a3) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, obj, this.Sel(sel), a1, a2, a3);
+    }
+
+    private nint NsStr(string s) {
+        nint cls = this.Cls("NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        nint ns = this.Send1(cls, "stringWithUTF8String:", p);
+        Marshal.FreeHGlobal(p);
+        return ns;
+    }
+
+    private static int MapAppleAuthStatus(long st) {
+        if (st == 3L || st == 4L) { return 1; } // Authorized / Limited
+        if (st == 1L || st == 2L) { return 2; } // Restricted / Denied
+        return 0; // NotDetermined
+    }
+
+    public int CheckPermission(int permCode) {
+        if (!this.EnsureObjC()) { return 0; }
+        if (permCode == 5 || permCode == 6) { return 4; } // iOS forbids silent SMS send/read
+        if (permCode == 12) { return 1; } // App sandbox storage always available
+        if (permCode == 9 || permCode == 10) {
+            nint cls = this.Cls("AVCaptureDevice");
+            nint media = this.NsStr(permCode == 9 ? "vide" : "soun");
+            long st = (long)this.Send1(cls, "authorizationStatusForMediaType:", media);
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        if (permCode == 11) {
+            nint cls = this.Cls("PHPhotoLibrary");
+            long st = (long)this.Send0(cls, "authorizationStatus");
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        if (permCode == 7 || permCode == 8) {
+            nint cls = this.Cls("CLLocationManager");
+            long st = (long)this.Send0(cls, "authorizationStatus");
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        if (permCode == 2 || permCode == 3 || permCode == 4) {
+            nint cls = this.Cls("CBManager");
+            if (cls == (nint)0) { return 0; }
+            long st = (long)this.Send0(cls, "authorization");
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        if (permCode == 13) {
+            nint cls = this.Cls("CNContactStore");
+            long st = (long)this.Send1(cls, "authorizationStatusForEntityType:", (nint)0);
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        if (permCode == 14) {
+            nint cls = this.Cls("EKEventStore");
+            long st = (long)this.Send1(cls, "authorizationStatusForEntityType:", (nint)0);
+            return ShellHost.MapAppleAuthStatus(st);
+        }
+        return 0;
+    }
+
+    public void RequestPermission(int permCode, Action<int>? onResult) {
+        if (!this.EnsureObjC()) {
+            if (onResult != null) { onResult(4); }
+            return;
+        }
+        if (permCode == 5 || permCode == 6) {
+            if (onResult != null) { onResult(4); }
+            return;
+        }
+        if (permCode == 1) {
+            nint center = this.Send0(this.Cls("UNUserNotificationCenter"), "currentNotificationCenter");
+            if (center != (nint)0) {
+                // UNAuthorizationOptionBadge(1) | Sound(2) | Alert(4) = 7
+                this.Send2(center, "requestAuthorizationWithOptions:completionHandler:", (nint)7, (nint)0);
+            }
+            if (onResult != null) { onResult(1); }
+            return;
+        }
+        if (permCode == 9 || permCode == 10) {
+            nint cls = this.Cls("AVCaptureDevice");
+            nint media = this.NsStr(permCode == 9 ? "vide" : "soun");
+            this.Send2(cls, "requestAccessForMediaType:completionHandler:", media, (nint)0);
+            if (onResult != null) { onResult(this.CheckPermission(permCode)); }
+            return;
+        }
+        if (permCode == 11) {
+            nint cls = this.Cls("PHPhotoLibrary");
+            this.Send1(cls, "requestAuthorization:", (nint)0);
+            if (onResult != null) { onResult(this.CheckPermission(permCode)); }
+            return;
+        }
+        if (permCode == 2 || permCode == 3 || permCode == 4) {
+            nint cls = this.Cls("CBCentralManager");
+            if (cls != (nint)0) {
+                nint inst = this.Send0(cls, "alloc");
+                this.Send2(inst, "initWithDelegate:queue:", (nint)0, (nint)0);
+            }
+            if (onResult != null) { onResult(this.CheckPermission(permCode)); }
+            return;
+        }
+        if (onResult != null) { onResult(this.CheckPermission(permCode)); }
+    }
+
+    public override void ShowNotification(nint ownerHwnd, string title, string body) {
+        if (!this.EnsureObjC()) { return; }
+        nint center = this.Send0(this.Cls("UNUserNotificationCenter"), "currentNotificationCenter");
+        nint contentCls = this.Cls("UNMutableNotificationContent");
+        nint reqCls = this.Cls("UNNotificationRequest");
+        if (center == (nint)0 || contentCls == (nint)0 || reqCls == (nint)0) { return; }
+
+        nint content = this.Send0(this.Send0(contentCls, "alloc"), "init");
+        if (content == (nint)0) { return; }
+        this.Send1(content, "setTitle:", this.NsStr(title != null ? title : ""));
+        this.Send1(content, "setBody:", this.NsStr(body != null ? body : ""));
+        this.notifSeq = this.notifSeq + 1;
+        nint ident = this.NsStr("zan.notif." + this.notifSeq.ToString());
+        nint req = this.Send3(reqCls, "requestWithIdentifier:content:trigger:", ident, content, (nint)0);
+        if (req != (nint)0) {
+            this.Send2(center, "addNotificationRequest:withCompletionHandler:", req, (nint)0);
+        }
+    }
+
+    public bool SendSms(string phone, string message) {
+        return false; // iOS prohibits silent SMS sending; use ComposeSms.
+    }
+
+    public bool ComposeSms(string phone, string message) {
+        string p = phone != null ? phone.Trim() : "";
+        string body = message != null ? ShellHost.UrlEncode(message) : "";
+        string url = body.Length > 0 ? ("sms:" + p + "&body=" + body) : ("sms:" + p);
+        return this.OpenUrl(url);
+    }
+
+    public override bool OpenUrl(string url) {
+        if (url == null || url.Length == 0 || !this.EnsureObjC()) { return false; }
+        nint app = this.Send0(this.Cls("UIApplication"), "sharedApplication");
+        nint nsUrl = this.Send1(this.Cls("NSURL"), "URLWithString:", this.NsStr(url));
+        if (app == (nint)0 || nsUrl == (nint)0) { return false; }
+        nint emptyDict = this.Send0(this.Cls("NSDictionary"), "dictionary");
+        this.Send3(app, "openURL:options:completionHandler:", nsUrl, emptyDict, (nint)0);
+        return true;
+    }
+
+    public bool OpenAppSettings() {
+        return this.OpenUrl("app-settings:");
+    }
+
+    private static string UrlEncode(string s) {
+        StringBuilder sb = new StringBuilder();
+        byte[] utf8 = Encoding.UTF8.GetBytes(s);
+        string hex = "0123456789ABCDEF";
+        for (int i = 0; i < utf8.Length; i = i + 1) {
+            int b = (int)utf8[i] & 255;
+            bool safe = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 45 || b == 95 || b == 46 || b == 126;
+            if (safe) {
+                sb.Append((char)b);
+            } else {
+                sb.Append('%');
+                sb.Append(hex[(b >> 4) & 15]);
+                sb.Append(hex[b & 15]);
+            }
+        }
+        return sb.ToString();
+    }
+}
