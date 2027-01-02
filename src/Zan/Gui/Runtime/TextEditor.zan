@@ -63,7 +63,7 @@ internal static class TextEditor {
                 catch (Exception ex) { w.NotifyError(ex); }
             }
         }
-        if (PlatformHost.IsMobile()) {
+        if (PlatformHost.IsMobile() || PlatformHost.IsWeb()) {
             bool wantIme = false;
             int kbType = SoftKeyboardType.Default;
             if (nextSlot >= Layer.SlotBase) {
@@ -86,6 +86,7 @@ internal static class TextEditor {
 
     public static void HandleFocusSlot(Window w, int slotId) {
         if (w.Closed) { return; }
+        w.SuppressSpaceText = false;
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal != null && slotId >= 0 && !LayerManager.LayerOwnsFocus(modal, slotId)) {
             return;
@@ -118,6 +119,7 @@ internal static class TextEditor {
 
     public static void HandleInputClick(Window w, int slotId, int mouseX, int mouseY) {
         if (w.Closed) { return; }
+        w.SuppressSpaceText = false;
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal != null && !LayerManager.LayerOwnsFocus(modal, slotId)) { return; }
         InteractionRouter.CollapseAllSelects(w, slotId);
@@ -820,8 +822,12 @@ internal static class TextEditor {
 
     public static void HandleKeyDown(Window w, int keyCode, int modifiers) {
         if (w.Closed) { return; }
+        w.SuppressSpaceText = false;
         LayerEntry? modal = LayerManager.TopModalLayer(w);
-        if (modal == null && w.MenuSlot >= 0 && modifiers == 0 && MenuNavigation.Key(w, keyCode)) { return; }
+        if (modal == null && w.MenuSlot >= 0 && modifiers == 0 && MenuNavigation.Key(w, keyCode)) {
+            if (keyCode == NativeEvent.KeySpace) { w.SuppressSpaceText = true; }
+            return;
+        }
         Node? panel = modal == null ? w.ResolveSlot(w.PanelSlot) : null;
         Node? focused = w.ResolveSlot(w.FocusedSlot);
         if (keyCode == NativeEvent.KeyEsc && focused != null && focused.Expanded
@@ -849,7 +855,10 @@ internal static class TextEditor {
         }
         if (modal != null && modifiers == 0) {
             int start = Layer.SlotBase + modal.Id * 4;
-            if (modal.Kind == LayerKind.SkinDrawer && SkinKey(w, modal, start, keyCode)) { return; }
+            if (modal.Kind == LayerKind.SkinDrawer && SkinKey(w, modal, start, keyCode)) {
+                if (keyCode == NativeEvent.KeySpace) { w.SuppressSpaceText = true; }
+                return;
+            }
             Node? body = modal.BodyScroll;
             if (body != null && body.ScrollMaxY > 0) {
                 int delta = 0;
@@ -861,10 +870,15 @@ internal static class TextEditor {
             }
             bool pair = modal.Kind == LayerKind.Confirm || modal.Kind == LayerKind.Prompt;
             if (keyCode == NativeEvent.KeyEnter || keyCode == NativeEvent.KeySpace) {
-                if (pair && w.FocusedSlot == start + 2) { InteractionRouter.HandleClickSlot(w, start + 2); return; }
+                if (pair && w.FocusedSlot == start + 2) {
+                    InteractionRouter.HandleClickSlot(w, start + 2);
+                    if (keyCode == NativeEvent.KeySpace) { w.SuppressSpaceText = true; }
+                    return;
+                }
                 if ((pair || modal.Kind == LayerKind.Alert || (modal.Kind == LayerKind.Drawer && modal.Content == null))
                     && (w.FocusedSlot == start + 1 || (keyCode == NativeEvent.KeyEnter && w.FocusedSlot < 0))) {
                     InteractionRouter.HandleClickSlot(w, start + 1);
+                    if (keyCode == NativeEvent.KeySpace) { w.SuppressSpaceText = true; }
                     return;
                 }
             }
@@ -873,6 +887,7 @@ internal static class TextEditor {
         if (scHandler != null) {
             try { scHandler(); }
             catch (Exception ex) { w.NotifyError(ex); }
+            if (keyCode == NativeEvent.KeySpace && modifiers == 0) { w.SuppressSpaceText = true; }
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
@@ -1166,6 +1181,7 @@ internal static class TextEditor {
 
     private static void HandleTextEditingKey(Window w, int keyCode, bool cmdCtrl, bool shift, bool alt, Node node, bool isText) {
         if (!isText) {
+            if (keyCode == NativeEvent.KeySpace && !cmdCtrl && !alt) { w.SuppressSpaceText = true; }
             TextEditor.HandleNonTextKey(w, node, keyCode);
             return;
         }
@@ -1474,6 +1490,10 @@ internal static class TextEditor {
 
     public static void HandleTextInput(Window w, string text) {
         if (w.Closed || text == null || text == "") { return; }
+        if (w.SuppressSpaceText) {
+            w.SuppressSpaceText = false;
+            if (text == " ") { return; }
+        }
         LayerEntry? modal = LayerManager.TopModalLayer(w);
         if (modal == null && w.MenuSlot >= 0) { return; }
         if (modal != null && !LayerManager.LayerOwnsFocus(modal, w.FocusedSlot)) { return; }

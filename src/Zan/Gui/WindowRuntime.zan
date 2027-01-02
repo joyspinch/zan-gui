@@ -185,6 +185,10 @@ public static class WindowRuntime {
                 } else {
                     waitMs = targetInterval;
                 }
+                if (singleThread) {
+                    int logicWait = LogicDispatcher.ComputeIdleWaitMs(nowLoop, WindowRuntime.inlineTickMs);
+                    if (logicWait < waitMs) { waitMs = logicWait; }
+                }
             }
             for (int i = 0; i < WindowRuntime.renderSlots.Count; i++) {
                 RenderWindowSlot rs = WindowRuntime.renderSlots[i];
@@ -207,7 +211,10 @@ public static class WindowRuntime {
                 NativeEventRouter.DispatchLongPress(rs, nowRender);
                 NativeEventRouter.DispatchTouchFling(rs, nowRender);
             }
-            if (singleThread) { LogicDispatcher.StepInline(); }
+            if (singleThread) {
+                LogicDispatcher.StepInline();
+                WindowRuntime.ApplyPendingFrames();
+            }
             bool hasDirty = WindowRuntime.HasDirtyWindow();
             long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
             if (hasDirty || animLevel > 0) {
@@ -250,7 +257,10 @@ public static class WindowRuntime {
             NativeEventRouter.DispatchLongPress(rs, nowRender);
             NativeEventRouter.DispatchTouchFling(rs, nowRender);
         }
-        if (singleThread) { LogicDispatcher.StepInline(); }
+        if (singleThread) {
+            LogicDispatcher.StepInline();
+            WindowRuntime.ApplyPendingFrames();
+        }
         bool hasDirty = WindowRuntime.HasDirtyWindow();
         int animLevel = WindowRuntime.hostAnimLevel;
         nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
@@ -269,7 +279,27 @@ public static class WindowRuntime {
             return -1;
         }
         if (WindowRuntime.HasDirtyWindow()) { return 0; }
-        return animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+        int nextMs = animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+        long afterMs = Stopwatch.GetMilliseconds();
+        if (singleThread) {
+            int logicWait = LogicDispatcher.ComputeIdleWaitMs(afterMs, WindowRuntime.inlineTickMs);
+            if (logicWait < nextMs) { nextMs = logicWait; }
+        }
+        for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
+            RenderWindowSlot rs = WindowRuntime.renderSlots[i];
+            if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && nextMs > 16) { nextMs = 16; }
+            if (rs.MenuHoverDue > 0L) {
+                long rem = rs.MenuHoverDue - afterMs;
+                int d = rem > 1L ? (rem < (long)nextMs ? (int)rem : nextMs) : 1;
+                if (d < nextMs) { nextMs = d; }
+            }
+            if (rs.LongPressDue > 0L) {
+                long rem = rs.LongPressDue - afterMs;
+                int d = rem > 1L ? (rem < (long)nextMs ? (int)rem : nextMs) : 1;
+                if (d < nextMs) { nextMs = d; }
+            }
+        }
+        return nextMs;
     }
 
     public static void ShutdownHostDriven() {
