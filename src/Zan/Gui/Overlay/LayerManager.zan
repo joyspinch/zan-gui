@@ -8,7 +8,7 @@ namespace Zan.Gui.Overlay;
 // 负责弹层入队、超时清理、按 ID/类型/全部关闭、模态焦点隔离、动态槽回收、置顶排序与拖拽偏移更新。
 internal static class LayerManager {
     internal static bool IsModal(LayerEntry e) {
-        return e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer
+        return e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer || e.Kind == LayerKind.Popover
             || (e.Shade && (e.Kind == LayerKind.Alert || e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Prompt || e.Kind == LayerKind.Window));
     }
 
@@ -42,6 +42,24 @@ internal static class LayerManager {
         TextEditor.ApplyFocusTransition(win, -1);
     }
 
+    private static int FindFirstTextInput(Node? root) {
+        if (root == null || !root.Visible || root.Disabled) { return -1; }
+        NodeStyle? st = root.Style;
+        if (st != null && (st.Hidden || st.Invisible)) { return -1; }
+        if (root.SlotId >= 0 && (root.Kind == NodeKind.Input || root.Kind == NodeKind.Textarea
+            || root.Kind == NodeKind.AutoComplete)) {
+            return root.SlotId;
+        }
+        List<Node>? ch = root.RawChildren;
+        if (ch != null) {
+            for (int i = 0; i < ch.Count; i = i + 1) {
+                int f = LayerManager.FindFirstTextInput(ch[i]);
+                if (f >= 0) { return f; }
+            }
+        }
+        return -1;
+    }
+
     public static void Add(Window win, LayerEntry entry) {
         if (win.Closed || entry == null) { return; }
         if (entry.AutoCloseMs > 0) {
@@ -65,6 +83,42 @@ internal static class LayerManager {
             }
         }
         win.SyncAndPublish();
+        if (!win.Closed && entry.Kind == LayerKind.Popover && entry.Content != null && !LayerManager.LayerOwnsFocus(entry, win.FocusedSlot)) {
+            int popFocus = LayerManager.FindFirstTextInput(entry.Content);
+            if (popFocus < 0) { popFocus = TextEditor.FindFirstFocusable(entry.Content); }
+            if (popFocus >= 0) {
+                TextEditor.ApplyFocusTransition(win, popFocus);
+                if (!win.Closed) { win.SyncAndPublish(); }
+            }
+        }
+    }
+
+    public static bool ReplaceContent(Window win, int id, Node content, int width, int height, bool focusFirst) {
+        if (win.Closed || content == null) { return false; }
+        LayerEntry? entry = LayerManager.FindById(win, id);
+        if (entry == null) { return false; }
+        bool hadFocus = LayerManager.LayerOwnsFocus(entry, win.FocusedSlot);
+        if (hadFocus) {
+            LayerManager.BlurCurrentFocus(win);
+        }
+        Node? prev = entry.Content;
+        if (prev != null && prev != content) {
+            win.UnregisterDynamicSubtree(prev);
+            Zan.Gui.Components.CompositeExpander.DetachSubtree(prev);
+        }
+        entry.Content = content;
+        if (width > 0) { entry.Width = width; }
+        if (height > 0) { entry.Height = height; }
+        win.SyncAndPublish();
+        if (!win.Closed && (focusFirst || hadFocus) && !LayerManager.LayerOwnsFocus(entry, win.FocusedSlot)) {
+            int childFocus = focusFirst ? LayerManager.FindFirstTextInput(entry.Content) : -1;
+            if (childFocus < 0) { childFocus = TextEditor.FindFirstFocusable(entry.Content); }
+            if (childFocus >= 0) {
+                TextEditor.ApplyFocusTransition(win, childFocus);
+                if (!win.Closed) { win.SyncAndPublish(); }
+            }
+        }
+        return true;
     }
 
     private static void RemoveEntry(Window win, int index) {

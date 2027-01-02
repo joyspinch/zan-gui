@@ -180,6 +180,31 @@ public static class Layer {
         return Layer.Push(win, e);
     }
 
+    // 紧凑锚点浮层（无对话框厚标题栏/底栏，整窗视口自动向下/向上翻转避让，点击外部或按 Esc 自动关闭并触发 onClose）
+    public static int Popover(Window win, int anchorX, int anchorY, Node content, int width = 348, int height = 384, int anchorH = 0, Action? onClose = null, int paddingDp = 12) {
+        if (win != null) { win.CloseLayersByKind(LayerKind.Popover); }
+        LayerEntry e = new LayerEntry();
+        e.Kind = LayerKind.Popover;
+        e.AnchorX = anchorX;
+        e.AnchorY = anchorY;
+        e.AnchorH = anchorH > 0 ? anchorH : 0;
+        e.PaddingDp = paddingDp >= 0 ? paddingDp : 12;
+        e.Content = content;
+        e.Width = width > 0 ? width : 348;
+        e.Height = height > 0 ? height : 384;
+        e.Shade = false;
+        e.ShadeClose = true;
+        e.Draggable = false;
+        e.OnCancel = onClose;
+        return Layer.Push(win, e);
+    }
+
+    // 原地无闪烁更新活跃弹层（Popover / Window / Drawer）的内容子树与期望尺寸，避免切换内部页签时重复播放滑入动画
+    public static bool UpdateContent(Window win, int id, Node content, int width = 0, int height = 0, bool focusFirst = false) {
+        if (win == null || id <= 0 || content == null) { return false; }
+        return LayerManager.ReplaceContent(win, id, content, width, height, focusFirst);
+    }
+
     // 系统级皮肤选择抽屉（零硬编码：自动从当前窗口或主窗口 CSS 主题目录发现全部皮肤并实时预览切换）
     public static int SkinDrawer(Window win) {
         if (win == null) { return 0; }
@@ -363,7 +388,7 @@ public static class Layer {
             if (e.Kind == LayerKind.ContextMenu && e.Items.Count == 0) { continue; }
             int offset = PixelGrid.Scale(th.PanelOffset, s);
             int slideX = e.Kind == LayerKind.Notify ? offset : 0;
-            int slideY = e.Kind == LayerKind.Msg || e.Kind == LayerKind.ContextMenu ? -offset : offset;
+            int slideY = (e.Kind == LayerKind.Msg || e.Kind == LayerKind.ContextMenu || e.Kind == LayerKind.Popover) ? -offset : offset;
             if (e.Kind == LayerKind.Notify) { slideY = 0; }
             if (e.Kind == LayerKind.Msg || e.Kind == LayerKind.Notify || e.Kind == LayerKind.Toast || e.Kind == LayerKind.Tips) {
                 EmitNotice(e, overlayCtx, overlayHits, pkt, th, s, baseSlot, slideX, slideY, ref top, ref bottom);
@@ -372,7 +397,9 @@ public static class Layer {
             bool shade = e.Kind == LayerKind.Loading || e.Kind == LayerKind.Drawer || e.Kind == LayerKind.SkinDrawer
                 || (e.Shade && (e.Kind == LayerKind.Alert || e.Kind == LayerKind.Confirm || e.Kind == LayerKind.Window || e.Kind == LayerKind.Prompt));
             int panel = overlayCtx.BeginPanel(baseSlot, slideX, slideY, shade);
-            if (e.Kind == LayerKind.ContextMenu) {
+            if (e.Kind == LayerKind.Popover) {
+                EmitPopover(win, e, overlayCtx, overlayHits, pkt, th, s, topInset, bodyH, baseSlot, rad, focusedSlot);
+            } else if (e.Kind == LayerKind.ContextMenu) {
                 int menuW = PixelGrid.Scale(176, s);
                 int itemH = PixelGrid.Scale(30, s);
                 int pad = PixelGrid.Scale(6, s);
@@ -602,5 +629,48 @@ public static class Layer {
         FramePacket.AddHitTo(overlayHits, HitKind.Blocker, dx, topInset, dw, bodyH, baseSlot, e.Id, false);
 
         SkinPicker.Emit(win, e, overlayCtx, overlayHits, pkt, th, s, dx, topInset, dw, bodyH, baseSlot);
+    }
+
+    private static void EmitPopover(Window win, LayerEntry e, PaintContext ctx, List<HitRegion> hits,
+        FramePacket pkt, Theme th, int s, int topInset, int viewportH, int baseSlot, int rad, int focusedSlot) {
+        if (e.Content == null) { return; }
+        int edge = PixelGrid.Scale(6, s);
+        int w = ControlMetrics.PopupWidth(PixelGrid.Scale(e.Width > 0 ? e.Width : 348, s), pkt.WidthPx, s);
+        int maxH = viewportH - edge * 2;
+        if (maxH < PixelGrid.Scale(96, s)) { maxH = viewportH; }
+        int desiredH = PixelGrid.Scale(e.Height > 0 ? e.Height : 384, s);
+        int h = desiredH < maxH ? desiredH : maxH;
+        if (w <= 0 || h <= 0) { return; }
+
+        int px = e.AnchorX;
+        if (px + w > pkt.WidthPx - edge) { px = pkt.WidthPx - w - edge; }
+        if (px < edge) { px = edge; }
+
+        int minY = topInset + edge;
+        int maxY = pkt.HeightPx - edge - h;
+        if (maxY < minY) { maxY = minY; }
+        int py = e.AnchorY;
+        if (py + h > pkt.HeightPx - edge && e.AnchorH > 0) {
+            int above = e.AnchorY - e.AnchorH - h - PixelGrid.Scale(4, s);
+            if (above >= minY) { py = above; }
+        }
+        if (py > maxY) { py = maxY; }
+        if (py < minY) { py = minY; }
+
+        if (e.Shade) {
+            ctx.FillRect(0, topInset, pkt.WidthPx, viewportH, th.OverlayBackdrop);
+        }
+        FramePacket.AddHitTo(hits, e.ShadeClose ? HitKind.ModalBackdrop : HitKind.Blocker, 0, topInset, pkt.WidthPx, viewportH, baseSlot, -1, false);
+        Layer.EmitPanel(ctx, px, py, w, h, rad, th, s, 8);
+        FramePacket.AddHitTo(hits, HitKind.Blocker, px, py, w, h, baseSlot, e.Id, false);
+
+        int pad = PixelGrid.Scale(e.PaddingDp >= 0 ? e.PaddingDp : 12, s);
+        if (pad > w / 6) { pad = w / 6; }
+        if (pad > h / 6) { pad = h / 6; }
+        int innerW = w - pad * 2;
+        int innerH = h - pad * 2;
+        if (innerW > 0 && innerH > 0) {
+            EmitContent(win, e.Content!, px + pad, py + pad, innerW, innerH, ctx, hits, pkt, th, s, focusedSlot);
+        }
     }
 }
