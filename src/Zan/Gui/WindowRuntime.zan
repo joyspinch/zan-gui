@@ -162,6 +162,7 @@ public static class WindowRuntime {
             WindowRuntime.ApplyPendingFrames();
             bool preDirty = WindowRuntime.HasDirtyWindow();
             nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
+            bool preHidden = PlatformHost.IsWindowHidden(activeHwnd);
             int activeFrameMs = DisplayMetrics.ActiveFrameIntervalMs(activeHwnd);
             long dirtyStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, true);
             long smoothStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, false);
@@ -172,7 +173,13 @@ public static class WindowRuntime {
             }
             long nowLoop = Stopwatch.GetMilliseconds();
             int waitMs = 0;
-            if (preDirty) {
+            if (preHidden) {
+                waitMs = 500;
+                if (singleThread) {
+                    int logicWait = LogicDispatcher.ComputeIdleWaitMs(nowLoop, WindowRuntime.inlineTickMs, waitMs);
+                    if (logicWait < waitMs) { waitMs = logicWait; }
+                }
+            } else if (preDirty) {
                 if (lastRenderMs > 0) {
                     long elapsed = nowLoop - lastRenderMs;
                     if (elapsed < dirtyStepMs) { waitMs = (int)(dirtyStepMs - elapsed); }
@@ -185,18 +192,20 @@ public static class WindowRuntime {
                 } else {
                     waitMs = targetInterval;
                 }
-                if (singleThread) {
-                    int logicWait = LogicDispatcher.ComputeIdleWaitMs(nowLoop, WindowRuntime.inlineTickMs);
+                if (singleThread && waitMs > 0) {
+                    int logicWait = LogicDispatcher.ComputeIdleWaitMs(nowLoop, WindowRuntime.inlineTickMs, waitMs);
                     if (logicWait < waitMs) { waitMs = logicWait; }
                 }
             }
-            for (int i = 0; i < WindowRuntime.renderSlots.Count; i++) {
-                RenderWindowSlot rs = WindowRuntime.renderSlots[i];
-                long due = rs.MenuHoverDue;
-                if (due > 0 && due - nowLoop < waitMs) { waitMs = due > nowLoop ? (int)(due - nowLoop) : 0; }
-                long lpDue = rs.LongPressDue;
-                if (lpDue > 0 && lpDue - nowLoop < waitMs) { waitMs = lpDue > nowLoop ? (int)(lpDue - nowLoop) : 0; }
-                if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && waitMs > activeFrameMs) { waitMs = activeFrameMs; }
+            if (!preHidden) {
+                for (int i = 0; i < WindowRuntime.renderSlots.Count; i++) {
+                    RenderWindowSlot rs = WindowRuntime.renderSlots[i];
+                    long due = rs.MenuHoverDue;
+                    if (due > 0 && due - nowLoop < waitMs) { waitMs = due > nowLoop ? (int)(due - nowLoop) : 0; }
+                    long lpDue = rs.LongPressDue;
+                    if (lpDue > 0 && lpDue - nowLoop < waitMs) { waitMs = lpDue > nowLoop ? (int)(lpDue - nowLoop) : 0; }
+                    if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && waitMs > activeFrameMs) { waitMs = activeFrameMs; }
+                }
             }
             List<NativeEvent> evs = PlatformHost.DrainEvents(waitMs);
             for (int i = 0; i < evs.Count; i = i + 1) {
@@ -215,6 +224,16 @@ public static class WindowRuntime {
                 LogicDispatcher.StepInline();
                 WindowRuntime.ApplyPendingFrames();
             }
+            if (WindowRuntime.renderSlots.Count == 0) { break; }
+            bool postHidden = PlatformHost.IsWindowHidden(WindowRuntime.renderSlots[0].Hwnd);
+            if (postHidden) {
+                WindowRuntime.renderSlots[0].WasHidden = true;
+                continue;
+            }
+            if (WindowRuntime.renderSlots[0].WasHidden) {
+                WindowRuntime.renderSlots[0].WasHidden = false;
+                WindowRuntime.renderSlots[0].Dirty = true;
+            }
             bool hasDirty = WindowRuntime.HasDirtyWindow();
             long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
             if (hasDirty || animLevel > 0) {
@@ -230,7 +249,7 @@ public static class WindowRuntime {
     }
 
     // 非阻塞单步推进（供小程序 / 小游戏 / 无 SAB 浏览器宿主通过 zan_gui_step 调用）。
-    // 返回建议的下一帧等待毫秒数（0=立即可绘, 16/50/250/500=节流间隔, -1=窗口已关闭）。
+    // 返回建议的下一帧等待毫秒数（0=立即可绘, 8/16/50/250/500=节流间隔, -1=窗口已关闭）。
     public static int StepHostDriven() {
         if (!WindowRuntime.running || WindowRuntime.renderSlots.Count == 0) {
             if (WindowRuntime.running) { WindowRuntime.FinishRun(WindowRuntime.hostSingleThread); }
@@ -261,9 +280,27 @@ public static class WindowRuntime {
             LogicDispatcher.StepInline();
             WindowRuntime.ApplyPendingFrames();
         }
+        if (!WindowRuntime.running || WindowRuntime.renderSlots.Count == 0) {
+            if (WindowRuntime.running) { WindowRuntime.FinishRun(singleThread); }
+            return -1;
+        }
+        nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
+        if (PlatformHost.IsWindowHidden(activeHwnd)) {
+            WindowRuntime.renderSlots[0].WasHidden = true;
+            int hiddenWait = 500;
+            if (singleThread) {
+                int logicWait = LogicDispatcher.ComputeIdleWaitMs(Stopwatch.GetMilliseconds(), WindowRuntime.inlineTickMs, hiddenWait);
+                if (logicWait < hiddenWait) { hiddenWait = logicWait; }
+            }
+            return hiddenWait;
+        }
+        if (WindowRuntime.renderSlots[0].WasHidden) {
+            WindowRuntime.renderSlots[0].WasHidden = false;
+            WindowRuntime.renderSlots[0].Dirty = true;
+        }
         bool hasDirty = WindowRuntime.HasDirtyWindow();
         int animLevel = WindowRuntime.hostAnimLevel;
-        nint activeHwnd = WindowRuntime.renderSlots[0].Hwnd;
+        int activeFrameMs = DisplayMetrics.ActiveFrameIntervalMs(activeHwnd);
         long dirtyStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, true);
         long smoothStepMs = (long)DisplayMetrics.ActiveMinStepMs(activeHwnd, false);
         long minStep = hasDirty ? dirtyStepMs : (animLevel == 3 ? smoothStepMs : (animLevel == 2 ? 50L : (animLevel == 1 ? 480L : 0L)));
@@ -279,15 +316,15 @@ public static class WindowRuntime {
             return -1;
         }
         if (WindowRuntime.HasDirtyWindow()) { return 0; }
-        int nextMs = animLevel == 3 ? 16 : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
+        int nextMs = animLevel == 3 ? activeFrameMs : (animLevel == 2 ? 50 : (animLevel == 1 ? 500 : 250));
         long afterMs = Stopwatch.GetMilliseconds();
-        if (singleThread) {
-            int logicWait = LogicDispatcher.ComputeIdleWaitMs(afterMs, WindowRuntime.inlineTickMs);
+        if (singleThread && nextMs > 0) {
+            int logicWait = LogicDispatcher.ComputeIdleWaitMs(afterMs, WindowRuntime.inlineTickMs, nextMs);
             if (logicWait < nextMs) { nextMs = logicWait; }
         }
         for (int i = 0; i < WindowRuntime.renderSlots.Count; i = i + 1) {
             RenderWindowSlot rs = WindowRuntime.renderSlots[i];
-            if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && nextMs > 16) { nextMs = 16; }
+            if ((rs.FlingVelX != 0.0 || rs.FlingVelY != 0.0) && nextMs > activeFrameMs) { nextMs = activeFrameMs; }
             if (rs.MenuHoverDue > 0L) {
                 long rem = rs.MenuHoverDue - afterMs;
                 int d = rem > 1L ? (rem < (long)nextMs ? (int)rem : nextMs) : 1;

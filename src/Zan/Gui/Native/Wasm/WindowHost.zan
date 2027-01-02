@@ -1,6 +1,7 @@
 #if WASM32
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Zan.Gui.Native;
 
 namespace Zan.Gui.Native.Wasm;
@@ -11,6 +12,8 @@ public class WindowHost : IWindowHost {
     private TextRasterizer text = new TextRasterizer();
     private bool ready;
     private bool hostDriven;
+    private bool hidden;
+    private int refreshHz;
     private nint activeWindow = (nint)1;
     private int widthPx = 1280;
     private int heightPx = 720;
@@ -28,6 +31,12 @@ public class WindowHost : IWindowHost {
     private nint readBuf;
     private nint rgbaBuf;
     private int rgbaCap;
+    private nint lastBatchBuf;
+    private int lastBatchCap;
+    private int lastBatchLen;
+    private int lastBatchW;
+    private int lastBatchH;
+    private int lastBatchScale;
     private List<NativeEvent> drained = new List<NativeEvent>();
 
     public static WindowHost? ActiveInstance;
@@ -42,6 +51,8 @@ public class WindowHost : IWindowHost {
         WindowHost.ActiveInstance = this;
         if (this.ready) { return true; }
         this.ready = true;
+        this.hidden = false;
+        this.lastBatchLen = 0;
         this.readBuf = NativeMemory.Alloc(WasmDevice.MaxRecordBytes);
         if (this.dev.Open()) {
             this.dev.Send(WasmDevice.OpHello, 1, 0, 0, 0, 0, 0, (nint)0, 0);
@@ -55,10 +66,13 @@ public class WindowHost : IWindowHost {
         this.dev.Close();
         if (this.readBuf != (nint)0) { NativeMemory.Free(this.readBuf); this.readBuf = (nint)0; }
         if (this.rgbaBuf != (nint)0) { NativeMemory.Free(this.rgbaBuf); this.rgbaBuf = (nint)0; this.rgbaCap = 0; }
+        if (this.lastBatchBuf != (nint)0) { NativeMemory.Free(this.lastBatchBuf); this.lastBatchBuf = (nint)0; this.lastBatchCap = 0; }
+        this.lastBatchLen = 0;
         this.lastMouseX = -1;
         this.lastMouseY = -1;
         this.lastClickMs = 0L;
         this.lastClickCount = 0;
+        this.hidden = false;
         this.ready = false;
     }
 
@@ -83,6 +97,8 @@ public class WindowHost : IWindowHost {
     public int ClientHeightPx(nint hwnd) { return this.heightPx; }
     public int ScaleOf(nint hwnd) { return this.scale; }
     public bool IsHostDriven() { return this.hostDriven; }
+    public bool IsHidden() { return this.hidden; }
+    public int RefreshRateHz() { return this.refreshHz; }
     public void YieldToHost() { this.dev.Send(WasmDevice.OpHostYield, 0, 0, 0, 0, 0, 0, (nint)0, 0); }
 
     public void Present(nint hwnd, Surface surface) {
@@ -119,10 +135,7 @@ public class WindowHost : IWindowHost {
             int total = sw * sh;
             for (int i = 0; i < total; i = i + 1) {
                 int p = src[i];
-                int r = (p >> 16) & 255;
-                int g = (p >> 8) & 255;
-                int b = p & 255;
-                dst[i] = unchecked((int)0xFF000000U) | (b << 16) | (g << 8) | r;
+                dst[i] = unchecked((int)0xFF000000U) | (p & 0x0000FF00) | ((p >> 16) & 255) | ((p & 255) << 16);
             }
         } else {
             for (int ry = 0; ry < rh; ry = ry + 1) {
@@ -130,10 +143,7 @@ public class WindowHost : IWindowHost {
                 int dRow = ry * rw;
                 for (int rx = 0; rx < rw; rx = rx + 1) {
                     int p = src[sRow + rx];
-                    int r = (p >> 16) & 255;
-                    int g = (p >> 8) & 255;
-                    int b = p & 255;
-                    dst[dRow + rx] = unchecked((int)0xFF000000U) | (b << 16) | (g << 8) | r;
+                    dst[dRow + rx] = unchecked((int)0xFF000000U) | (p & 0x0000FF00) | ((p >> 16) & 255) | ((p & 255) << 16);
                 }
             }
         }
@@ -148,9 +158,56 @@ public class WindowHost : IWindowHost {
         }
     }
 
+    private static bool BytesEqualFast(nint a, nint b, int len) {
+        int n64 = len >> 3;
+        if (n64 > 0) {
+            Span<long> sa = new Span<long>(a, n64);
+            Span<long> sb = new Span<long>(b, n64);
+            for (int i = 0; i < n64; i = i + 1) {
+                if (sa[i] != sb[i]) { return false; }
+            }
+        }
+        int remStart = n64 << 3;
+        if (remStart < len) {
+            Span<byte> ba = new Span<byte>(a, len);
+            Span<byte> bb = new Span<byte>(b, len);
+            for (int i = remStart; i < len; i = i + 1) {
+                if (ba[i] != bb[i]) { return false; }
+            }
+        }
+        return true;
+    }
+
     public void SendDrawBatch(int widthPx, int heightPx, int cmdCount, nint dataPtr, int byteLen) {
         if (!this.dev.IsOpen() || dataPtr == (nint)0 || byteLen <= 0) { return; }
-        this.dev.Send(WasmDevice.OpDrawBatch, widthPx, heightPx, cmdCount, this.scale, 0, 0, dataPtr, byteLen);
+        bool same = this.lastBatchBuf != (nint)0
+            && byteLen == this.lastBatchLen
+            && widthPx == this.lastBatchW
+            && heightPx == this.lastBatchH
+            && this.scale == this.lastBatchScale
+            && WindowHost.BytesEqualFast(dataPtr, this.lastBatchBuf, byteLen);
+        if (!same) {
+            if (this.lastBatchBuf == (nint)0 || this.lastBatchCap < byteLen) {
+                int nextCap = this.lastBatchCap > 0 ? this.lastBatchCap * 2 : 65536;
+                while (nextCap < byteLen) { nextCap = nextCap * 2; }
+                nint nextBuf = NativeMemory.Alloc(nextCap);
+                if (nextBuf != (nint)0) {
+                    if (this.lastBatchBuf != (nint)0) { NativeMemory.Free(this.lastBatchBuf); }
+                    this.lastBatchBuf = nextBuf;
+                    this.lastBatchCap = nextCap;
+                }
+            }
+            if (this.lastBatchBuf != (nint)0 && this.lastBatchCap >= byteLen) {
+                NativeMemory.Copy(this.lastBatchBuf, dataPtr, byteLen);
+                this.lastBatchLen = byteLen;
+                this.lastBatchW = widthPx;
+                this.lastBatchH = heightPx;
+                this.lastBatchScale = this.scale;
+            } else {
+                this.lastBatchLen = 0;
+            }
+            this.dev.Send(WasmDevice.OpDrawBatch, widthPx, heightPx, cmdCount, this.scale, 0, 0, dataPtr, byteLen);
+        }
         if (PlatformHost.ImeCaretX != this.lastCaretX || PlatformHost.ImeCaretY != this.lastCaretY) {
             this.lastCaretX = PlatformHost.ImeCaretX;
             this.lastCaretY = PlatformHost.ImeCaretY;
@@ -231,17 +288,46 @@ public class WindowHost : IWindowHost {
             if (plen < 0) { plen = 0; }
             int recSize = WasmDevice.HeaderBytes + ((plen + 3) & ~3);
             if (at + recSize > n) { break; }
-            string? rawPayload = plen > 0 ? Marshal.PtrToStringUtf8(this.readBuf + (nint)(at + WasmDevice.HeaderBytes), plen) : "";
-            string payload = rawPayload != null ? rawPayload : "";
+            int payloadOff = at + WasmDevice.HeaderBytes;
+            string payload = plen > 0 ? NativeMemory.GetString(this.readBuf, payloadOff, plen) : "";
             at = at + recSize;
 
             if (kind == WasmDevice.RecHostDriven) {
                 this.hostDriven = code != 0;
                 continue;
             }
+            if (kind == WasmDevice.RecFrame) {
+                if (code >= 3000 && code <= 48000) {
+                    this.refreshHz = (code + 50) / 100;
+                }
+                continue;
+            }
+            if (kind == WasmDevice.RecVisibility) {
+                bool nowHidden = code == 0;
+                if (nowHidden != this.hidden) {
+                    this.hidden = nowHidden;
+                    if (nowHidden) {
+                        this.lastClickMs = 0L;
+                        this.lastClickCount = 0;
+                        if (emitEvents && (this.lastMouseX >= 0 || this.lastMouseY >= 0)) {
+                            this.PushCoalescedMove(-1, -1, 0);
+                        } else {
+                            this.lastMouseX = -1;
+                            this.lastMouseY = -1;
+                        }
+                    } else {
+                        this.lastBatchLen = 0;
+                    }
+                    if (emitEvents) {
+                        this.drained.Add(NativeEvent.Of(NativeEvent.KindLifecycle, nowHidden ? 0 : 1, 0, this.activeWindow));
+                    }
+                }
+                continue;
+            }
             if (kind == WasmDevice.RecDpi) {
                 if (code >= 50 && code != this.scale) {
                     this.scale = code;
+                    this.lastBatchLen = 0;
                     if (emitEvents && this.widthPx > 0 && this.heightPx > 0) {
                         this.drained.Add(NativeEvent.Of(NativeEvent.KindResize, this.widthPx, this.heightPx, this.activeWindow));
                     }
@@ -272,6 +358,7 @@ public class WindowHost : IWindowHost {
                 if (x > 0 && y > 0) {
                     this.widthPx = x;
                     this.heightPx = y;
+                    this.lastBatchLen = 0;
                     this.lastClickMs = 0L;
                     this.lastClickCount = 0;
                     if (emitEvents) {

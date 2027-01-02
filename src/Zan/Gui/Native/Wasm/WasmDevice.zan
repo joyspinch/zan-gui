@@ -77,6 +77,8 @@ public class WasmDevice {
 
     private int guiFd = -1;
     private nint scratch;
+    private nint textBuf;
+    private int textCap;
     // Scratch layout (256 bytes):
     //   0..31   : 32-byte outgoing command header
     //   32..47  : 2 x 8-byte WASI iovec
@@ -85,6 +87,19 @@ public class WasmDevice {
     //   152..215: 2 x 32-byte WASI poll event
 
     public bool IsOpen() { return this.guiFd >= 0; }
+
+    private nint EnsureTextBuf(int need) {
+        if (need <= 0) { return (nint)0; }
+        if (this.textBuf != (nint)0 && this.textCap >= need) { return this.textBuf; }
+        int nextCap = this.textCap > 0 ? this.textCap * 2 : 512;
+        while (nextCap < need) { nextCap = nextCap * 2; }
+        nint nextBuf = NativeMemory.Alloc(nextCap);
+        if (nextBuf == (nint)0) { return (nint)0; }
+        if (this.textBuf != (nint)0) { NativeMemory.Free(this.textBuf); }
+        this.textBuf = nextBuf;
+        this.textCap = nextCap;
+        return this.textBuf;
+    }
 
     public bool Open() {
         if (this.guiFd >= 0) { return true; }
@@ -107,8 +122,7 @@ public class WasmDevice {
                 if (nameLen <= 0 || nameLen >= 64) { continue; }
                 NativeMemory.Fill(nameBuf, 0, 64);
                 if (WasmDevice.WasiFdPrestatDirName(fd, nameBuf, (uint)nameLen) != (ushort)0) { continue; }
-                string? rawPath = Marshal.PtrToStringUtf8(nameBuf, nameLen);
-                string path = rawPath != null ? rawPath : "";
+                string path = NativeMemory.GetString(nameBuf, 0, nameLen);
                 if (path == "/dev/zan-gui") {
                     this.guiFd = (int)fd;
                     return true;
@@ -129,6 +143,11 @@ public class WasmDevice {
         if (this.scratch != (nint)0) {
             NativeMemory.Free(this.scratch);
             this.scratch = (nint)0;
+        }
+        if (this.textBuf != (nint)0) {
+            NativeMemory.Free(this.textBuf);
+            this.textBuf = (nint)0;
+            this.textCap = 0;
         }
     }
 
@@ -162,15 +181,11 @@ public class WasmDevice {
             this.Send(op, a, b, 0, 0, 0, 0, (nint)0, 0);
             return;
         }
-        nint utf8 = Marshal.StringToHGlobalUtf8(text);
-        if (utf8 == (nint)0) { return; }
-        try {
-            int len = 0;
-            while (Marshal.ReadByte(utf8, len) != (byte)0) { len = len + 1; }
-            this.Send(op, a, b, 0, 0, 0, 0, utf8, len);
-        } finally {
-            Marshal.FreeHGlobal(utf8);
-        }
+        int len = text.Length;
+        nint p = this.EnsureTextBuf(len);
+        if (p == (nint)0) { return; }
+        NativeMemory.PutString(p, 0, text, len);
+        this.Send(op, a, b, 0, 0, 0, 0, p, len);
     }
 
     public void SendHttpRequest(int reqId, string method, string url, string headers, string body, int timeoutMs) {
@@ -179,25 +194,18 @@ public class WasmDevice {
         string u = url != null ? url : "";
         string h = headers != null ? headers : "";
         string b = body != null ? body : "";
-        byte[] mb = m.ToBytes();
-        byte[] ub = u.ToBytes();
-        byte[] hb = h.ToBytes();
-        byte[] bb = b.ToBytes();
-        int total = mb.Length + ub.Length + hb.Length + bb.Length;
-        nint buf = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
-        try {
-            int off = 0;
-            for (int i = 0; i < mb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, mb[i]); }
-            off = off + mb.Length;
-            for (int i = 0; i < ub.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, ub[i]); }
-            off = off + ub.Length;
-            for (int i = 0; i < hb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, hb[i]); }
-            off = off + hb.Length;
-            for (int i = 0; i < bb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, bb[i]); }
-            this.Send(WasmDevice.OpHttpReq, reqId, timeoutMs, 0, mb.Length, ub.Length, hb.Length, buf, total);
-        } finally {
-            if (buf != (nint)0) { NativeMemory.Free(buf); }
-        }
+        int ml = m.Length;
+        int ul = u.Length;
+        int hl = h.Length;
+        int bl = b.Length;
+        int total = ml + ul + hl + bl;
+        nint buf = total > 0 ? this.EnsureTextBuf(total) : (nint)0;
+        if (total > 0 && buf == (nint)0) { return; }
+        if (ml > 0) { NativeMemory.PutString(buf, 0, m, ml); }
+        if (ul > 0) { NativeMemory.PutString(buf, ml, u, ul); }
+        if (hl > 0) { NativeMemory.PutString(buf, ml + ul, h, hl); }
+        if (bl > 0) { NativeMemory.PutString(buf, ml + ul + hl, b, bl); }
+        this.Send(WasmDevice.OpHttpReq, reqId, timeoutMs, 0, ml, ul, hl, buf, total);
     }
 
     public void CancelHttpRequest(int reqId) {
@@ -207,44 +215,35 @@ public class WasmDevice {
     public void SendStorageGet(int reqId, int storeKind, string key) {
         if (this.guiFd < 0) { return; }
         string k = key != null ? key : "";
-        byte[] kb = k.ToBytes();
-        nint buf = kb.Length > 0 ? NativeMemory.Alloc((nuint)kb.Length) : (nint)0;
-        try {
-            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
-            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageGet, kb.Length, 0, 0, buf, kb.Length);
-        } finally {
-            if (buf != (nint)0) { NativeMemory.Free(buf); }
-        }
+        int kl = k.Length;
+        nint buf = kl > 0 ? this.EnsureTextBuf(kl) : (nint)0;
+        if (kl > 0 && buf == (nint)0) { return; }
+        if (kl > 0) { NativeMemory.PutString(buf, 0, k, kl); }
+        this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageGet, kl, 0, 0, buf, kl);
     }
 
     public void SendStorageSet(int reqId, int storeKind, string key, string value) {
         if (this.guiFd < 0) { return; }
         string k = key != null ? key : "";
         string v = value != null ? value : "";
-        byte[] kb = k.ToBytes();
-        byte[] vb = v.ToBytes();
-        int total = kb.Length + vb.Length;
-        nint buf = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
-        try {
-            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
-            for (int i = 0; i < vb.Length; i = i + 1) { Marshal.WriteByte(buf, kb.Length + i, vb[i]); }
-            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageSet, kb.Length, 0, 0, buf, total);
-        } finally {
-            if (buf != (nint)0) { NativeMemory.Free(buf); }
-        }
+        int kl = k.Length;
+        int vl = v.Length;
+        int total = kl + vl;
+        nint buf = total > 0 ? this.EnsureTextBuf(total) : (nint)0;
+        if (total > 0 && buf == (nint)0) { return; }
+        if (kl > 0) { NativeMemory.PutString(buf, 0, k, kl); }
+        if (vl > 0) { NativeMemory.PutString(buf, kl, v, vl); }
+        this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageSet, kl, 0, 0, buf, total);
     }
 
     public void SendStorageRemove(int reqId, int storeKind, string key) {
         if (this.guiFd < 0) { return; }
         string k = key != null ? key : "";
-        byte[] kb = k.ToBytes();
-        nint buf = kb.Length > 0 ? NativeMemory.Alloc((nuint)kb.Length) : (nint)0;
-        try {
-            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
-            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageRemove, kb.Length, 0, 0, buf, kb.Length);
-        } finally {
-            if (buf != (nint)0) { NativeMemory.Free(buf); }
-        }
+        int kl = k.Length;
+        nint buf = kl > 0 ? this.EnsureTextBuf(kl) : (nint)0;
+        if (kl > 0 && buf == (nint)0) { return; }
+        if (kl > 0) { NativeMemory.PutString(buf, 0, k, kl); }
+        this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageRemove, kl, 0, 0, buf, kl);
     }
 
     public void SendSetHash(string hash) {
