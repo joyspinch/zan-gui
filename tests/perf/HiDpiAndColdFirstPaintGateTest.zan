@@ -1,0 +1,279 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core;
+using Zan.Gui.Native;
+using Zan.Gui.Render;
+
+namespace Zan.Gui.Tests;
+
+// 高 DPI (200%) SIMD/SWAR 软光栅逐像素等价性、离屏裁切早退与平台首次绘制字宽/掩码门禁测试。
+public static class HiDpiAndColdFirstPaintGateTest {
+    private static int RefBlendPixel(int dst, int srcRgb, int alpha) {
+        if (alpha <= 0) { return dst; }
+        if (alpha >= 255) { return unchecked((int)0xFF000000U) | (srcRgb & 0x00FFFFFF); }
+        int a = alpha + 1;
+        int inv = 256 - a;
+        int sr = (srcRgb >> 16) & 255;
+        int sg = (srcRgb >> 8) & 255;
+        int sb = srcRgb & 255;
+        int dr = (dst >> 16) & 255;
+        int dg = (dst >> 8) & 255;
+        int db = dst & 255;
+        int r = (sr * a + dr * inv) >> 8;
+        int g = (sg * a + dg * inv) >> 8;
+        int b = (sb * a + db * inv) >> 8;
+        return unchecked((int)0xFF000000U) | (r << 16) | (g << 8) | b;
+    }
+
+    private static void RefDropShadow(Surface s, int x, int y, int w, int h, int radius, int blur, int offsetY, int argb) {
+        int baseA = (argb >> 24) & 255;
+        int sx = x;
+        int sy = y + offsetY;
+        int r = radius < 0 ? 0 : radius;
+        int maxR = (w < h ? w : h) / 2;
+        if (r > maxR) { r = maxR; }
+        int bx0 = sx - blur < s.ClipX0() ? s.ClipX0() : sx - blur;
+        int by0 = sy - blur < s.ClipY0() ? s.ClipY0() : sy - blur;
+        int bx1 = sx + w + blur > s.ClipX1() ? s.ClipX1() : sx + w + blur;
+        int by1 = sy + h + blur > s.ClipY1() ? s.ClipY1() : sy + h + blur;
+        double invBlur = 1.0 / (double)blur;
+        double halfW = (double)w * 0.5;
+        double halfH = (double)h * 0.5;
+        double cx = (double)sx + halfW;
+        double cy = (double)sy + halfH;
+        double cardCx = (double)x + halfW;
+        double cardCy = (double)y + halfH;
+        double fr = (double)r;
+        double innerW = halfW - fr;
+        double innerH = halfH - fr;
+        Span<int> buf = new Span<int>(s.PixelsPtr(), s.Width() * s.Height());
+        int sw = s.Width();
+        for (int py = by0; py < by1; py = py + 1) {
+            int rowOff = py * sw;
+            double fy = (double)py + 0.5;
+            double qy = Math.Abs(fy - cy) - innerH;
+            double oy = qy > 0.0 ? qy : 0.0;
+            double oy2 = oy * oy;
+            double cqy = Math.Abs(fy - cardCy) - innerH;
+            double coy = cqy > 0.0 ? cqy : 0.0;
+            double coy2 = coy * coy;
+            for (int px = bx0; px < bx1; px = px + 1) {
+                double fx = (double)px + 0.5;
+                double cqx = Math.Abs(fx - cardCx) - innerW;
+                double cox = cqx > 0.0 ? cqx : 0.0;
+                double cInner = cqx > cqy ? cqx : cqy;
+                if (cInner > 0.0) { cInner = 0.0; }
+                double cardLen = (cox > 0.0 && coy > 0.0) ? Math.Sqrt(cox * cox + coy2) : (cox + coy);
+                double cardSd = cardLen + cInner - fr;
+                if (cardSd <= -0.5) { continue; }
+                double outCov = cardSd < 0.5 ? (cardSd + 0.5) : 1.0;
+                double qx = Math.Abs(fx - cx) - innerW;
+                double ox = qx > 0.0 ? qx : 0.0;
+                double shLen = (ox > 0.0 && oy > 0.0) ? Math.Sqrt(ox * ox + oy2) : (ox + oy);
+                double dist = shLen - fr;
+                if (dist >= (double)blur) { continue; }
+                double t = dist <= 0.0 ? 1.0 : (1.0 - dist * invBlur);
+                double falloff = t * t * t * 0.72 * outCov;
+                int a = (int)(falloff * (double)baseA + 0.5);
+                if (a > 0) {
+                    buf[rowOff + px] = HiDpiAndColdFirstPaintGateTest.RefBlendPixel(buf[rowOff + px], argb, a);
+                }
+            }
+        }
+    }
+
+    private static bool SamePixels(Surface a, Surface b, string label) {
+        int n = a.Width() * a.Height();
+        if (b.Width() * b.Height() != n) {
+            Console.WriteLine("FAIL HiDpiGate size mismatch: " + label);
+            return false;
+        }
+        if (!NativeMemory.SequenceEqual(a.PixelsPtr(), b.PixelsPtr(), n * 4)) {
+            Span<int> pa = new Span<int>(a.PixelsPtr(), n);
+            Span<int> pb = new Span<int>(b.PixelsPtr(), n);
+            for (int i = 0; i < n; i = i + 1) {
+                if (pa[i] != pb[i]) {
+                    Console.WriteLine("FAIL HiDpiGate pixel mismatch in " + label + " at idx=" + i.ToString()
+                        + " got=" + pa[i].ToString() + " exp=" + pb[i].ToString());
+                    break;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    public static bool RunNativeTextGate() {
+        int w74 = PlatformHost.MeasureTextWidth("杭州1000-0-74", 14, false);
+        int w74Warm = PlatformHost.MeasureTextWidth("杭州1000-0-74", 14, false);
+        int w73 = PlatformHost.MeasureTextWidth("杭州1000-0-73", 14, false);
+        int wPair = PlatformHost.MeasureTextWidth("AVATAR To Wa Yo 74 07 97", 14, false);
+        if (w74 <= 0 || w74 != w74Warm || w73 <= 0 || wPair <= 0) {
+            Console.WriteLine("FAIL NativeTextGate width consistency");
+            return false;
+        }
+        Surface s = new Surface(240, 64);
+        s.Clear(unchecked((int)0xFFFFFFFFU));
+        s.SetClip(0, 0, 120, 64);
+        // 完全落在裁切框右侧的文字应直接早退，不污染掩码缓存也不写任何像素
+        string offKey = "__offscreen_gate_probe_never_drawn__";
+        s.DrawText(160, 8, 72, 32, offKey, unchecked((int)0xFF112233U), 14, false, false);
+        if (TextMaskCache.TryGet(offKey, 14, false) != null) {
+            s.Dispose();
+            Console.WriteLine("FAIL NativeTextGate offscreen DrawText should bypass rasterization");
+            return false;
+        }
+        s.ResetClip();
+        s.DrawText(8, 8, 220, 40, "杭州1000-0-74", unchecked((int)0xFF102030U), 14, false, false);
+        int ink = 0;
+        int total = s.Width() * s.Height();
+        Span<int> px = new Span<int>(s.PixelsPtr(), total);
+        for (int i = 0; i < total; i = i + 1) {
+            if (px[i] != unchecked((int)0xFFFFFFFFU)) { ink = ink + 1; }
+        }
+        s.Dispose();
+        if (ink < 80) {
+            Console.WriteLine("FAIL NativeTextGate expected visible glyph ink, got " + ink.ToString());
+            return false;
+        }
+        Console.WriteLine("PASS native cold/warm CoreText width & reusable gray context gate");
+        return true;
+    }
+
+    public static bool RunRasterParityAndHiDpiGate() {
+        // 1. SWAR BlendPixel 全区间抽样核验
+        int[] cols = new int[] {
+            unchecked((int)0xFF000000U), unchecked((int)0xFFFFFFFFU),
+            unchecked((int)0xFF13579BU), unchecked((int)0xFFE46C2AU), unchecked((int)0xFF7F8081U)
+        };
+        for (int ci = 0; ci < cols.Length; ci = ci + 1) {
+            for (int cj = 0; cj < cols.Length; cj = cj + 1) {
+                for (int a = 0; a <= 255; a = a + 1) {
+                    int got = Surface.BlendPixel(cols[ci], cols[cj], a);
+                    int exp = HiDpiAndColdFirstPaintGateTest.RefBlendPixel(cols[ci], cols[cj], a);
+                    if (got != exp) {
+                        Console.WriteLine("FAIL BlendPixel SWAR parity at alpha=" + a.ToString());
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 2. Clear / DirtyRect / 奇偶非对齐跨度 / 圆角与半透明混合 + DropShadow 逐像素精确等价核验
+        Surface sOpt = new Surface(197, 131);
+        Surface sRef = new Surface(197, 131);
+        sOpt.Clear(unchecked((int)0xFFF6F7F9U));
+        Span<int> rBuf = new Span<int>(sRef.PixelsPtr(), 197 * 131);
+        for (int i = 0; i < 197 * 131; i = i + 1) { rBuf[i] = unchecked((int)0xFFF6F7F9U); }
+        if (!HiDpiAndColdFirstPaintGateTest.SamePixels(sOpt, sRef, "Clear arbitrary argb")) {
+            sOpt.Dispose(); sRef.Dispose(); return false;
+        }
+
+        sOpt.SetDirtyRect(7, 5, 178, 96);
+        sOpt.Clear(unchecked((int)0xFFFFFFFFU));
+        sOpt.ClearDirtyRect();
+        for (int py = 5; py < 96; py = py + 1) {
+            for (int px = 7; px < 178; px = px + 1) { rBuf[py * 197 + px] = unchecked((int)0xFFFFFFFFU); }
+        }
+        if (!HiDpiAndColdFirstPaintGateTest.SamePixels(sOpt, sRef, "DirtyRect Clear uniform byte")) {
+            sOpt.Dispose(); sRef.Dispose(); return false;
+        }
+
+        // DropShadow 全场景（常规圆角卡片、r=0 直角、胶囊 w<=2r、正/零/负 offsetY、奇偶裁切边界）逐像素对拍全 SDF 参考实现
+        sOpt.SetClip(3, 2, 189, 125);
+        sRef.SetClip(3, 2, 189, 125);
+        sOpt.DrawDropShadow(19, 18, 143, 54, 12, 14, 6, 0x38101828);
+        HiDpiAndColdFirstPaintGateTest.RefDropShadow(sRef, 19, 18, 143, 54, 12, 14, 6, 0x38101828);
+        sOpt.DrawDropShadow(24, 80, 131, 28, 0, 10, 4, 0x44000000);
+        HiDpiAndColdFirstPaintGateTest.RefDropShadow(sRef, 24, 80, 131, 28, 0, 10, 4, 0x44000000);
+        sOpt.DrawDropShadow(30, 32, 24, 40, 12, 9, -3, 0x30203040);
+        HiDpiAndColdFirstPaintGateTest.RefDropShadow(sRef, 30, 32, 24, 40, 12, 9, -3, 0x30203040);
+        if (!HiDpiAndColdFirstPaintGateTest.SamePixels(sOpt, sRef, "DrawDropShadow SDF parity")) {
+            sOpt.Dispose(); sRef.Dispose(); return false;
+        }
+
+        // BlitAlphaMask 8 字节全零跳过 + 255 直写 + 半透明前景逐像素对拍
+        byte[] mask = new byte[37 * 19];
+        for (int my = 2; my < 17; my = my + 1) {
+            mask[my * 37 + 11] = (byte)255;
+            mask[my * 37 + 12] = (byte)(my * 13);
+            mask[my * 37 + 29] = (byte)128;
+            mask[my * 37 + 35] = (byte)64;
+        }
+        sOpt.ResetClip();
+        sRef.ResetClip();
+        sOpt.BlitAlphaMask(13, 15, 41, 23, 37, 19, mask, unchecked((int)0xFF2266CCU), true);
+        int dstX = 13 + (41 - 37) / 2;
+        int dstY = 15 + (23 - 19) / 2;
+        for (int sy = 0; sy < 19; sy = sy + 1) {
+            for (int sx = 0; sx < 37; sx = sx + 1) {
+                int cov = (int)mask[sy * 37 + sx];
+                if (cov > 0) {
+                    int idx = (dstY + sy) * 197 + dstX + sx;
+                    rBuf[idx] = HiDpiAndColdFirstPaintGateTest.RefBlendPixel(rBuf[idx], unchecked((int)0xFF2266CCU), cov);
+                }
+            }
+        }
+        if (!HiDpiAndColdFirstPaintGateTest.SamePixels(sOpt, sRef, "BlitAlphaMask SWAR + 8B zero-skip")) {
+            sOpt.Dispose(); sRef.Dispose(); return false;
+        }
+
+        // VectorPath 离屏裁切早退与边界 pad 部分可见一致性
+        sOpt.SetClip(0, 0, 50, 50);
+        sRef.SetClip(0, 0, 50, 50);
+        VectorPath.Rasterize(sOpt, 120, 100, 24, 24, "rocket", unchecked((int)0xFF112233U), false, 0);
+        if (!HiDpiAndColdFirstPaintGateTest.SamePixels(sOpt, sRef, "VectorPath offscreen clip early-exit")) {
+            sOpt.Dispose(); sRef.Dispose(); return false;
+        }
+        sOpt.Dispose();
+        sRef.Dispose();
+
+        // 3. 200% (2560x1440) 505 节点仪表盘与万行滚动 CPU 离屏帧耗时门禁
+        Theme? th = BuiltinThemes.Resolve("porcelain");
+        if (th == null) { return false; }
+        Node root = new Node(NodeKind.Column);
+        root.LayoutTheme = th;
+        for (int j = 0; j < 72; j = j + 1) {
+            Node card = new Node(NodeKind.Card);
+            card.Text = "模块 " + j.ToString();
+            Node row = new Node(NodeKind.Row);
+            Node btn = new Node(NodeKind.PrimaryButton); btn.Text = "执行"; btn.SlotId = 1 + 5 * j; row.Add(btn);
+            Node inp = new Node(NodeKind.Input); inp.Text = "项目 " + j.ToString(); inp.SlotId = 2 + 5 * j; row.Add(inp);
+            Node swNode = new Node(NodeKind.Switch); swNode.Checked = (j & 1) == 1; swNode.SlotId = 3 + 5 * j; row.Add(swNode);
+            Node prog = new Node(NodeKind.Progress); prog.Value = j; prog.MaxValue = 100; prog.SlotId = 4 + 5 * j; row.Add(prog);
+            Node bdg = new Node(NodeKind.Badge); bdg.Text = "正常"; bdg.SlotId = 5 + 5 * j; row.Add(bdg);
+            card.Add(row);
+            root.Add(card);
+        }
+        int w200 = 2560;
+        int h200 = 1440;
+        root.Layout(0, 0, w200, h200, 200);
+        Surface hdSurf = new Surface(w200, h200);
+        CpuRenderBackend hdBackend = new CpuRenderBackend(hdSurf);
+        AnimEngine hdAnim = new AnimEngine();
+        for (int warm = 0; warm < 3; warm = warm + 1) {
+            FramePacket wp = FrameBuilder.Build(root, w200, h200, 200, th, -1);
+            hdAnim.BeginFrame();
+            hdSurf.Clear(th.Bg);
+            FrameReplayer.Replay(hdBackend, (nint)1, wp, hdAnim, -1, -1, -1, -1, -1, -1, (long)warm * 16L, false);
+        }
+        long t0 = Stopwatch.GetMilliseconds();
+        for (int f = 0; f < 20; f = f + 1) {
+            root.Layout(0, 0, w200, h200, 200);
+            FramePacket pkt = FrameBuilder.Build(root, w200, h200, 200, th, -1);
+            hdAnim.BeginFrame();
+            hdSurf.Clear(th.Bg);
+            FrameReplayer.Replay(hdBackend, (nint)1, pkt, hdAnim, -1, -1, -1, -1, -1, -1, (long)(f + 3) * 16L, false);
+        }
+        long elapsed20 = Stopwatch.GetMilliseconds() - t0;
+        hdAnim.Clear();
+        hdSurf.Dispose();
+        // 20 帧 2560x1440 仪表盘即便在 --arc-guard --check-leaks 调试构建下也须远低于 20 * 16ms = 320ms
+        if (elapsed20 > 320L) {
+            Console.WriteLine("FAIL HiDpi 200% Dashboard 20-frame budget exceeded: " + elapsed20.ToString() + "ms");
+            return false;
+        }
+        Console.WriteLine("PASS HiDPI 200% SIMD/SWAR pixel parity & 2560x1440 dashboard gate (20 frames=" + elapsed20.ToString() + "ms)");
+        return true;
+    }
+}

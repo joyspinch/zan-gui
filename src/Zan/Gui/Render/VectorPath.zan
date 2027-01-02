@@ -416,7 +416,7 @@ public static class VectorPath {
     private static long maskCacheTick = 0L;
 
     public static void Rasterize(Surface surf, int x, int y, int w, int h, string nameOrPath, int argb, bool fill, int strokeWidth) {
-        if (nameOrPath == null || nameOrPath == "" || w <= 2 || h <= 2) { return; }
+        if (nameOrPath == null || nameOrPath == "" || w <= 2 || h <= 2 || ((argb >> 24) & 255) <= 0) { return; }
         double sw = strokeWidth > 0 ? (double)strokeWidth : ((double)w / 12.0);
         if (sw < 1.2) { sw = 1.2; }
         if (sw > 8.0) { sw = 8.0; }
@@ -424,6 +424,11 @@ public static class VectorPath {
         int maskW = w + pad * 2;
         int maskH = h + pad * 2;
         bool cacheable = maskW > 0 && maskH > 0 && maskW <= 256 && maskH <= 256;
+        if (cacheable) {
+            if (x - pad >= surf.ClipX1() || y - pad >= surf.ClipY1() || x + w + pad <= surf.ClipX0() || y + h + pad <= surf.ClipY0()) {
+                return;
+            }
+        }
         long spec = ((long)(w & 65535)) | (((long)(h & 65535)) << 16) | (((long)(strokeWidth & 65535)) << 32) | ((fill ? 1L : 0L) << 48);
         if (cacheable) {
             VectorMaskEntry? hit = null;
@@ -489,6 +494,10 @@ public static class VectorPath {
         }
     }
 
+    private static readonly List<string> sweepDropKeys = new List<string>();
+    private static readonly List<string> sweepUpdKeys = new List<string>();
+    private static readonly List<VectorMaskEntry> sweepUpdHeads = new List<VectorMaskEntry>();
+
     private static void SweepOldMasksLocked(int neededBytes) {
         if (VectorPath.maskCacheCount <= 0) {
             VectorPath.maskCache.Clear();
@@ -497,9 +506,12 @@ public static class VectorPath {
             return;
         }
         long cutoff = VectorPath.maskCacheTick - (long)(VectorPath.maskCacheCount / 2 + 1);
-        List<string> dropKeys = new List<string>();
-        List<string> updKeys = new List<string>();
-        List<VectorMaskEntry> updHeads = new List<VectorMaskEntry>();
+        List<string> dropKeys = VectorPath.sweepDropKeys;
+        List<string> updKeys = VectorPath.sweepUpdKeys;
+        List<VectorMaskEntry> updHeads = VectorPath.sweepUpdHeads;
+        dropKeys.Clear();
+        updKeys.Clear();
+        updHeads.Clear();
         foreach (string k in VectorPath.maskCache) {
             VectorMaskEntry? cur = VectorPath.maskCache[k];
             VectorMaskEntry? newHead = null;

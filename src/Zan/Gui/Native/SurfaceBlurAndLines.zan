@@ -2,8 +2,44 @@ using System;
 
 namespace Zan.Gui.Native;
 
-// 背景毛玻璃模糊（无除法位移+定点数倒数乘法+亚像素圆角抗锯齿）与抗锯齿矢量线段光栅化。
+// 背景毛玻璃模糊（双通道 SWAR 双线性重采样+定点数倒数乘法+亚像素圆角抗锯齿）与抗锯齿矢量线段光栅化。
 public static class SurfaceBlurAndLines {
+    private static int SampleBlurBilinear(nint srcPtr, int sRow0, int sRow1, int dxRel, int shift, int maxSx, int maskShift, int fracScale, uint wy, uint iwy) {
+        int sx0 = dxRel >> shift;
+        if (sx0 > maxSx) { sx0 = maxSx; }
+        int sx1 = sx0 < maxSx ? (sx0 + 1) : maxSx;
+        uint wx = (uint)((dxRel & maskShift) * fracScale);
+        uint iwx = 256U - wx;
+        uint p00 = (uint)NativeMemory.At<int>(srcPtr, (long)(sRow0 + sx0));
+        uint rb0;
+        uint g0;
+        if (wx == 0U) {
+            rb0 = p00 & 0x00FF00FFU;
+            g0 = p00 & 0x0000FF00U;
+        } else {
+            uint p10 = (uint)NativeMemory.At<int>(srcPtr, (long)(sRow0 + sx1));
+            rb0 = (((p00 & 0x00FF00FFU) * iwx + (p10 & 0x00FF00FFU) * wx) >> 8) & 0x00FF00FFU;
+            g0 = (((p00 & 0x0000FF00U) * iwx + (p10 & 0x0000FF00U) * wx) >> 8) & 0x0000FF00U;
+        }
+        if (wy == 0U) {
+            return (int)(0xFF000000U | rb0 | g0);
+        }
+        uint p01 = (uint)NativeMemory.At<int>(srcPtr, (long)(sRow1 + sx0));
+        uint rb1;
+        uint g1;
+        if (wx == 0U) {
+            rb1 = p01 & 0x00FF00FFU;
+            g1 = p01 & 0x0000FF00U;
+        } else {
+            uint p11 = (uint)NativeMemory.At<int>(srcPtr, (long)(sRow1 + sx1));
+            rb1 = (((p01 & 0x00FF00FFU) * iwx + (p11 & 0x00FF00FFU) * wx) >> 8) & 0x00FF00FFU;
+            g1 = (((p01 & 0x0000FF00U) * iwx + (p11 & 0x0000FF00U) * wx) >> 8) & 0x0000FF00U;
+        }
+        uint rb = ((rb0 * iwy + rb1 * wy) >> 8) & 0x00FF00FFU;
+        uint g = ((g0 * iwy + g1 * wy) >> 8) & 0x0000FF00U;
+        return (int)(0xFF000000U | rb | g);
+    }
+
     public static void BlurRoundRect(Surface s, int x, int y, int w, int h, int radius, int blurPx) {
         if (s.pixels == (nint)0 || w <= 8 || h <= 8 || blurPx <= 1) { return; }
         int x0 = x < s.clipX0 ? s.clipX0 : x;
@@ -34,16 +70,18 @@ public static class SurfaceBlurAndLines {
             s.blurSrc = src;
             s.blurTmp = tmp;
         }
-        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        nint srcPtr = (nint)src;
+        nint tmpPtr = (nint)tmp;
+        int strideBytes = s.width << 2;
         for (int sy = 0; sy < sh; sy = sy + 1) {
             int py = y0 + (sy << shift);
             if (py >= y1) { py = y1 - 1; }
-            int rowOff = py * s.width;
+            nint rowPtr = s.pixels + (nint)(py * strideBytes);
             int sOff = sy * sw;
             for (int sx = 0; sx < sw; sx = sx + 1) {
                 int px = x0 + (sx << shift);
                 if (px >= x1) { px = x1 - 1; }
-                src[sOff + sx] = buf[rowOff + px];
+                NativeMemory.At<int>(srcPtr, (long)(sOff + sx)) = NativeMemory.At<int>(rowPtr, (long)px);
             }
         }
 
@@ -58,19 +96,19 @@ public static class SurfaceBlurAndLines {
             int sr = 0; int sg = 0; int sb = 0;
             for (int k = -rad; k <= rad; k = k + 1) {
                 int ix = k < 0 ? 0 : (k >= sw ? sw - 1 : k);
-                int p = src[sOff + ix];
+                int p = NativeMemory.At<int>(srcPtr, (long)(sOff + ix));
                 sr = sr + ((p >> 16) & 255);
                 sg = sg + ((p >> 8) & 255);
                 sb = sb + (p & 255);
             }
             for (int sx = 0; sx < sw; sx = sx + 1) {
-                tmp[sOff + sx] = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
+                NativeMemory.At<int>(tmpPtr, (long)(sOff + sx)) = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
                 int remX = sx - rad;
                 if (remX < 0) { remX = 0; }
                 int addX = sx + rad + 1;
                 if (addX >= sw) { addX = sw - 1; }
-                int pr = src[sOff + remX];
-                int pa = src[sOff + addX];
+                int pr = NativeMemory.At<int>(srcPtr, (long)(sOff + remX));
+                int pa = NativeMemory.At<int>(srcPtr, (long)(sOff + addX));
                 sr = sr + ((pa >> 16) & 255) - ((pr >> 16) & 255);
                 sg = sg + ((pa >> 8) & 255) - ((pr >> 8) & 255);
                 sb = sb + (pa & 255) - (pr & 255);
@@ -81,19 +119,19 @@ public static class SurfaceBlurAndLines {
             int sr = 0; int sg = 0; int sb = 0;
             for (int k = -rad; k <= rad; k = k + 1) {
                 int iy = k < 0 ? 0 : (k >= sh ? sh - 1 : k);
-                int p = tmp[iy * sw + sx];
+                int p = NativeMemory.At<int>(tmpPtr, (long)(iy * sw + sx));
                 sr = sr + ((p >> 16) & 255);
                 sg = sg + ((p >> 8) & 255);
                 sb = sb + (p & 255);
             }
             for (int sy = 0; sy < sh; sy = sy + 1) {
-                src[sy * sw + sx] = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
+                NativeMemory.At<int>(srcPtr, (long)(sy * sw + sx)) = unchecked((int)0xFF000000U) | (((sr * invWin) >> 16) << 16) | (((sg * invWin) >> 16) << 8) | ((sb * invWin) >> 16);
                 int remY = sy - rad;
                 if (remY < 0) { remY = 0; }
                 int addY = sy + rad + 1;
                 if (addY >= sh) { addY = sh - 1; }
-                int pr = tmp[remY * sw + sx];
-                int pa = tmp[addY * sw + sx];
+                int pr = NativeMemory.At<int>(tmpPtr, (long)(remY * sw + sx));
+                int pa = NativeMemory.At<int>(tmpPtr, (long)(addY * sw + sx));
                 sr = sr + ((pa >> 16) & 255) - ((pr >> 16) & 255);
                 sg = sg + ((pa >> 8) & 255) - ((pr >> 8) & 255);
                 sb = sb + (pa & 255) - (pr & 255);
@@ -122,48 +160,47 @@ public static class SurfaceBlurAndLines {
         int maskShift = step - 1;
         int fracScale = 256 >> shift;
         for (int py = y0; py < y1; py = py + 1) {
-            int rowOff = py * s.width;
+            nint rowPtr = s.pixels + (nint)(py * strideBytes);
             int dyRel = py - y0;
             int sy0 = dyRel >> shift;
             if (sy0 > maxSy) { sy0 = maxSy; }
             int sy1 = sy0 < maxSy ? (sy0 + 1) : maxSy;
-            int wy = (dyRel & maskShift) * fracScale;
-            int iwy = 256 - wy;
+            uint wy = (uint)((dyRel & maskShift) * fracScale);
+            uint iwy = 256U - wy;
             int sRow0 = sy0 * sw;
             int sRow1 = sy1 * sw;
             bool straightRow = r == 0 || (py >= topCornerEnd && py < botCornerStart);
-            double cyC = py < topCornerEnd ? cyT : cyB;
-            for (int px = x0; px < x1; px = px + 1) {
-                int dxRel = px - x0;
-                int sx0 = dxRel >> shift;
-                if (sx0 > maxSx) { sx0 = maxSx; }
-                int sx1 = sx0 < maxSx ? (sx0 + 1) : maxSx;
-                int wx = (dxRel & maskShift) * fracScale;
-                int iwx = 256 - wx;
-                int p00 = src[sRow0 + sx0];
-                int p10 = src[sRow0 + sx1];
-                int p01 = src[sRow1 + sx0];
-                int p11 = src[sRow1 + sx1];
-                int r0 = (((p00 >> 16) & 255) * iwx + ((p10 >> 16) & 255) * wx) >> 8;
-                int g0 = (((p00 >> 8) & 255) * iwx + ((p10 >> 8) & 255) * wx) >> 8;
-                int b0 = ((p00 & 255) * iwx + (p10 & 255) * wx) >> 8;
-                int r1 = (((p01 >> 16) & 255) * iwx + ((p11 >> 16) & 255) * wx) >> 8;
-                int g1 = (((p01 >> 8) & 255) * iwx + ((p11 >> 8) & 255) * wx) >> 8;
-                int b1 = ((p01 & 255) * iwx + (p11 & 255) * wx) >> 8;
-                int cr = (r0 * iwy + r1 * wy) >> 8;
-                int cg = (g0 * iwy + g1 * wy) >> 8;
-                int cb = (b0 * iwy + b1 * wy) >> 8;
-                int bCol = unchecked((int)0xFF000000U) | (cr << 16) | (cg << 8) | cb;
-                if (straightRow || (px >= leftCornerEnd && px < rightCornerStart)) {
-                    buf[rowOff + px] = bCol;
-                    continue;
+            if (straightRow) {
+                for (int px = x0; px < x1; px = px + 1) {
+                    NativeMemory.At<int>(rowPtr, (long)px) = SurfaceBlurAndLines.SampleBlurBilinear(srcPtr, sRow0, sRow1, px - x0, shift, maxSx, maskShift, fracScale, wy, iwy);
                 }
-                double cxC = px < leftCornerEnd ? cxL : cxR;
-                int cov = Surface.CircleCov8x8(px, py, cxC, cyC, fr, r2, inR2, outR2);
+                continue;
+            }
+            double cyC = py < topCornerEnd ? cyT : cyB;
+            int lEnd = leftCornerEnd < x1 ? leftCornerEnd : x1;
+            for (int px = x0; px < lEnd; px = px + 1) {
+                int bCol = SurfaceBlurAndLines.SampleBlurBilinear(srcPtr, sRow0, sRow1, px - x0, shift, maxSx, maskShift, fracScale, wy, iwy);
+                int cov = Surface.CircleCov8x8(px, py, cxL, cyC, fr, r2, inR2, outR2);
                 if (cov >= 255) {
-                    buf[rowOff + px] = bCol;
+                    NativeMemory.At<int>(rowPtr, (long)px) = bCol;
                 } else if (cov > 0) {
-                    buf[rowOff + px] = Surface.BlendPixelAA(buf[rowOff + px], bCol, cov);
+                    NativeMemory.At<int>(rowPtr, (long)px) = Surface.BlendPixelAA(NativeMemory.At<int>(rowPtr, (long)px), bCol, cov);
+                }
+            }
+            int mStart = lEnd > x0 ? lEnd : x0;
+            int mEnd = rightCornerStart < x1 ? rightCornerStart : x1;
+            for (int px = mStart; px < mEnd; px = px + 1) {
+                NativeMemory.At<int>(rowPtr, (long)px) = SurfaceBlurAndLines.SampleBlurBilinear(srcPtr, sRow0, sRow1, px - x0, shift, maxSx, maskShift, fracScale, wy, iwy);
+            }
+            int rFrom = mEnd > mStart ? mEnd : (rightCornerStart > lEnd ? rightCornerStart : lEnd);
+            if (rFrom < x0) { rFrom = x0; }
+            for (int px = rFrom; px < x1; px = px + 1) {
+                int bCol = SurfaceBlurAndLines.SampleBlurBilinear(srcPtr, sRow0, sRow1, px - x0, shift, maxSx, maskShift, fracScale, wy, iwy);
+                int cov = Surface.CircleCov8x8(px, py, cxR, cyC, fr, r2, inR2, outR2);
+                if (cov >= 255) {
+                    NativeMemory.At<int>(rowPtr, (long)px) = bCol;
+                } else if (cov > 0) {
+                    NativeMemory.At<int>(rowPtr, (long)px) = Surface.BlendPixelAA(NativeMemory.At<int>(rowPtr, (long)px), bCol, cov);
                 }
             }
         }
@@ -280,7 +317,7 @@ public static class SurfaceBlurAndLines {
         bool useSpan = Math.Abs(dy) > 0.5 && (bx1 - bx0) > 8;
         double invDy = useSpan ? (dx / dy) : 0.0;
         double halfSpan = useSpan ? ((halfTh + 1.2) * Math.Sqrt(len2) / Math.Abs(dy) + 1.5) : 0.0;
-        Span<int> buf = new Span<int>(s.pixels, s.width * s.height);
+        int strideBytes = s.width << 2;
         for (int py = by0; py < by1; py = py + 1) {
             int rx0 = bx0;
             int rx1 = bx1;
@@ -292,15 +329,15 @@ public static class SurfaceBlurAndLines {
                 if (sx1 < rx1) { rx1 = sx1; }
                 if (rx0 >= rx1) { continue; }
             }
-            int rowOff = py * s.width;
+            nint rowPtr = s.pixels + (nint)(py * strideBytes);
             for (int px = rx0; px < rx1; px = px + 1) {
                 int cov = SurfaceBlurAndLines.CapsuleCov4x4(px, py, x0, y0, dx, dy, len2, halfTh, r2, inR2, outR2);
                 if (cov > 0) {
                     if (opaque) {
-                        buf[rowOff + px] = cov >= 255 ? argb : Surface.BlendPixelAA(buf[rowOff + px], argb, cov);
+                        NativeMemory.At<int>(rowPtr, (long)px) = cov >= 255 ? argb : Surface.BlendPixelAA(NativeMemory.At<int>(rowPtr, (long)px), argb, cov);
                     } else {
                         int a = (cov * (baseA + 1)) >> 8;
-                        if (a > 0) { buf[rowOff + px] = Surface.BlendPixel(buf[rowOff + px], argb, a); }
+                        if (a > 0) { NativeMemory.At<int>(rowPtr, (long)px) = Surface.BlendPixel(NativeMemory.At<int>(rowPtr, (long)px), argb, a); }
                     }
                 }
             }
