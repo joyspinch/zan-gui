@@ -142,8 +142,26 @@ public class Node {
     public bool Disabled;
     public bool Checked;
     public bool Borderless;
-    public bool Expanded = true;
-    public bool Visible = true;
+    private bool expanded = true;
+    public bool Expanded {
+        get { return this.expanded; }
+        set {
+            if (this.expanded != value) {
+                this.expanded = value;
+                this.InvalidateMenuPanelWidth();
+            }
+        }
+    }
+    private bool visible = true;
+    public bool Visible {
+        get { return this.visible; }
+        set {
+            if (this.visible != value) {
+                this.visible = value;
+                this.InvalidateMenuPanelWidth();
+            }
+        }
+    }
     public int Value;
     public int Value2;
     public int MinValue = 0;
@@ -175,19 +193,35 @@ public class Node {
     public string FilterText = "";
     public NodeStyle? Style;
 
-    // Select / AutoComplete / CommandPalette 筛选结果、全量快照校验、简写菜单项与 Textarea 行首索引缓存。
+    // Select / AutoComplete / CommandPalette 筛选结果、全量快照校验、简写菜单项、展开会话面板宽度与 Textarea 行首索引缓存。
     private string cachedFilterQuery = "";
     private int cachedFilterCount = -1;
     private int cachedFilterMode = -1;
-    private string[]? cachedFilterStrSnap;
+    private string?[]? cachedFilterStrSnap;
     private int cachedFilterStrSnapLen;
-    private string[]? cachedFilterMenuLblSnap;
-    private string[]? cachedFilterMenuScSnap;
+    private string?[]? cachedFilterMenuLblSnap;
+    private string?[]? cachedFilterMenuScSnap;
     private byte[]? cachedFilterMenuDivSnap;
     private int cachedFilterMenuSnapLen;
     private List<int>? cachedFilterMatches;
     private List<MenuItem>? cachedShorthandMenu;
-    private string[]? cachedShorthandSnap;
+    private string?[]? cachedShorthandSnap;
+    private int menuPanelLockedW;
+    private int menuPanelOwnerIdx = -2;
+    private int menuPanelScale;
+    private int menuPanelFontPx;
+    private int menuPanelScFontPx;
+    private int menuPanelGutter;
+    private bool menuPanelIcons;
+    private ulong menuPanelContentSig;
+    private int subPanelLockedW;
+    private int subPanelOwnerIdx = -1;
+    private int subPanelScale;
+    private int subPanelFontPx;
+    private int subPanelScFontPx;
+    private int subPanelGutter;
+    private bool subPanelIcons;
+    private ulong subPanelContentSig;
     private string? cachedTaText;
     private int[]? cachedTaStarts;
     private int cachedTaLineCount;
@@ -212,6 +246,7 @@ public class Node {
             this.cachedFilterStrSnapLen = 0;
             this.cachedShorthandMenu = null;
             this.cachedShorthandSnap = null;
+            this.InvalidateMenuPanelWidth();
         }
     }
     internal List<string>? RawItems { get { return this.items; } }
@@ -232,6 +267,7 @@ public class Node {
             this.cachedFilterMenuScSnap = null;
             this.cachedFilterMenuDivSnap = null;
             this.cachedFilterMenuSnapLen = 0;
+            this.InvalidateMenuPanelWidth();
         }
     }
     internal List<MenuItem>? RawMenuItems { get { return this.menuItems; } }
@@ -428,6 +464,78 @@ public class Node {
         return this;
     }
 
+    internal void InvalidateSubmenuPanelWidth() {
+        this.subPanelLockedW = 0;
+        this.subPanelOwnerIdx = -1;
+        this.subPanelContentSig = 0UL;
+    }
+
+    internal void InvalidateMenuPanelWidth() {
+        this.menuPanelLockedW = 0;
+        this.menuPanelOwnerIdx = -2;
+        this.menuPanelContentSig = 0UL;
+        this.InvalidateSubmenuPanelWidth();
+    }
+
+    internal bool TryGetLatchedMenuPanelWidth(
+        bool child, int ownerIdx, int scale, int fs, int scFs,
+        int gutter, bool hasIcons, ulong sig, out int rawWidth
+    ) {
+        if (child) {
+            if (this.subPanelLockedW > 0
+                && this.subPanelOwnerIdx == ownerIdx
+                && this.subPanelScale == scale
+                && this.subPanelFontPx == fs
+                && this.subPanelScFontPx == scFs
+                && this.subPanelGutter == gutter
+                && this.subPanelIcons == hasIcons
+                && this.subPanelContentSig == sig) {
+                rawWidth = this.subPanelLockedW;
+                return true;
+            }
+            rawWidth = 0;
+            return false;
+        }
+        if (this.menuPanelLockedW > 0
+            && this.menuPanelOwnerIdx == ownerIdx
+            && this.menuPanelScale == scale
+            && this.menuPanelFontPx == fs
+            && this.menuPanelScFontPx == scFs
+            && this.menuPanelGutter == gutter
+            && this.menuPanelIcons == hasIcons
+            && this.menuPanelContentSig == sig) {
+            rawWidth = this.menuPanelLockedW;
+            return true;
+        }
+        rawWidth = 0;
+        return false;
+    }
+
+    internal void LatchMenuPanelWidth(
+        bool child, int ownerIdx, int scale, int fs, int scFs,
+        int gutter, bool hasIcons, ulong sig, int rawWidth
+    ) {
+        if (child) {
+            this.subPanelLockedW = rawWidth;
+            this.subPanelOwnerIdx = ownerIdx;
+            this.subPanelScale = scale;
+            this.subPanelFontPx = fs;
+            this.subPanelScFontPx = scFs;
+            this.subPanelGutter = gutter;
+            this.subPanelIcons = hasIcons;
+            this.subPanelContentSig = sig;
+            return;
+        }
+        this.menuPanelLockedW = rawWidth;
+        this.menuPanelOwnerIdx = ownerIdx;
+        this.menuPanelScale = scale;
+        this.menuPanelFontPx = fs;
+        this.menuPanelScFontPx = scFs;
+        this.menuPanelGutter = gutter;
+        this.menuPanelIcons = hasIcons;
+        this.menuPanelContentSig = sig;
+    }
+
     public void ClearMenuItems() {
         List<MenuItem>? mi = this.menuItems;
         if (mi != null) { mi.Clear(); }
@@ -442,28 +550,32 @@ public class Node {
         this.MenuCursor = -1;
         this.MenuKeyboard = false;
         this.OpenSubmenuIndex = -1;
+        this.InvalidateMenuPanelWidth();
     }
 
     internal List<MenuItem> ResolveCachedShorthandMenu(List<string> src) {
         int cnt = src.Count;
         List<MenuItem>? menu = this.cachedShorthandMenu;
-        string[]? snap = this.cachedShorthandSnap;
+        string?[]? snap = this.cachedShorthandSnap;
         if (menu != null && snap != null && menu.Count == cnt && snap.Length == cnt) {
             for (int i = 0; i < cnt; i = i + 1) {
-                string cur = src[i];
-                string prev = snap[i];
-                if ((nint)prev != (nint)cur && prev != cur) {
-                    menu[i] = MenuItem.ParseShorthand(cur, i);
+                if ((nint)snap[i] != (nint)src[i]) {
+                    string? cur = src[i];
+                    string? prev = snap[i];
+                    string curVal = cur != null ? cur : "";
+                    if ((prev != null ? prev : "") != curVal) {
+                        menu[i] = MenuItem.ParseShorthand(curVal, i);
+                    }
                     snap[i] = cur;
                 }
             }
             return menu;
         }
         List<MenuItem> res = new List<MenuItem>(cnt);
-        string[] nextSnap = new string[cnt];
+        string?[] nextSnap = new string?[cnt];
         for (int i = 0; i < cnt; i = i + 1) {
-            string cur = src[i];
-            res.Add(MenuItem.ParseShorthand(cur, i));
+            string? cur = src[i];
+            res.Add(MenuItem.ParseShorthand(cur != null ? cur : "", i));
             nextSnap[i] = cur;
         }
         this.cachedShorthandMenu = res;
@@ -473,65 +585,62 @@ public class Node {
 
     private bool MatchesFilterStringSnap(List<string> src) {
         int cnt = src.Count;
-        string[]? snap = this.cachedFilterStrSnap;
+        string?[]? snap = this.cachedFilterStrSnap;
         if (snap == null || this.cachedFilterStrSnapLen != cnt || snap.Length < cnt) {
             return false;
         }
         for (int i = 0; i < cnt; i = i + 1) {
-            string raw = src[i];
-            string cur = raw != null ? raw : "";
-            string prev = snap[i];
-            if ((nint)prev != (nint)cur && prev != cur) {
-                return false;
+            if ((nint)snap[i] != (nint)src[i]) {
+                string? raw = src[i];
+                string? prev = snap[i];
+                if ((prev != null ? prev : "") != (raw != null ? raw : "")) {
+                    return false;
+                }
             }
         }
         return true;
     }
 
-    private string[] PrepareFilterStringSnap(int cnt, out int prevLen, out bool fresh) {
-        string[]? snap = this.cachedFilterStrSnap;
+    private string?[] PrepareFilterStringSnap(int cnt, out int prevLen, out bool fresh) {
+        string?[]? snap = this.cachedFilterStrSnap;
         prevLen = this.cachedFilterStrSnapLen;
         if (snap == null || snap.Length < cnt || snap.Length > cnt * 2 + 16) {
-            string[] next = new string[cnt];
+            string?[] next = new string?[cnt];
             this.cachedFilterStrSnap = next;
             fresh = true;
             prevLen = 0;
             return next;
         }
         for (int i = cnt; i < prevLen; i = i + 1) {
-            snap[i] = "";
+            snap[i] = null;
         }
         fresh = false;
         return snap;
     }
 
-    private void SyncFilterStringRange(List<string> src, string[] snap, int from, int cnt, int prevLen, bool fresh) {
+    private void SyncFilterStringRange(List<string> src, string?[] snap, int from, int cnt, int prevLen, bool fresh) {
         if (fresh) {
             for (int i = from; i < cnt; i = i + 1) {
-                string raw = src[i];
-                snap[i] = raw != null ? raw : "";
+                snap[i] = src[i];
             }
             return;
         }
         int common = prevLen < cnt ? prevLen : cnt;
         int i0 = from;
         while (i0 < common) {
-            string raw = src[i0];
-            string cur = raw != null ? raw : "";
-            if ((nint)snap[i0] != (nint)cur) { snap[i0] = cur; }
+            if ((nint)snap[i0] != (nint)src[i0]) { snap[i0] = src[i0]; }
             i0 = i0 + 1;
         }
         while (i0 < cnt) {
-            string raw = src[i0];
-            snap[i0] = raw != null ? raw : "";
+            snap[i0] = src[i0];
             i0 = i0 + 1;
         }
     }
 
     private bool MatchesFilterMenuSnap(List<MenuItem> mi) {
         int cnt = mi.Count;
-        string[]? lSnap = this.cachedFilterMenuLblSnap;
-        string[]? sSnap = this.cachedFilterMenuScSnap;
+        string?[]? lSnap = this.cachedFilterMenuLblSnap;
+        string?[]? sSnap = this.cachedFilterMenuScSnap;
         byte[]? dSnap = this.cachedFilterMenuDivSnap;
         if (lSnap == null || sSnap == null || dSnap == null
             || this.cachedFilterMenuSnapLen != cnt
@@ -542,12 +651,16 @@ public class Node {
             MenuItem it = mi[i];
             byte div = it.Divider ? (byte)1 : (byte)0;
             if (dSnap[i] != div) { return false; }
-            string lbl = it.Label != null ? it.Label : "";
-            string prevLbl = lSnap[i];
-            if ((nint)prevLbl != (nint)lbl && prevLbl != lbl) { return false; }
-            string sc = it.Shortcut != null ? it.Shortcut : "";
-            string prevSc = sSnap[i];
-            if ((nint)prevSc != (nint)sc && prevSc != sc) { return false; }
+            if ((nint)lSnap[i] != (nint)it.Label) {
+                string? rawL = it.Label;
+                string? prevL = lSnap[i];
+                if ((prevL != null ? prevL : "") != (rawL != null ? rawL : "")) { return false; }
+            }
+            if ((nint)sSnap[i] != (nint)it.Shortcut) {
+                string? rawS = it.Shortcut;
+                string? prevS = sSnap[i];
+                if ((prevS != null ? prevS : "") != (rawS != null ? rawS : "")) { return false; }
+            }
         }
         return true;
     }
@@ -568,7 +681,7 @@ public class Node {
         }
         int prevLen;
         bool fresh;
-        string[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
+        string?[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
         List<int> res = new List<int>();
         if (q == "") {
             int lim = (mode > 0 && mode < cnt) ? mode : cnt;
@@ -580,10 +693,9 @@ public class Node {
             nint np = (nint)q;
             int nLen = q.Length;
             for (int i = 0; i < cnt; i = i + 1) {
-                string raw = src[i];
-                string cur = raw != null ? raw : "";
+                string? cur = src[i];
                 if (fresh || i >= prevLen || (nint)snap[i] != (nint)cur) { snap[i] = cur; }
-                if (Utf8Text.ContainsIgnoreCasePrepared(cur, np, nLen, fm, ft, lm, lt)) {
+                if (cur != null && cur.Length >= nLen && Utf8Text.ContainsIgnoreCaseSlicePrepared((nint)cur, 0, cur.Length, np, nLen, fm, ft, lm, lt)) {
                     res.Add(i);
                     if (mode > 0 && res.Count >= mode) {
                         this.SyncFilterStringRange(src, snap, i + 1, cnt, prevLen, fresh);
@@ -613,16 +725,16 @@ public class Node {
                 && this.MatchesFilterMenuSnap(mi)) {
                 return mHit;
             }
-            string[]? lSnap = this.cachedFilterMenuLblSnap;
-            string[]? sSnap = this.cachedFilterMenuScSnap;
+            string?[]? lSnap = this.cachedFilterMenuLblSnap;
+            string?[]? sSnap = this.cachedFilterMenuScSnap;
             byte[]? dSnap = this.cachedFilterMenuDivSnap;
             int mPrev = this.cachedFilterMenuSnapLen;
             bool mFresh = false;
             if (lSnap == null || sSnap == null || dSnap == null
                 || lSnap.Length < mCnt || sSnap.Length < mCnt || dSnap.Length < mCnt
                 || lSnap.Length > mCnt * 2 + 16) {
-                lSnap = new string[mCnt];
-                sSnap = new string[mCnt];
+                lSnap = new string?[mCnt];
+                sSnap = new string?[mCnt];
                 dSnap = new byte[mCnt];
                 this.cachedFilterMenuLblSnap = lSnap;
                 this.cachedFilterMenuScSnap = sSnap;
@@ -631,8 +743,8 @@ public class Node {
                 mPrev = 0;
             } else {
                 for (int i = mCnt; i < mPrev; i = i + 1) {
-                    lSnap[i] = "";
-                    sSnap[i] = "";
+                    lSnap[i] = null;
+                    sSnap[i] = null;
                     dSnap[i] = (byte)0;
                 }
             }
@@ -647,15 +759,15 @@ public class Node {
             for (int i = 0; i < mCnt; i = i + 1) {
                 MenuItem it = mi[i];
                 bool isDiv = it.Divider;
-                string lbl = it.Label != null ? it.Label : "";
-                string sc = it.Shortcut != null ? it.Shortcut : "";
+                string? lbl = it.Label;
+                string? sc = it.Shortcut;
                 dSnap[i] = isDiv ? (byte)1 : (byte)0;
                 if (mFresh || i >= mPrev || (nint)lSnap[i] != (nint)lbl) { lSnap[i] = lbl; }
                 if (mFresh || i >= mPrev || (nint)sSnap[i] != (nint)sc) { sSnap[i] = sc; }
                 if (isDiv) { continue; }
                 if (mnLen == 0
-                    || Utf8Text.ContainsIgnoreCasePrepared(lbl, mnp, mnLen, mfm, mft, mlm, mlt)
-                    || (sc != "" && Utf8Text.ContainsIgnoreCasePrepared(sc, mnp, mnLen, mfm, mft, mlm, mlt))) {
+                    || (lbl != null && lbl.Length >= mnLen && Utf8Text.ContainsIgnoreCaseSlicePrepared((nint)lbl, 0, lbl.Length, mnp, mnLen, mfm, mft, mlm, mlt))
+                    || (sc != null && sc.Length >= mnLen && Utf8Text.ContainsIgnoreCaseSlicePrepared((nint)sc, 0, sc.Length, mnp, mnLen, mfm, mft, mlm, mlt))) {
                     mRes.Add(i);
                 }
             }
@@ -680,7 +792,7 @@ public class Node {
         }
         int prevLen;
         bool fresh;
-        string[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
+        string?[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
         List<int> res = new List<int>();
         byte sfm = (byte)0; byte sft = (byte)0; byte slm = (byte)0; byte slt = (byte)0;
         nint snp = (nint)0;
@@ -690,10 +802,9 @@ public class Node {
             snp = (nint)q;
         }
         for (int i = 0; i < cnt; i = i + 1) {
-            string raw = src[i];
-            string cur = raw != null ? raw : "";
+            string? cur = src[i];
             if (fresh || i >= prevLen || (nint)snap[i] != (nint)cur) { snap[i] = cur; }
-            if (MenuItem.MatchShorthandPrepared(cur, snp, snLen, sfm, sft, slm, slt)) {
+            if (cur != null && MenuItem.MatchShorthandSlicePrepared((nint)cur, cur.Length, snp, snLen, sfm, sft, slm, slt)) {
                 res.Add(i);
             }
         }

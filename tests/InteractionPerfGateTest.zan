@@ -854,6 +854,225 @@ internal static class InteractionPerfGateTest {
         return true;
     }
 
+    private static void ExtractPopupPanels(FramePacket pkt, int minH, out int p0X, out int p0W, out int p1X, out int p1W) {
+        p0X = -1; p0W = 0; p1X = -1; p1W = 0;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            DrawCmd c = pkt.Cmds[i];
+            if (c.Kind == DrawCmdKind.FillRoundRect && c.H > minH && c.W > minH) {
+                if (p0W == 0) {
+                    p0X = c.X;
+                    p0W = c.W;
+                } else if (c.X != p0X || c.W != p0W) {
+                    p1X = c.X;
+                    p1W = c.W;
+                }
+            }
+        }
+    }
+
+    private static string BuildWidthAuditLabel(int mode, int idx, int pos) {
+        if (mode == 0) {
+            return idx == pos ? "导出项目-CCCCCCCCCCCCCC" : "导出项目-LLLLLLLLLLLLLL";
+        }
+        if (mode == 1) {
+            return (idx == pos ? "配置中心-CREATE-" : "配置中心-SELECT-") + (1000 + idx).ToString();
+        }
+        if (mode == 2) {
+            return (idx == pos ? "导出报表-2027年12月-" : "导出报表-2027年1月-") + (1000 + idx).ToString();
+        }
+        return (idx == pos ? "导出任务-BACKUP-" : "导出任务-STATUS-") + (2000 + idx).ToString();
+    }
+
+    private static bool VerifyWidthAuditSample(Theme th, NodeKind k, int count, int s, int mode) {
+        Node n = new Node(k);
+        n.SlotId = 1;
+        n.LayoutTheme = th;
+        n.Expanded = true;
+        n.SelectedIndex = 0;
+        if (k == NodeKind.MenuBar) { n.MenuItems.Add(new MenuItem("菜单")); }
+        int pos = count - 5;
+        for (int j = 0; j < count; j = j + 1) {
+            string t = InteractionPerfGateTest.BuildWidthAuditLabel(mode, j, pos);
+            if (k == NodeKind.MenuBar) { n.MenuItems[0].Children.Add(new MenuItem(t)); }
+            else { n.Items.Add(t); }
+        }
+        n.Layout(16 * s / 100, 16 * s / 100, 160 * s / 100, 36 * s / 100, s);
+        int minH = 40 * s / 100;
+        int x0; int a; int subX0; int subW0;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(n, 592 * s / 100, 400 * s / 100, s, th, -1), minH, out x0, out a, out subX0, out subW0);
+        int rowH = NodeMeasure.DataRowHeight(n, s, th);
+        n.ScrollY = (pos - 3) * rowH;
+        int x1; int b; int subX1; int subW1;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(n, 592 * s / 100, 400 * s / 100, s, th, -1), minH, out x1, out b, out subX1, out subW1);
+        n.ScrollY = 0;
+        int x2; int c; int subX2; int subW2;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(n, 592 * s / 100, 400 * s / 100, s, th, -1), minH, out x2, out c, out subX2, out subW2);
+        if (a <= 0 || a != b || b != c || x0 != x1 || x1 != x2) {
+            Console.WriteLine("FAIL: Menu scroll width unstable kind=" + ((int)k).ToString()
+                + " cnt=" + count.ToString() + " s=" + s.ToString() + " mode=" + mode.ToString()
+                + " widths=" + a.ToString() + "/" + b.ToString() + "/" + c.ToString());
+            return false;
+        }
+
+        // 与 <=64 全量测量且同样带滚动条槽位的参考菜单对拍首帧精确度
+        Node refNode = new Node(NodeKind.Dropdown);
+        refNode.SlotId = 1;
+        refNode.LayoutTheme = th;
+        refNode.Expanded = true;
+        for (int r = 0; r < 24; r = r + 1) {
+            int srcIdx = r < 12 ? r : (count - 24 + r);
+            refNode.Items.Add(InteractionPerfGateTest.BuildWidthAuditLabel(mode, srcIdx, pos));
+        }
+        refNode.Layout(16 * s / 100, 16 * s / 100, 160 * s / 100, 36 * s / 100, s);
+        int rx; int rw; int rsx; int rsw;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(refNode, 592 * s / 100, 400 * s / 100, s, th, -1), minH, out rx, out rw, out rsx, out rsw);
+        if (a != rw) {
+            Console.WriteLine("FAIL: Menu initial width differed from full-measure reference kind=" + ((int)k).ToString()
+                + " cnt=" + count.ToString() + " s=" + s.ToString() + " mode=" + mode.ToString()
+                + " got=" + a.ToString() + " ref=" + rw.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    internal static bool CheckMenuScrollWidthStabilityGate(bool checkMockDeferredUpgrade) {
+        Theme? resolved = BuiltinThemes.Resolve("porcelain");
+        Theme th = resolved != null ? resolved : new Theme();
+        int[] counts = new int[] { 64, 65, 1000 };
+        for (int ci = 0; ci < counts.Length; ci = ci + 1) {
+            for (int s = 100; s <= 200; s = s + 100) {
+                for (int mode = 0; mode < 4; mode = mode + 1) {
+                    if (!InteractionPerfGateTest.VerifyWidthAuditSample(th, NodeKind.Dropdown, counts[ci], s, mode)) { return false; }
+                    if (!InteractionPerfGateTest.VerifyWidthAuditSample(th, NodeKind.MenuBar, counts[ci], s, mode)) { return false; }
+                }
+            }
+        }
+
+        // 窗口右边缘定位 + 级联子菜单左翻与滚动稳定性
+        Node rightCtx = new Node(NodeKind.ContextMenu);
+        rightCtx.SlotId = 7;
+        rightCtx.Visible = true;
+        rightCtx.PopupX = 360;
+        rightCtx.PopupY = 24;
+        for (int i = 0; i < 80; i = i + 1) {
+            MenuItem topIt = new MenuItem(i == 75 ? "父级菜单尾部宽项-CCCCCCCC" : ("父级菜单-" + i.ToString()));
+            if (i == 2) {
+                for (int k = 0; k < 80; k = k + 1) {
+                    topIt.Children.Add(new MenuItem(k == 75 ? "级联子菜单屏外宽项-CCCCCCCC" : ("子项-" + k.ToString())));
+                }
+            }
+            rightCtx.MenuItems.Add(topIt);
+        }
+        rightCtx.OpenSubmenuIndex = 2;
+        int px0; int pw0; int sx0; int sw0;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(rightCtx, 592, 400, 100, th, -1), 40, out px0, out pw0, out sx0, out sw0);
+        int ctxRowH = NodeMeasure.DataRowHeight(rightCtx, 100, th);
+        rightCtx.ScrollY = 72 * ctxRowH;
+        int px1; int pw1; int sx1; int sw1;
+        InteractionPerfGateTest.ExtractPopupPanels(FrameBuilder.Build(rightCtx, 592, 400, 100, th, -1), 40, out px1, out pw1, out sx1, out sw1);
+        if (pw0 <= 0 || sw0 <= 0 || px0 + pw0 > 584 || sx0 != px0 - sw0
+            || px0 != px1 || pw0 != pw1 || sx0 != sx1 || sw0 != sw1) {
+            Console.WriteLine("FAIL: Right-edge cascading submenu bounds shifted during scroll: p=("
+                + px0.ToString() + "," + pw0.ToString() + ")->(" + px1.ToString() + "," + pw1.ToString()
+                + ") sub=(" + sx0.ToString() + "," + sw0.ToString() + ")->(" + sx1.ToString() + "," + sw1.ToString() + ")");
+            return false;
+        }
+
+        // MenuBar 展开态直接切换相邻顶层菜单头时必须立即刷新为目标菜单宽度并在目标菜单滚动期保持恒定
+        Node barSwitch = new Node(NodeKind.MenuBar);
+        barSwitch.SlotId = 8;
+        barSwitch.Expanded = true;
+        barSwitch.SelectedIndex = 0;
+        MenuItem hdr0 = new MenuItem("文件");
+        MenuItem hdr1 = new MenuItem("编辑");
+        for (int i = 0; i < 80; i = i + 1) {
+            hdr0.Children.Add(new MenuItem("短-" + i.ToString()));
+            hdr1.Children.Add(new MenuItem("编辑中心跨模块批量导出选项-" + (1000 + i).ToString()));
+        }
+        barSwitch.MenuItems.Add(hdr0);
+        barSwitch.MenuItems.Add(hdr1);
+        barSwitch.Layout(16, 16, 560, 36, 100);
+        int wHdr0 = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barSwitch, 592, 400, 100, th, -1));
+        barSwitch.SelectedIndex = 1;
+        int wHdr1Open = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barSwitch, 592, 400, 100, th, -1));
+        barSwitch.ScrollY = 70 * ctxRowH;
+        int wHdr1Scroll = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barSwitch, 592, 400, 100, th, -1));
+        if (wHdr1Open <= wHdr0 || wHdr1Scroll != wHdr1Open) {
+            Console.WriteLine("FAIL: MenuBar header switch width latch mismatch: hdr0=" + wHdr0.ToString()
+                + " hdr1Open=" + wHdr1Open.ToString() + " hdr1Scroll=" + wHdr1Scroll.ToString());
+            return false;
+        }
+
+        // Mock 等宽字形下构造 16 组高估值窄项占满候选槽 + 屏外低估值长项：
+        // 验证单次展开滚动期锁定宽度零跳变、长文本安全省略且不覆盖右对齐快捷键、关闭重开后吸收实测宽度升级。
+        if (checkMockDeferredUpgrade) {
+            Node defDrop = new Node(NodeKind.Dropdown);
+            defDrop.SlotId = 9;
+            defDrop.Expanded = true;
+            for (int i = 0; i < 120; i = i + 1) {
+                if (i >= 20 && i < 36) {
+                    int m = i - 20;
+                    string p0 = (m & 1) != 0 ? "@" : "W";
+                    string p1 = (m & 2) != 0 ? "#" : "W";
+                    string p2 = (m & 4) != 0 ? "%" : "W";
+                    string p3 = (m & 8) != 0 ? "&" : "W";
+                    defDrop.Items.Add(p0 + p1 + p2 + p3 + "WWWWWWWWWWWWWWWW");
+                } else if (i == 105) {
+                    defDrop.Items.Add("iiiiiiiiiiiiiiiiiiiiiiiiii|Ctrl+S");
+                } else {
+                    defDrop.Items.Add("短项");
+                }
+            }
+            defDrop.Layout(16, 16, 120, 36, 100);
+            int wS1Open = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(defDrop, 592, 400, 100, th, -1));
+            defDrop.ScrollY = 102 * ctxRowH;
+            FramePacket s1ScrollPkt = FrameBuilder.Build(defDrop, 592, 400, 100, th, -1);
+            int wS1Scroll = InteractionPerfGateTest.MaxPopupPanelWidth(s1ScrollPkt);
+            int scW = 0;
+            int scX = InteractionPerfGateTest.FindPacketDrawTextX(s1ScrollPkt, "Ctrl+S", out scW);
+            string ellipsizedLbl = "";
+            int ellX = -1;
+            int ellBoxW = 0;
+            int ellFs = 14;
+            for (int ci = 0; ci < s1ScrollPkt.Cmds.Count; ci = ci + 1) {
+                DrawCmd dc = s1ScrollPkt.Cmds[ci];
+                if (dc.Kind == DrawCmdKind.DrawText && dc.Text.StartsWith("iiii") && dc.Text.EndsWith("...")) {
+                    ellipsizedLbl = dc.Text;
+                    ellX = dc.X;
+                    ellBoxW = dc.W;
+                    ellFs = dc.FontSize;
+                    break;
+                }
+            }
+            defDrop.ScrollY = 0;
+            int wS1Top = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(defDrop, 592, 400, 100, th, -1));
+            if (wS1Open <= 0 || wS1Scroll != wS1Open || wS1Top != wS1Open
+                || ellX < 0 || scX <= 0 || ellX + ellBoxW > scX
+                || PlatformHost.MeasureTextWidth(ellipsizedLbl, ellFs, false) > ellBoxW) {
+                Console.WriteLine("FAIL: Open-session width lock or ellipsis/shortcut guard failed: w="
+                    + wS1Open.ToString() + "/" + wS1Scroll.ToString() + "/" + wS1Top.ToString()
+                    + " ellX=" + ellX.ToString() + " ellBoxW=" + ellBoxW.ToString() + " scX=" + scX.ToString());
+                return false;
+            }
+
+            // 关闭并重新展开：上一轮滚动期缓存的实测字宽在下次展开生效，且新会话滚动依旧恒定
+            defDrop.Expanded = false;
+            defDrop.Expanded = true;
+            int wS2Open = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(defDrop, 592, 400, 100, th, -1));
+            defDrop.ScrollY = 102 * ctxRowH;
+            FramePacket s2ScrollPkt = FrameBuilder.Build(defDrop, 592, 400, 100, th, -1);
+            int wS2Scroll = InteractionPerfGateTest.MaxPopupPanelWidth(s2ScrollPkt);
+            int fullW = 0;
+            int fullX = InteractionPerfGateTest.FindPacketDrawTextX(s2ScrollPkt, "iiiiiiiiiiiiiiiiiiiiiiiiii", out fullW);
+            if (wS2Open <= wS1Open || wS2Scroll != wS2Open || fullX < 0) {
+                Console.WriteLine("FAIL: Reopened menu did not apply cached wider item width: s1="
+                    + wS1Open.ToString() + " s2=" + wS2Open.ToString() + "/" + wS2Scroll.ToString() + " fullX=" + fullX.ToString());
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static bool Run() {
         if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
         if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
@@ -864,7 +1083,8 @@ internal static class InteractionPerfGateTest {
         if (!InteractionPerfGateTest.CheckHotspotOptimizationParityGate()) { return false; }
         if (!InteractionPerfGateTest.CheckLargeListCacheAndColdMenuGate()) { return false; }
         if (!InteractionPerfGateTest.CheckPunctuationColdMenuGate()) { return false; }
-        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync, hotspot optimization parity, >4096 exact cache invalidation, cold 1000-item & punctuation menu parity)");
+        if (!InteractionPerfGateTest.CheckMenuScrollWidthStabilityGate(true)) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync, hotspot optimization parity, >4096 exact cache invalidation, cold 1000-item & punctuation menu parity, open-session menu scroll width stability)");
         return true;
     }
 }
