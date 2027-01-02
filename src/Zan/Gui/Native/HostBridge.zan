@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+#if WASM32
+using Zan.Gui.Native.Wasm;
+#endif
+
+namespace Zan.Gui.Native;
+
+/// 跨平台宿主异步 HTTP 请求桥（业务层零 #if WASM32）。
+/// - WASM32：通过 /dev/zan-gui 自动走浏览器 fetch + AbortController 或小程序 wx/tt.request，并发乱序回调。
+/// - 桌面端：可通过 CustomSender 接入 Zan.Net.Http 或自定义传输层（保持 Zan.Gui 不向上依赖网络包）。
+public static class HostHttp {
+    private static int nextReqId = 1;
+    private static Dictionary<int, Action<int, string>> pending = new Dictionary<int, Action<int, string>>();
+    private static bool hooked;
+
+    /// 桌面端可选自定义发送器：(reqId, method, url, headers, body, timeoutMs, onDone)。
+    public static Action<int, string, string, string, string, int, Action<int, string>>? CustomSender;
+
+    private static void EnsureHooked() {
+        if (HostHttp.hooked) { return; }
+        HostHttp.hooked = true;
+#if WASM32
+        WindowHost.OnHttpResponse = HostHttp.DispatchResponse;
+#endif
+    }
+
+    private static void DispatchResponse(int reqId, int status, string body) {
+        if (HostHttp.pending.ContainsKey(reqId)) {
+            Action<int, string> cb = HostHttp.pending[reqId];
+            HostHttp.pending.Remove(reqId);
+            cb(status, body != null ? body : "");
+        }
+    }
+
+    /// 发起异步 HTTP 请求，返回 reqId（可用于 Cancel）。
+    public static int Send(string method, string url, string headers, string body, int timeoutMs, Action<int, string> onDone) {
+        HostHttp.EnsureHooked();
+        int id = HostHttp.nextReqId;
+        HostHttp.nextReqId = id + 1;
+        HostHttp.pending[id] = onDone;
+
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.SendHttpRequest(id, method, url, headers, body, timeoutMs);
+            return id;
+        }
+        HostHttp.DispatchResponse(id, 0, "");
+        return id;
+#else
+        Action<int, string, string, string, string, int, Action<int, string>>? sender = HostHttp.CustomSender;
+        if (sender != null) {
+            sender(id, method, url, headers, body, timeoutMs, (int st, string text) => {
+                HostHttp.DispatchResponse(id, st, text);
+            });
+        } else {
+            HostHttp.DispatchResponse(id, 0, "");
+        }
+        return id;
+#endif
+    }
+
+    public static int Get(string url, string headers, int timeoutMs, Action<int, string> onDone) {
+        return HostHttp.Send("GET", url, headers, "", timeoutMs, onDone);
+    }
+
+    public static int PostJson(string url, string headers, string jsonBody, int timeoutMs, Action<int, string> onDone) {
+        string h = (headers != null && headers.Length > 0)
+            ? headers + "\nContent-Type: application/json"
+            : "Content-Type: application/json";
+        return HostHttp.Send("POST", url, h, jsonBody, timeoutMs, onDone);
+    }
+
+    public static void Cancel(int reqId) {
+        HostHttp.EnsureHooked();
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.CancelHttpRequest(reqId);
+            return;
+        }
+#endif
+        HostHttp.DispatchResponse(reqId, -1, "");
+    }
+}
+
+/// 跨平台宿主持久化 KV 存储桥（业务层零 #if WASM32）。
+/// - WASM32：自动映射到浏览器 localStorage/sessionStorage 或小程序 Storage API。
+/// - 桌面端：内置内存 KV 兜底（可直接无外部依赖跑通逻辑）。
+public static class HostStorage {
+    public const int ScopeLocal = 0;
+    public const int ScopeSession = 1;
+
+    private static int nextReqId = 1;
+    private static Dictionary<int, Action<int, string>> pending = new Dictionary<int, Action<int, string>>();
+    private static Dictionary<string, string> localMem = new Dictionary<string, string>();
+    private static Dictionary<string, string> sessionMem = new Dictionary<string, string>();
+    private static bool hooked;
+
+    private static void EnsureHooked() {
+        if (HostStorage.hooked) { return; }
+        HostStorage.hooked = true;
+#if WASM32
+        WindowHost.OnStorageResponse = HostStorage.DispatchResponse;
+#endif
+    }
+
+    private static void DispatchResponse(int reqId, int status, string value) {
+        if (HostStorage.pending.ContainsKey(reqId)) {
+            Action<int, string> cb = HostStorage.pending[reqId];
+            HostStorage.pending.Remove(reqId);
+            cb(status, value != null ? value : "");
+        }
+    }
+
+    /// 读取键值，状态码：200 成功、404 不存在、503 不可用、507 配额不足。
+    public static void Get(int scope, string key, Action<int, string> onDone) {
+        HostStorage.EnsureHooked();
+        int id = HostStorage.nextReqId;
+        HostStorage.nextReqId = id + 1;
+        HostStorage.pending[id] = onDone;
+
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.SendStorageGet(id, scope, key);
+            return;
+        }
+        HostStorage.DispatchResponse(id, 503, "");
+#else
+        Dictionary<string, string> bag = scope == HostStorage.ScopeSession ? HostStorage.sessionMem : HostStorage.localMem;
+        string val = "";
+        if (bag.TryGetValue(key, out val)) {
+            HostStorage.DispatchResponse(id, 200, val);
+        } else {
+            HostStorage.DispatchResponse(id, 404, "");
+        }
+#endif
+    }
+
+    /// 写入键值，状态码：200 成功、503 不可用、507 配额不足。
+    public static void Set(int scope, string key, string value, Action<int, string> onDone) {
+        HostStorage.EnsureHooked();
+        int id = HostStorage.nextReqId;
+        HostStorage.nextReqId = id + 1;
+        HostStorage.pending[id] = onDone;
+
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.SendStorageSet(id, scope, key, value);
+            return;
+        }
+        HostStorage.DispatchResponse(id, 503, "");
+#else
+        Dictionary<string, string> bag = scope == HostStorage.ScopeSession ? HostStorage.sessionMem : HostStorage.localMem;
+        bag[key] = value != null ? value : "";
+        HostStorage.DispatchResponse(id, 200, "");
+#endif
+    }
+
+    /// 删除键值，状态码：200 成功。
+    public static void Remove(int scope, string key, Action<int, string> onDone) {
+        HostStorage.EnsureHooked();
+        int id = HostStorage.nextReqId;
+        HostStorage.nextReqId = id + 1;
+        HostStorage.pending[id] = onDone;
+
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.SendStorageRemove(id, scope, key);
+            return;
+        }
+        HostStorage.DispatchResponse(id, 503, "");
+#else
+        Dictionary<string, string> bag = scope == HostStorage.ScopeSession ? HostStorage.sessionMem : HostStorage.localMem;
+        bag.Remove(key);
+        HostStorage.DispatchResponse(id, 200, "");
+#endif
+    }
+}
+
+/// 跨平台宿主 Hash 路由桥（业务层零 #if WASM32）。
+/// - WASM32：自动双向同步浏览器 location.hash 与 hashchange 事件。
+/// - 桌面端：维护内存当前路由并同步触发 OnChange。
+public static class HostRouter {
+    private static string current = "";
+    private static bool hooked;
+    public static Action<string>? OnChange;
+
+    private static void EnsureHooked() {
+        if (HostRouter.hooked) { return; }
+        HostRouter.hooked = true;
+#if WASM32
+        WindowHost.OnHashChange = (string h) => {
+            HostRouter.current = h != null ? h : "";
+            Action<string>? cb = HostRouter.OnChange;
+            if (cb != null) { cb(HostRouter.current); }
+        };
+#endif
+    }
+
+    public static string Current {
+        get {
+            HostRouter.EnsureHooked();
+#if WASM32
+            WindowHost? host = WindowHost.ActiveInstance;
+            if (host != null && host.CurrentHash.Length > 0) {
+                HostRouter.current = host.CurrentHash;
+            }
+#endif
+            return HostRouter.current;
+        }
+    }
+
+    public static void Navigate(string hash) {
+        HostRouter.EnsureHooked();
+        string next = hash != null ? hash : "";
+        HostRouter.current = next;
+#if WASM32
+        WindowHost? host = WindowHost.ActiveInstance;
+        if (host != null && host.Device.IsOpen()) {
+            host.Device.SendSetHash(next);
+        }
+#endif
+        Action<string>? cb = HostRouter.OnChange;
+        if (cb != null) { cb(next); }
+    }
+}
