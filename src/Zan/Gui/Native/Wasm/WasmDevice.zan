@@ -23,6 +23,16 @@ public class WasmDevice {
     public const int OpClose = 13;
     public const int OpDrawBatch = 30;
     public const int OpHostYield = 31;
+    public const int OpHttpReq = 40;
+    public const int OpHttpCancel = 41;
+    public const int OpStorageOp = 42;
+    public const int OpSetHash = 43;
+
+    public const int StorageLocal = 0;
+    public const int StorageSession = 1;
+    public const int StorageGet = 1;
+    public const int StorageSet = 2;
+    public const int StorageRemove = 3;
 
     // Host -> Program event & record kinds
     public const int EvMove = 1;
@@ -46,6 +56,9 @@ public class WasmDevice {
     public const int RecTheme = 1010;
     public const int RecText = 1011;
     public const int RecHostDriven = 1012;
+    public const int RecHttpResp = 1020;
+    public const int RecStorageResp = 1021;
+    public const int RecHashChange = 1022;
 
     [DllImport("crt", EntryPoint = "__wasi_fd_prestat_get")]
     private static extern ushort WasiFdPrestatGet(uint fd, nint outPrestat);
@@ -158,6 +171,84 @@ public class WasmDevice {
         } finally {
             Marshal.FreeHGlobal(utf8);
         }
+    }
+
+    public void SendHttpRequest(int reqId, string method, string url, string headers, string body, int timeoutMs) {
+        if (this.guiFd < 0) { return; }
+        string m = (method != null && method != "") ? method : "GET";
+        string u = url != null ? url : "";
+        string h = headers != null ? headers : "";
+        string b = body != null ? body : "";
+        byte[] mb = m.ToBytes();
+        byte[] ub = u.ToBytes();
+        byte[] hb = h.ToBytes();
+        byte[] bb = b.ToBytes();
+        int total = mb.Length + ub.Length + hb.Length + bb.Length;
+        nint buf = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
+        try {
+            int off = 0;
+            for (int i = 0; i < mb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, mb[i]); }
+            off = off + mb.Length;
+            for (int i = 0; i < ub.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, ub[i]); }
+            off = off + ub.Length;
+            for (int i = 0; i < hb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, hb[i]); }
+            off = off + hb.Length;
+            for (int i = 0; i < bb.Length; i = i + 1) { Marshal.WriteByte(buf, off + i, bb[i]); }
+            this.Send(WasmDevice.OpHttpReq, reqId, timeoutMs, 0, mb.Length, ub.Length, hb.Length, buf, total);
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+    }
+
+    public void CancelHttpRequest(int reqId) {
+        this.Send(WasmDevice.OpHttpCancel, reqId, 0, 0, 0, 0, 0, (nint)0, 0);
+    }
+
+    public void SendStorageGet(int reqId, int storeKind, string key) {
+        if (this.guiFd < 0) { return; }
+        string k = key != null ? key : "";
+        byte[] kb = k.ToBytes();
+        nint buf = kb.Length > 0 ? NativeMemory.Alloc((nuint)kb.Length) : (nint)0;
+        try {
+            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
+            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageGet, kb.Length, 0, 0, buf, kb.Length);
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+    }
+
+    public void SendStorageSet(int reqId, int storeKind, string key, string value) {
+        if (this.guiFd < 0) { return; }
+        string k = key != null ? key : "";
+        string v = value != null ? value : "";
+        byte[] kb = k.ToBytes();
+        byte[] vb = v.ToBytes();
+        int total = kb.Length + vb.Length;
+        nint buf = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
+        try {
+            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
+            for (int i = 0; i < vb.Length; i = i + 1) { Marshal.WriteByte(buf, kb.Length + i, vb[i]); }
+            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageSet, kb.Length, 0, 0, buf, total);
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+    }
+
+    public void SendStorageRemove(int reqId, int storeKind, string key) {
+        if (this.guiFd < 0) { return; }
+        string k = key != null ? key : "";
+        byte[] kb = k.ToBytes();
+        nint buf = kb.Length > 0 ? NativeMemory.Alloc((nuint)kb.Length) : (nint)0;
+        try {
+            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(buf, i, kb[i]); }
+            this.Send(WasmDevice.OpStorageOp, reqId, storeKind, WasmDevice.StorageRemove, kb.Length, 0, 0, buf, kb.Length);
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+        }
+    }
+
+    public void SendSetHash(string hash) {
+        this.SendText(WasmDevice.OpSetHash, 0, 0, hash != null ? hash : "");
     }
 
     public void Poll(int timeoutMs) {
