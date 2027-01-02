@@ -57,10 +57,15 @@ public class ImageData {
         #if MACOS
         ImageData? macImg = ImageData.LoadViaMacImageIo(data);
         if (macImg != null) { macImg.CacheScale = true; return macImg; }
-        #endif
-        // 3. Windows GDI+（非 Windows 平台 Load("gdiplus.dll") 返回 0，自动跳过）
+        #elif WINDOWS
+        // 3. Windows GDI+
         ImageData? winImg = ImageData.LoadViaWinGdiPlus(path);
         if (winImg != null) { winImg.CacheScale = true; return winImg; }
+        #elif LINUX && !ANDROID && !OHOS
+        // 4. Linux GdkPixbuf（原生解码 PNG/JPEG/WebP/GIF/TIFF/SVG）
+        ImageData? linuxImg = ImageData.LoadViaLinuxGdkPixbuf(path);
+        if (linuxImg != null) { linuxImg.CacheScale = true; return linuxImg; }
+        #endif
         return null;
     }
 
@@ -282,5 +287,59 @@ public class ImageData {
         }
         Marshal.WriteInt16(buf, outIdx * 2, (short)0);
         return buf;
+    }
+
+    private static ImageData? LoadViaLinuxGdkPixbuf(string path) {
+        nint lib = Interop.Load("libgdk_pixbuf-2.0.so.0");
+        if (lib == (nint)0) { lib = Interop.Load("libgdk_pixbuf-2.0.so"); }
+        if (lib == (nint)0) { return null; }
+        nint fnLoad = Interop.Symbol(lib, "gdk_pixbuf_new_from_file");
+        nint fnW = Interop.Symbol(lib, "gdk_pixbuf_get_width");
+        nint fnH = Interop.Symbol(lib, "gdk_pixbuf_get_height");
+        nint fnStride = Interop.Symbol(lib, "gdk_pixbuf_get_rowstride");
+        nint fnCh = Interop.Symbol(lib, "gdk_pixbuf_get_n_channels");
+        nint fnPixels = Interop.Symbol(lib, "gdk_pixbuf_get_pixels");
+        nint fnUnref = Interop.Symbol(lib, "g_object_unref");
+        if (fnLoad == (nint)0 || fnW == (nint)0 || fnH == (nint)0 || fnStride == (nint)0 || fnCh == (nint)0 || fnPixels == (nint)0) {
+            return null;
+        }
+        nint pathBuf = NativeMemory.Alloc(path.Length + 1);
+        if (pathBuf == (nint)0) { return null; }
+        ImageData? result = null;
+        try {
+            NativeMemory.Copy(pathBuf, (nint)path, path.Length);
+            Marshal.WriteByte(pathBuf, path.Length, (byte)0);
+            nint pixbuf = NativeMemory.InvokeWithCC<nint>("c", fnLoad, pathBuf, (nint)0);
+            if (pixbuf != (nint)0) {
+                try {
+                    int w = NativeMemory.InvokeWithCC<int>("c", fnW, pixbuf);
+                    int h = NativeMemory.InvokeWithCC<int>("c", fnH, pixbuf);
+                    int stride = NativeMemory.InvokeWithCC<int>("c", fnStride, pixbuf);
+                    int ch = NativeMemory.InvokeWithCC<int>("c", fnCh, pixbuf);
+                    nint pxPtr = NativeMemory.InvokeWithCC<nint>("c", fnPixels, pixbuf);
+                    if (w > 0 && h > 0 && w <= 8192 && h <= 8192 && (ch == 3 || ch == 4) && stride >= w * ch && pxPtr != (nint)0) {
+                        int[] arr = new int[w * h];
+                        for (int y = 0; y < h; y = y + 1) {
+                            nint row = pxPtr + (nint)(y * stride);
+                            int dstRow = y * w;
+                            for (int x = 0; x < w; x = x + 1) {
+                                int off = x * ch;
+                                int r = (int)Marshal.ReadByte(row, off) & 0xFF;
+                                int g = (int)Marshal.ReadByte(row, off + 1) & 0xFF;
+                                int b = (int)Marshal.ReadByte(row, off + 2) & 0xFF;
+                                int a = ch == 4 ? ((int)Marshal.ReadByte(row, off + 3) & 0xFF) : 255;
+                                arr[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                            }
+                        }
+                        result = new ImageData(w, h, arr);
+                    }
+                } finally {
+                    if (fnUnref != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnUnref, pixbuf); }
+                }
+            }
+        } finally {
+            NativeMemory.Free(pathBuf);
+        }
+        return result;
     }
 }
