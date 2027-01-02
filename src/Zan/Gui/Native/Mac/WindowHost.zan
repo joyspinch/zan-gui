@@ -541,6 +541,8 @@ public class WindowHost : IWindowHost {
         WinRecord? rec = this.FindWin(hwnd);
         if (rec == null) { return; }
         rec.Visible = false;
+        rec.MouseCaptured = false;
+        this.EmitMouseLeave(rec);
         this.Send1(hwnd, "orderOut:", (nint)0);
     }
 
@@ -735,20 +737,95 @@ public class WindowHost : IWindowHost {
         }
     }
 
-    private void HandleMacMouseEvent(nint ev, long evType, nint win, WinRecord rec) {
-        if (evType == 1L || evType == 6L) {
+    private int DecodeMacModifiers(nint ev) {
+        long uMods = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
+        int m = 0;
+        if (((uMods & 0x100000L) != 0L) || ((uMods & 0x40000L) != 0L)) { m = m | NativeEvent.ModCmdCtrl; }
+        if ((uMods & 0x20000L) != 0L) { m = m | NativeEvent.ModShift; }
+        if ((uMods & 0x80000L) != 0L) { m = m | NativeEvent.ModAlt; }
+        return m;
+    }
+
+    private void PushCoalescedMove(nint win, int px, int py, int mods) {
+        NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, px, py, win);
+        mvEv.Modifiers = mods;
+        int cnt = this.events.Count;
+        if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == win) {
+            this.events[cnt - 1] = mvEv;
+        } else {
+            this.events.Add(mvEv);
+        }
+    }
+
+    private void EmitMouseLeave(WinRecord rec) {
+        if (!rec.PointerInside) { return; }
+        rec.PointerInside = false;
+        this.PushCoalescedMove(rec.NsWindow, -1, -1, 0);
+    }
+
+    private void EmitMouseLeaveAllExcept(nint keepWin) {
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            WinRecord r = this.windows[i];
+            if (r.NsWindow != keepWin && !r.MouseCaptured) {
+                this.EmitMouseLeave(r);
+            }
+        }
+    }
+
+    private bool TryMapWindowPoint(nint win, WinRecord rec, double lx, double ly, bool checkOcclusion, out int px, out int py) {
+        px = -1;
+        py = -1;
+        if (!rec.Visible || rec.ContentView == (nint)0 || rec.WidthPx <= 0 || rec.HeightPx <= 0) {
+            return false;
+        }
+        double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
+        if (!this.ReadRect(rec.ContentView, "frame", out vx, out vy, out vw, out vh) || vw <= 1.0 || vh <= 1.0) {
+            return false;
+        }
+        double relX = lx - vx;
+        double relY = vh - (ly - vy);
+        double scale = rec.Scale > 0 ? ((double)rec.Scale / 100.0) : 2.0;
+        px = (int)Math.Floor(relX * scale);
+        py = (int)Math.Floor(relY * scale);
+        if (relX < 0.0 || relX >= vw || relY < 0.0 || relY >= vh) {
+            return false;
+        }
+        if (px < 0) { px = 0; }
+        else if (px >= rec.WidthPx) { px = rec.WidthPx - 1; }
+        if (py < 0) { py = 0; }
+        else if (py >= rec.HeightPx) { py = rec.HeightPx - 1; }
+        if (checkOcclusion) {
+            long winNum = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, win, this.Sel("windowNumber"));
+            if (winNum > 0L) {
+                double wx = 0.0; double wy = 0.0; double ww = 0.0; double wh = 0.0;
+                if (this.ReadRect(win, "frame", out wx, out wy, out ww, out wh)) {
+                    long topNum = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, this.Cls("NSWindow"),
+                        this.Sel("windowNumberAtPoint:belowWindowWithWindowNumber:"), wx + lx, wy + ly, 0L);
+                    if (topNum > 0L && topNum != winNum) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private void HandleMacMousePoint(nint ev, long evType, nint win, WinRecord rec, double lx, double ly) {
+        int px;
+        int py;
+        bool inside = this.TryMapWindowPoint(win, rec, lx, ly, evType == 5L, out px, out py);
+        int mods = this.DecodeMacModifiers(ev);
+        if (evType == 1L) {
+            if (!inside) {
+                rec.MouseCaptured = false;
+                this.EmitMouseLeave(rec);
+                return;
+            }
             if (this.lastMouseEvent != (nint)0) { this.Send0(this.lastMouseEvent, "release"); }
             this.lastMouseEvent = this.Send0(ev, "retain");
-        }
-        double lx = 0.0; double ly = 0.0;
-        if (!this.ReadPoint(ev, "locationInWindow", out lx, out ly)) { return; }
-        double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
-        int px = 0; int py = 0;
-        if (this.ReadRect(rec.ContentView, "frame", out vx, out vy, out vw, out vh) && vh > 1.0) {
-            px = (int)((lx - vx) * (double)rec.Scale / 100.0 + 0.5);
-            py = (int)((vh - (ly - vy)) * (double)rec.Scale / 100.0 + 0.5);
-        }
-        if (evType == 1L && py >= 0 && py < rec.HeightPx) {
+            this.EmitMouseLeaveAllExcept(win);
+            rec.PointerInside = true;
+            rec.MouseCaptured = true;
             // 点击落在 Zan 自绘区域（非嵌入原生子视图）时，主动释放原生子视图的 firstResponder，避免键盘事件继续被原生子视图拦截
             nint fr = this.Send0(win, "firstResponder");
             if (fr != (nint)0 && fr != win && fr != rec.ContentView && fr != this.imeView) {
@@ -757,33 +834,88 @@ public class WindowHost : IWindowHost {
                     this.Send1(win, "makeFirstResponder:", (nint)0);
                 }
             }
-            this.events.Add(NativeEvent.Of(NativeEvent.KindDown, px, py, win));
+            this.PushCoalescedMove(win, px, py, mods);
+            NativeEvent dnEv = NativeEvent.Of(NativeEvent.KindDown, px, py, win);
+            dnEv.Modifiers = mods;
+            this.events.Add(dnEv);
             long clicks = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("clickCount"));
             if (clicks >= 2L) {
                 NativeEvent dc = NativeEvent.Of(NativeEvent.KindDoubleClick, px, py, win);
                 dc.KeyCode = (int)clicks;
+                dc.Modifiers = mods;
                 this.events.Add(dc);
             }
         } else if (evType == 2L) {
+            bool wasCaptured = rec.MouseCaptured;
+            rec.MouseCaptured = false;
+            if (!wasCaptured) {
+                if (!inside) { this.EmitMouseLeave(rec); }
+                return;
+            }
             NativeEvent upEv = NativeEvent.Of(NativeEvent.KindUp, px, py, win);
-            long uMods = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
-            int m = 0;
-            if (((uMods & 0x100000L) != 0L) || ((uMods & 0x40000L) != 0L)) { m = m | NativeEvent.ModCmdCtrl; }
-            if ((uMods & 0x20000L) != 0L) { m = m | NativeEvent.ModShift; }
-            if ((uMods & 0x80000L) != 0L) { m = m | NativeEvent.ModAlt; }
-            upEv.Modifiers = m;
+            upEv.Modifiers = mods;
             this.events.Add(upEv);
-        } else if (evType == 3L && py >= 0 && py < rec.HeightPx) {
-            this.events.Add(NativeEvent.Of(NativeEvent.KindRightDown, px, py, win));
-        } else if (evType == 5L || evType == 6L) {
-            NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, px, py, win);
-            int cnt = this.events.Count;
-            if (cnt > 0 && this.events[cnt - 1].Kind == NativeEvent.KindMove && this.events[cnt - 1].Hwnd == win) {
-                this.events[cnt - 1] = mvEv;
-            } else {
-                this.events.Add(mvEv);
+            rec.PointerInside = inside;
+            if (!inside) {
+                this.events.Add(NativeEvent.Of(NativeEvent.KindMove, -1, -1, win));
+            }
+        } else if (evType == 3L) {
+            if (!inside) {
+                this.EmitMouseLeave(rec);
+                return;
+            }
+            this.EmitMouseLeaveAllExcept(win);
+            rec.PointerInside = true;
+            this.PushCoalescedMove(win, px, py, mods);
+            NativeEvent rdEv = NativeEvent.Of(NativeEvent.KindRightDown, px, py, win);
+            rdEv.Modifiers = mods;
+            this.events.Add(rdEv);
+        } else if (evType == 6L) {
+            if (!rec.MouseCaptured) {
+                if (!inside) { this.EmitMouseLeave(rec); }
+                return;
+            }
+            if (this.lastMouseEvent != (nint)0) { this.Send0(this.lastMouseEvent, "release"); }
+            this.lastMouseEvent = this.Send0(ev, "retain");
+            rec.PointerInside = inside;
+            this.PushCoalescedMove(win, px, py, mods);
+        } else if (evType == 5L) {
+            if (!inside) {
+                this.EmitMouseLeave(rec);
+                return;
+            }
+            this.EmitMouseLeaveAllExcept(win);
+            rec.PointerInside = true;
+            this.PushCoalescedMove(win, px, py, mods);
+        }
+    }
+
+    private void HandleMacMouseEvent(nint ev, long evType, nint win, WinRecord rec) {
+        double lx = 0.0; double ly = 0.0;
+        if (!this.ReadPoint(ev, "locationInWindow", out lx, out ly)) { return; }
+        this.HandleMacMousePoint(ev, evType, win, rec, lx, ly);
+    }
+
+    private void HandleMacWindowlessMouseEvent(nint ev, long evType) {
+        if (evType == 6L || evType == 2L) {
+            for (int i = 0; i < this.windows.Count; i = i + 1) {
+                WinRecord cap = this.windows[i];
+                if (cap.MouseCaptured) {
+                    double sx = 0.0; double sy = 0.0;
+                    double wx = 0.0; double wy = 0.0; double ww = 0.0; double wh = 0.0;
+                    if (this.ReadPoint(ev, "locationInWindow", out sx, out sy)
+                        && this.ReadRect(cap.NsWindow, "frame", out wx, out wy, out ww, out wh)) {
+                        this.HandleMacMousePoint(ev, evType, cap.NsWindow, cap, sx - wx, sy - wy);
+                    } else if (evType == 2L) {
+                        cap.MouseCaptured = false;
+                        this.EmitMouseLeave(cap);
+                        this.events.Add(NativeEvent.Of(NativeEvent.KindUp, -1, -1, cap.NsWindow));
+                    }
+                    return;
+                }
             }
         }
+        this.EmitMouseLeaveAllExcept((nint)0);
     }
 
     private bool HandleMacKeyEvent(nint ev, nint win, WinRecord rec, nint selChars, nint selUtf8) {
@@ -872,27 +1004,47 @@ public class WindowHost : IWindowHost {
         return false;
     }
 
-    private void PushCoalescedWheel(int kind, int dx, int dy, nint win) {
+    private void PushCoalescedWheel(int kind, int dx, int dy, int mods, nint win) {
         int cnt = this.events.Count;
-        if (cnt > 0 && this.events[cnt - 1].Kind == kind && this.events[cnt - 1].Hwnd == win) {
-            this.events[cnt - 1] = NativeEvent.Of(kind, this.events[cnt - 1].X + dx, this.events[cnt - 1].Y + dy, win);
+        if (cnt > 0 && this.events[cnt - 1].Kind == kind && this.events[cnt - 1].Hwnd == win && this.events[cnt - 1].Modifiers == mods) {
+            NativeEvent wEv = NativeEvent.Of(kind, this.events[cnt - 1].X + dx, this.events[cnt - 1].Y + dy, win);
+            wEv.Modifiers = mods;
+            this.events[cnt - 1] = wEv;
         } else {
-            this.events.Add(NativeEvent.Of(kind, dx, dy, win));
+            NativeEvent wEv = NativeEvent.Of(kind, dx, dy, win);
+            wEv.Modifiers = mods;
+            this.events.Add(wEv);
         }
     }
 
-    private void HandleMacScrollEvent(nint ev, nint win, nint selScrollY) {
-        // NSEventTypeScrollWheel：支持垂直滚动、触控板水平滚动与 Shift+滚轮水平滚动
+    private void HandleMacScrollEvent(nint ev, nint win, WinRecord rec, nint selScrollY) {
+        // NSEventTypeScrollWheel：仅当指针在目标窗口可见客户区内且未被其他前置窗口遮挡时派发
+        double lx = 0.0; double ly = 0.0;
+        if (!this.ReadPoint(ev, "locationInWindow", out lx, out ly)) { return; }
+        int px;
+        int py;
+        if (!this.TryMapWindowPoint(win, rec, lx, ly, true, out px, out py)) {
+            this.EmitMouseLeave(rec);
+            return;
+        }
+        int mods = this.DecodeMacModifiers(ev);
+        this.EmitMouseLeaveAllExcept(win);
+        rec.PointerInside = true;
+        int preCnt = this.events.Count;
+        bool prevIsWheel = preCnt > 0 && this.events[preCnt - 1].Hwnd == win
+            && (this.events[preCnt - 1].Kind == NativeEvent.KindWheel || this.events[preCnt - 1].Kind == NativeEvent.KindHWheel);
+        if (!prevIsWheel) {
+            this.PushCoalescedMove(win, px, py, mods);
+        }
         double dy = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, ev, selScrollY);
         double dx = NativeMemory.InvokeWithCC<double>("c", this.fnMsgSend, ev, this.Sel("scrollingDeltaX"));
-        long sMods = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
         int deltaY = (int)(dy * 6.0);
         int deltaX = (int)(dx * 6.0);
-        if ((sMods & 0x20000L) != 0L && deltaX == 0 && deltaY != 0) {
-            this.PushCoalescedWheel(NativeEvent.KindHWheel, deltaY, 0, win);
+        if ((mods & NativeEvent.ModShift) != 0 && deltaX == 0 && deltaY != 0) {
+            this.PushCoalescedWheel(NativeEvent.KindHWheel, deltaY, 0, mods, win);
         } else {
-            if (deltaY != 0) { this.PushCoalescedWheel(NativeEvent.KindWheel, 0, deltaY, win); }
-            if (deltaX != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, deltaX, 0, win); }
+            if (deltaY != 0) { this.PushCoalescedWheel(NativeEvent.KindWheel, 0, deltaY, mods, win); }
+            if (deltaX != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, deltaX, 0, mods, win); }
         }
     }
 
@@ -903,18 +1055,33 @@ public class WindowHost : IWindowHost {
         bool appHidden = (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("isHidden")) & 255) != 0;
         for (int i = 0; i < this.windows.Count; i = i + 1) {
             WinRecord rec = this.windows[i];
-            bool vis = appHidden
-                || (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selVis) & 255) != 0
-                || (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selMini) & 255) != 0;
+            bool isMini = (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selMini) & 255) != 0;
+            bool isOnScreen = !appHidden && !isMini && (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selVis) & 255) != 0;
+            bool vis = appHidden || isOnScreen || isMini;
             if (rec.Visible && !vis) {
                 rec.Visible = false;
+                rec.MouseCaptured = false;
+                this.EmitMouseLeave(rec);
                 this.events.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, rec.NsWindow));
+            } else if (!isOnScreen) {
+                rec.MouseCaptured = false;
+                this.EmitMouseLeave(rec);
             }
-            bool isKey = !appHidden && (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selKey) & 255) != 0;
+            bool isKey = isOnScreen && (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selKey) & 255) != 0;
             if (rec.WasKey && !isKey) {
+                rec.MouseCaptured = false;
+                this.EmitMouseLeave(rec);
                 this.events.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, rec.NsWindow));
             }
             rec.WasKey = isKey;
+            if (isOnScreen && rec.PointerInside && !rec.MouseCaptured) {
+                double mlx = 0.0; double mly = 0.0;
+                int mpx; int mpy;
+                if (!this.ReadPoint(rec.NsWindow, "mouseLocationOutsideOfEventStream", out mlx, out mly)
+                    || !this.TryMapWindowPoint(rec.NsWindow, rec, mlx, mly, true, out mpx, out mpy)) {
+                    this.EmitMouseLeave(rec);
+                }
+            }
             int curScale = this.QueryScale(rec.NsWindow);
             bool scaleChanged = curScale != rec.Scale;
             if (scaleChanged) { rec.Scale = curScale; }
@@ -977,19 +1144,38 @@ public class WindowHost : IWindowHost {
                     continue;
                 }
                 nint evWin = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, ev, selWin);
-                if (evWin == (nint)0) { evWin = this.Send0(this.nsApp, "keyWindow"); }
-                nint win = evWin != (nint)0 ? evWin : this.primaryWin;
-                WinRecord? rec = this.FindWin(win);
-                if (rec != null && (evType == 1L || evType == 2L || evType == 3L || evType == 5L || evType == 6L)) {
-                    this.HandleMacMouseEvent(ev, evType, win, rec);
-                } else if (rec != null && evType == 10L) {
-                    if (this.HandleMacKeyEvent(ev, win, rec, selChars, selUtf8)) {
-                        NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.nsApp, selSend, ev);
-                        untilDate = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, dateCls, selPast);
-                        continue;
+                if (evType == 1L || evType == 2L || evType == 3L || evType == 5L || evType == 6L) {
+                    if (evWin != (nint)0) {
+                        WinRecord? mRec = this.FindWin(evWin);
+                        if (mRec != null) {
+                            this.HandleMacMouseEvent(ev, evType, evWin, mRec);
+                        } else {
+                            this.EmitMouseLeaveAllExcept((nint)0);
+                        }
+                    } else {
+                        this.HandleMacWindowlessMouseEvent(ev, evType);
                     }
-                } else if (rec != null && evType == 22L) {
-                    this.HandleMacScrollEvent(ev, win, selScrollY);
+                } else if (evType == 10L) {
+                    nint kWin = evWin != (nint)0 ? evWin : this.Send0(this.nsApp, "keyWindow");
+                    WinRecord? kRec = kWin != (nint)0 ? this.FindWin(kWin) : null;
+                    if (kRec != null) {
+                        if (this.HandleMacKeyEvent(ev, kWin, kRec, selChars, selUtf8)) {
+                            NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, this.nsApp, selSend, ev);
+                            untilDate = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, dateCls, selPast);
+                            continue;
+                        }
+                    }
+                } else if (evType == 22L) {
+                    if (evWin != (nint)0) {
+                        WinRecord? sRec = this.FindWin(evWin);
+                        if (sRec != null) {
+                            this.HandleMacScrollEvent(ev, evWin, sRec, selScrollY);
+                        } else {
+                            this.EmitMouseLeaveAllExcept((nint)0);
+                        }
+                    } else {
+                        this.EmitMouseLeaveAllExcept((nint)0);
+                    }
                 }
 
                 if (evType != 10L) {
@@ -1210,6 +1396,16 @@ public class WindowHost : IWindowHost {
 
     public void SetCursor(int cursorKind) {
         if (!this.ready || this.nsApp == (nint)0) { return; }
+        if (cursorKind != NativeEvent.CursorArrow) {
+            bool anyActive = false;
+            for (int i = 0; i < this.windows.Count; i = i + 1) {
+                if (this.windows[i].PointerInside || this.windows[i].MouseCaptured) {
+                    anyActive = true;
+                    break;
+                }
+            }
+            if (!anyActive) { return; }
+        }
         nint cls = this.Cls("NSCursor");
         if (cls == (nint)0) { return; }
         string sel = cursorKind == NativeEvent.CursorPointer ? "pointingHandCursor"

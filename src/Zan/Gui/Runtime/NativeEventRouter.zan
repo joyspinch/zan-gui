@@ -20,6 +20,53 @@ internal static class NativeEventRouter {
         WindowRuntime.EnqueueLogic(msg);
     }
 
+    internal static bool IsInsideFrame(FramePacket frame, int x, int y) {
+        return x >= 0 && y >= 0 && x < frame.WidthPx && y < frame.HeightPx;
+    }
+
+    private static bool HasActiveDrag(RenderWindowSlot slot) {
+        return slot.DraggingWindow
+            || slot.DragLayerId >= 0
+            || slot.DragScrollbar
+            || slot.DragHScrollbar
+            || slot.DragColResize
+            || slot.DragInput
+            || (slot.DragReorderSlot >= 0 && slot.DragReorderFrom >= 0)
+            || slot.DragCustom
+            || slot.DragSlot >= 0;
+    }
+
+    private static void ClearPointerHoverAndCursor(RenderWindowSlot slot, FramePacket? frame) {
+        bool wasInside = slot.LastMouseX >= 0 && slot.LastMouseY >= 0;
+        slot.MenuHoverDue = 0;
+        NativeEventRouter.UpdateHoverArea(slot, -1);
+        slot.LastMouseX = -1;
+        slot.LastMouseY = -1;
+        if (wasInside && frame != null && frame.Theme.SpotlightColor != 0 && frame.Theme.SpotlightRadius > 0) {
+            slot.Dirty = true;
+        }
+        if (slot.PrevHadTooltip) {
+            slot.Dirty = true;
+        }
+        if (slot.LastCursor > 0 && slot.LastCursor != NativeEvent.CursorArrow) {
+            slot.LastCursor = NativeEvent.CursorArrow;
+            PlatformHost.SetCursor(NativeEvent.CursorArrow);
+        }
+        if (slot.HoverSlot >= 0 || slot.HoverItem >= 0) {
+            if (slot.HoverSlot >= 0) {
+                LogicMsg lv = new LogicMsg();
+                lv.Kind = 35;
+                lv.WindowId = slot.WindowId;
+                lv.A = slot.HoverSlot;
+                lv.Text = "leave";
+                WindowRuntime.EnqueueLogic(lv);
+            }
+            slot.HoverSlot = -1;
+            slot.HoverItem = -1;
+            slot.Dirty = true;
+        }
+    }
+
     internal static void ResetPointerDragState(RenderWindowSlot slot) {
         slot.MenuHoverDue = 0;
         slot.TouchActive = false;
@@ -38,7 +85,6 @@ internal static class NativeEventRouter {
         slot.MultiTouchCustomSlot = -1;
         slot.PinchCustomSlot = -1;
         slot.PinchPrevDist = 0.0;
-        NativeEventRouter.UpdateHoverArea(slot, -1);
         slot.DraggingWindow = false;
         slot.DragLayerId = -1;
         slot.DragScrollbar = false;
@@ -57,19 +103,7 @@ internal static class NativeEventRouter {
             slot.PressItem = -1;
             slot.Dirty = true;
         }
-        if (slot.HoverSlot >= 0 || slot.HoverItem >= 0) {
-            if (slot.HoverSlot >= 0) {
-                LogicMsg lv = new LogicMsg();
-                lv.Kind = 35;
-                lv.WindowId = slot.WindowId;
-                lv.A = slot.HoverSlot;
-                lv.Text = "leave";
-                WindowRuntime.EnqueueLogic(lv);
-            }
-            slot.HoverSlot = -1;
-            slot.HoverItem = -1;
-            slot.Dirty = true;
-        }
+        NativeEventRouter.ClearPointerHoverAndCursor(slot, slot.LatestFrame);
     }
 
     public static void HandleNativeEvent(NativeEvent ev) {
@@ -215,11 +249,13 @@ internal static class NativeEventRouter {
             NativeEventRouter.HandleTouchEvent(ev, slot, frame);
             return;
         }
-        if (slot.Anim.BlocksPointer(ev.X, ev.Y)) {
-            if (ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindDoubleClick) { return; }
-        }
-        // 点击/滚轮命中可见且未被浮层遮挡的原生嵌入子窗口时，交由子窗口原生处理并清除 Zan 文本输入焦点，避免穿透触发背景控件
         if (ev.Kind == NativeEvent.KindDown || ev.Kind == NativeEvent.KindRightDown || ev.Kind == NativeEvent.KindDoubleClick) {
+            if (!NativeEventRouter.IsInsideFrame(frame, ev.X, ev.Y)) {
+                NativeEventRouter.ClearPointerHoverAndCursor(slot, frame);
+                return;
+            }
+            if (slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
+            // 点击命中可见且未被浮层遮挡的原生嵌入子窗口时，交由子窗口原生处理并清除 Zan 文本输入焦点，避免穿透触发背景控件
             if (frame.HitVisibleNativeChild(ev.X, ev.Y)) {
                 if (ev.Kind == NativeEvent.KindDown) {
                     LogicMsg blur = new LogicMsg();
@@ -231,8 +267,13 @@ internal static class NativeEventRouter {
                 return;
             }
         }
-        if ((ev.Kind == NativeEvent.KindWheel || ev.Kind == NativeEvent.KindHWheel) && frame.HitVisibleNativeChild(slot.LastMouseX, slot.LastMouseY)) {
-            return;
+        if (ev.Kind == NativeEvent.KindWheel || ev.Kind == NativeEvent.KindHWheel) {
+            if (!NativeEventRouter.IsInsideFrame(frame, slot.LastMouseX, slot.LastMouseY)) {
+                return;
+            }
+            if (frame.HitVisibleNativeChild(slot.LastMouseX, slot.LastMouseY)) {
+                return;
+            }
         }
         if (ev.Kind == NativeEvent.KindDoubleClick) {
             NativeEventRouter.HandleDoubleClick(ev, slot, frame);
@@ -246,16 +287,100 @@ internal static class NativeEventRouter {
         HandlePointerAction(ev, slot, frame);
     }
 
+    private static void EvaluateHoverAt(RenderWindowSlot slot, FramePacket frame, int x, int y, int modifiers, bool emitCustomHoverMove) {
+        if (!NativeEventRouter.IsInsideFrame(frame, x, y)) {
+            NativeEventRouter.ClearPointerHoverAndCursor(slot, frame);
+            return;
+        }
+        NativeEventRouter.UpdateHoverArea(slot, frame.HitHoverArea(x, y));
+        HitRegion hr;
+        int nextSlot = -1;
+        int nextItem = -1;
+        int nextCursor = NativeEvent.CursorArrow;
+        if (!slot.Anim.BlocksPointer(x, y) && frame.HitTest(x, y, out hr) && !hr.Disabled
+            && hr.Kind != HitKind.Blocker && hr.Kind != HitKind.WindowDrag && hr.Kind != HitKind.ModalBackdrop) {
+            nextSlot = hr.SlotId;
+            nextItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
+            if (hr.Kind == HitKind.Custom) {
+                nextCursor = (hr.ItemIndex >> 4) & 15;
+                if (emitCustomHoverMove && (hr.ItemIndex & 1) != 0) {
+                    LogicMsg hmv = new LogicMsg();
+                    hmv.Kind = 35;
+                    hmv.WindowId = slot.WindowId;
+                    hmv.A = hr.SlotId;
+                    hmv.B = x;
+                    hmv.C = y;
+                    hmv.D = modifiers;
+                    hmv.Text = "hover";
+                    WindowRuntime.EnqueueLogic(hmv);
+                }
+            } else if (hr.Kind == HitKind.Input) {
+                nextCursor = NativeEvent.CursorIBeam;
+            } else if (hr.Kind == HitKind.SplitDrag || hr.Kind == HitKind.TableColResize) {
+                nextCursor = NativeEvent.CursorResizeH;
+            } else if (hr.Kind == HitKind.Click || hr.Kind == HitKind.SelectToggle || hr.Kind == HitKind.SelectOption
+                || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.ListItem || hr.Kind == HitKind.RadioItem
+                || hr.Kind == HitKind.Slider || hr.Kind == HitKind.StepDec || hr.Kind == HitKind.StepInc
+                || hr.Kind == HitKind.LayerDrag || hr.Kind == HitKind.ClearBtn
+                || hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext || hr.Kind == HitKind.TableSort
+                || hr.Kind == HitKind.ScrollbarTrack || hr.Kind == HitKind.HScrollbarTrack) {
+                nextCursor = NativeEvent.CursorPointer;
+            }
+        }
+        if (nextCursor != slot.LastCursor) {
+            slot.LastCursor = nextCursor;
+            PlatformHost.SetCursor(nextCursor);
+        }
+        if (nextSlot != slot.HoverSlot || nextItem != slot.HoverItem) {
+            if (slot.HoverSlot >= 0 && nextSlot != slot.HoverSlot) {
+                LogicMsg lv = new LogicMsg();
+                lv.Kind = 35;
+                lv.WindowId = slot.WindowId;
+                lv.A = slot.HoverSlot;
+                lv.Text = "leave";
+                WindowRuntime.EnqueueLogic(lv);
+            }
+            // 只在菜单行变化时计时，斜穿相邻行进入子面板不立即切换。
+            slot.MenuHoverDue = nextSlot >= 0 && nextSlot == frame.MenuSlot && nextItem >= 0
+                ? Stopwatch.GetMilliseconds() + 150L : 0L;
+            slot.HoverSlot = nextSlot;
+            slot.HoverItem = nextItem;
+            slot.Dirty = true;
+        }
+    }
+
+    internal static void SyncHoverWithLatestFrame(RenderWindowSlot slot) {
+        FramePacket? frame = slot.LatestFrame;
+        if (frame == null || slot.TouchActive || NativeEventRouter.HasActiveDrag(slot)) { return; }
+        if (slot.LastMouseX < 0 || slot.LastMouseY < 0) {
+            if (slot.HoverSlot >= 0 || slot.HoverItem >= 0 || slot.HoverAreaSlot >= 0) {
+                NativeEventRouter.ClearPointerHoverAndCursor(slot, frame);
+            }
+            return;
+        }
+        NativeEventRouter.EvaluateHoverAt(slot, frame, slot.LastMouseX, slot.LastMouseY, 0, false);
+    }
+
     private static void HandlePointerMove(NativeEvent ev, RenderWindowSlot slot, FramePacket frame) {
         if (ev.Kind == NativeEvent.KindMove) {
-            NativeEventRouter.UpdateHoverArea(slot, frame.HitHoverArea(ev.X, ev.Y));
-            int mdx = ev.X - slot.LastMouseX;
-            int mdy = ev.Y - slot.LastMouseY;
-            slot.LastMouseX = ev.X;
-            slot.LastMouseY = ev.Y;
-            if ((frame.Theme.SpotlightColor != 0 && frame.Theme.SpotlightRadius > 0 && (mdx * mdx + mdy * mdy) >= 16)
-                || (frame.Theme.BtnGlint != 0 && slot.HoverSlot >= 0 && mdx != 0)) {
-                slot.Dirty = true;
+            bool inside = NativeEventRouter.IsInsideFrame(frame, ev.X, ev.Y);
+            if (!inside && !NativeEventRouter.HasActiveDrag(slot)) {
+                NativeEventRouter.ClearPointerHoverAndCursor(slot, frame);
+                return;
+            }
+            if (inside) {
+                int mdx = slot.LastMouseX >= 0 ? (ev.X - slot.LastMouseX) : 16;
+                int mdy = slot.LastMouseY >= 0 ? (ev.Y - slot.LastMouseY) : 16;
+                slot.LastMouseX = ev.X;
+                slot.LastMouseY = ev.Y;
+                if ((frame.Theme.SpotlightColor != 0 && frame.Theme.SpotlightRadius > 0 && (mdx * mdx + mdy * mdy) >= 16)
+                    || (frame.Theme.BtnGlint != 0 && slot.HoverSlot >= 0 && mdx != 0)) {
+                    slot.Dirty = true;
+                }
+            } else {
+                NativeEventRouter.UpdateHoverArea(slot, -1);
+                slot.LastMouseX = ev.X;
+                slot.LastMouseY = ev.Y;
             }
             if (slot.DraggingWindow) {
                 int dx = ev.X - slot.DragLastX;
@@ -365,59 +490,7 @@ internal static class NativeEventRouter {
                 WindowRuntime.EnqueueLogic(dm);
                 return;
             }
-            HitRegion hr;
-            int nextSlot = -1;
-            int nextItem = -1;
-            int nextCursor = NativeEvent.CursorArrow;
-            if (!slot.Anim.BlocksPointer(ev.X, ev.Y) && frame.HitTest(ev.X, ev.Y, out hr) && !hr.Disabled && hr.Kind != HitKind.Blocker && hr.Kind != HitKind.WindowDrag && hr.Kind != HitKind.ModalBackdrop) {
-                nextSlot = hr.SlotId;
-                nextItem = HitRegion.FeedbackIndex(hr.Kind, hr.ItemIndex);
-                if (hr.Kind == HitKind.Custom) {
-                    nextCursor = (hr.ItemIndex >> 4) & 15;
-                    if ((hr.ItemIndex & 1) != 0) {
-                        LogicMsg hmv = new LogicMsg();
-                        hmv.Kind = 35;
-                        hmv.WindowId = slot.WindowId;
-                        hmv.A = hr.SlotId;
-                        hmv.B = ev.X;
-                        hmv.C = ev.Y;
-                        hmv.D = ev.Modifiers;
-                        hmv.Text = "hover";
-                        WindowRuntime.EnqueueLogic(hmv);
-                    }
-                } else if (hr.Kind == HitKind.Input) {
-                    nextCursor = NativeEvent.CursorIBeam;
-                } else if (hr.Kind == HitKind.SplitDrag || hr.Kind == HitKind.TableColResize) {
-                    nextCursor = NativeEvent.CursorResizeH;
-                } else if (hr.Kind == HitKind.Click || hr.Kind == HitKind.SelectToggle || hr.Kind == HitKind.SelectOption
-                    || hr.Kind == HitKind.TabItem || hr.Kind == HitKind.ListItem || hr.Kind == HitKind.RadioItem
-                    || hr.Kind == HitKind.Slider || hr.Kind == HitKind.StepDec || hr.Kind == HitKind.StepInc
-                    || hr.Kind == HitKind.LayerDrag || hr.Kind == HitKind.ClearBtn
-                    || hr.Kind == HitKind.PopupNavPrev || hr.Kind == HitKind.PopupNavNext || hr.Kind == HitKind.TableSort
-                    || hr.Kind == HitKind.ScrollbarTrack || hr.Kind == HitKind.HScrollbarTrack) {
-                    nextCursor = NativeEvent.CursorPointer;
-                }
-            }
-            if (nextCursor != slot.LastCursor) {
-                slot.LastCursor = nextCursor;
-                PlatformHost.SetCursor(nextCursor);
-            }
-            if (nextSlot != slot.HoverSlot || nextItem != slot.HoverItem) {
-                if (slot.HoverSlot >= 0 && nextSlot != slot.HoverSlot) {
-                    LogicMsg lv = new LogicMsg();
-                    lv.Kind = 35;
-                    lv.WindowId = slot.WindowId;
-                    lv.A = slot.HoverSlot;
-                    lv.Text = "leave";
-                    WindowRuntime.EnqueueLogic(lv);
-                }
-                // 只在菜单行变化时计时，斜穿相邻行进入子面板不立即切换。
-                slot.MenuHoverDue = nextSlot >= 0 && nextSlot == frame.MenuSlot && nextItem >= 0
-                    ? Stopwatch.GetMilliseconds() + 150L : 0L;
-                slot.HoverSlot = nextSlot;
-                slot.HoverItem = nextItem;
-                slot.Dirty = true;
-            }
+            NativeEventRouter.EvaluateHoverAt(slot, frame, ev.X, ev.Y, ev.Modifiers, true);
         }
     }
 
@@ -427,6 +500,7 @@ internal static class NativeEventRouter {
         FramePacket? frame = slot.LatestFrame;
         HitRegion hit;
         if (frame == null || frame.MenuSlot < 0 || frame.MenuSlot != slot.HoverSlot
+            || !NativeEventRouter.IsInsideFrame(frame, slot.LastMouseX, slot.LastMouseY)
             || !frame.HitTest(slot.LastMouseX, slot.LastMouseY, out hit) || hit.Disabled
             || hit.SlotId != frame.MenuSlot || hit.ItemIndex != slot.HoverItem
             || (hit.Kind != HitKind.SelectOption && hit.Kind != HitKind.TabItem)) { return; }
@@ -847,17 +921,19 @@ internal static class NativeEventRouter {
             bool wasDirectDrag = slot.TouchDirectDrag;
             long nowUpMs = Stopwatch.GetMilliseconds();
             if (wasScrolling && slot.TouchLastMoveMs > 0L && (nowUpMs - slot.TouchLastMoveMs) <= 90L) {
+                int ax = NativeEventRouter.IsInsideFrame(frame, ev.X, ev.Y) ? ev.X : slot.TouchStartX;
+                int ay = NativeEventRouter.IsInsideFrame(frame, ev.X, ev.Y) ? ev.Y : slot.TouchStartY;
                 if (scrollAxis == 1 && (slot.TouchVelY >= 120.0 || slot.TouchVelY <= -120.0)) {
                     slot.FlingVelY = slot.TouchVelY;
                     slot.FlingVelX = 0.0;
-                    slot.FlingAnchorX = ev.X;
-                    slot.FlingAnchorY = ev.Y;
+                    slot.FlingAnchorX = ax;
+                    slot.FlingAnchorY = ay;
                     slot.FlingLastMs = nowUpMs;
                 } else if (scrollAxis == 2 && (slot.TouchVelX >= 120.0 || slot.TouchVelX <= -120.0)) {
                     slot.FlingVelX = slot.TouchVelX;
                     slot.FlingVelY = 0.0;
-                    slot.FlingAnchorX = ev.X;
-                    slot.FlingAnchorY = ev.Y;
+                    slot.FlingAnchorX = ax;
+                    slot.FlingAnchorY = ay;
                     slot.FlingLastMs = nowUpMs;
                 }
             }
@@ -1102,6 +1178,7 @@ internal static class NativeEventRouter {
     }
 
     private static void HandleWheelEvent(NativeEvent ev, RenderWindowSlot slot, FramePacket frame, bool horizontal) {
+        if (!NativeEventRouter.IsInsideFrame(frame, slot.LastMouseX, slot.LastMouseY)) { return; }
         if (slot.Anim.BlocksPointer(slot.LastMouseX, slot.LastMouseY)) { return; }
         int delta = horizontal ? ev.X : ev.Y;
         HitRegion whr;
@@ -1246,6 +1323,7 @@ internal static class NativeEventRouter {
             slot.PressItem = -1;
             slot.Dirty = true;
         }
+        bool inside = NativeEventRouter.IsInsideFrame(frame, ev.X, ev.Y);
         if (wasReorderDrag && roSlot >= 0 && roFrom >= 0) {
             LogicMsg ro = new LogicMsg();
             ro.Kind = LogicMsg.KindListDragReorder;
@@ -1255,12 +1333,17 @@ internal static class NativeEventRouter {
             ro.C = ev.Y;
             ro.Text = "drop";
             WindowRuntime.EnqueueLogic(ro);
+            if (!inside) { NativeEventRouter.ClearPointerHoverAndCursor(slot, frame); }
             return;
         }
-        if (wasWinDrag || wasLayerDrag || wasScrollbarDrag || wasColResize || wasInputDrag || wasMultiClickInput || slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
+        if (wasWinDrag || wasLayerDrag || wasScrollbarDrag || wasColResize || wasInputDrag || wasMultiClickInput) {
+            if (!inside) { NativeEventRouter.ClearPointerHoverAndCursor(slot, frame); }
+            return;
+        }
+        if (inside && slot.Anim.BlocksPointer(ev.X, ev.Y)) { return; }
         if (wasCustomDrag && customDragSlot >= 0) {
             HitRegion chr;
-            bool chit = frame.HitTest(ev.X, ev.Y, out chr);
+            bool chit = inside && frame.HitTest(ev.X, ev.Y, out chr);
             bool sameCustom = chit && !chr.Disabled && chr.Kind == HitKind.Custom && chr.SlotId == customDragSlot;
             if (sameCustom) {
                 LogicMsg cfm = new LogicMsg();
@@ -1278,6 +1361,11 @@ internal static class NativeEventRouter {
             cu.D = ev.Modifiers;
             cu.Text = (sameCustom && downSlot == customDragSlot) ? "click" : "";
             WindowRuntime.EnqueueLogic(cu);
+            if (!inside) { NativeEventRouter.ClearPointerHoverAndCursor(slot, frame); }
+            return;
+        }
+        if (!inside) {
+            NativeEventRouter.ClearPointerHoverAndCursor(slot, frame);
             return;
         }
         HitRegion hr;

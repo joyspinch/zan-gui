@@ -280,13 +280,136 @@ internal static class InteractionPerfGateTest {
         return true;
     }
 
+    private static bool CheckPointerBoundsAndScrollHoverGate() {
+        Theme theme = new Theme();
+        theme.SpotlightColor = unchecked((int)0x40FFFFFFU);
+        theme.SpotlightRadius = 120;
+        Window win = new Window();
+        win.Closed = true;
+        int probeWinId = 999902;
+        nint probeHwnd = (nint)999902;
+        RenderWindowSlot slot = new RenderWindowSlot(probeWinId, win, probeHwnd, 400, 300, true);
+        if (slot.LastMouseX != -1 || slot.LastMouseY != -1) {
+            Console.WriteLine("FAIL: RenderWindowSlot initial LastMouse must be (-1,-1)");
+            slot.Surface.Dispose();
+            return false;
+        }
+
+        FramePacket pkt1 = new FramePacket(400, 300, 100, theme);
+        pkt1.HasHoverAreas = true;
+        PaintContext ctx1 = new PaintContext(pkt1.Cmds);
+        ctx1.FillRect(0, 0, 400, 300, unchecked((int)0xFF101010U));
+        ctx1.Spotlight(0, 0, 400, 300, 0, unchecked((int)0xFF00FF00U), 120);
+        FramePacket.AddHitTo(pkt1.Hits, HitKind.ScrollArea, 0, 0, 400, 300, 50, -1, false);
+        FramePacket.AddHitTo(pkt1.Hits, HitKind.HoverArea, 20, 20, 200, 100, 60, -1, false);
+        FramePacket.AddHitTo(pkt1.Hits, HitKind.Click, 20, 20, 200, 100, 10, -1, false);
+        FramePacket.AddHitTo(pkt1.Hits, HitKind.ScrollbarTrack, 360, 20, 24, 240, 50, -1, false);
+        FramePacket.AddTooltipTo(pkt1.Hits, 0, 0, 200, 120, "GATE_TIP");
+        slot.LatestFrame = pkt1;
+
+        WindowRuntime.renderSlots.Add(slot);
+        lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+        bool ok = true;
+        try {
+            // 1) 初始 (-1,-1) 未进入窗口：滚轮不得触发滚动，Spotlight 与 (0,0) Tooltip 不得误亮
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, -60, probeHwnd));
+            int qAfterInitWheel;
+            lock (WindowRuntime.logicLock) { qAfterInitWheel = WindowRuntime.logicQueue.Count; }
+            slot.Surface.Clear(unchecked((int)0xFF101010U));
+            AnimEngine anim = new AnimEngine();
+            FrameReplayer.Replay(slot.CpuBackend, probeHwnd, pkt1, anim, slot.HoverSlot, slot.HoverItem, slot.PressSlot, slot.PressItem, slot.LastMouseX, slot.LastMouseY, 1000L, false);
+            Span<int> pix = new Span<int>(slot.Surface.PixelsPtr(), 400 * 300);
+            int pxOutInit = pix[40 * 400 + 40];
+            if (qAfterInitWheel != 0 || ((pxOutInit >> 8) & 255) > 20) {
+                Console.WriteLine("FAIL: Initial out-of-window wheel or spotlight leaked: q=" + qAfterInitWheel.ToString());
+                ok = false;
+            }
+
+            // 2) 鼠标移入窗口 (80,60)：命中按钮/悬停区/指针，随后移出左边界 (-30,60) 必须完整清空悬停并阻断窗口外滚轮与点击
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindMove, 80, 60, probeHwnd));
+            if (slot.HoverSlot != 10 || slot.HoverAreaSlot != 60 || slot.LastCursor != NativeEvent.CursorPointer) {
+                Console.WriteLine("FAIL: In-window hover mismatch: hover=" + slot.HoverSlot.ToString() + " area=" + slot.HoverAreaSlot.ToString());
+                ok = false;
+            }
+            // (-30, 60) 曾绕过 (mouseX > 0 || mouseY > 0) 导致窗口外仍触发光晕与提示框
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindMove, -30, 60, probeHwnd));
+            lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, -60, probeHwnd));
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindHWheel, -40, 0, probeHwnd));
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindDown, -30, 60, probeHwnd));
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindRightDown, 430, 60, probeHwnd));
+            int qAfterOutActions;
+            lock (WindowRuntime.logicLock) { qAfterOutActions = WindowRuntime.logicQueue.Count; }
+            slot.PrevFrame = pkt1;
+            slot.PrevHoverSlot = -1;
+            slot.PrevPressSlot = -1;
+            int dx0; int dy0; int dx1; int dy1;
+            DirtyTracker.Compute(slot, pkt1, 1200L, out dx0, out dy0, out dx1, out dy1);
+            slot.Surface.Clear(unchecked((int)0xFF101010U));
+            FrameReplayer.Replay(slot.CpuBackend, probeHwnd, pkt1, anim, slot.HoverSlot, slot.HoverItem, slot.PressSlot, slot.PressItem, -30, 60, 1200L, false);
+            int pxNegX = pix[60 * 400 + 5];
+            if (slot.LastMouseX != -1 || slot.LastMouseY != -1 || slot.HoverSlot != -1 || slot.HoverAreaSlot != -1
+                || slot.LastCursor != NativeEvent.CursorArrow || qAfterOutActions != 0 || slot.PrevHadTooltip || ((pxNegX >> 8) & 255) > 20) {
+                Console.WriteLine("FAIL: Out-of-window (-30,60) leaked state: mx=" + slot.LastMouseX.ToString()
+                    + " hover=" + slot.HoverSlot.ToString() + " q=" + qAfterOutActions.ToString()
+                    + " tip=" + slot.PrevHadTooltip.ToString());
+                ok = false;
+            }
+
+            // 3) 窗口内按下滚动条 -> 拖出窗口外 -> 在窗口外松开：拖拽期持续跟随，松开后立即复位 (-1,-1) 且阻断后续滚轮
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindMove, 370, 60, probeHwnd));
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindDown, 370, 60, probeHwnd));
+            lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindMove, 370, 360, probeHwnd));
+            int qDuringDrag;
+            lock (WindowRuntime.logicLock) {
+                qDuringDrag = WindowRuntime.logicQueue.Count;
+                WindowRuntime.logicQueue.Clear();
+            }
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindUp, 370, 360, probeHwnd));
+            lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindWheel, 0, -60, probeHwnd));
+            int qWheelAfterOutRelease;
+            lock (WindowRuntime.logicLock) { qWheelAfterOutRelease = WindowRuntime.logicQueue.Count; }
+            if (qDuringDrag != 1 || slot.LastMouseX != -1 || slot.LastMouseY != -1 || slot.HoverSlot != -1 || qWheelAfterOutRelease != 0) {
+                Console.WriteLine("FAIL: Captured drag release outside did not reset pointer: dragQ=" + qDuringDrag.ToString()
+                    + " mx=" + slot.LastMouseX.ToString() + " hover=" + slot.HoverSlot.ToString()
+                    + " wheelQ=" + qWheelAfterOutRelease.ToString());
+                ok = false;
+            }
+
+            // 4) 鼠标静止在窗口内 (80,60) 时滚动产生新帧（槽位 10 滚走、槽位 22 滚到鼠标下方）：无需移动鼠标即可同步更新悬停反馈区域
+            NativeEventRouter.HandleNativeEvent(NativeEvent.Of(NativeEvent.KindMove, 80, 60, probeHwnd));
+            FramePacket pkt2 = new FramePacket(400, 300, 100, theme);
+            pkt2.HasHoverAreas = true;
+            FramePacket.AddHitTo(pkt2.Hits, HitKind.HoverArea, 20, 20, 200, 100, 77, -1, false);
+            FramePacket.AddHitTo(pkt2.Hits, HitKind.Click, 20, 20, 200, 100, 22, -1, false);
+            lock (WindowRuntime.renderLock) {
+                WindowRuntime.pendingFrames[probeWinId] = pkt2;
+            }
+            WindowRuntime.ApplyPendingFrames();
+            if (slot.HoverSlot != 22 || slot.HoverAreaSlot != 77) {
+                Console.WriteLine("FAIL: Stationary cursor hover did not re-sync after scrolled frame: hover="
+                    + slot.HoverSlot.ToString() + " area=" + slot.HoverAreaSlot.ToString());
+                ok = false;
+            }
+        } finally {
+            WindowRuntime.renderSlots.Remove(slot);
+            lock (WindowRuntime.renderLock) { WindowRuntime.pendingFrames.Remove(probeWinId); }
+            lock (WindowRuntime.logicLock) { WindowRuntime.logicQueue.Clear(); }
+            slot.Surface.Dispose();
+        }
+        return ok;
+    }
+
     public static bool Run() {
         if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
         if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
         if (!InteractionPerfGateTest.CheckOverlayZOrderGate()) { return false; }
         if (!InteractionPerfGateTest.CheckSurfaceDirtyRectGate()) { return false; }
         if (!InteractionPerfGateTest.CheckNativeEmbedKeepAliveGate()) { return false; }
-        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive)");
+        if (!InteractionPerfGateTest.CheckPointerBoundsAndScrollHoverGate()) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync)");
         return true;
     }
 }

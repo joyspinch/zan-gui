@@ -22,6 +22,8 @@ public class WindowHost : IWindowHost {
     private nint fnDestroyWindow;
     private nint fnGetClientRect;
     private nint fnGetWindowRect;
+    private nint fnScreenToClient;
+    private nint fnWindowFromPoint;
     private nint fnIsZoomed;
     private nint fnIsIconic;
     private nint fnPeekMessageW;
@@ -97,6 +99,7 @@ public class WindowHost : IWindowHost {
     private nint paintBuf;
     private nint dwmBuf;
     private nint tmeBuf;
+    private nint pointBuf;
     private nint trackedHoverHwnd;
     private List<nint> hwnds = new List<nint>();
     private List<Surface?> lastSurfaces = new List<Surface?>();
@@ -146,6 +149,8 @@ public class WindowHost : IWindowHost {
         this.fnDestroyWindow = Interop.Symbol(user32, "DestroyWindow");
         this.fnGetClientRect = Interop.Symbol(user32, "GetClientRect");
         this.fnGetWindowRect = Interop.Symbol(user32, "GetWindowRect");
+        this.fnScreenToClient = Interop.Symbol(user32, "ScreenToClient");
+        this.fnWindowFromPoint = Interop.Symbol(user32, "WindowFromPoint");
         this.fnIsZoomed = Interop.Symbol(user32, "IsZoomed");
         this.fnIsIconic = Interop.Symbol(user32, "IsIconic");
         this.fnPeekMessageW = Interop.Symbol(user32, "PeekMessageW");
@@ -250,6 +255,7 @@ public class WindowHost : IWindowHost {
         this.paintBuf = NativeMemory.Alloc(72);
         this.dwmBuf = NativeMemory.Alloc(16);
         this.tmeBuf = NativeMemory.Alloc(24);
+        this.pointBuf = NativeMemory.Alloc(8);
 
         // 注册自定义无背景刷窗口类（hbrBackground = 0），彻底杜绝缩放与拖出屏回拉时的白底/灰底闪烁
         this.classNamePtr = WindowHost.ToUtf16("ZanGuiWnd");
@@ -289,6 +295,7 @@ public class WindowHost : IWindowHost {
         if (this.paintBuf != (nint)0) { NativeMemory.Free(this.paintBuf); this.paintBuf = (nint)0; }
         if (this.dwmBuf != (nint)0) { NativeMemory.Free(this.dwmBuf); this.dwmBuf = (nint)0; }
         if (this.tmeBuf != (nint)0) { NativeMemory.Free(this.tmeBuf); this.tmeBuf = (nint)0; }
+        if (this.pointBuf != (nint)0) { NativeMemory.Free(this.pointBuf); this.pointBuf = (nint)0; }
         this.trackedHoverHwnd = (nint)0;
         if (this.classNamePtr != (nint)0) { NativeMemory.Free(this.classNamePtr); this.classNamePtr = (nint)0; }
         if (WindowHost.activeInstance == this) { WindowHost.activeInstance = null; }
@@ -910,6 +917,39 @@ public class WindowHost : IWindowHost {
         }
     }
 
+    private bool IsSameOrChildHwnd(nint rootHwnd, nint targetHwnd) {
+        if (targetHwnd == (nint)0) { return false; }
+        nint cur = targetHwnd;
+        int depth = 0;
+        while (cur != (nint)0 && depth < 16) {
+            if (cur == rootHwnd) { return true; }
+            if (this.fnGetParent == (nint)0) { break; }
+            cur = NativeMemory.InvokeWithCC<nint>("c", this.fnGetParent, cur);
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    private bool TryMapWheelScreenPoint(nint h, int sx, int sy, out int cx, out int cy) {
+        cx = -1;
+        cy = -1;
+        if (h == (nint)0 || this.fnScreenToClient == (nint)0 || this.pointBuf == (nint)0) { return false; }
+        Marshal.WriteInt32(this.pointBuf, 0, sx);
+        Marshal.WriteInt32(this.pointBuf, 4, sy);
+        if (NativeMemory.InvokeWithCC<int>("c", this.fnScreenToClient, h, this.pointBuf) == 0) { return false; }
+        cx = Marshal.ReadInt32(this.pointBuf, 0);
+        cy = Marshal.ReadInt32(this.pointBuf, 4);
+        int cw = this.ClientWidthPx(h);
+        int ch = this.ClientHeightPx(h);
+        if (cw <= 0 || ch <= 0 || cx < 0 || cy < 0 || cx >= cw || cy >= ch) { return false; }
+        if (this.fnWindowFromPoint != (nint)0) {
+            long packedPt = ((long)sx & 0xFFFFFFFFL) | (((long)sy) << 32);
+            nint hit = NativeMemory.InvokeWithCC<nint>("c", this.fnWindowFromPoint, packedPt);
+            if (hit != (nint)0 && !this.IsSameOrChildHwnd(h, hit)) { return false; }
+        }
+        return true;
+    }
+
     private bool HandleWinMouseMessage(nint h, int msg, long wp, int x, int y) {
         if (msg == 0x0200) {
             if (this.trackedHoverHwnd != h && this.fnTrackMouseEvent != (nint)0 && this.tmeBuf != (nint)0) {
@@ -956,6 +996,12 @@ public class WindowHost : IWindowHost {
             NativeEvent upEv = NativeEvent.Of(NativeEvent.KindUp, x, y, h);
             upEv.Modifiers = this.ReadModifiers();
             this.events.Add(upEv);
+            int cw = this.ClientWidthPx(h);
+            int ch = this.ClientHeightPx(h);
+            if (x < 0 || y < 0 || (cw > 0 && x >= cw) || (ch > 0 && y >= ch)) {
+                if (this.trackedHoverHwnd == h) { this.trackedHoverHwnd = (nint)0; }
+                this.PushCoalescedMove(NativeEvent.Of(NativeEvent.KindMove, -1, -1, h), h);
+            }
             return true;
         }
         if (msg == 0x0204) {
@@ -964,18 +1010,33 @@ public class WindowHost : IWindowHost {
             this.events.Add(rdEv);
             return true;
         }
-        if (msg == 0x020A) {
-            int delta = (int)(short)((wp >> 16) & 0xFFFFL) / 4;
-            if (delta != 0) {
-                int mods = this.ReadModifiers();
-                if ((mods & NativeEvent.ModShift) != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, delta, 0, mods, h); }
-                else { this.PushCoalescedWheel(NativeEvent.KindWheel, 0, delta, mods, h); }
+        if (msg == 0x020A || msg == 0x020E) {
+            int cx;
+            int cy;
+            if (!this.TryMapWheelScreenPoint(h, x, y, out cx, out cy)) {
+                if (this.trackedHoverHwnd == h) { this.trackedHoverHwnd = (nint)0; }
+                this.PushCoalescedMove(NativeEvent.Of(NativeEvent.KindMove, -1, -1, h), h);
+                return true;
             }
-            return true;
-        }
-        if (msg == 0x020E) {
-            int hdelta = -(int)(short)((wp >> 16) & 0xFFFFL) / 4;
-            if (hdelta != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, hdelta, 0, this.ReadModifiers(), h); }
+            int mods = this.ReadModifiers();
+            int preCnt = this.events.Count;
+            bool prevIsWheel = preCnt > 0 && this.events[preCnt - 1].Hwnd == h
+                && (this.events[preCnt - 1].Kind == NativeEvent.KindWheel || this.events[preCnt - 1].Kind == NativeEvent.KindHWheel);
+            if (!prevIsWheel) {
+                NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, cx, cy, h);
+                mvEv.Modifiers = mods;
+                this.PushCoalescedMove(mvEv, h);
+            }
+            if (msg == 0x020A) {
+                int delta = (int)(short)((wp >> 16) & 0xFFFFL) / 4;
+                if (delta != 0) {
+                    if ((mods & NativeEvent.ModShift) != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, delta, 0, mods, h); }
+                    else { this.PushCoalescedWheel(NativeEvent.KindWheel, 0, delta, mods, h); }
+                }
+            } else {
+                int hdelta = -(int)(short)((wp >> 16) & 0xFFFFL) / 4;
+                if (hdelta != 0) { this.PushCoalescedWheel(NativeEvent.KindHWheel, hdelta, 0, mods, h); }
+            }
             return true;
         }
         return false;
