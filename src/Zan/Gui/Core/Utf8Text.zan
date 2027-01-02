@@ -1,6 +1,11 @@
+using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Text;
+
 namespace Zan.Gui.Core;
 
-// UTF-8 字符边界与文本裁剪纯函数工具（零状态、零上层依赖）。
+// UTF-8 字符边界、文本裁剪与 SIMD 大小写无关子串检索纯函数工具（零状态、零上层依赖）。
 internal static class Utf8Text {
     internal static int PrevCharIndex(string s, int byteIdx) {
         if (s == null || byteIdx <= 0) { return 0; }
@@ -85,24 +90,151 @@ internal static class Utf8Text {
         return sb.ToString();
     }
 
-    // 零分配 ASCII 忽略大小写子串匹配（非 ASCII UTF-8 字节原样精确匹配），替代热路径 .ToLower().Contains()。
+    internal static void PrepareNeedle(string needle, out byte firstMask, out byte firstTarget, out byte lastMask, out byte lastTarget) {
+        firstMask = (byte)0;
+        firstTarget = (byte)0;
+        lastMask = (byte)0;
+        lastTarget = (byte)0;
+        if (needle == null || needle.Length == 0) { return; }
+        nint np = (nint)needle;
+        int b0 = (int)NativeMemory.At<byte>(np, 0L);
+        if ((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)) {
+            firstMask = (byte)32;
+            firstTarget = (byte)(b0 | 32);
+        } else {
+            firstTarget = (byte)b0;
+        }
+        int bL = (int)NativeMemory.At<byte>(np, (long)(needle.Length - 1));
+        if ((bL >= 65 && bL <= 90) || (bL >= 97 && bL <= 122)) {
+            lastMask = (byte)32;
+            lastTarget = (byte)(bL | 32);
+        } else {
+            lastTarget = (byte)bL;
+        }
+    }
+
+    private static bool MatchMidIgnoreCase(nint hAt, nint np, int nLen) {
+        for (int j = 1; j < nLen - 1; j = j + 1) {
+            int a = (int)NativeMemory.At<byte>(hAt, (long)j);
+            int b = (int)NativeMemory.At<byte>(np, (long)j);
+            if (a >= 65 && a <= 90) { a = a + 32; }
+            if (b >= 65 && b <= 90) { b = b + 32; }
+            if (a != b) { return false; }
+        }
+        return true;
+    }
+
+    internal static bool ContainsIgnoreCaseSlicePrepared(
+        nint hpBase, int start, int hLen,
+        nint np, int nLen,
+        byte firstMask, byte firstTarget, byte lastMask, byte lastTarget
+    ) {
+        if (nLen <= 0) { return true; }
+        if (hLen < nLen) { return false; }
+        nint hp = hpBase + (nint)start;
+        if (nLen == 1) {
+            if (firstMask == (byte)0) {
+                return NativeMemory.Find(hp, 0, (int)firstTarget, hLen) >= 0;
+            }
+            int p1 = 0;
+            if (hLen >= 32) {
+                Vector256 vm256 = Vector256.Create(firstMask);
+                Vector256 vt256 = Vector256.Create(firstTarget);
+                while (hLen - p1 >= 32) {
+                    Vector256 v = Vector256.Load(hp + (nint)p1);
+                    if (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.Or(v, vm256), vt256)) != 0) {
+                        return true;
+                    }
+                    p1 = p1 + 32;
+                }
+            }
+            if (hLen - p1 >= 16) {
+                Vector128 v16 = Vector128.Load(hp + (nint)p1);
+                if (Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.Or(v16, Vector128.Create(firstMask)), Vector128.Create(firstTarget))) != 0) {
+                    return true;
+                }
+                p1 = p1 + 16;
+            }
+            while (p1 < hLen) {
+                if (((int)NativeMemory.At<byte>(hp, (long)p1) | (int)firstMask) == (int)firstTarget) { return true; }
+                p1 = p1 + 1;
+            }
+            return false;
+        }
+
+        int limit = hLen - nLen;
+        int pos = 0;
+        if (firstMask == (byte)0) {
+            while (pos <= limit) {
+                int hit = NativeMemory.Find(hp, pos, (int)firstTarget, limit - pos + 1);
+                if (hit < 0) { return false; }
+                if (((int)NativeMemory.At<byte>(hp, (long)(hit + nLen - 1)) | (int)lastMask) == (int)lastTarget) {
+                    if (nLen == 2 || Utf8Text.MatchMidIgnoreCase(hp + (nint)hit, np, nLen)) { return true; }
+                }
+                pos = hit + 1;
+            }
+            return false;
+        }
+
+        if (limit >= 31) {
+            Vector256 vm0 = Vector256.Create(firstMask);
+            Vector256 vt0 = Vector256.Create(firstTarget);
+            Vector256 vmL = Vector256.Create(lastMask);
+            Vector256 vtL = Vector256.Create(lastTarget);
+            while (limit - pos >= 31) {
+                Vector256 a = Vector256.Load(hp + (nint)pos);
+                Vector256 b = Vector256.Load(hp + (nint)(pos + nLen - 1));
+                Vector256 eq0 = Vector256.Equals(Vector256.Or(a, vm0), vt0);
+                Vector256 eqL = lastMask != (byte)0 ? Vector256.Equals(Vector256.Or(b, vmL), vtL) : Vector256.Equals(b, vtL);
+                int mask = Vector256.ExtractMostSignificantBits(Vector256.And(eq0, eqL));
+                while (mask != 0) {
+                    int bit = BitOperations.TrailingZeroCount(mask);
+                    if (nLen == 2 || Utf8Text.MatchMidIgnoreCase(hp + (nint)(pos + bit), np, nLen)) { return true; }
+                    mask = mask & (mask - 1);
+                }
+                pos = pos + 32;
+            }
+        }
+        if (limit - pos >= 15) {
+            Vector128 a16 = Vector128.Load(hp + (nint)pos);
+            Vector128 b16 = Vector128.Load(hp + (nint)(pos + nLen - 1));
+            Vector128 eq0_16 = Vector128.Equals(Vector128.Or(a16, Vector128.Create(firstMask)), Vector128.Create(firstTarget));
+            Vector128 eqL_16 = lastMask != (byte)0
+                ? Vector128.Equals(Vector128.Or(b16, Vector128.Create(lastMask)), Vector128.Create(lastTarget))
+                : Vector128.Equals(b16, Vector128.Create(lastTarget));
+            int mask16 = Vector128.ExtractMostSignificantBits(Vector128.And(eq0_16, eqL_16));
+            while (mask16 != 0) {
+                int bit16 = BitOperations.TrailingZeroCount(mask16);
+                if (nLen == 2 || Utf8Text.MatchMidIgnoreCase(hp + (nint)(pos + bit16), np, nLen)) { return true; }
+                mask16 = mask16 & (mask16 - 1);
+            }
+            pos = pos + 16;
+        }
+        while (pos <= limit) {
+            if ((((int)NativeMemory.At<byte>(hp, (long)pos) | (int)firstMask) == (int)firstTarget)
+                && (((int)NativeMemory.At<byte>(hp, (long)(pos + nLen - 1)) | (int)lastMask) == (int)lastTarget)) {
+                if (nLen == 2 || Utf8Text.MatchMidIgnoreCase(hp + (nint)pos, np, nLen)) { return true; }
+            }
+            pos = pos + 1;
+        }
+        return false;
+    }
+
+    internal static bool ContainsIgnoreCasePrepared(
+        string? haystack, nint np, int nLen,
+        byte firstMask, byte firstTarget, byte lastMask, byte lastTarget
+    ) {
+        if (nLen <= 0) { return true; }
+        if (haystack == null || haystack.Length < nLen) { return false; }
+        return Utf8Text.ContainsIgnoreCaseSlicePrepared((nint)haystack, 0, haystack.Length, np, nLen, firstMask, firstTarget, lastMask, lastTarget);
+    }
+
+    // 零分配 SIMD ASCII 忽略大小写子串匹配（非 ASCII UTF-8 字节原样精确匹配）。
     internal static bool ContainsIgnoreCase(string haystack, string needle) {
         if (needle == null || needle.Length == 0) { return true; }
         if (haystack == null || haystack.Length < needle.Length) { return false; }
-        int hLen = haystack.Length;
-        int nLen = needle.Length;
-        int limit = hLen - nLen;
-        for (int i = 0; i <= limit; i = i + 1) {
-            bool ok = true;
-            for (int j = 0; j < nLen; j = j + 1) {
-                int a = (int)haystack[i + j];
-                int b = (int)needle[j];
-                if (a >= 65 && a <= 90) { a = a + 32; }
-                if (b >= 65 && b <= 90) { b = b + 32; }
-                if (a != b) { ok = false; break; }
-            }
-            if (ok) { return true; }
-        }
-        return false;
+        byte fm; byte ft; byte lm; byte lt;
+        Utf8Text.PrepareNeedle(needle, out fm, out ft, out lm, out lt);
+        return Utf8Text.ContainsIgnoreCaseSlicePrepared((nint)haystack, 0, haystack.Length, (nint)needle, needle.Length, fm, ft, lm, lt);
     }
 }

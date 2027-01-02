@@ -2,17 +2,63 @@ using System.Collections.Generic;
 
 namespace Zan.Gui.Native;
 
-// 轻量级文本掩码 LRU 缓存（线程安全，供逻辑线程测宽与渲染线程绘制并发访问）：静止文字 0 次重复调用系统字体引擎。
+// 轻量级文本掩码与测宽 LRU 缓存（线程安全，供逻辑线程测宽与渲染线程绘制并发访问）：静止文字与离屏菜单项 0 次重复调用系统字体引擎。
 public static class TextMaskCache {
     private const int MaxEntries = 512;
+    private const int MaxWidthEntries = 8192;
     private static object cacheLock = new object();
     private static Dictionary<string, TextMaskEntry> entries = new Dictionary<string, TextMaskEntry>();
+    private static Dictionary<string, long> widthEntries = new Dictionary<string, long>();
     private static int entryCount;
+    private static int widthCount;
     private static long tick;
     private static long nextId;
 
     private static int MakeSpec(int fontSize, bool bold) {
         return (fontSize << 1) | (bold ? 1 : 0);
+    }
+
+    public static bool TryGetWidth(string text, int fontSize, bool bold, out int widthPx) {
+        widthPx = 0;
+        if (text == null || text.Length > 128) { return false; }
+        int spec = TextMaskCache.MakeSpec(fontSize, bold);
+        lock (TextMaskCache.cacheLock) {
+            long packed = 0L;
+            if (TextMaskCache.widthEntries.TryGetValue(text, out packed) && (int)(packed >> 32) == spec) {
+                widthPx = (int)(packed & 0x7FFFFFFFL);
+                return true;
+            }
+            TextMaskEntry head;
+            if (TextMaskCache.entries.TryGetValue(text, out head)) {
+                TextMaskEntry? cur = head;
+                while (cur != null) {
+                    TextMaskEntry item = cur;
+                    if (item.Spec == spec) {
+                        widthPx = item.Width > 4 ? item.Width - 4 : item.Width;
+                        return true;
+                    }
+                    cur = item.Next;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static void PutWidth(string text, int fontSize, bool bold, int widthPx) {
+        if (text == null || text.Length > 128 || widthPx < 0) { return; }
+        int spec = TextMaskCache.MakeSpec(fontSize, bold);
+        long packed = (((long)spec) << 32) | ((long)widthPx & 0x7FFFFFFFL);
+        lock (TextMaskCache.cacheLock) {
+            long prev = 0L;
+            if (!TextMaskCache.widthEntries.TryGetValue(text, out prev)) {
+                if (TextMaskCache.widthCount >= TextMaskCache.MaxWidthEntries) {
+                    TextMaskCache.widthEntries.Clear();
+                    TextMaskCache.widthCount = 0;
+                }
+                TextMaskCache.widthCount = TextMaskCache.widthCount + 1;
+            }
+            TextMaskCache.widthEntries[text] = packed;
+        }
     }
 
     public static TextMaskEntry? TryGet(string text, int fontSize, bool bold) {
@@ -39,7 +85,19 @@ public static class TextMaskCache {
     public static void Put(string text, int fontSize, bool bold, int w, int h, byte[] mask) {
         if (text == null || text.Length > 128) { return; }
         int spec = TextMaskCache.MakeSpec(fontSize, bold);
+        int textW = w > 4 ? w - 4 : w;
+        long packed = (((long)spec) << 32) | ((long)textW & 0x7FFFFFFFL);
         lock (TextMaskCache.cacheLock) {
+            long prevW = 0L;
+            if (!TextMaskCache.widthEntries.TryGetValue(text, out prevW)) {
+                if (TextMaskCache.widthCount >= TextMaskCache.MaxWidthEntries) {
+                    TextMaskCache.widthEntries.Clear();
+                    TextMaskCache.widthCount = 0;
+                }
+                TextMaskCache.widthCount = TextMaskCache.widthCount + 1;
+            }
+            TextMaskCache.widthEntries[text] = packed;
+
             if (TextMaskCache.entryCount >= TextMaskCache.MaxEntries) {
                 TextMaskCache.SweepHalfLocked();
             }
@@ -116,7 +174,9 @@ public static class TextMaskCache {
     public static void Clear() {
         lock (TextMaskCache.cacheLock) {
             TextMaskCache.entries.Clear();
+            TextMaskCache.widthEntries.Clear();
             TextMaskCache.entryCount = 0;
+            TextMaskCache.widthCount = 0;
             TextMaskCache.tick = 0L;
         }
     }

@@ -26,6 +26,8 @@ public static class VectorPath {
         lock (VectorPath.maskCacheLock) {
             VectorPath.maskCache.Clear();
             VectorPath.maskCacheCount = 0;
+            VectorPath.maskCacheBytes = 0;
+            VectorPath.maskCacheTick = 0L;
         }
     }
 
@@ -408,6 +410,11 @@ public static class VectorPath {
         }
     }
 
+    private const int MaxMaskCacheEntries = 384;
+    private const int MaxMaskCacheBytes = 2097152;
+    private static int maskCacheBytes = 0;
+    private static long maskCacheTick = 0L;
+
     public static void Rasterize(Surface surf, int x, int y, int w, int h, string nameOrPath, int argb, bool fill, int strokeWidth) {
         if (nameOrPath == null || nameOrPath == "" || w <= 2 || h <= 2) { return; }
         double sw = strokeWidth > 0 ? (double)strokeWidth : ((double)w / 12.0);
@@ -416,7 +423,7 @@ public static class VectorPath {
         int pad = fill ? 1 : ((int)Math.Ceiling(sw) + 3);
         int maskW = w + pad * 2;
         int maskH = h + pad * 2;
-        bool cacheable = maskW > 0 && maskH > 0 && maskW <= 128 && maskH <= 128;
+        bool cacheable = maskW > 0 && maskH > 0 && maskW <= 256 && maskH <= 256;
         long spec = ((long)(w & 65535)) | (((long)(h & 65535)) << 16) | (((long)(strokeWidth & 65535)) << 32) | ((fill ? 1L : 0L) << 48);
         if (cacheable) {
             VectorMaskEntry? hit = null;
@@ -426,13 +433,20 @@ public static class VectorPath {
                     VectorMaskEntry? cur = found;
                     while (cur != null) {
                         VectorMaskEntry entry = cur;
-                        if (entry.Spec == spec) { hit = entry; break; }
+                        if (entry.Spec == spec) {
+                            VectorPath.maskCacheTick = VectorPath.maskCacheTick + 1L;
+                            entry.Stamp = VectorPath.maskCacheTick;
+                            hit = entry;
+                            break;
+                        }
                         cur = entry.Next;
                     }
                 }
             }
             if (hit != null) {
-                surf.BlitAlphaMaskAA(x - hit.Pad, y - hit.Pad, hit.Width, hit.Height, hit.Width, hit.Height, hit.Mask, argb, false);
+                if (hit.ActiveW > 0 && hit.ActiveH > 0) {
+                    surf.BlitAlphaMaskAA(x + hit.OffsetX, y + hit.OffsetY, hit.ActiveW, hit.ActiveH, hit.ActiveW, hit.ActiveH, hit.Mask, argb, false);
+                }
                 return;
             }
         }
@@ -443,7 +457,7 @@ public static class VectorPath {
         int maskY = y - pad;
         byte[]? covMask = null;
         if (!fill && maskW > 0 && maskH > 0 && maskW <= 256 && maskH <= 256) {
-            covMask = cacheable ? new byte[maskW * maskH] : surf.RentPathCov(maskW * maskH);
+            covMask = surf.RentPathCov(maskW * maskH);
         }
 
         List<double> polyX = new List<double>();
@@ -452,40 +466,127 @@ public static class VectorPath {
         VectorPath.ParseAndEmitPath(surf, covMask, maskX, maskY, maskW, maskH, (double)x, (double)y, (double)w / 24.0, (double)h / 24.0, d, sw, argb, fill, polyX, polyY, subStarts);
 
         if (covMask != null) {
-            if (cacheable) { VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, covMask); }
-            surf.BlitAlphaMaskAA(maskX, maskY, maskW, maskH, maskW, maskH, covMask, argb, false);
+            if (cacheable) {
+                VectorMaskEntry cached = VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, covMask);
+                if (cached.ActiveW > 0 && cached.ActiveH > 0) {
+                    surf.BlitAlphaMaskAA(x + cached.OffsetX, y + cached.OffsetY, cached.ActiveW, cached.ActiveH, cached.ActiveW, cached.ActiveH, cached.Mask, argb, false);
+                }
+            } else {
+                surf.BlitAlphaMaskAA(maskX, maskY, maskW, maskH, maskW, maskH, covMask, argb, false);
+            }
         }
         if (fill && polyX.Count >= 3) {
             if (cacheable) {
-                byte[] fillMask = new byte[maskW * maskH];
-                VectorPath.FillPolygonToMask(fillMask, maskX, maskY, maskW, maskH, polyX, polyY, subStarts);
-                VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, fillMask);
-                surf.BlitAlphaMaskAA(maskX, maskY, maskW, maskH, maskW, maskH, fillMask, argb, false);
+                byte[] fillScratch = surf.RentPathCov(maskW * maskH);
+                VectorPath.FillPolygonToMask(fillScratch, maskX, maskY, maskW, maskH, polyX, polyY, subStarts);
+                VectorMaskEntry cached = VectorPath.PutMaskCache(nameOrPath, spec, maskW, maskH, pad, fillScratch);
+                if (cached.ActiveW > 0 && cached.ActiveH > 0) {
+                    surf.BlitAlphaMaskAA(x + cached.OffsetX, y + cached.OffsetY, cached.ActiveW, cached.ActiveH, cached.ActiveW, cached.ActiveH, cached.Mask, argb, false);
+                }
             } else {
                 VectorPath.FillPolygonScanline(surf, polyX, polyY, subStarts, x, y, w, h, argb);
             }
         }
     }
 
-    private static void PutMaskCache(string nameKey, long spec, int mw, int mh, int pad, byte[] mask) {
+    private static void SweepOldMasksLocked(int neededBytes) {
+        if (VectorPath.maskCacheCount <= 0) {
+            VectorPath.maskCache.Clear();
+            VectorPath.maskCacheCount = 0;
+            VectorPath.maskCacheBytes = 0;
+            return;
+        }
+        long cutoff = VectorPath.maskCacheTick - (long)(VectorPath.maskCacheCount / 2 + 1);
+        List<string> dropKeys = new List<string>();
+        List<string> updKeys = new List<string>();
+        List<VectorMaskEntry> updHeads = new List<VectorMaskEntry>();
+        foreach (string k in VectorPath.maskCache) {
+            VectorMaskEntry? cur = VectorPath.maskCache[k];
+            VectorMaskEntry? newHead = null;
+            VectorMaskEntry? newTail = null;
+            bool changed = false;
+            while (cur != null) {
+                VectorMaskEntry item = cur;
+                cur = item.Next;
+                if (item.Stamp <= cutoff) {
+                    VectorPath.maskCacheCount = VectorPath.maskCacheCount - 1;
+                    VectorPath.maskCacheBytes = VectorPath.maskCacheBytes - item.Mask.Length;
+                    changed = true;
+                } else {
+                    item.Next = null;
+                    if (newHead == null) { newHead = item; }
+                    else if (newTail != null) { newTail.Next = item; }
+                    newTail = item;
+                }
+            }
+            if (newHead == null) {
+                dropKeys.Add(k);
+            } else if (changed) {
+                updKeys.Add(k);
+                updHeads.Add(newHead);
+            }
+        }
+        for (int i = 0; i < dropKeys.Count; i = i + 1) { VectorPath.maskCache.Remove(dropKeys[i]); }
+        for (int i = 0; i < updKeys.Count; i = i + 1) { VectorPath.maskCache[updKeys[i]] = updHeads[i]; }
+        if (VectorPath.maskCacheCount < 0) { VectorPath.maskCacheCount = 0; }
+        if (VectorPath.maskCacheBytes < 0) { VectorPath.maskCacheBytes = 0; }
+        if (VectorPath.maskCacheCount >= VectorPath.MaxMaskCacheEntries || VectorPath.maskCacheBytes + neededBytes > VectorPath.MaxMaskCacheBytes) {
+            VectorPath.maskCache.Clear();
+            VectorPath.maskCacheCount = 0;
+            VectorPath.maskCacheBytes = 0;
+        }
+    }
+
+    private static VectorMaskEntry PutMaskCache(string nameKey, long spec, int mw, int mh, int pad, byte[] rawMask) {
+        int minX = mw;
+        int minY = mh;
+        int maxX = -1;
+        int maxY = -1;
+        for (int py = 0; py < mh; py = py + 1) {
+            int rowOff = py * mw;
+            for (int px = 0; px < mw; px = px + 1) {
+                if (rawMask[rowOff + px] != (byte)0) {
+                    if (px < minX) { minX = px; }
+                    if (px > maxX) { maxX = px; }
+                    if (py < minY) { minY = py; }
+                    if (py > maxY) { maxY = py; }
+                }
+            }
+        }
         VectorMaskEntry entry = new VectorMaskEntry();
         entry.Spec = spec;
-        entry.Width = mw;
-        entry.Height = mh;
-        entry.Pad = pad;
-        entry.Mask = mask;
-        lock (VectorPath.maskCacheLock) {
-            if (VectorPath.maskCacheCount >= 256) {
-                VectorPath.maskCache.Clear();
-                VectorPath.maskCacheCount = 0;
+        if (maxX >= minX && maxY >= minY) {
+            int cw = maxX - minX + 1;
+            int ch = maxY - minY + 1;
+            byte[] cropped = new byte[cw * ch];
+            for (int cy = 0; cy < ch; cy = cy + 1) {
+                int srcOff = (minY + cy) * mw + minX;
+                int dstOff = cy * cw;
+                for (int cx = 0; cx < cw; cx = cx + 1) {
+                    cropped[dstOff + cx] = rawMask[srcOff + cx];
+                }
             }
+            entry.OffsetX = minX - pad;
+            entry.OffsetY = minY - pad;
+            entry.ActiveW = cw;
+            entry.ActiveH = ch;
+            entry.Mask = cropped;
+        }
+        lock (VectorPath.maskCacheLock) {
+            if (VectorPath.maskCacheCount >= VectorPath.MaxMaskCacheEntries || VectorPath.maskCacheBytes + entry.Mask.Length > VectorPath.MaxMaskCacheBytes) {
+                VectorPath.SweepOldMasksLocked(entry.Mask.Length);
+            }
+            VectorPath.maskCacheTick = VectorPath.maskCacheTick + 1L;
+            entry.Stamp = VectorPath.maskCacheTick;
             VectorMaskEntry head;
             if (VectorPath.maskCache.TryGetValue(nameKey, out head)) {
                 entry.Next = head;
             }
             VectorPath.maskCache[nameKey] = entry;
             VectorPath.maskCacheCount = VectorPath.maskCacheCount + 1;
+            VectorPath.maskCacheBytes = VectorPath.maskCacheBytes + entry.Mask.Length;
         }
+        return entry;
     }
 
     private static void AccumulateRowCoverage(int py, int x0, int spanW, List<double> xs, List<double> ys, List<int> subStarts, List<double> nodes, int[] rowCov) {

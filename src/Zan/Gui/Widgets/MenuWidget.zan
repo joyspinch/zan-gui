@@ -10,31 +10,276 @@ namespace Zan.Gui.Widgets;
 internal static class MenuWidget {
     internal const int SubmenuIndexBase = 10000;
     internal const int MenuBarHeaderBase = 20000;
+    private const int FullMeasureThreshold = 64;
+    private const int CandidateSlots = 16;
+    private const int MaxPerShape = 2;
 
     private static bool HasIcons(List<MenuItem> items) {
-        for (int i = 0; i < items.Count; i++) {
-            if (items[i].Checked || items[i].Icon != "") { return true; }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string ico = items[i].Icon;
+            if (items[i].Checked || (ico != null && ico.Length > 0)) { return true; }
         }
         return false;
     }
 
-    private static int MeasurePanelWidth(Node node, List<MenuItem> items, int s, Theme th, bool child) {
+    private static int MeasureItemTotalWidth(MenuItem it, int fs, int scFs, int inset, int subExtra, int scGap) {
+        int total = inset + it.MeasureLabelWidth(fs);
+        if (it.HasChildren) {
+            total = total + subExtra;
+        } else if (it.Shortcut != null && it.Shortcut.Length > 0) {
+            total = total + it.MeasureShortcutWidth(scFs) + scGap;
+        }
+        return total;
+    }
+
+    private static bool TryGetCachedItemTotalWidth(MenuItem it, int fs, int scFs, int inset, int subExtra, int scGap, out int total) {
+        total = 0;
+        int lw;
+        if (!it.TryGetCachedLabelWidth(fs, out lw)) { return false; }
+        int t = inset + lw;
+        if (it.HasChildren) {
+            t = t + subExtra;
+        } else if (it.Shortcut != null && it.Shortcut.Length > 0) {
+            int sw;
+            if (!it.TryGetCachedShortcutWidth(scFs, out sw)) { return false; }
+            t = t + sw + scGap;
+        }
+        total = t;
+        return true;
+    }
+
+    // 16 单位 ≈ 1.0 em，仅用于大菜单屏外候选项宽度排序与形态分桶，最终面板宽度仍由原生精确测宽决定。
+    private static int AsciiWidthUnits(int b) {
+        if (b == 39 || b == 105 || b == 106 || b == 108 || b == 124) { return 4; }
+        if (b == 32 || b == 33 || b == 44 || b == 46 || b == 58 || b == 59 || b == 73 || b == 91 || b == 93 || b == 102 || b == 116) { return 5; }
+        if (b == 40 || b == 41 || b == 45 || b == 96 || b == 114 || b == 123 || b == 125) { return 6; }
+        if (b == 49) { return 7; }
+        if (b == 97 || b == 99 || b == 101 || b == 107 || b == 115 || b == 118 || b == 120 || b == 121 || b == 122) { return 8; }
+        if (b == 87 || b == 64) { return 15; }
+        if (b == 77 || b == 37) { return 14; }
+        if (b == 109) { return 13; }
+        if (b == 119 || b == 38 || b == 68 || b == 71 || b == 72 || b == 78 || b == 79 || b == 81 || b == 85) { return 12; }
+        if (b >= 65 && b <= 90) { return 11; }
+        return 9;
+    }
+
+    private static int EstimateTextUnits(string? raw, out int shapeBits) {
+        shapeBits = 0;
+        if (raw == null) { return 0; }
+        int len = raw.Length;
+        if (len <= 0) { return 0; }
+        nint tp = (nint)raw;
+        int idx = 0;
+        int units = 0;
+        int asciiCnt = 0;
+        int twoByteCnt = 0;
+        int threeByteCnt = 0;
+        int fourByteCnt = 0;
+        int punctMask = 0;
+        while (idx < len) {
+            int b0 = (int)NativeMemory.At<byte>(tp, (long)idx);
+            if (b0 < 128) {
+                units = units + MenuWidget.AsciiWidthUnits(b0);
+                asciiCnt = asciiCnt + 1;
+                if (b0 < 48 || (b0 > 57 && b0 < 65) || (b0 > 90 && b0 < 97) || b0 > 122) {
+                    punctMask = punctMask | (1 << (b0 & 7));
+                }
+                idx = idx + 1;
+            } else if (b0 < 0xE0) {
+                units = units + 10;
+                twoByteCnt = twoByteCnt + 1;
+                punctMask = punctMask | 0x100;
+                idx = idx + (idx + 1 < len ? 2 : 1);
+            } else if (b0 < 0xF0) {
+                int w3 = 16;
+                if (b0 == 0xEF && idx + 2 < len) {
+                    int b1 = (int)NativeMemory.At<byte>(tp, (long)(idx + 1));
+                    int b2 = (int)NativeMemory.At<byte>(tp, (long)(idx + 2));
+                    if ((b1 == 0xBD && b2 >= 0xA1) || (b1 == 0xBE && b2 <= 0x9F)) { w3 = 8; }
+                    else { punctMask = punctMask | 0x200; }
+                } else if (b0 == 0xE2 || b0 == 0xE3) {
+                    punctMask = punctMask | 0x400;
+                }
+                units = units + w3;
+                threeByteCnt = threeByteCnt + 1;
+                idx = idx + (idx + 2 < len ? 3 : 1);
+            } else {
+                units = units + 20;
+                fourByteCnt = fourByteCnt + 1;
+                punctMask = punctMask | 0x800;
+                idx = idx + (idx + 3 < len ? 4 : 1);
+            }
+        }
+        int c0 = asciiCnt < 63 ? asciiCnt : 63;
+        int c2 = twoByteCnt < 15 ? twoByteCnt : 15;
+        int c3 = threeByteCnt < 63 ? threeByteCnt : 63;
+        int c4 = fourByteCnt < 7 ? fourByteCnt : 7;
+        shapeBits = c0 | (c2 << 6) | (c3 << 10) | (c4 << 16) | ((punctMask & 0x7FF) << 19);
+        return units;
+    }
+
+    private static int EstimateItemTotalPx(MenuItem it, int fs, int scFs, int inset, int subExtra, int scGap, out int itemShape) {
+        int lblShape;
+        int lblUnits = MenuWidget.EstimateTextUnits(it.Label, out lblShape);
+        int est = inset + ((lblUnits * fs + 15) >> 4);
+        int extraTag = 0;
+        if (it.HasChildren) {
+            est = est + subExtra;
+            extraTag = 33;
+        } else if (it.Shortcut != null && it.Shortcut.Length > 0) {
+            int scShape;
+            int scUnits = MenuWidget.EstimateTextUnits(it.Shortcut, out scShape);
+            est = est + ((scUnits * scFs + 15) >> 4) + scGap;
+            int scLen = it.Shortcut.Length;
+            extraTag = (scLen < 31 ? scLen : 31) ^ ((scShape & 0xFF) << 6);
+        }
+        itemShape = lblShape ^ (extraTag * 16777619);
+        return est;
+    }
+
+    private static void ConsiderCandidate(
+        int[] candIdx, int[] candEst, int[] candShape, ref int candCount,
+        int itemIdx, int estPx, int shape
+    ) {
+        int sameCount = 0;
+        int weakestSamePos = -1;
+        int weakestSameEst = 2147483647;
+        int weakestAnyPos = 0;
+        int weakestAnyEst = candCount > 0 ? candEst[0] : 2147483647;
+        for (int k = 0; k < candCount; k = k + 1) {
+            int ke = candEst[k];
+            if (ke < weakestAnyEst) {
+                weakestAnyEst = ke;
+                weakestAnyPos = k;
+            }
+            if (candShape[k] == shape) {
+                sameCount = sameCount + 1;
+                if (ke < weakestSameEst) {
+                    weakestSameEst = ke;
+                    weakestSamePos = k;
+                }
+            }
+        }
+        if (sameCount >= MenuWidget.MaxPerShape) {
+            if (estPx > weakestSameEst && weakestSamePos >= 0) {
+                candIdx[weakestSamePos] = itemIdx;
+                candEst[weakestSamePos] = estPx;
+            }
+            return;
+        }
+        if (candCount < MenuWidget.CandidateSlots) {
+            candIdx[candCount] = itemIdx;
+            candEst[candCount] = estPx;
+            candShape[candCount] = shape;
+            candCount = candCount + 1;
+            return;
+        }
+        if (estPx > weakestAnyEst) {
+            candIdx[weakestAnyPos] = itemIdx;
+            candEst[weakestAnyPos] = estPx;
+            candShape[weakestAnyPos] = shape;
+        }
+    }
+
+    private static int MeasurePanelWidth(
+        Node node, List<MenuItem> items, int s, Theme th, bool child,
+        bool hasIcons, int gutter, int scroll, int viewH, int itemH, int divH
+    ) {
+        int maxW = PixelGrid.Scale(320, s);
         int w = PixelGrid.Scale(child ? 132 : 168, s);
         int fs = ControlMetrics.Font(node, th, s);
         int scFs = th.ScaleFontPx(12, s);
-        int inset = 2 * (PixelGrid.Scale(4, s) + PixelGrid.Scale(8, s));
-        if (HasIcons(items)) { inset = inset + ControlMetrics.Icon(node, s) + PixelGrid.Scale(8, s); }
-        for (int i = 0; i < items.Count; i++) {
+        int inset = 2 * (PixelGrid.Scale(4, s) + PixelGrid.Scale(8, s)) + gutter;
+        if (hasIcons) { inset = inset + ControlMetrics.Icon(node, s) + PixelGrid.Scale(8, s); }
+        int subExtra = PixelGrid.Scale(12, s) + PixelGrid.Scale(8, s);
+        int scGap = PixelGrid.Scale(12, s);
+        int itemCount = items.Count;
+        if (itemCount <= MenuWidget.FullMeasureThreshold) {
+            for (int i = 0; i < itemCount; i = i + 1) {
+                MenuItem it = items[i];
+                if (it.Divider) { continue; }
+                int total = MenuWidget.MeasureItemTotalWidth(it, fs, scFs, inset, subExtra, scGap);
+                if (total > w) {
+                    w = total;
+                    if (w >= maxW) { return maxW; }
+                }
+            }
+            return w > maxW ? maxW : w;
+        }
+
+        // 大菜单避免首次展开同步调用千次系统字体排版：
+        // 1) 精确测量当前可视窗口及前后缓冲行与键盘光标行；
+        // 2) O(N) 零分配汇总所有已缓存精确字宽，并按字符形态分桶挑出屏外最宽代表项做精确测量。
+        int curTop = 0;
+        int visStart = -1;
+        int visEnd = -1;
+        int viewBottom = viewH > 0 ? (scroll + viewH) : (scroll + itemH * 12);
+        for (int i = 0; i < itemCount; i = i + 1) {
+            int rh = items[i].Divider ? divH : itemH;
+            if (curTop + rh > scroll && curTop < viewBottom) {
+                if (visStart < 0) { visStart = i; }
+                visEnd = i;
+            } else if (curTop >= viewBottom && visStart >= 0) {
+                break;
+            }
+            curTop = curTop + rh;
+        }
+        if (visStart < 0) {
+            visStart = 0;
+            visEnd = itemCount < 12 ? (itemCount - 1) : 11;
+        }
+        int visLo = visStart - 4;
+        if (visLo < 0) { visLo = 0; }
+        int visHi = visEnd + 4;
+        if (visHi >= itemCount) { visHi = itemCount - 1; }
+
+        for (int i = visLo; i <= visHi; i = i + 1) {
             MenuItem it = items[i];
             if (it.Divider) { continue; }
-            int total = inset + PlatformHost.MeasureTextWidth(it.Label, fs, false);
-            if (it.Children.Count > 0) { total = total + PixelGrid.Scale(12, s) + PixelGrid.Scale(8, s); }
-            else if (it.Shortcut != "") {
-                total = total + PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false) + PixelGrid.Scale(12, s);
+            int total = MenuWidget.MeasureItemTotalWidth(it, fs, scFs, inset, subExtra, scGap);
+            if (total > w) {
+                w = total;
+                if (w >= maxW) { return maxW; }
             }
-            if (total > w) { w = total; }
         }
-        return w > PixelGrid.Scale(320, s) ? PixelGrid.Scale(320, s) : w;
+        int cursor = node.MenuCursor;
+        if (cursor >= 0 && cursor < itemCount && (cursor < visLo || cursor > visHi) && !items[cursor].Divider) {
+            int cTotal = MenuWidget.MeasureItemTotalWidth(items[cursor], fs, scFs, inset, subExtra, scGap);
+            if (cTotal > w) {
+                w = cTotal;
+                if (w >= maxW) { return maxW; }
+            }
+        }
+
+        int[] candIdx = new int[MenuWidget.CandidateSlots];
+        int[] candEst = new int[MenuWidget.CandidateSlots];
+        int[] candShape = new int[MenuWidget.CandidateSlots];
+        int candCount = 0;
+
+        for (int i = 0; i < itemCount; i = i + 1) {
+            if ((i >= visLo && i <= visHi) || i == cursor) { continue; }
+            MenuItem it = items[i];
+            if (it.Divider) { continue; }
+            int cachedTotal;
+            if (MenuWidget.TryGetCachedItemTotalWidth(it, fs, scFs, inset, subExtra, scGap, out cachedTotal)) {
+                if (cachedTotal > w) {
+                    w = cachedTotal;
+                    if (w >= maxW) { return maxW; }
+                }
+            }
+            int shape;
+            int estPx = MenuWidget.EstimateItemTotalPx(it, fs, scFs, inset, subExtra, scGap, out shape);
+            MenuWidget.ConsiderCandidate(candIdx, candEst, candShape, ref candCount, i, estPx, shape);
+        }
+
+        for (int k = 0; k < candCount; k = k + 1) {
+            int total = MenuWidget.MeasureItemTotalWidth(items[candIdx[k]], fs, scFs, inset, subExtra, scGap);
+            if (total > w) {
+                w = total;
+                if (w >= maxW) { return maxW; }
+            }
+        }
+        return w > maxW ? maxW : w;
     }
 
     internal static void EmitMenuPanel(
@@ -52,15 +297,19 @@ internal static class MenuWidget {
         int rad,
         int focusedSlot = -1
     ) {
-        if (items.Count == 0) { return; }
+        int itemCount = items.Count;
+        if (itemCount == 0) { return; }
         int topInset = pkt.TopInsetPx;
-        int menuW = ControlMetrics.PopupWidth(MeasurePanelWidth(node, items, s, th, indexOffset != 0), pkt.WidthPx, s);
         int pad = PixelGrid.Scale(4, s);
         int itemH = NodeMeasure.DataRowHeight(node, s, th);
         int divH = PixelGrid.Scale(8, s);
         int menuH = pad * 2;
-        for (int i = 0; i < items.Count; i++) {
-            menuH = menuH + (items[i].Divider ? divH : itemH);
+        bool rawHasIcons = false;
+        for (int i = 0; i < itemCount; i = i + 1) {
+            MenuItem it = items[i];
+            menuH = menuH + (it.Divider ? divH : itemH);
+            string ico = it.Icon;
+            if (!rawHasIcons && (it.Checked || (ico != null && ico.Length > 0))) { rawHasIcons = true; }
         }
         int edge = PixelGrid.Scale(8, s);
         int minTop = topInset + pad;
@@ -88,18 +337,21 @@ internal static class MenuWidget {
         if (menuH > maxH) { menuH = maxH; }
         int viewH = menuH - pad * 2;
         int maxScroll = contentH - viewH;
-        bool active = openSubIdx < 0 || openSubIdx >= items.Count || items[openSubIdx].Children.Count == 0;
+        bool active = openSubIdx < 0 || openSubIdx >= itemCount || !items[openSubIdx].HasChildren;
         int scroll = active ? node.ScrollY : node.ParentMenuScrollY;
-        if (node.MenuKeyboard && active && node.MenuCursor >= 0 && node.MenuCursor < items.Count) {
+        if (node.MenuKeyboard && active && node.MenuCursor >= 0 && node.MenuCursor < itemCount) {
             int rowTop = 0;
-            for (int i = 0; i < node.MenuCursor; i++) { rowTop = rowTop + (items[i].Divider ? divH : itemH); }
+            for (int i = 0; i < node.MenuCursor; i = i + 1) { rowTop = rowTop + (items[i].Divider ? divH : itemH); }
             if (rowTop < scroll) { scroll = rowTop; }
             else if (rowTop + itemH > scroll + viewH) { scroll = rowTop + itemH - viewH; }
         }
         if (scroll < 0) { scroll = 0; }
         if (scroll > maxScroll) { scroll = maxScroll; }
         int gutter = maxScroll > 0 ? NodeMeasure.ScrollbarHitExtent(s) : 0;
-        if (menuW <= pad * 2 + gutter || viewH <= 0 || node.Disabled) { return; }
+        if (viewH <= 0 || node.Disabled) { return; }
+        int rawMenuW = MenuWidget.MeasurePanelWidth(node, items, s, th, indexOffset != 0, rawHasIcons, gutter, scroll, viewH, itemH, divH);
+        int menuW = ControlMetrics.PopupWidth(rawMenuW, pkt.WidthPx, s);
+        if (menuW <= pad * 2 + gutter) { return; }
         pkt.MenuSlot = node.SlotId;
         if (active) { node.ScrollY = scroll; }
         int mx = ControlMetrics.PopupX(anchorX, menuW, pkt.WidthPx, s);
@@ -124,7 +376,7 @@ internal static class MenuWidget {
         FramePacket.AddHitTo(overlayHits, HitKind.Blocker, mx, my, menuW, menuH, node.SlotId, -1, false);
 
         int inset = PixelGrid.Scale(8, s);
-        bool icons = HasIcons(items) && menuW >= PixelGrid.Scale(72, s);
+        bool icons = rawHasIcons && menuW >= PixelGrid.Scale(72, s);
         int icoSz = ControlMetrics.Icon(node, s);
         NodeStyle? mst = node.Style;
         int fs = ControlMetrics.Font(node, th, s);
@@ -141,7 +393,7 @@ internal static class MenuWidget {
         int subOpenY = -1;
         List<MenuItem>? subChildren = null;
 
-        for (int i = 0; i < items.Count; i = i + 1) {
+        for (int i = 0; i < itemCount; i = i + 1) {
             MenuItem it = items[i];
             if (curY >= top + viewH) { break; }
             int height = it.Divider ? divH : itemH;
@@ -151,7 +403,7 @@ internal static class MenuWidget {
                 curY = curY + divH;
                 continue;
             }
-            bool hasSub = it.Children.Count > 0;
+            bool hasSub = it.HasChildren;
             bool isSubOpen = indexOffset == 0 && openSubIdx == i && hasSub;
             int rowX = mx + pad;
             int rowW = menuW - pad * 2 - gutter;
@@ -165,29 +417,33 @@ internal static class MenuWidget {
             int textColor = it.Disabled ? th.Muted : th.Text;
             int textX = rowX + inset;
             if (icons) {
-                if (it.Checked || it.Icon != "") {
+                string rIco = it.Icon;
+                if (it.Checked || (rIco != null && rIco.Length > 0)) {
                     overlayCtx.DrawPath(textX, curY + (rowH - icoSz) / 2, icoSz, icoSz,
-                        it.Checked ? "check" : it.Icon, it.Checked && !it.Disabled ? th.Accent : textColor, false, PixelGrid.Scale(2, s));
+                        it.Checked ? "check" : (rIco != null ? rIco : ""), it.Checked && !it.Disabled ? th.Accent : textColor, false, PixelGrid.Scale(2, s));
                 }
                 textX = textX + icoSz + inset;
             }
             int rightPad = inset;
             int room = rowX + rowW - rightPad - textX;
+            string rawSc = it.Shortcut != null ? it.Shortcut : "";
             if (hasSub && room >= PixelGrid.Scale(12, s)) {
                 int chevSz = PixelGrid.Scale(12, s);
                 overlayCtx.DrawPath(rowX + rowW - rightPad - chevSz, curY + (rowH - chevSz) / 2, chevSz, chevSz, "chevron-right", textColor, false, PixelGrid.Scale(2, s));
                 rightPad = rightPad + chevSz + inset;
-            } else if (!hasSub && it.Shortcut != "" && room >= PixelGrid.Scale(64, s)) {
+            } else if (!hasSub && rawSc.Length > 0 && room >= PixelGrid.Scale(64, s)) {
                 int gap = PixelGrid.Scale(12, s);
-                int scW = PlatformHost.MeasureTextWidth(it.Shortcut, scFs, false);
+                int rawScW = it.MeasureShortcutWidth(scFs);
+                int scW = rawScW;
                 if (scW > (room - gap) / 2) { scW = (room - gap) / 2; }
-                string shortcut = TypographyWidget.Ellipsize(it.Shortcut, scW, scFs, false);
+                string shortcut = rawScW <= scW ? rawSc : TypographyWidget.Ellipsize(rawSc, scW, scFs, false);
                 overlayCtx.DrawText(rowX + rowW - rightPad - scW, curY, scW, rowH, shortcut, th.Muted, scFs, false, false);
                 rightPad = rightPad + scW + gap;
             }
             int labelW = (rowX + rowW - rightPad) - textX;
             if (labelW > 0) {
-                string shown = TypographyWidget.Ellipsize(it.Label, labelW, fs, false);
+                string rawLbl = it.Label != null ? it.Label : "";
+                string shown = it.MeasureLabelWidth(fs) <= labelW ? rawLbl : TypographyWidget.Ellipsize(rawLbl, labelW, fs, false);
                 overlayCtx.DrawText(textX, curY, labelW, rowH, shown, textColor, fs, false, false);
             }
 
@@ -196,7 +452,7 @@ internal static class MenuWidget {
             }
             if (isSubOpen) {
                 subOpenY = curY - pad;
-                subChildren = it.Children;
+                subChildren = it.RawChildren;
             }
             curY = curY + itemH;
         }
@@ -212,7 +468,18 @@ internal static class MenuWidget {
 
         // 级联子菜单弹层（紧贴父项右侧，空间不足时自动翻向左侧）
         if (subChildren != null && subChildren.Count > 0) {
-            int subW = ControlMetrics.PopupWidth(MeasurePanelWidth(node, subChildren, s, th, true), pkt.WidthPx, s);
+            int subContentH = 0;
+            bool subIcons = false;
+            for (int i = 0; i < subChildren.Count; i = i + 1) {
+                MenuItem sit = subChildren[i];
+                subContentH = subContentH + (sit.Divider ? divH : itemH);
+                string sIco = sit.Icon;
+                if (!subIcons && (sit.Checked || (sIco != null && sIco.Length > 0))) { subIcons = true; }
+            }
+            int subMaxViewH = pkt.HeightPx - edge - (topInset + pad) - pad * 2;
+            int subGutter = subContentH > subMaxViewH ? NodeMeasure.ScrollbarHitExtent(s) : 0;
+            int subRawW = MenuWidget.MeasurePanelWidth(node, subChildren, s, th, true, subIcons, subGutter, 0, subMaxViewH, itemH, divH);
+            int subW = ControlMetrics.PopupWidth(subRawW, pkt.WidthPx, s);
             int rightSpace = pkt.WidthPx - edge - (mx + menuW);
             int leftSpace = mx - edge;
             int subX = rightSpace < subW && leftSpace > rightSpace ? mx - subW : mx + menuW;
@@ -337,9 +604,9 @@ internal static class MenuWidget {
                 if (node.SlotId >= 0 && !disabled) {
                     FramePacket.AddHitTo(hits, HitKind.TabItem, curX, node.Y + pad, itemW, itemH, node.SlotId, MenuWidget.MenuBarHeaderBase + i, false);
                 }
-                if (isOpen && rawMenu != null && rawMenu.Count > 0 && rawMenu[i].Children.Count > 0) {
+                if (isOpen && rawMenu != null && rawMenu.Count > 0 && rawMenu[i].HasChildren) {
                     openAnchorX = curX;
-                    openChildren = rawMenu[i].Children;
+                    openChildren = rawMenu[i].RawChildren;
                 }
                 curX = curX + itemW + gap;
             }

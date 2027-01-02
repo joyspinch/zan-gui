@@ -402,6 +402,458 @@ internal static class InteractionPerfGateTest {
         return ok;
     }
 
+    private static string ApplyTaEditAndCheck(Node ta, int from, int to, string ins, out bool ok) {
+        string cur = ta.Text;
+        string next = cur.Substring(0, from) + ins + cur.Substring(to);
+        ta.Text = next;
+        ta.NotifyTextareaEdit(cur, from, to, ins, next);
+
+        int gotCnt;
+        int[] gotStarts = ta.GetTextareaLineStarts(out gotCnt);
+        Node fresh = new Node(NodeKind.Textarea);
+        fresh.Text = next;
+        int expCnt;
+        int[] expStarts = fresh.GetTextareaLineStarts(out expCnt);
+        if (gotCnt != expCnt) {
+            Console.WriteLine("FAIL: Textarea incremental lineCount mismatch: got=" + gotCnt.ToString() + " exp=" + expCnt.ToString());
+            ok = false;
+            return next;
+        }
+        for (int i = 0; i < gotCnt; i = i + 1) {
+            if (gotStarts[i] != expStarts[i]) {
+                Console.WriteLine("FAIL: Textarea incremental lineStart[" + i.ToString() + "] mismatch: got=" + gotStarts[i].ToString() + " exp=" + expStarts[i].ToString());
+                ok = false;
+                return next;
+            }
+        }
+        for (int pos = 0; pos <= next.Length; pos = pos + 1) {
+            if (ta.FindTextareaLine(pos) != fresh.FindTextareaLine(pos)) {
+                Console.WriteLine("FAIL: Textarea FindTextareaLine(" + pos.ToString() + ") mismatch");
+                ok = false;
+                return next;
+            }
+        }
+        ok = true;
+        return next;
+    }
+
+    private static int MaxPopupPanelWidth(FramePacket pkt) {
+        int maxW = 0;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            if (pkt.Cmds[i].Kind == DrawCmdKind.FillRoundRect && pkt.Cmds[i].H > 40 && pkt.Cmds[i].W > maxW) {
+                maxW = pkt.Cmds[i].W;
+            }
+        }
+        return maxW;
+    }
+
+    private static bool CheckHotspotOptimizationParityGate() {
+        // 1) SIMD 大小写不敏感匹配边界与非字母 bit-5 防误判
+        string hay36 = "0123456789abcdeFGHIJ0123456789klmNOP";
+        if (!Utf8Text.ContainsIgnoreCase(hay36, "efgh")
+            || !Utf8Text.ContainsIgnoreCase(hay36, "j012")
+            || !Utf8Text.ContainsIgnoreCase(hay36, "mnop")
+            || !Utf8Text.ContainsIgnoreCase(hay36, "0")
+            || !Utf8Text.ContainsIgnoreCase(hay36, "p")
+            || Utf8Text.ContainsIgnoreCase(hay36, "zzzz")) {
+            Console.WriteLine("FAIL: Utf8Text SIMD boundary match failed");
+            return false;
+        }
+        if (Utf8Text.ContainsIgnoreCase("user@host", "`host")
+            || Utf8Text.ContainsIgnoreCase("arr[0]", "arr{0}")
+            || Utf8Text.ContainsIgnoreCase("code01", "codeP1")
+            || !Utf8Text.ContainsIgnoreCase("项目列表 123456", "列表 12")) {
+            Console.WriteLine("FAIL: Utf8Text non-alpha bit-5 guard or UTF-8 match failed");
+            return false;
+        }
+
+        // 2) CommandPalette 简写字符串直扫与结构化 MenuItem 等价性及原地修改失效
+        Node cpStr = new Node(NodeKind.CommandPalette);
+        Node cpStruct = new Node(NodeKind.CommandPalette);
+        string[] rawCmds = new string[] {
+            "-",
+            "---",
+            "!禁用命令|Ctrl+D",
+            "✓勾选命令|Alt+C",
+            "icon:save|保存文档|Ctrl+S",
+            "普通搜索项"
+        };
+        for (int i = 0; i < rawCmds.Length; i = i + 1) {
+            cpStr.Items.Add(rawCmds[i]);
+            cpStruct.MenuItems.Add(MenuItem.ParseShorthand(rawCmds[i], i));
+        }
+        string[] queries = new string[] { "", "ctrl+s", "保存", "禁用", "alt+c", "save", "icon", "d|c", "普通" };
+        for (int qi = 0; qi < queries.Length; qi = qi + 1) {
+            List<int> a = cpStr.MatchCommandPalette(queries[qi]);
+            List<int> b = cpStruct.MatchCommandPalette(queries[qi]);
+            if (a.Count != b.Count) {
+                Console.WriteLine("FAIL: CommandPalette parity count mismatch on query '" + queries[qi] + "': str=" + a.Count.ToString() + " struct=" + b.Count.ToString());
+                return false;
+            }
+            for (int k = 0; k < a.Count; k = k + 1) {
+                if (a[k] != b[k]) {
+                    Console.WriteLine("FAIL: CommandPalette parity index mismatch on query '" + queries[qi] + "'");
+                    return false;
+                }
+            }
+        }
+        if (cpStr.MatchCommandPalette("save").Count != 0 || cpStr.MatchCommandPalette("icon").Count != 0) {
+            Console.WriteLine("FAIL: CommandPalette leaked icon prefix into label match");
+            return false;
+        }
+        if (cpStr.MatchCommandPalette("动态更新").Count != 0 || cpStruct.MatchCommandPalette("动态更新").Count != 0) {
+            Console.WriteLine("FAIL: CommandPalette unexpected pre-mutation hit");
+            return false;
+        }
+        cpStr.Items[5] = "动态更新命令|F5";
+        cpStruct.MenuItems[5].Label = "动态更新命令";
+        if (cpStr.MatchCommandPalette("动态更新").Count != 1 || cpStruct.MatchCommandPalette("动态更新").Count != 1) {
+            Console.WriteLine("FAIL: CommandPalette in-place mutation did not invalidate filter cache");
+            return false;
+        }
+        MenuItem? resolved = MenuItem.ResolveItemAt(cpStr, 4);
+        if (resolved == null || resolved.Label != "保存文档" || resolved.Icon != "save" || resolved.Shortcut != "Ctrl+S" || resolved.ActionId != 4) {
+            Console.WriteLine("FAIL: MenuItem.ResolveItemAt shorthand mismatch");
+            return false;
+        }
+
+        // 3) Dropdown / MenuBar 缓存简写菜单与字宽在原地改项后同步刷新面板宽度
+        Theme theme = new Theme();
+        Node drop = new Node(NodeKind.Dropdown);
+        drop.Expanded = true;
+        drop.Items.Add("短");
+        drop.Items.Add("中项");
+        drop.Layout(16, 16, 120, 36, 100);
+        int wDrop1 = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(drop, 560, 360, 100, theme, -1));
+        drop.Items[1] = "非常长的动态更新下拉菜单选项文本";
+        int wDrop2 = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(drop, 560, 360, 100, theme, -1));
+        if (wDrop2 <= wDrop1) {
+            Console.WriteLine("FAIL: Dropdown panel width did not grow after in-place item edit: " + wDrop1.ToString() + " -> " + wDrop2.ToString());
+            return false;
+        }
+
+        // 4) Textarea 行首偏移索引与增量换行拼接对拍
+        Node ta = new Node(NodeKind.Textarea);
+        ta.Text = "Alpha\nBeta\nGamma\nDelta";
+        int initCnt;
+        ta.GetTextareaLineStarts(out initCnt);
+        if (initCnt != 4) {
+            Console.WriteLine("FAIL: Textarea initial lineCount expected 4, got " + initCnt.ToString());
+            return false;
+        }
+        bool taOk;
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, 8, 8, "XYZ", out taOk);
+        if (!taOk) { return false; }
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, 6, 10, "L1\nL2\nL3", out taOk);
+        if (!taOk) { return false; }
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, 3, 18, "Merged", out taOk);
+        if (!taOk) { return false; }
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, ta.Text.Length, ta.Text.Length, "\n", out taOk);
+        if (!taOk) { return false; }
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, 0, ta.Text.Length, "", out taOk);
+        if (!taOk) { return false; }
+        InteractionPerfGateTest.ApplyTaEditAndCheck(ta, 0, 0, "RowA\nRowB", out taOk);
+        if (!taOk) { return false; }
+
+        // 5) ProgressCircle 200% (152x152 弧段掩码) 首帧光栅化裁剪与次帧缓存命中逐像素完全一致
+        VectorPath.ClearCache();
+        Node pc = new Node(NodeKind.ProgressCircle);
+        pc.Value = 68;
+        pc.MaxValue = 100;
+        pc.Text = "68%";
+        pc.Layout(32, 32, 640, 152, 200);
+        int sw = 704;
+        int sh = 216;
+        FramePacket pcPkt = FrameBuilder.Build(pc, sw, sh, 200, theme, -1);
+        Surface s1 = new Surface(sw, sh);
+        Surface s2 = new Surface(sw, sh);
+        CpuRenderBackend b1 = new CpuRenderBackend(s1);
+        CpuRenderBackend b2 = new CpuRenderBackend(s2);
+        AnimEngine anim1 = new AnimEngine();
+        AnimEngine anim2 = new AnimEngine();
+        s1.Clear(theme.Bg);
+        s2.Clear(theme.Bg);
+        FrameReplayer.Replay(b1, (nint)1, pcPkt, anim1, -1, -1, -1, -1, -1, -1, 16L, false);
+        FrameReplayer.Replay(b2, (nint)1, pcPkt, anim2, -1, -1, -1, -1, -1, -1, 16L, false);
+        Span<int> p1 = new Span<int>(s1.PixelsPtr(), sw * sh);
+        Span<int> p2 = new Span<int>(s2.PixelsPtr(), sw * sh);
+        int nonBg = 0;
+        bool pixEq = true;
+        for (int idx = 0; idx < sw * sh; idx = idx + 1) {
+            if (p1[idx] != theme.Bg) { nonBg = nonBg + 1; }
+            if (p1[idx] != p2[idx]) { pixEq = false; break; }
+        }
+        anim1.Clear();
+        anim2.Clear();
+        s1.Dispose();
+        s2.Dispose();
+        if (!pixEq || nonBg <= 0) {
+            Console.WriteLine("FAIL: ProgressCircle 200% cached vector mask pixel mismatch: eq=" + pixEq.ToString() + " nonBg=" + nonBg.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool HasPacketText(Node n, Theme th, string query, string target) {
+        n.Text = query;
+        n.FilterText = query;
+        FramePacket pkt = FrameBuilder.Build(n, 592, 400, 100, th, -1);
+        for (int j = 0; j < pkt.Cmds.Count; j = j + 1) {
+            if (pkt.Cmds[j].Text == target) { return true; }
+        }
+        return false;
+    }
+
+    private static bool VerifyLargeFilterMutationCase(Theme th, NodeKind kind, bool structured, int count) {
+        Node n = new Node(kind);
+        n.SlotId = 1;
+        n.LayoutTheme = th;
+        n.Filterable = true;
+        n.Expanded = true;
+        for (int i = 0; i < count; i = i + 1) {
+            if (structured) { n.MenuItems.Add(new MenuItem("other")); }
+            else { n.Items.Add("other"); }
+        }
+        n.Layout(16, 16, 560, 36, 100);
+
+        if (InteractionPerfGateTest.HasPacketText(n, th, "marker", "marker701")) {
+            Console.WriteLine("FAIL: LargeFilter pre-mutation false hit kind=" + ((int)kind).ToString() + " cnt=" + count.ToString());
+            return false;
+        }
+        if (structured) { n.MenuItems[123].Label = "marker701"; }
+        else { n.Items[123] = "marker701"; }
+        if (!InteractionPerfGateTest.HasPacketText(n, th, "marker", "marker701")) {
+            Console.WriteLine("FAIL: LargeFilter missed in-place match at index 123 kind=" + ((int)kind).ToString() + " structured=" + structured.ToString() + " cnt=" + count.ToString());
+            return false;
+        }
+        if (structured) { n.MenuItems[123].Label = "other"; }
+        else { n.Items[123] = "other"; }
+        if (InteractionPerfGateTest.HasPacketText(n, th, "marker", "marker701")) {
+            Console.WriteLine("FAIL: LargeFilter stale match after reverting index 123 kind=" + ((int)kind).ToString() + " cnt=" + count.ToString());
+            return false;
+        }
+        int tailInner = count - 2;
+        if (structured) { n.MenuItems[tailInner].Label = "marker701"; }
+        else { n.Items[tailInner] = "marker701"; }
+        if (!InteractionPerfGateTest.HasPacketText(n, th, "marker", "marker701")
+            || !InteractionPerfGateTest.HasPacketText(n, th, "marker7", "marker701")
+            || !InteractionPerfGateTest.HasPacketText(n, th, "marker", "marker701")) {
+            Console.WriteLine("FAIL: LargeFilter tail-inner mutation mismatch kind=" + ((int)kind).ToString() + " cnt=" + count.ToString());
+            return false;
+        }
+        return true;
+    }
+
+    private static bool CheckLargeListCacheAndColdMenuGate() {
+        Theme theme = new Theme();
+        int[] counts = new int[] { 4096, 4097, 100000 };
+        for (int ci = 0; ci < counts.Length; ci = ci + 1) {
+            int cnt = counts[ci];
+            if (!InteractionPerfGateTest.VerifyLargeFilterMutationCase(theme, NodeKind.Select, false, cnt)) { return false; }
+            if (!InteractionPerfGateTest.VerifyLargeFilterMutationCase(theme, NodeKind.AutoComplete, false, cnt)) { return false; }
+            if (!InteractionPerfGateTest.VerifyLargeFilterMutationCase(theme, NodeKind.CommandPalette, false, cnt)) { return false; }
+            if (!InteractionPerfGateTest.VerifyLargeFilterMutationCase(theme, NodeKind.CommandPalette, true, cnt)) { return false; }
+        }
+
+        // 结构化 MenuItem 在 >4096 项下保持查询不变时原地修改 Shortcut / Divider 必须精确触发缓存失效
+        Node cpMenu = new Node(NodeKind.CommandPalette);
+        cpMenu.SlotId = 1;
+        cpMenu.LayoutTheme = theme;
+        cpMenu.Expanded = true;
+        for (int i = 0; i < 4097; i = i + 1) {
+            cpMenu.MenuItems.Add(new MenuItem("常规命令项"));
+        }
+        cpMenu.Layout(16, 16, 560, 36, 100);
+        if (cpMenu.MatchCommandPalette("m701").Count != 0) {
+            Console.WriteLine("FAIL: MenuItem 4097 shortcut pre-check unexpected hit");
+            return false;
+        }
+        cpMenu.MenuItems[123].Shortcut = "Ctrl+M701";
+        if (cpMenu.MatchCommandPalette("m701").Count != 1 || cpMenu.MatchCommandPalette("m701")[0] != 123) {
+            Console.WriteLine("FAIL: MenuItem 4097 in-place Shortcut edit missed");
+            return false;
+        }
+        cpMenu.MenuItems[123].Divider = true;
+        if (cpMenu.MatchCommandPalette("m701").Count != 0) {
+            Console.WriteLine("FAIL: MenuItem 4097 in-place Divider=true missed");
+            return false;
+        }
+        cpMenu.MenuItems[123].Divider = false;
+        if (cpMenu.MatchCommandPalette("m701").Count != 1) {
+            Console.WriteLine("FAIL: MenuItem 4097 in-place Divider=false missed");
+            return false;
+        }
+
+        // MultiSelect (>16 项) 原地修改中间选中下标必须即时失效集合缓存
+        Node multi = new Node(NodeKind.List);
+        multi.MultiSelect = true;
+        for (int i = 0; i < 24; i = i + 1) {
+            multi.SelectedIndices.Add(i * 10);
+        }
+        if (!multi.IsItemSelected(90) || multi.IsItemSelected(888)) {
+            Console.WriteLine("FAIL: MultiSelect initial state mismatch");
+            return false;
+        }
+        multi.SelectedIndices[9] = 888;
+        if (multi.IsItemSelected(90) || !multi.IsItemSelected(888)) {
+            Console.WriteLine("FAIL: MultiSelect in-place interior index edit missed");
+            return false;
+        }
+
+        // 千项冷展开 Dropdown / MenuBar 面板宽度与全量测量可滚动样本精确一致（第 987 项为最宽项，含滚动条槽位预留不截断）
+        string wideLabel = "杭州订单管理中心模块动态选项-1000-987";
+        Node drop1000 = new Node(NodeKind.Dropdown);
+        drop1000.SlotId = 1;
+        drop1000.Expanded = true;
+        for (int i = 0; i < 1000; i = i + 1) {
+            drop1000.Items.Add(i == 987 ? wideLabel : ("杭州1000-0-" + i.ToString()));
+        }
+        drop1000.Layout(16, 16, 160, 36, 100);
+        int wDrop1000 = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(drop1000, 592, 400, 100, theme, -1));
+
+        Node dropRef = new Node(NodeKind.Dropdown);
+        dropRef.SlotId = 1;
+        dropRef.Expanded = true;
+        for (int i = 0; i < 20; i = i + 1) {
+            dropRef.Items.Add(i == 18 ? wideLabel : ("杭州1000-0-" + i.ToString()));
+        }
+        dropRef.Layout(16, 16, 160, 36, 100);
+        int wDropRef = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(dropRef, 592, 400, 100, theme, -1));
+
+        Node bar1000 = new Node(NodeKind.MenuBar);
+        bar1000.SlotId = 2;
+        bar1000.Expanded = true;
+        bar1000.SelectedIndex = 0;
+        bar1000.MenuItems.Add(new MenuItem("菜单"));
+        for (int i = 0; i < 1000; i = i + 1) {
+            bar1000.MenuItems[0].Children.Add(new MenuItem(i == 987 ? wideLabel : ("苏州1000-0-" + i.ToString())));
+        }
+        bar1000.Layout(16, 16, 560, 36, 100);
+        int wBar1000 = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(bar1000, 592, 400, 100, theme, -1));
+        if (wDrop1000 != wDropRef || wBar1000 != wDropRef) {
+            Console.WriteLine("FAIL: 1000-item menu panel width mismatch: drop1000=" + wDrop1000.ToString()
+                + " bar1000=" + wBar1000.ToString() + " ref=" + wDropRef.ToString());
+            return false;
+        }
+
+        // Ellipsize 宽容器直通与窄容器截断一致性
+        string sampleRow = "订单记录 9876 · 已完成 · 128.50";
+        if (TextWrap.Ellipsize(sampleRow, 2400, 28, false) != sampleRow) {
+            Console.WriteLine("FAIL: TextWrap.Ellipsize wide fast-fit altered text");
+            return false;
+        }
+        string clippedRow = TextWrap.Ellipsize(sampleRow, 96, 14, false);
+        if (!clippedRow.EndsWith("...") || PlatformHost.MeasureTextWidth(clippedRow, 14, false) > 96) {
+            Console.WriteLine("FAIL: TextWrap.Ellipsize narrow truncation exceeded maxW");
+            return false;
+        }
+        return true;
+    }
+
+    private static int FindPacketDrawTextX(FramePacket pkt, string target, out int outW) {
+        outW = 0;
+        for (int i = 0; i < pkt.Cmds.Count; i = i + 1) {
+            if (pkt.Cmds[i].Kind == DrawCmdKind.DrawText && pkt.Cmds[i].Text == target) {
+                outW = pkt.Cmds[i].W;
+                return pkt.Cmds[i].X;
+            }
+        }
+        return -1;
+    }
+
+    private static bool CheckPunctuationColdMenuGate() {
+        Theme theme = new Theme();
+        string[] seps = new string[] { "-", ":", "·", "（", "：", "—" };
+        int[] samples = new int[] {
+            0, 1, 2, 5, 9, 10, 15, 20, 48, 88,
+            99, 100, 111, 200, 345, 488, 600, 777, 888, 999
+        };
+        for (int si = 0; si < seps.Length; si = si + 1) {
+            string sep = seps[si];
+            string basePrefix = "杭州1000" + sep + si.ToString() + "-";
+            Node dropUni = new Node(NodeKind.Dropdown);
+            dropUni.SlotId = 1;
+            dropUni.Expanded = true;
+            Node barUni = new Node(NodeKind.MenuBar);
+            barUni.SlotId = 2;
+            barUni.Expanded = true;
+            barUni.SelectedIndex = 0;
+            barUni.MenuItems.Add(new MenuItem("菜单"));
+            for (int i = 0; i < 1000; i = i + 1) {
+                string lbl = basePrefix + i.ToString();
+                dropUni.Items.Add(lbl);
+                barUni.MenuItems[0].Children.Add(new MenuItem(lbl));
+            }
+            dropUni.Layout(16, 16, 160, 36, 100);
+            barUni.Layout(16, 16, 560, 36, 100);
+            int wDropUni = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(dropUni, 592, 400, 100, theme, -1));
+            int wBarUni = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barUni, 592, 400, 100, theme, -1));
+
+            Node refUni = new Node(NodeKind.Dropdown);
+            refUni.SlotId = 1;
+            refUni.Expanded = true;
+            for (int k = 0; k < samples.Length; k = k + 1) {
+                refUni.Items.Add(basePrefix + samples[k].ToString());
+            }
+            refUni.Layout(16, 16, 160, 36, 100);
+            int wRefUni = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(refUni, 592, 400, 100, theme, -1));
+            if (wDropUni != wRefUni || wBarUni != wRefUni) {
+                Console.WriteLine("FAIL: Punctuation 1000-item uniform width mismatch sep='" + sep
+                    + "' drop=" + wDropUni.ToString() + " bar=" + wBarUni.ToString() + " ref=" + wRefUni.ToString());
+                return false;
+            }
+
+            // 屏外第 763 项含复杂标点与右对齐快捷键：首次冷展开面板宽度、滚动显露（不因滚动条槽位被误截断）与原地缩回均精确一致
+            string richLbl = "导出审计明细" + sep + "杭州2027";
+            string richSc = "Ctrl+S";
+            dropUni.Items[763] = richLbl + "|" + richSc;
+            barUni.MenuItems[0].Children[763] = new MenuItem(richLbl, "", richSc);
+            int wDropRich = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(dropUni, 592, 400, 100, theme, -1));
+            int wBarRich = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barUni, 592, 400, 100, theme, -1));
+
+            Node refRich = new Node(NodeKind.Dropdown);
+            refRich.SlotId = 1;
+            refRich.Expanded = true;
+            for (int k = 0; k < 20; k = k + 1) {
+                refRich.Items.Add(k == 18 ? (richLbl + "|" + richSc) : (basePrefix + samples[k].ToString()));
+            }
+            refRich.Layout(16, 16, 160, 36, 100);
+            int wRefRich = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(refRich, 592, 400, 100, theme, -1));
+            if (wDropRich != wRefRich || wBarRich != wRefRich) {
+                Console.WriteLine("FAIL: Punctuation 1000-item rich shortcut width mismatch sep='" + sep
+                    + "' drop=" + wDropRich.ToString() + " bar=" + wBarRich.ToString() + " ref=" + wRefRich.ToString());
+                return false;
+            }
+
+            int rowH = NodeMeasure.DataRowHeight(barUni, 100, theme);
+            barUni.ScrollY = 760 * rowH;
+            FramePacket scrolledPkt = FrameBuilder.Build(barUni, 592, 400, 100, theme, -1);
+            int lblW;
+            int scW;
+            int lblX = InteractionPerfGateTest.FindPacketDrawTextX(scrolledPkt, richLbl, out lblW);
+            int scX = InteractionPerfGateTest.FindPacketDrawTextX(scrolledPkt, richSc, out scW);
+            if (lblX < 0 || scX <= lblX || scW <= 0) {
+                Console.WriteLine("FAIL: Scrolled punctuation menu item or right-aligned shortcut missing sep='" + sep
+                    + "' lblX=" + lblX.ToString() + " scX=" + scX.ToString() + " scW=" + scW.ToString());
+                return false;
+            }
+
+            // 原地将唯一宽项改短后，面板宽度即时回落到真实基线宽度
+            dropUni.Items[763] = basePrefix + "763";
+            barUni.MenuItems[0].Children[763].Label = basePrefix + "763";
+            barUni.MenuItems[0].Children[763].Shortcut = "";
+            barUni.ScrollY = 0;
+            int wDropShrunk = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(dropUni, 592, 400, 100, theme, -1));
+            int wBarShrunk = InteractionPerfGateTest.MaxPopupPanelWidth(FrameBuilder.Build(barUni, 592, 400, 100, theme, -1));
+            if (wDropShrunk != wRefUni || wBarShrunk != wRefUni) {
+                Console.WriteLine("FAIL: Punctuation 1000-item shrink-back width mismatch sep='" + sep
+                    + "' drop=" + wDropShrunk.ToString() + " bar=" + wBarShrunk.ToString() + " ref=" + wRefUni.ToString());
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static bool Run() {
         if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
         if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
@@ -409,7 +861,10 @@ internal static class InteractionPerfGateTest {
         if (!InteractionPerfGateTest.CheckSurfaceDirtyRectGate()) { return false; }
         if (!InteractionPerfGateTest.CheckNativeEmbedKeepAliveGate()) { return false; }
         if (!InteractionPerfGateTest.CheckPointerBoundsAndScrollHoverGate()) { return false; }
-        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync)");
+        if (!InteractionPerfGateTest.CheckHotspotOptimizationParityGate()) { return false; }
+        if (!InteractionPerfGateTest.CheckLargeListCacheAndColdMenuGate()) { return false; }
+        if (!InteractionPerfGateTest.CheckPunctuationColdMenuGate()) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync, hotspot optimization parity, >4096 exact cache invalidation, cold 1000-item & punctuation menu parity)");
         return true;
     }
 }

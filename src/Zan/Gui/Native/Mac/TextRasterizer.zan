@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Zan.Gui.Native;
 
 namespace Zan.Gui.Native.Mac;
@@ -9,6 +10,7 @@ public static class TextRasterizer {
     private static bool ctInit;
     private static bool ctReady;
     private static nint fnCfStr;
+    private static nint fnCfStrBytes;
     private static nint fnCfRelease;
     private static nint fnCfDict;
     private static nint fnCfAttrStr;
@@ -35,7 +37,9 @@ public static class TextRasterizer {
     private static nint kTrueVal;
     private static nint graySpace;
     private static nint attrScratch;
-    private static Dictionary<int, nint> fontCache = new Dictionary<int, nint>();
+    private static Dictionary<int, FontWidthTable> fontTables = new Dictionary<int, FontWidthTable>();
+    private static string[]? symStrings;
+    private static object ctLock = new object();
 
     private static nint ReadConstPtr(nint lib, string name) {
         nint sym = Interop.Symbol(lib, name);
@@ -51,6 +55,7 @@ public static class TextRasterizer {
         nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
         if (cf == (nint)0 || ct == (nint)0 || cg == (nint)0) { return false; }
         TextRasterizer.fnCfStr = Interop.Symbol(cf, "CFStringCreateWithCString");
+        TextRasterizer.fnCfStrBytes = Interop.Symbol(cf, "CFStringCreateWithBytes");
         TextRasterizer.fnCfRelease = Interop.Symbol(cf, "CFRelease");
         TextRasterizer.fnCfDict = Interop.Symbol(cf, "CFDictionaryCreate");
         TextRasterizer.fnCfAttrStr = Interop.Symbol(cf, "CFAttributedStringCreate");
@@ -84,61 +89,165 @@ public static class TextRasterizer {
             Marshal.WriteIntPtr(TextRasterizer.attrScratch, 8, TextRasterizer.kFgFromCtx);
             Marshal.WriteIntPtr(TextRasterizer.attrScratch, 24, TextRasterizer.kTrueVal);
         }
+        string[] syms = new string[96];
+        byte[] one = new byte[1];
+        for (int i = 0; i < 95; i = i + 1) {
+            one[0] = (byte)(i + 32);
+            syms[i] = Encoding.UTF8.GetString(one);
+        }
+        syms[95] = "杭";
+        TextRasterizer.symStrings = syms;
         TextRasterizer.ctReady = TextRasterizer.graySpace != (nint)0 && TextRasterizer.attrScratch != (nint)0;
         return TextRasterizer.ctReady;
     }
 
-    private static nint GetFont(int pixelSize, bool bold) {
+    private static FontWidthTable? GetFontTable(int pixelSize, bool bold) {
         int key = bold ? (0 - pixelSize) : pixelSize;
-        nint cached = (nint)0;
-        if (TextRasterizer.fontCache.TryGetValue(key, out cached) && cached != (nint)0) { return cached; }
+        FontWidthTable cached;
+        if (TextRasterizer.fontTables.TryGetValue(key, out cached)) { return cached; }
         nint font = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCtFont, bold ? 3 : 2, (double)pixelSize, (nint)0);
-        if (font != (nint)0) { TextRasterizer.fontCache[key] = font; }
-        return font;
+        if (font == (nint)0) { return null; }
+        Marshal.WriteIntPtr(TextRasterizer.attrScratch, 16, font);
+        nint attrs = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfDict,
+            (nint)0, TextRasterizer.attrScratch, TextRasterizer.attrScratch + 16, 2L, TextRasterizer.kDictKeys, TextRasterizer.kDictVals);
+        if (attrs == (nint)0) { return null; }
+        FontWidthTable table = new FontWidthTable(font, attrs);
+        TextRasterizer.fontTables[key] = table;
+        return table;
     }
 
-    private static nint CreateCtLine(string text, nint font) {
-        nint utf8 = Marshal.StringToHGlobalUtf8(text);
+    private static nint CreateCtLineWithAttrs(string text, nint attrs) {
         nint cfStr = (nint)0;
-        nint attrs = (nint)0;
         nint attrStr = (nint)0;
+        nint utf8 = (nint)0;
         try {
-            cfStr = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfStr, (nint)0, utf8, 0x08000100U);
+            if (TextRasterizer.fnCfStrBytes != (nint)0) {
+                cfStr = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfStrBytes, (nint)0, (nint)text, (long)text.Length, 0x08000100U, 0);
+            } else {
+                utf8 = Marshal.StringToHGlobalUtf8(text);
+                cfStr = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfStr, (nint)0, utf8, 0x08000100U);
+            }
             if (cfStr == (nint)0) { return (nint)0; }
-            Marshal.WriteIntPtr(TextRasterizer.attrScratch, 16, font);
-            attrs = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfDict,
-                (nint)0, TextRasterizer.attrScratch, TextRasterizer.attrScratch + 16, 2L, TextRasterizer.kDictKeys, TextRasterizer.kDictVals);
-            if (attrs == (nint)0) { return (nint)0; }
             attrStr = NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCfAttrStr, (nint)0, cfStr, attrs);
             if (attrStr == (nint)0) { return (nint)0; }
             return NativeMemory.InvokeWithCC<nint>("c", TextRasterizer.fnCtLine, attrStr);
         } finally {
             if (attrStr != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCfRelease, attrStr); }
-            if (attrs != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCfRelease, attrs); }
             if (cfStr != (nint)0) { NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCfRelease, cfStr); }
-            Marshal.FreeHGlobal(utf8);
+            if (utf8 != (nint)0) { Marshal.FreeHGlobal(utf8); }
         }
     }
 
-    private static object ctLock = new object();
+    private static double MeasureExactDoubleLocked(string text, nint attrs) {
+        nint line = TextRasterizer.CreateCtLineWithAttrs(text, attrs);
+        if (line == (nint)0) { return 0.0; }
+        try {
+            return NativeMemory.InvokeWithCC<double>("c", TextRasterizer.fnCtWidth, line, (nint)0, (nint)0, (nint)0);
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCfRelease, line);
+        }
+    }
+
+    // 仅放行不存在 OpenType 上下文替换（如冒号 calt）且不存在中西共享标点字体级联切换的子集：
+    // ASCII 数字、大小写字母、空格与无歧义分隔符（- _ / | + . ,），以及全部等宽基本汉字 U+4E00..U+9FA5。
+    private static bool IsSafeAsciiByte(int b0) {
+        if (b0 >= 48 && b0 <= 57) { return true; }
+        if (b0 >= 65 && b0 <= 90) { return true; }
+        if (b0 >= 97 && b0 <= 122) { return true; }
+        return b0 == 32 || b0 == 43 || b0 == 44 || b0 == 45 || b0 == 46 || b0 == 47 || b0 == 95 || b0 == 124;
+    }
+
+    private static bool IsFastMeasurable(string text) {
+        int len = text.Length;
+        if (len <= 0 || len > 256) { return false; }
+        nint tp = (nint)text;
+        int idx = 0;
+        while (idx < len) {
+            int b0 = (int)NativeMemory.At<byte>(tp, (long)idx);
+            if (b0 < 128) {
+                if (!TextRasterizer.IsSafeAsciiByte(b0)) { return false; }
+                idx = idx + 1;
+            } else if (b0 >= 0xE4 && b0 <= 0xE9 && idx + 2 < len) {
+                int b1 = (int)NativeMemory.At<byte>(tp, (long)(idx + 1));
+                int b2 = (int)NativeMemory.At<byte>(tp, (long)(idx + 2));
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { return false; }
+                int cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                if (cp < 0x4E00 || cp > 0x9FA5) { return false; }
+                idx = idx + 3;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int MeasureFastLocked(string text, FontWidthTable table) {
+        string[]? syms = TextRasterizer.symStrings;
+        if (syms == null) {
+            return (int)Math.Ceiling(TextRasterizer.MeasureExactDoubleLocked(text, table.Attrs));
+        }
+        nint attrs = table.Attrs;
+        double[] adv = table.Adv;
+        bool[] hasAdv = table.HasAdv;
+        double[] kern = table.Kern;
+        bool[] hasKern = table.HasKern;
+
+        int len = text.Length;
+        nint tp = (nint)text;
+        int idx = 0;
+        int prevSym = -1;
+        double sum = 0.0;
+        while (idx < len) {
+            int b0 = (int)NativeMemory.At<byte>(tp, (long)idx);
+            int sym;
+            if (b0 < 128) {
+                sym = b0 - 32;
+                idx = idx + 1;
+            } else {
+                sym = 95;
+                idx = idx + 3;
+            }
+            if (!hasAdv[sym]) {
+                adv[sym] = TextRasterizer.MeasureExactDoubleLocked(syms[sym], attrs);
+                hasAdv[sym] = true;
+            }
+            sum = sum + adv[sym];
+            if (prevSym >= 0) {
+                int pk = prevSym * 96 + sym;
+                if (!hasKern[pk]) {
+                    string cA = syms[prevSym];
+                    string cB = sym == 95 ? "州" : syms[sym];
+                    kern[pk] = TextRasterizer.MeasureExactDoubleLocked(cA + cB, attrs) - adv[prevSym] - adv[sym];
+                    hasKern[pk] = true;
+                }
+                sum = sum + kern[pk];
+            }
+            prevSym = sym;
+        }
+        return (int)Math.Ceiling(sum - 1e-9);
+    }
 
     public static int MeasureWidth(string text, int fontSize, bool bold) {
         if (text == null || text == "" || fontSize <= 0) { return 0; }
-        TextMaskEntry? hit = TextMaskCache.TryGet(text, fontSize, bold);
-        if (hit != null) { return hit.Width > 4 ? hit.Width - 4 : hit.Width; }
-        lock (TextRasterizer.ctLock) {
-            if (!TextRasterizer.EnsureCoreText()) { return text.Length * fontSize / 2; }
-            nint font = TextRasterizer.GetFont(fontSize, bold);
-            if (font == (nint)0) { return text.Length * fontSize / 2; }
-            nint line = TextRasterizer.CreateCtLine(text, font);
-            if (line == (nint)0) { return 0; }
-            try {
-                double lineW = NativeMemory.InvokeWithCC<double>("c", TextRasterizer.fnCtWidth, line, (nint)0, (nint)0, (nint)0);
-                return (int)Math.Ceiling(lineW);
-            } finally {
-                NativeMemory.InvokeWithCC<int>("c", TextRasterizer.fnCfRelease, line);
+        if (TextRasterizer.IsFastMeasurable(text)) {
+            lock (TextRasterizer.ctLock) {
+                if (!TextRasterizer.EnsureCoreText()) { return text.Length * fontSize / 2; }
+                FontWidthTable? table = TextRasterizer.GetFontTable(fontSize, bold);
+                if (table == null) { return text.Length * fontSize / 2; }
+                return TextRasterizer.MeasureFastLocked(text, table);
             }
         }
+        int cachedW = 0;
+        if (TextMaskCache.TryGetWidth(text, fontSize, bold, out cachedW)) { return cachedW; }
+        int measured = 0;
+        lock (TextRasterizer.ctLock) {
+            if (!TextRasterizer.EnsureCoreText()) { return text.Length * fontSize / 2; }
+            FontWidthTable? table = TextRasterizer.GetFontTable(fontSize, bold);
+            if (table == null) { return text.Length * fontSize / 2; }
+            measured = (int)Math.Ceiling(TextRasterizer.MeasureExactDoubleLocked(text, table.Attrs));
+        }
+        TextMaskCache.PutWidth(text, fontSize, bold, measured);
+        return measured;
     }
 
     public static void DrawText(Surface surface, int x, int y, int maxW, int maxH, string text, int argb, int fontSize, bool bold, bool centered) {
@@ -154,9 +263,10 @@ public static class TextRasterizer {
         byte[]? maskArr = null;
         lock (TextRasterizer.ctLock) {
             if (!TextRasterizer.EnsureCoreText()) { return; }
-            nint font = TextRasterizer.GetFont(fontSize, bold);
-            if (font == (nint)0) { return; }
-            nint line = TextRasterizer.CreateCtLine(text, font);
+            FontWidthTable? table = TextRasterizer.GetFontTable(fontSize, bold);
+            if (table == null) { return; }
+            nint font = table.Font;
+            nint line = TextRasterizer.CreateCtLineWithAttrs(text, table.Attrs);
             if (line == (nint)0) { return; }
             nint maskPtr = (nint)0;
             nint ctx = (nint)0;

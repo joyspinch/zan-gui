@@ -175,14 +175,25 @@ public class Node {
     public string FilterText = "";
     public NodeStyle? Style;
 
-    // Select 筛选结果与多选查表缓存，避免大列表每帧重复扫描。
-    internal string CachedSelectFilterQuery = "";
-    internal int CachedSelectFilterItemCount = -1;
-    internal List<int>? CachedSelectMatches;
+    // Select / AutoComplete / CommandPalette 筛选结果、全量快照校验、简写菜单项与 Textarea 行首索引缓存。
+    private string cachedFilterQuery = "";
+    private int cachedFilterCount = -1;
+    private int cachedFilterMode = -1;
+    private string[]? cachedFilterStrSnap;
+    private int cachedFilterStrSnapLen;
+    private string[]? cachedFilterMenuLblSnap;
+    private string[]? cachedFilterMenuScSnap;
+    private byte[]? cachedFilterMenuDivSnap;
+    private int cachedFilterMenuSnapLen;
+    private List<int>? cachedFilterMatches;
+    private List<MenuItem>? cachedShorthandMenu;
+    private string[]? cachedShorthandSnap;
+    private string? cachedTaText;
+    private int[]? cachedTaStarts;
+    private int cachedTaLineCount;
     private Dictionary<int, bool>? cachedSelectedSet;
+    private int[]? cachedSelSnap;
     private int cachedSelCount = -1;
-    private int cachedSelFirst = -1;
-    private int cachedSelLast = -1;
 
     // 全部 8 个集合字段按需懒分配，避免简单叶子节点（Text/Icon/Box 等）构造时白白分配 8 个空 List。
     private List<string>? items;
@@ -195,8 +206,12 @@ public class Node {
         set {
             this.items = value;
             this.cachedTreeVisCount = -1;
-            this.CachedSelectMatches = null;
-            this.CachedSelectFilterItemCount = -1;
+            this.cachedFilterMatches = null;
+            this.cachedFilterCount = -1;
+            this.cachedFilterStrSnap = null;
+            this.cachedFilterStrSnapLen = 0;
+            this.cachedShorthandMenu = null;
+            this.cachedShorthandSnap = null;
         }
     }
     internal List<string>? RawItems { get { return this.items; } }
@@ -209,7 +224,15 @@ public class Node {
             if (v == null) { v = new List<MenuItem>(); this.menuItems = v; }
             return v;
         }
-        set { this.menuItems = value; }
+        set {
+            this.menuItems = value;
+            this.cachedFilterMatches = null;
+            this.cachedFilterCount = -1;
+            this.cachedFilterMenuLblSnap = null;
+            this.cachedFilterMenuScSnap = null;
+            this.cachedFilterMenuDivSnap = null;
+            this.cachedFilterMenuSnapLen = 0;
+        }
     }
     internal List<MenuItem>? RawMenuItems { get { return this.menuItems; } }
 
@@ -231,6 +254,7 @@ public class Node {
         set {
             this.selectedIndices = value;
             this.cachedSelectedSet = null;
+            this.cachedSelSnap = null;
             this.cachedSelCount = -1;
         }
     }
@@ -407,9 +431,418 @@ public class Node {
     public void ClearMenuItems() {
         List<MenuItem>? mi = this.menuItems;
         if (mi != null) { mi.Clear(); }
+        this.cachedFilterMatches = null;
+        this.cachedFilterCount = -1;
+        this.cachedFilterMenuLblSnap = null;
+        this.cachedFilterMenuScSnap = null;
+        this.cachedFilterMenuDivSnap = null;
+        this.cachedFilterMenuSnapLen = 0;
+        this.cachedShorthandMenu = null;
+        this.cachedShorthandSnap = null;
         this.MenuCursor = -1;
         this.MenuKeyboard = false;
         this.OpenSubmenuIndex = -1;
+    }
+
+    internal List<MenuItem> ResolveCachedShorthandMenu(List<string> src) {
+        int cnt = src.Count;
+        List<MenuItem>? menu = this.cachedShorthandMenu;
+        string[]? snap = this.cachedShorthandSnap;
+        if (menu != null && snap != null && menu.Count == cnt && snap.Length == cnt) {
+            for (int i = 0; i < cnt; i = i + 1) {
+                string cur = src[i];
+                string prev = snap[i];
+                if ((nint)prev != (nint)cur && prev != cur) {
+                    menu[i] = MenuItem.ParseShorthand(cur, i);
+                    snap[i] = cur;
+                }
+            }
+            return menu;
+        }
+        List<MenuItem> res = new List<MenuItem>(cnt);
+        string[] nextSnap = new string[cnt];
+        for (int i = 0; i < cnt; i = i + 1) {
+            string cur = src[i];
+            res.Add(MenuItem.ParseShorthand(cur, i));
+            nextSnap[i] = cur;
+        }
+        this.cachedShorthandMenu = res;
+        this.cachedShorthandSnap = nextSnap;
+        return res;
+    }
+
+    private bool MatchesFilterStringSnap(List<string> src) {
+        int cnt = src.Count;
+        string[]? snap = this.cachedFilterStrSnap;
+        if (snap == null || this.cachedFilterStrSnapLen != cnt || snap.Length < cnt) {
+            return false;
+        }
+        for (int i = 0; i < cnt; i = i + 1) {
+            string raw = src[i];
+            string cur = raw != null ? raw : "";
+            string prev = snap[i];
+            if ((nint)prev != (nint)cur && prev != cur) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private string[] PrepareFilterStringSnap(int cnt, out int prevLen, out bool fresh) {
+        string[]? snap = this.cachedFilterStrSnap;
+        prevLen = this.cachedFilterStrSnapLen;
+        if (snap == null || snap.Length < cnt || snap.Length > cnt * 2 + 16) {
+            string[] next = new string[cnt];
+            this.cachedFilterStrSnap = next;
+            fresh = true;
+            prevLen = 0;
+            return next;
+        }
+        for (int i = cnt; i < prevLen; i = i + 1) {
+            snap[i] = "";
+        }
+        fresh = false;
+        return snap;
+    }
+
+    private void SyncFilterStringRange(List<string> src, string[] snap, int from, int cnt, int prevLen, bool fresh) {
+        if (fresh) {
+            for (int i = from; i < cnt; i = i + 1) {
+                string raw = src[i];
+                snap[i] = raw != null ? raw : "";
+            }
+            return;
+        }
+        int common = prevLen < cnt ? prevLen : cnt;
+        int i0 = from;
+        while (i0 < common) {
+            string raw = src[i0];
+            string cur = raw != null ? raw : "";
+            if ((nint)snap[i0] != (nint)cur) { snap[i0] = cur; }
+            i0 = i0 + 1;
+        }
+        while (i0 < cnt) {
+            string raw = src[i0];
+            snap[i0] = raw != null ? raw : "";
+            i0 = i0 + 1;
+        }
+    }
+
+    private bool MatchesFilterMenuSnap(List<MenuItem> mi) {
+        int cnt = mi.Count;
+        string[]? lSnap = this.cachedFilterMenuLblSnap;
+        string[]? sSnap = this.cachedFilterMenuScSnap;
+        byte[]? dSnap = this.cachedFilterMenuDivSnap;
+        if (lSnap == null || sSnap == null || dSnap == null
+            || this.cachedFilterMenuSnapLen != cnt
+            || lSnap.Length < cnt || sSnap.Length < cnt || dSnap.Length < cnt) {
+            return false;
+        }
+        for (int i = 0; i < cnt; i = i + 1) {
+            MenuItem it = mi[i];
+            byte div = it.Divider ? (byte)1 : (byte)0;
+            if (dSnap[i] != div) { return false; }
+            string lbl = it.Label != null ? it.Label : "";
+            string prevLbl = lSnap[i];
+            if ((nint)prevLbl != (nint)lbl && prevLbl != lbl) { return false; }
+            string sc = it.Shortcut != null ? it.Shortcut : "";
+            string prevSc = sSnap[i];
+            if ((nint)prevSc != (nint)sc && prevSc != sc) { return false; }
+        }
+        return true;
+    }
+
+    internal List<int> MatchSelectItems(string query, int maxMatches) {
+        string q = query != null ? query : "";
+        List<string>? src = this.items;
+        if (src == null || src.Count == 0) { return new List<int>(); }
+        int cnt = src.Count;
+        int mode = maxMatches > 0 ? maxMatches : 0;
+        List<int>? hit = this.cachedFilterMatches;
+        if (hit != null
+            && this.cachedFilterMode == mode
+            && this.cachedFilterCount == cnt
+            && this.cachedFilterQuery == q
+            && this.MatchesFilterStringSnap(src)) {
+            return hit;
+        }
+        int prevLen;
+        bool fresh;
+        string[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
+        List<int> res = new List<int>();
+        if (q == "") {
+            int lim = (mode > 0 && mode < cnt) ? mode : cnt;
+            for (int i = 0; i < lim; i = i + 1) { res.Add(i); }
+            this.SyncFilterStringRange(src, snap, 0, cnt, prevLen, fresh);
+        } else {
+            byte fm; byte ft; byte lm; byte lt;
+            Utf8Text.PrepareNeedle(q, out fm, out ft, out lm, out lt);
+            nint np = (nint)q;
+            int nLen = q.Length;
+            for (int i = 0; i < cnt; i = i + 1) {
+                string raw = src[i];
+                string cur = raw != null ? raw : "";
+                if (fresh || i >= prevLen || (nint)snap[i] != (nint)cur) { snap[i] = cur; }
+                if (Utf8Text.ContainsIgnoreCasePrepared(cur, np, nLen, fm, ft, lm, lt)) {
+                    res.Add(i);
+                    if (mode > 0 && res.Count >= mode) {
+                        this.SyncFilterStringRange(src, snap, i + 1, cnt, prevLen, fresh);
+                        break;
+                    }
+                }
+            }
+        }
+        this.cachedFilterStrSnapLen = cnt;
+        this.cachedFilterQuery = q;
+        this.cachedFilterCount = cnt;
+        this.cachedFilterMode = mode;
+        this.cachedFilterMatches = res;
+        return res;
+    }
+
+    internal List<int> MatchCommandPalette(string query) {
+        string q = query != null ? query : "";
+        List<MenuItem>? mi = this.menuItems;
+        if (mi != null && mi.Count > 0) {
+            int mCnt = mi.Count;
+            List<int>? mHit = this.cachedFilterMatches;
+            if (mHit != null
+                && this.cachedFilterMode == -2
+                && this.cachedFilterCount == mCnt
+                && this.cachedFilterQuery == q
+                && this.MatchesFilterMenuSnap(mi)) {
+                return mHit;
+            }
+            string[]? lSnap = this.cachedFilterMenuLblSnap;
+            string[]? sSnap = this.cachedFilterMenuScSnap;
+            byte[]? dSnap = this.cachedFilterMenuDivSnap;
+            int mPrev = this.cachedFilterMenuSnapLen;
+            bool mFresh = false;
+            if (lSnap == null || sSnap == null || dSnap == null
+                || lSnap.Length < mCnt || sSnap.Length < mCnt || dSnap.Length < mCnt
+                || lSnap.Length > mCnt * 2 + 16) {
+                lSnap = new string[mCnt];
+                sSnap = new string[mCnt];
+                dSnap = new byte[mCnt];
+                this.cachedFilterMenuLblSnap = lSnap;
+                this.cachedFilterMenuScSnap = sSnap;
+                this.cachedFilterMenuDivSnap = dSnap;
+                mFresh = true;
+                mPrev = 0;
+            } else {
+                for (int i = mCnt; i < mPrev; i = i + 1) {
+                    lSnap[i] = "";
+                    sSnap[i] = "";
+                    dSnap[i] = (byte)0;
+                }
+            }
+            List<int> mRes = new List<int>();
+            byte mfm = (byte)0; byte mft = (byte)0; byte mlm = (byte)0; byte mlt = (byte)0;
+            nint mnp = (nint)0;
+            int mnLen = q.Length;
+            if (mnLen > 0) {
+                Utf8Text.PrepareNeedle(q, out mfm, out mft, out mlm, out mlt);
+                mnp = (nint)q;
+            }
+            for (int i = 0; i < mCnt; i = i + 1) {
+                MenuItem it = mi[i];
+                bool isDiv = it.Divider;
+                string lbl = it.Label != null ? it.Label : "";
+                string sc = it.Shortcut != null ? it.Shortcut : "";
+                dSnap[i] = isDiv ? (byte)1 : (byte)0;
+                if (mFresh || i >= mPrev || (nint)lSnap[i] != (nint)lbl) { lSnap[i] = lbl; }
+                if (mFresh || i >= mPrev || (nint)sSnap[i] != (nint)sc) { sSnap[i] = sc; }
+                if (isDiv) { continue; }
+                if (mnLen == 0
+                    || Utf8Text.ContainsIgnoreCasePrepared(lbl, mnp, mnLen, mfm, mft, mlm, mlt)
+                    || (sc != "" && Utf8Text.ContainsIgnoreCasePrepared(sc, mnp, mnLen, mfm, mft, mlm, mlt))) {
+                    mRes.Add(i);
+                }
+            }
+            this.cachedFilterMenuSnapLen = mCnt;
+            this.cachedFilterQuery = q;
+            this.cachedFilterCount = mCnt;
+            this.cachedFilterMode = -2;
+            this.cachedFilterMatches = mRes;
+            return mRes;
+        }
+
+        List<string>? src = this.items;
+        if (src == null || src.Count == 0) { return new List<int>(); }
+        int cnt = src.Count;
+        List<int>? hit = this.cachedFilterMatches;
+        if (hit != null
+            && this.cachedFilterMode == -3
+            && this.cachedFilterCount == cnt
+            && this.cachedFilterQuery == q
+            && this.MatchesFilterStringSnap(src)) {
+            return hit;
+        }
+        int prevLen;
+        bool fresh;
+        string[] snap = this.PrepareFilterStringSnap(cnt, out prevLen, out fresh);
+        List<int> res = new List<int>();
+        byte sfm = (byte)0; byte sft = (byte)0; byte slm = (byte)0; byte slt = (byte)0;
+        nint snp = (nint)0;
+        int snLen = q.Length;
+        if (snLen > 0) {
+            Utf8Text.PrepareNeedle(q, out sfm, out sft, out slm, out slt);
+            snp = (nint)q;
+        }
+        for (int i = 0; i < cnt; i = i + 1) {
+            string raw = src[i];
+            string cur = raw != null ? raw : "";
+            if (fresh || i >= prevLen || (nint)snap[i] != (nint)cur) { snap[i] = cur; }
+            if (MenuItem.MatchShorthandPrepared(cur, snp, snLen, sfm, sft, slm, slt)) {
+                res.Add(i);
+            }
+        }
+        this.cachedFilterStrSnapLen = cnt;
+        this.cachedFilterQuery = q;
+        this.cachedFilterCount = cnt;
+        this.cachedFilterMode = -3;
+        this.cachedFilterMatches = res;
+        return res;
+    }
+
+    internal int[] GetTextareaLineStarts(out int lineCount) {
+        string src = this.Text != null ? this.Text : "";
+        if (src == "") {
+            this.cachedTaText = src;
+            this.cachedTaLineCount = 0;
+            lineCount = 0;
+            int[]? empty = this.cachedTaStarts;
+            if (empty == null) { empty = new int[4]; this.cachedTaStarts = empty; }
+            return empty!;
+        }
+        string? prev = this.cachedTaText;
+        int[]? curStarts = this.cachedTaStarts;
+        if (curStarts != null && prev != null && (nint)prev == (nint)src) {
+            lineCount = this.cachedTaLineCount;
+            return curStarts;
+        }
+        int len = src.Length;
+        int cap = len / 32 + 8;
+        if (cap < 16) { cap = 16; }
+        int[] buf = (curStarts != null && curStarts.Length >= cap) ? curStarts : new int[cap];
+        buf[0] = 0;
+        int cnt = 1;
+        nint sp = (nint)src;
+        int pos = 0;
+        while (pos < len) {
+            int nl = NativeMemory.Find(sp, pos, 10, len - pos);
+            if (nl < 0) { break; }
+            if (cnt >= buf.Length) {
+                int[] grown = new int[buf.Length * 2];
+                for (int k = 0; k < cnt; k = k + 1) { grown[k] = buf[k]; }
+                buf = grown;
+            }
+            buf[cnt] = nl + 1;
+            cnt = cnt + 1;
+            pos = nl + 1;
+        }
+        this.cachedTaText = src;
+        this.cachedTaStarts = buf;
+        this.cachedTaLineCount = cnt;
+        lineCount = cnt;
+        return buf;
+    }
+
+    internal int GetTextareaLineCount() {
+        int cnt;
+        this.GetTextareaLineStarts(out cnt);
+        return cnt;
+    }
+
+    private static int BinarySearchLineStart(int[] starts, int cnt, int byteOffset) {
+        if (cnt <= 1 || byteOffset <= 0) { return 0; }
+        int lo = 0;
+        int hi = cnt - 1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (starts[mid] <= byteOffset) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
+    }
+
+    internal int FindTextareaLine(int byteOffset) {
+        int cnt;
+        int[] starts = this.GetTextareaLineStarts(out cnt);
+        return Node.BinarySearchLineStart(starts, cnt, byteOffset);
+    }
+
+    internal void NotifyTextareaEdit(string oldText, int from, int to, string insert, string newText) {
+        if (newText == "") {
+            this.cachedTaText = newText;
+            this.cachedTaLineCount = 0;
+            return;
+        }
+        string? prev = this.cachedTaText;
+        int[]? starts = this.cachedTaStarts;
+        int oldCnt = this.cachedTaLineCount;
+        int insLen = insert != null ? insert.Length : 0;
+        if (starts == null || oldCnt <= 0 || prev == null || (nint)prev != (nint)oldText
+            || oldText == null || from < 0 || to < from || to > oldText.Length
+            || newText == null || newText.Length != oldText.Length - (to - from) + insLen) {
+            this.cachedTaText = null;
+            return;
+        }
+        int firstLine = Node.BinarySearchLineStart(starts, oldCnt, from);
+        int lastLine = Node.BinarySearchLineStart(starts, oldCnt, to);
+        int oldMid = lastLine - firstLine;
+        int insNl = 0;
+        if (insLen > 0 && insert != null) {
+            nint ip = (nint)insert;
+            int p = 0;
+            while (p < insLen) {
+                int hit = NativeMemory.Find(ip, p, 10, insLen - p);
+                if (hit < 0) { break; }
+                insNl = insNl + 1;
+                p = hit + 1;
+            }
+        }
+        int deltaBytes = insLen - (to - from);
+        int newCnt = oldCnt - oldMid + insNl;
+        if (newCnt > starts.Length) {
+            int newCap = starts.Length * 2;
+            if (newCap < newCnt + 8) { newCap = newCnt + 8; }
+            int[] grown = new int[newCap];
+            for (int k = 0; k < oldCnt; k = k + 1) { grown[k] = starts[k]; }
+            starts = grown;
+            this.cachedTaStarts = starts;
+        }
+        int lineDiff = insNl - oldMid;
+        if (lineDiff > 0) {
+            for (int i = oldCnt - 1; i > lastLine; i = i - 1) {
+                starts[i + lineDiff] = starts[i] + deltaBytes;
+            }
+        } else if (lineDiff < 0) {
+            for (int i = lastLine + 1; i < oldCnt; i = i + 1) {
+                starts[i + lineDiff] = starts[i] + deltaBytes;
+            }
+        } else if (deltaBytes != 0) {
+            for (int i = lastLine + 1; i < oldCnt; i = i + 1) {
+                starts[i] = starts[i] + deltaBytes;
+            }
+        }
+        if (insNl > 0 && insert != null) {
+            nint ip = (nint)insert;
+            int p = 0;
+            int writeIdx = firstLine + 1;
+            while (p < insLen) {
+                int hit = NativeMemory.Find(ip, p, 10, insLen - p);
+                if (hit < 0) { break; }
+                starts[writeIdx] = from + hit + 1;
+                writeIdx = writeIdx + 1;
+                p = hit + 1;
+            }
+        }
+        this.cachedTaLineCount = newCnt;
+        this.cachedTaText = newText;
     }
 
     // ---- Countdown 控制方法 ----
@@ -484,18 +917,28 @@ public class Node {
                 }
                 return false;
             }
-            int first = sel[0];
-            int last = sel[cnt - 1];
             Dictionary<int, bool>? set = this.cachedSelectedSet;
-            if (set == null || this.cachedSelCount != cnt || this.cachedSelFirst != first || this.cachedSelLast != last) {
-                set = new Dictionary<int, bool>();
+            int[]? snap = this.cachedSelSnap;
+            bool valid = set != null && snap != null && this.cachedSelCount == cnt && snap.Length >= cnt;
+            if (valid && snap != null) {
                 for (int i = 0; i < cnt; i = i + 1) {
-                    set[sel[i]] = true;
+                    if (snap[i] != sel[i]) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid || set == null) {
+                set = new Dictionary<int, bool>();
+                int[] nextSnap = (snap != null && snap.Length >= cnt && snap.Length <= cnt * 2 + 16) ? snap : new int[cnt];
+                for (int i = 0; i < cnt; i = i + 1) {
+                    int v = sel[i];
+                    nextSnap[i] = v;
+                    set[v] = true;
                 }
                 this.cachedSelectedSet = set;
+                this.cachedSelSnap = nextSnap;
                 this.cachedSelCount = cnt;
-                this.cachedSelFirst = first;
-                this.cachedSelLast = last;
             }
             return set.ContainsKey(idx);
         }

@@ -43,9 +43,12 @@ public class WindowHost : IWindowHost {
     private nint imeContext;
     private nint imeActiveWin;
     private string imeMarkedText = "";
+    private long imeMarkedUtf16Len;
     private bool imeHandledKey;
+    private bool imeDidCommand;
     private List<WinRecord> windows = new List<WinRecord>();
     private List<NativeEvent> events = new List<NativeEvent>();
+    private List<NativeEvent> drainedEvents = new List<NativeEvent>();
     private nint primaryWin;
     private nint openDelegate;
     private nint lastMouseEvent;
@@ -69,7 +72,19 @@ public class WindowHost : IWindowHost {
         return s != null ? s : "";
     }
 
+    private static long ExtractNsStringUtf16Len(WindowHost inst, nint obj) {
+        if (obj == (nint)0 || inst.fnMsgSend == (nint)0) { return 0L; }
+        return NativeMemory.InvokeWithCC<long>("c", inst.fnMsgSend, obj, inst.Sel("length"));
+    }
+
     private static int OnImeAcceptsFirstResponder(nint self, nint cmd) { return 1; }
+
+    private static nint OnImeHitTest(nint self, nint cmd, double x, double y) { return (nint)0; }
+
+    private static nint OnImeInputContext(nint self, nint cmd) {
+        WindowHost? inst = WindowHost.activeInstance;
+        return inst != null ? inst.imeContext : (nint)0;
+    }
 
     private static int OnImeHasMarkedText(nint self, nint cmd) {
         WindowHost? inst = WindowHost.activeInstance;
@@ -81,18 +96,22 @@ public class WindowHost : IWindowHost {
         if (inst == null || inst.imeMarkedText.Length == 0) {
             return NsRange.Of(9223372036854775807L, 0L); // NSNotFound
         }
-        return NsRange.Of(0L, (long)inst.imeMarkedText.Length);
+        long u16 = inst.imeMarkedUtf16Len > 0L ? inst.imeMarkedUtf16Len : (long)inst.imeMarkedText.Length;
+        return NsRange.Of(0L, u16);
     }
 
     private static NsRange OnImeSelectedRange(nint self, nint cmd) {
-        return NsRange.Of(0L, 0L);
+        WindowHost? inst = WindowHost.activeInstance;
+        return NsRange.Of(inst != null ? inst.imeMarkedUtf16Len : 0L, 0L);
     }
 
     private static void OnImeUnmarkText(nint self, nint cmd) {
         WindowHost? inst = WindowHost.activeInstance;
         if (inst == null) { return; }
+        inst.imeHandledKey = true;
         if (inst.imeMarkedText != "") {
             inst.imeMarkedText = "";
+            inst.imeMarkedUtf16Len = 0L;
             inst.events.Add(NativeEvent.ImePreeditOf("", inst.imeActiveWin));
         }
     }
@@ -102,7 +121,11 @@ public class WindowHost : IWindowHost {
         if (inst == null) { return; }
         string preedit = WindowHost.ExtractNsStringOrAttr(inst, textObj);
         inst.imeMarkedText = preedit;
+        inst.imeMarkedUtf16Len = preedit.Length > 0 ? WindowHost.ExtractNsStringUtf16Len(inst, textObj) : 0L;
         inst.imeHandledKey = true;
+        if (inst.imeContext != (nint)0) {
+            inst.Send0(inst.imeContext, "invalidateCharacterCoordinates");
+        }
         inst.events.Add(NativeEvent.ImePreeditOf(preedit, inst.imeActiveWin));
     }
 
@@ -112,12 +135,17 @@ public class WindowHost : IWindowHost {
         string committed = WindowHost.ExtractNsStringOrAttr(inst, textObj);
         if (inst.imeMarkedText != "") {
             inst.imeMarkedText = "";
+            inst.imeMarkedUtf16Len = 0L;
             inst.events.Add(NativeEvent.ImePreeditOf("", inst.imeActiveWin));
         }
         inst.imeHandledKey = true;
         if (committed != "") {
             inst.events.Add(NativeEvent.TextOf(committed, inst.imeActiveWin));
         }
+    }
+
+    private static nint OnImeAttributedSubstring(nint self, nint cmd, NsRange range, nint actualRange) {
+        return (nint)0;
     }
 
     private static NsRect OnImeFirstRect(nint self, nint cmd, NsRange range, nint actualRange) {
@@ -152,7 +180,8 @@ public class WindowHost : IWindowHost {
     }
 
     private static void OnImeDoCommand(nint self, nint cmd, nint selector) {
-        // 标准编辑命令（退格/回车/方向键）留给 Zan 键盘路由处理，避免重复触发
+        WindowHost? inst = WindowHost.activeInstance;
+        if (inst != null) { inst.imeDidCommand = true; }
     }
 
     // Finder may deliver a document before the first window exists or between
@@ -198,12 +227,15 @@ public class WindowHost : IWindowHost {
                     cls = NativeMemory.InvokeWithCC<nint>("c", this.fnObjcAllocClass, nsViewCls, clsName, 0L);
                     if (cls != (nint)0) {
                         this.AddObjcMethod(cls, "acceptsFirstResponder", (nint)WindowHost.OnImeAcceptsFirstResponder, "c@:");
+                        this.AddObjcMethod(cls, "hitTest:", (nint)WindowHost.OnImeHitTest, "@@:{CGPoint=dd}");
+                        this.AddObjcMethod(cls, "inputContext", (nint)WindowHost.OnImeInputContext, "@@:");
                         this.AddObjcMethod(cls, "hasMarkedText", (nint)WindowHost.OnImeHasMarkedText, "c@:");
                         this.AddObjcMethod(cls, "markedRange", (nint)WindowHost.OnImeMarkedRange, "{_NSRange=QQ}@:");
                         this.AddObjcMethod(cls, "selectedRange", (nint)WindowHost.OnImeSelectedRange, "{_NSRange=QQ}@:");
                         this.AddObjcMethod(cls, "unmarkText", (nint)WindowHost.OnImeUnmarkText, "v@:");
                         this.AddObjcMethod(cls, "setMarkedText:selectedRange:replacementRange:", (nint)WindowHost.OnImeSetMarkedText, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
                         this.AddObjcMethod(cls, "insertText:replacementRange:", (nint)WindowHost.OnImeInsertText, "v@:@{_NSRange=QQ}");
+                        this.AddObjcMethod(cls, "attributedSubstringForProposedRange:actualRange:", (nint)WindowHost.OnImeAttributedSubstring, "@@:{_NSRange=QQ}^{_NSRange=QQ}");
                         this.AddObjcMethod(cls, "firstRectForCharacterRange:actualRange:", (nint)WindowHost.OnImeFirstRect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
                         this.AddObjcMethod(cls, "validAttributesForMarkedText", (nint)WindowHost.OnImeValidAttributes, "@@:");
                         this.AddObjcMethod(cls, "characterIndexForPoint:", (nint)WindowHost.OnImeCharIndexForPoint, "Q@:{CGPoint=dd}");
@@ -234,6 +266,23 @@ public class WindowHost : IWindowHost {
                     this.imeContext = this.Send1(this.Send0(ctxCls, "alloc"), "initWithClient:", this.imeView);
                 }
             }
+        }
+    }
+
+    private void ActivateImeForWindow(nint win, WinRecord rec) {
+        this.EnsureImeClient();
+        if (win == (nint)0 || rec.ContentView == (nint)0 || this.imeView == (nint)0) { return; }
+        nint fr = this.Send0(win, "firstResponder");
+        if (fr != (nint)0 && fr != win && fr != rec.ContentView && fr != this.imeView) { return; }
+        if (this.Send0(this.imeView, "superview") != rec.ContentView) {
+            this.Send1(rec.ContentView, "addSubview:", this.imeView);
+        }
+        if (fr != this.imeView) {
+            this.Send1(win, "makeFirstResponder:", this.imeView);
+        }
+        this.imeActiveWin = win;
+        if (this.imeContext != (nint)0) {
+            this.Send0(this.imeContext, "activate");
         }
     }
 
@@ -525,6 +574,7 @@ public class WindowHost : IWindowHost {
         rec.Visible = true;
         this.Send1(hwnd, "makeKeyAndOrderFront:", (nint)0);
         NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.nsApp, this.Sel("activateIgnoringOtherApps:"), 1);
+        this.ActivateImeForWindow(hwnd, rec);
         int ns = this.QueryScale(hwnd);
         if (ns != rec.Scale) {
             rec.Scale = ns;
@@ -551,6 +601,10 @@ public class WindowHost : IWindowHost {
         for (int i = 0; i < this.windows.Count; i = i + 1) {
             if (this.windows[i].NsWindow == hwnd) {
                 WinRecord rec = this.windows[i];
+                if (this.imeView != (nint)0 && this.Send0(this.imeView, "superview") == rec.ContentView) {
+                    this.Send1(hwnd, "makeFirstResponder:", (nint)0);
+                    this.Send0(this.imeView, "removeFromSuperview");
+                }
                 if (rec.PresentLayer != (nint)0) {
                     this.Send1(rec.PresentLayer, "setContents:", (nint)0);
                     this.Send0(rec.PresentLayer, "removeFromSuperlayer");
@@ -567,6 +621,7 @@ public class WindowHost : IWindowHost {
                 break;
             }
         }
+        if (this.imeActiveWin == hwnd) { this.imeActiveWin = (nint)0; }
         this.Send1(hwnd, "orderOut:", (nint)0);
         this.Send0(hwnd, "close");
         if (this.primaryWin == hwnd) {
@@ -826,13 +881,14 @@ public class WindowHost : IWindowHost {
             this.EmitMouseLeaveAllExcept(win);
             rec.PointerInside = true;
             rec.MouseCaptured = true;
-            // 点击落在 Zan 自绘区域（非嵌入原生子视图）时，主动释放原生子视图的 firstResponder，避免键盘事件继续被原生子视图拦截
-            nint fr = this.Send0(win, "firstResponder");
-            if (fr != (nint)0 && fr != win && fr != rec.ContentView && fr != this.imeView) {
-                nint hitView = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, rec.ContentView, this.Sel("hitTest:"), lx, ly);
-                if (hitView == (nint)0 || hitView == rec.ContentView) {
+            // 点击落在 Zan 自绘区域（非嵌入原生子视图）时，将 ZanImeView 设为 firstResponder 并激活 NSTextInputContext 中文输入法
+            nint hitView = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, rec.ContentView, this.Sel("hitTest:"), lx, ly);
+            if (hitView == (nint)0 || hitView == rec.ContentView || hitView == this.imeView) {
+                nint fr = this.Send0(win, "firstResponder");
+                if (fr != (nint)0 && fr != win && fr != rec.ContentView && fr != this.imeView) {
                     this.Send1(win, "makeFirstResponder:", (nint)0);
                 }
+                this.ActivateImeForWindow(win, rec);
             }
             this.PushCoalescedMove(win, px, py, mods);
             NativeEvent dnEv = NativeEvent.Of(NativeEvent.KindDown, px, py, win);
@@ -947,10 +1003,11 @@ public class WindowHost : IWindowHost {
             || ch0 == 0xF728 || ch0 == 0xF729 || ch0 == 0xF72B || ch0 == 0xF72C || ch0 == 0xF72D;
         bool imeConsumed = false;
         if (!hasCmdCtrl && this.imeContext != (nint)0 && (!isControlKey || this.imeMarkedText != "")) {
-            this.imeActiveWin = win;
+            this.ActivateImeForWindow(win, rec);
             this.imeHandledKey = false;
+            this.imeDidCommand = false;
             int handled = NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.imeContext, this.Sel("handleEvent:"), ev) & 255;
-            imeConsumed = this.imeHandledKey || (handled != 0 && this.imeMarkedText != "");
+            imeConsumed = this.imeHandledKey || (handled != 0 && !this.imeDidCommand);
         }
         if (!imeConsumed && s.Length > 0) {
             if (functionKey) {
@@ -1068,9 +1125,17 @@ public class WindowHost : IWindowHost {
                 this.EmitMouseLeave(rec);
             }
             bool isKey = isOnScreen && (NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, rec.NsWindow, selKey) & 255) != 0;
-            if (rec.WasKey && !isKey) {
+            if (!rec.WasKey && isKey) {
+                this.ActivateImeForWindow(rec.NsWindow, rec);
+            } else if (rec.WasKey && !isKey) {
                 rec.MouseCaptured = false;
                 this.EmitMouseLeave(rec);
+                if (this.imeMarkedText != "") {
+                    if (this.imeContext != (nint)0) { this.Send0(this.imeContext, "discardMarkedText"); }
+                    this.imeMarkedText = "";
+                    this.imeMarkedUtf16Len = 0L;
+                    this.events.Add(NativeEvent.ImePreeditOf("", rec.NsWindow));
+                }
                 this.events.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, rec.NsWindow));
             }
             rec.WasKey = isKey;
@@ -1117,8 +1182,12 @@ public class WindowHost : IWindowHost {
     }
 
     public List<NativeEvent> DrainEvents(int timeoutMs) {
+        this.drainedEvents.Clear();
+        for (int i = 0; i < this.events.Count; i = i + 1) {
+            this.drainedEvents.Add(this.events[i]);
+        }
         this.events.Clear();
-        if (!this.ready || this.nsApp == (nint)0) { return this.events; }
+        if (!this.ready || this.nsApp == (nint)0) { return this.drainedEvents; }
         nint pool = NativeMemory.InvokeWithCC<nint>("c", this.fnPoolPush);
         try {
             nint dateCls = this.Cls("NSDate");
@@ -1165,6 +1234,16 @@ public class WindowHost : IWindowHost {
                             continue;
                         }
                     }
+                } else if (evType == 12L) {
+                    nint fWin = evWin != (nint)0 ? evWin : this.Send0(this.nsApp, "keyWindow");
+                    WinRecord? fRec = fWin != (nint)0 ? this.FindWin(fWin) : null;
+                    if (fRec != null && this.imeContext != (nint)0) {
+                        nint fr = this.Send0(fWin, "firstResponder");
+                        if (fr == (nint)0 || fr == fWin || fr == fRec.ContentView || fr == this.imeView) {
+                            this.ActivateImeForWindow(fWin, fRec);
+                            NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.imeContext, this.Sel("handleEvent:"), ev);
+                        }
+                    }
                 } else if (evType == 22L) {
                     if (evWin != (nint)0) {
                         WinRecord? sRec = this.FindWin(evWin);
@@ -1194,7 +1273,11 @@ public class WindowHost : IWindowHost {
             }
             this.pendingDocuments.Clear();
         }
-        return this.events;
+        for (int i = 0; i < this.events.Count; i = i + 1) {
+            this.drainedEvents.Add(this.events[i]);
+        }
+        this.events.Clear();
+        return this.drainedEvents;
     }
 
     public int MeasureTextWidth(string text, int fontSize, bool bold) {
@@ -1208,7 +1291,7 @@ public class WindowHost : IWindowHost {
     private void ResignIfChildFocused(nint parentHwnd, nint childHandle) {
         if (parentHwnd == (nint)0 || childHandle == (nint)0) { return; }
         nint fr = this.Send0(parentHwnd, "firstResponder");
-        if (fr == (nint)0 || fr == parentHwnd) { return; }
+        if (fr == (nint)0 || fr == parentHwnd || fr == this.imeView) { return; }
         bool isChild = fr == childHandle;
         if (!isChild) {
             nint nsViewCls = this.Cls("NSView");
@@ -1217,7 +1300,12 @@ public class WindowHost : IWindowHost {
             }
         }
         if (isChild) {
-            this.Send1(parentHwnd, "makeFirstResponder:", (nint)0);
+            WinRecord? rec = this.FindWin(parentHwnd);
+            if (rec != null) {
+                this.ActivateImeForWindow(parentHwnd, rec);
+            } else {
+                this.Send1(parentHwnd, "makeFirstResponder:", (nint)0);
+            }
         }
     }
 

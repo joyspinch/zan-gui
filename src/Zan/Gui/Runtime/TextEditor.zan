@@ -599,12 +599,8 @@ internal static class TextEditor {
 
     internal static void EnsureTextareaCaretVisible(Node node, int scale) {
         if (node.Kind != NodeKind.Textarea || node.H <= 0) { return; }
-        string src = node.Text != null ? node.Text : "";
         int caret = node.GetCaretPos();
-        int lineIdx = 0;
-        for (int i = 0; i < caret && i < src.Length; i = i + 1) {
-            if (src[i] == '\n') { lineIdx = lineIdx + 1; }
-        }
+        int lineIdx = node.FindTextareaLine(caret);
         int errH = ControlMetrics.ErrorHeight(node, scale);
         int boxH = node.H - errH;
         if (boxH < PixelGrid.Scale(36, scale)) { boxH = node.H; }
@@ -628,21 +624,11 @@ internal static class TextEditor {
         int lineH = ControlMetrics.TextareaLineHeight(node, scale);
         int relY = mouseY - (node.Y + textEdges.Top) + node.ScrollY;
         int targetLine = relY <= 0 ? 0 : (relY / lineH);
-        int lineIdx = 0;
-        int lineStart = 0;
-        int lineEnd = src.Length;
-        int p = 0;
-        while (p <= src.Length) {
-            if (p == src.Length || src[p] == '\n') {
-                if (lineIdx == targetLine || p == src.Length) {
-                    lineEnd = p;
-                    break;
-                }
-                lineIdx = lineIdx + 1;
-                lineStart = p + 1;
-            }
-            p = p + 1;
-        }
+        int lineCount;
+        int[] starts = node.GetTextareaLineStarts(out lineCount);
+        int idx = targetLine < lineCount ? targetLine : (lineCount > 0 ? lineCount - 1 : 0);
+        int lineStart = lineCount > 0 ? starts[idx] : 0;
+        int lineEnd = (lineCount > 0 && idx + 1 < lineCount) ? (starts[idx + 1] - 1) : src.Length;
         int relX = mouseX - (node.X + padX);
         if (relX <= 0 || lineEnd <= lineStart) { return lineStart; }
         bool bold = NodeStyle.IsBold(node.Style, false);
@@ -727,6 +713,9 @@ internal static class TextEditor {
         if (node.MaxLength > 0 && TextEditor.CountChars(next) > node.MaxLength) {
             next = TextEditor.TruncateChars(next, node.MaxLength);
             if (nextCaret > next.Length) { nextCaret = next.Length; }
+        }
+        if (node.Kind == NodeKind.Textarea) {
+            node.NotifyTextareaEdit(cur, from, to, insert, next);
         }
         node.CaretPos = TextEditor.SnapCharBoundary(next, nextCaret);
         node.ClearSelection();
@@ -968,16 +957,8 @@ internal static class TextEditor {
                 w.SyncAndPublish();
                 return true;
             }
-            List<MenuItem> allCmds = MenuItem.ResolveItems(node);
             string qcp = node.FilterText != null ? node.FilterText : "";
-            List<int> mCmds = new List<int>();
-            for (int ci = 0; ci < allCmds.Count; ci = ci + 1) {
-                MenuItem it = allCmds[ci];
-                if (it.Divider) { continue; }
-                if (qcp == "" || Utf8Text.ContainsIgnoreCase(it.Label, qcp) || (it.Shortcut != "" && Utf8Text.ContainsIgnoreCase(it.Shortcut, qcp))) {
-                    mCmds.Add(ci);
-                }
-            }
+            List<int> mCmds = node.MatchCommandPalette(qcp);
             if (keyCode == NativeEvent.KeyUp && mCmds.Count > 0) {
                 node.SelectedIndex = node.SelectedIndex > 0 ? (node.SelectedIndex - 1) : (mCmds.Count - 1);
                 w.SyncAndPublish();
@@ -1014,12 +995,7 @@ internal static class TextEditor {
             List<string>? selItems = node.RawItems;
             if (selItems != null && selItems.Count > 0) {
                 string q = node.FilterText != null ? node.FilterText : "";
-                List<int> matched = new List<int>();
-                for (int i = 0; i < selItems.Count; i = i + 1) {
-                    if (q == "" || Utf8Text.ContainsIgnoreCase(selItems[i], q)) {
-                        matched.Add(i);
-                    }
-                }
+                List<int> matched = node.MatchSelectItems(q, 0);
                 if (keyCode == NativeEvent.KeyUp || keyCode == NativeEvent.KeyDown || keyCode == NativeEvent.KeyHome || keyCode == NativeEvent.KeyEnd) {
                     if (matched.Count > 0) {
                         int curPos = -1;

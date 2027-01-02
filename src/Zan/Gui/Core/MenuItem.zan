@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Generic;
+using Zan.Gui.Native;
 
 namespace Zan.Gui.Core;
 
-// 结构化菜单项（供 Dropdown / MenuBar / ContextMenu 共享）：
+// 结构化菜单项（供 Dropdown / MenuBar / ContextMenu / CommandPalette 共享）：
 // 支持图标、快捷键提示、分割线、勾选态、禁用态、独立点击回调与任意层级嵌套子菜单。
 public class MenuItem {
     public string Label = "";
@@ -14,7 +15,30 @@ public class MenuItem {
     public bool Checked;
     public int ActionId = -1;
     public Action? OnClick;
-    public List<MenuItem> Children = new List<MenuItem>();
+
+    private List<MenuItem>? children;
+    public List<MenuItem> Children {
+        get {
+            List<MenuItem>? v = this.children;
+            if (v == null) { v = new List<MenuItem>(); this.children = v; }
+            return v;
+        }
+        set { this.children = value; }
+    }
+    internal List<MenuItem>? RawChildren { get { return this.children; } }
+    internal bool HasChildren {
+        get {
+            List<MenuItem>? v = this.children;
+            return v != null && v.Count > 0;
+        }
+    }
+
+    private string? cachedLabelRef;
+    private int cachedLabelFs = -1;
+    private int cachedLabelW;
+    private string? cachedShortcutRef;
+    private int cachedShortcutFs = -1;
+    private int cachedShortcutW;
 
     public MenuItem() { }
 
@@ -24,6 +48,58 @@ public class MenuItem {
         this.Shortcut = shortcut != null ? shortcut : "";
         this.OnClick = onClick;
         this.Disabled = disabled;
+    }
+
+    internal bool TryGetCachedLabelWidth(int fs, out int width) {
+        width = 0;
+        string lbl = this.Label != null ? this.Label : "";
+        if (lbl == "" || fs <= 0) { return true; }
+        string? prev = this.cachedLabelRef;
+        if (this.cachedLabelFs == fs && prev != null && (nint)prev == (nint)lbl) {
+            width = this.cachedLabelW;
+            return true;
+        }
+        return false;
+    }
+
+    internal bool TryGetCachedShortcutWidth(int scFs, out int width) {
+        width = 0;
+        string sc = this.Shortcut != null ? this.Shortcut : "";
+        if (sc == "" || scFs <= 0) { return true; }
+        string? prev = this.cachedShortcutRef;
+        if (this.cachedShortcutFs == scFs && prev != null && (nint)prev == (nint)sc) {
+            width = this.cachedShortcutW;
+            return true;
+        }
+        return false;
+    }
+
+    internal int MeasureLabelWidth(int fs) {
+        string lbl = this.Label != null ? this.Label : "";
+        if (lbl == "" || fs <= 0) { return 0; }
+        string? prev = this.cachedLabelRef;
+        if (this.cachedLabelFs == fs && prev != null && (nint)prev == (nint)lbl) {
+            return this.cachedLabelW;
+        }
+        int w = PlatformHost.MeasureTextWidth(lbl, fs, false);
+        this.cachedLabelRef = lbl;
+        this.cachedLabelFs = fs;
+        this.cachedLabelW = w;
+        return w;
+    }
+
+    internal int MeasureShortcutWidth(int scFs) {
+        string sc = this.Shortcut != null ? this.Shortcut : "";
+        if (sc == "" || scFs <= 0) { return 0; }
+        string? prev = this.cachedShortcutRef;
+        if (this.cachedShortcutFs == scFs && prev != null && (nint)prev == (nint)sc) {
+            return this.cachedShortcutW;
+        }
+        int w = PlatformHost.MeasureTextWidth(sc, scFs, false);
+        this.cachedShortcutRef = sc;
+        this.cachedShortcutFs = scFs;
+        this.cachedShortcutW = w;
+        return w;
     }
 
     public static MenuItem Item(string label, string icon = "", string shortcut = "", Action? onClick = null, bool disabled = false, int actionId = -1) {
@@ -40,9 +116,10 @@ public class MenuItem {
 
     public static MenuItem Submenu(string label, List<MenuItem> children, string icon = "") {
         MenuItem m = new MenuItem(label, icon, "", null, false);
-        if (children != null) {
+        if (children != null && children.Count > 0) {
+            List<MenuItem> dst = m.Children;
             for (int i = 0; i < children.Count; i = i + 1) {
-                m.Children.Add(children[i]);
+                dst.Add(children[i]);
             }
         }
         return m;
@@ -100,15 +177,70 @@ public class MenuItem {
         return m;
     }
 
+    // 零对象分配简写字符串命令匹配（与 ParseShorthand 的 Label / Shortcut 切片严格等价，供十万级 CommandPalette 直扫）。
+    internal static bool MatchShorthandPrepared(
+        string? raw, nint np, int nLen,
+        byte fm, byte ft, byte lm, byte lt
+    ) {
+        if (raw == null) { return false; }
+        int len = raw.Length;
+        if (len == 1 && raw[0] == '-') { return false; }
+        if (len == 3 && raw[0] == '-' && raw[1] == '-' && raw[2] == '-') { return false; }
+        if (nLen <= 0) { return true; }
+        if (len == 0) { return false; }
+        nint rp = (nint)raw;
+        int off = 0;
+        if (NativeMemory.At<byte>(rp, 0L) == (byte)33) {
+            off = 1;
+        } else if (len >= 3
+            && NativeMemory.At<byte>(rp, 0L) == (byte)226
+            && NativeMemory.At<byte>(rp, 1L) == (byte)156
+            && NativeMemory.At<byte>(rp, 2L) == (byte)147) {
+            off = 3;
+        }
+        int rem = len - off;
+        if (rem < nLen) { return false; }
+        if (!Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, off, rem, np, nLen, fm, ft, lm, lt)) {
+            return false;
+        }
+        int p1 = NativeMemory.Find(rp, off, 124, rem);
+        if (p1 < 0) {
+            return true;
+        }
+        bool hasIcon = (p1 - off) >= 5
+            && NativeMemory.At<byte>(rp, (long)off) == (byte)105
+            && NativeMemory.At<byte>(rp, (long)(off + 1)) == (byte)99
+            && NativeMemory.At<byte>(rp, (long)(off + 2)) == (byte)111
+            && NativeMemory.At<byte>(rp, (long)(off + 3)) == (byte)110
+            && NativeMemory.At<byte>(rp, (long)(off + 4)) == (byte)58;
+        if (hasIcon) {
+            int after1 = p1 + 1;
+            int p2 = after1 < len ? NativeMemory.Find(rp, after1, 124, len - after1) : -1;
+            if (p2 >= 0) {
+                return Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, after1, p2 - after1, np, nLen, fm, ft, lm, lt)
+                    || (len - p2 - 1 >= nLen && Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, p2 + 1, len - p2 - 1, np, nLen, fm, ft, lm, lt));
+            }
+            return Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, after1, len - after1, np, nLen, fm, ft, lm, lt);
+        }
+        return Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, off, p1 - off, np, nLen, fm, ft, lm, lt)
+            || (len - p1 - 1 >= nLen && Utf8Text.ContainsIgnoreCaseSlicePrepared(rp, p1 + 1, len - p1 - 1, np, nLen, fm, ft, lm, lt));
+    }
+
+    internal static MenuItem? ResolveItemAt(Node node, int index) {
+        List<MenuItem>? mi = node.RawMenuItems;
+        if (mi != null && mi.Count > 0) {
+            return (index >= 0 && index < mi.Count) ? mi[index] : null;
+        }
+        List<string>? items = node.RawItems;
+        if (items == null || index < 0 || index >= items.Count) { return null; }
+        return MenuItem.ParseShorthand(items[index], index);
+    }
+
     internal static List<MenuItem> ResolveItems(Node node) {
         List<MenuItem>? mi = node.RawMenuItems;
         if (mi != null && mi.Count > 0) { return mi; }
-        List<MenuItem> res = new List<MenuItem>();
         List<string>? items = node.RawItems;
-        if (items == null) { return res; }
-        for (int i = 0; i < items.Count; i = i + 1) {
-            res.Add(MenuItem.ParseShorthand(items[i], i));
-        }
-        return res;
+        if (items == null || items.Count == 0) { return new List<MenuItem>(); }
+        return node.ResolveCachedShorthandMenu(items);
     }
 }
