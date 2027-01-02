@@ -52,6 +52,113 @@ public static class CompositeExpander {
         }
     }
 
+    // 原地槽位复用展开：复合组件重展开时按序继承原有生成子节点的 DynamicSlotId，
+    // 彻底避免 DynamicSlots 存在前置空洞时 SyncAndPublish 导致复合子按钮槽位漂移、点击失灵或键盘焦点丢失。
+    internal static void ExpandTreeWithSlots(Node node, GuiLocale? locale, List<Node?> dynamicSlots, int dynamicSlotBase, Action<int> releaseSlot) {
+        if (CompositeExpander.IsComposite(node.Kind)) {
+            List<int>? prevSlots = null;
+            List<Node>? oldCh = node.RawChildren;
+            if (oldCh != null && oldCh.Count > 0) {
+                prevSlots = new List<int>(oldCh.Count * 2);
+                for (int i = 0; i < oldCh.Count; i = i + 1) {
+                    Node ch = oldCh[i];
+                    if (!CompositeExpander.IsStepPanel(node, ch)) {
+                        CompositeExpander.CollectGeneratedSlots(node, ch, dynamicSlotBase, prevSlots);
+                        CompositeExpander.DetachSubtree(ch);
+                    }
+                }
+                oldCh.Clear();
+            }
+            CompositeExpander.BuildComposite(node, locale);
+            if (node.Disabled) {
+                List<Node>? genCh = node.RawChildren;
+                if (genCh != null) {
+                    for (int i = 0; i < genCh.Count; i = i + 1) {
+                        if (!IsStepPanel(node, genCh[i])) { DisableGenerated(genCh[i]); }
+                    }
+                }
+            }
+            if (prevSlots != null && prevSlots.Count > 0) {
+                int cursor = 0;
+                List<Node>? newCh = node.RawChildren;
+                if (newCh != null) {
+                    for (int i = 0; i < newCh.Count; i = i + 1) {
+                        if (!CompositeExpander.IsStepPanel(node, newCh[i])) {
+                            CompositeExpander.BindGeneratedSlots(dynamicSlots, dynamicSlotBase, node, newCh[i], prevSlots, ref cursor);
+                        }
+                    }
+                }
+                for (int k = cursor; k < prevSlots.Count; k = k + 1) {
+                    releaseSlot(prevSlots[k]);
+                }
+            }
+            if (node.Kind == NodeKind.Wizard) {
+                List<Node>? panels = node.RawStepPanels;
+                if (panels != null) {
+                    for (int i = 0; i < panels.Count; i = i + 1) {
+                        CompositeExpander.ExpandTreeWithSlots(panels[i], locale, dynamicSlots, dynamicSlotBase, releaseSlot);
+                    }
+                }
+            }
+            return;
+        }
+        List<Node>? children = node.RawChildren;
+        if (children == null) { return; }
+        for (int i = 0; i < children.Count; i = i + 1) {
+            CompositeExpander.ExpandTreeWithSlots(children[i], locale, dynamicSlots, dynamicSlotBase, releaseSlot);
+        }
+    }
+
+    private static void CollectGeneratedSlots(Node host, Node n, int dynamicSlotBase, List<int> slots) {
+        if (CompositeExpander.IsStepPanel(host, n)) { return; }
+        if (n.SlotId >= dynamicSlotBase) {
+            slots.Add(n.SlotId);
+            n.SlotId = -1;
+        }
+        List<Node>? ch = n.RawChildren;
+        if (ch != null) {
+            for (int i = 0; i < ch.Count; i = i + 1) {
+                CompositeExpander.CollectGeneratedSlots(host, ch[i], dynamicSlotBase, slots);
+            }
+        }
+    }
+
+    internal static bool NeedsDynamicSlot(Node node) {
+        return node.OnContextMenu != null || node.OnHoverChanged != null || node.OnClick != null || node.OnToggle != null || node.OnChange != null || node.OnSelect != null || node.OnSubmit != null
+            || node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton || node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch || node.Kind == NodeKind.Link
+            || node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.Select
+            || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.Segmented || node.Kind == NodeKind.Slider || node.Kind == NodeKind.Stepper
+            || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover
+            || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ButtonGroup || node.Kind == NodeKind.MenuBar || node.Kind == NodeKind.Dropdown
+            || node.Kind == NodeKind.AutoComplete || node.Kind == NodeKind.DateRangePicker || node.Kind == NodeKind.TreeSelect || node.Kind == NodeKind.TagInput || node.Kind == NodeKind.CommandPalette
+            || node.Kind == NodeKind.Scroll || node.Kind == NodeKind.List || node.Kind == NodeKind.Table || node.Kind == NodeKind.Tree || node.Kind == NodeKind.Timeline
+            || node.Kind == NodeKind.Column || node.Kind == NodeKind.Card || node.Kind == NodeKind.Wrap || node.Kind == NodeKind.Grid || node.Kind == NodeKind.Drawer
+            || node.Kind == NodeKind.Modal || node.Kind == NodeKind.ContextMenu || node.Kind == NodeKind.Collapse || node.Kind == NodeKind.Ribbon
+            || node.Kind == NodeKind.Transfer || node.Kind == NodeKind.Calendar || node.Kind == NodeKind.Rating || node.Kind == NodeKind.Pagination
+            || node.Kind == NodeKind.RadioGroup || node.Kind == NodeKind.CheckboxGroup || node.Kind == NodeKind.Breadcrumb || node.Kind == NodeKind.Steps
+            || node.Kind == NodeKind.Carousel || node.Kind == NodeKind.InputOtp || node.Kind == NodeKind.FloatButton || node.Kind == NodeKind.Custom || node.Kind == NodeKind.Split
+            || (node.Kind == NodeKind.Tag && node.Closable);
+    }
+
+    private static void BindGeneratedSlots(List<Node?> dynamicSlots, int dynamicSlotBase, Node host, Node n, List<int> prevSlots, ref int cursor) {
+        if (CompositeExpander.IsStepPanel(host, n)) { return; }
+        if (n.SlotId < 0 && CompositeExpander.NeedsDynamicSlot(n) && cursor < prevSlots.Count) {
+            int sid = prevSlots[cursor];
+            cursor = cursor + 1;
+            int idx = sid - dynamicSlotBase;
+            if (idx >= 0 && idx < dynamicSlots.Count) {
+                n.SlotId = sid;
+                dynamicSlots[idx] = n;
+            }
+        }
+        List<Node>? ch = n.RawChildren;
+        if (ch != null) {
+            for (int i = 0; i < ch.Count; i = i + 1) {
+                CompositeExpander.BindGeneratedSlots(dynamicSlots, dynamicSlotBase, host, ch[i], prevSlots, ref cursor);
+            }
+        }
+    }
+
     private static void DisableGenerated(Node child) {
         child.Disabled = true;
         List<Node>? ch = child.RawChildren;

@@ -19,6 +19,8 @@ public class WindowHost : IWindowHost {
     private string currentHash = "";
     private int lastCaretX = -1;
     private int lastCaretY = -1;
+    private int lastMouseX = -1;
+    private int lastMouseY = -1;
     private nint readBuf;
     private nint rgbaBuf;
     private int rgbaCap;
@@ -49,6 +51,8 @@ public class WindowHost : IWindowHost {
         this.dev.Close();
         if (this.readBuf != (nint)0) { NativeMemory.Free(this.readBuf); this.readBuf = (nint)0; }
         if (this.rgbaBuf != (nint)0) { NativeMemory.Free(this.rgbaBuf); this.rgbaBuf = (nint)0; this.rgbaCap = 0; }
+        this.lastMouseX = -1;
+        this.lastMouseY = -1;
         this.ready = false;
     }
 
@@ -150,6 +154,32 @@ public class WindowHost : IWindowHost {
 
     public void Wake() { }
 
+    private void PushCoalescedMove(int px, int py, int mods) {
+        this.lastMouseX = px;
+        this.lastMouseY = py;
+        NativeEvent mvEv = NativeEvent.Of(NativeEvent.KindMove, px, py, this.activeWindow);
+        mvEv.Modifiers = mods;
+        int cnt = this.drained.Count;
+        if (cnt > 0 && this.drained[cnt - 1].Kind == NativeEvent.KindMove && this.drained[cnt - 1].Hwnd == this.activeWindow) {
+            this.drained[cnt - 1] = mvEv;
+        } else {
+            this.drained.Add(mvEv);
+        }
+    }
+
+    private void PushCoalescedWheel(int kind, int dx, int dy, int mods) {
+        int cnt = this.drained.Count;
+        if (cnt > 0 && this.drained[cnt - 1].Kind == kind && this.drained[cnt - 1].Hwnd == this.activeWindow && this.drained[cnt - 1].Modifiers == mods) {
+            NativeEvent wEv = NativeEvent.Of(kind, this.drained[cnt - 1].X + dx, this.drained[cnt - 1].Y + dy, this.activeWindow);
+            wEv.Modifiers = mods;
+            this.drained[cnt - 1] = wEv;
+        } else {
+            NativeEvent wEv = NativeEvent.Of(kind, dx, dy, this.activeWindow);
+            wEv.Modifiers = mods;
+            this.drained.Add(wEv);
+        }
+    }
+
     private void ReadPendingRecords(bool emitEvents) {
         if (!this.dev.IsOpen() || this.readBuf == (nint)0) { return; }
         int n = this.dev.Read(this.readBuf, WasmDevice.MaxRecordBytes);
@@ -208,16 +238,27 @@ public class WindowHost : IWindowHost {
                     this.heightPx = y;
                     if (emitEvents) {
                         this.drained.Add(NativeEvent.Of(NativeEvent.KindResize, x, y, this.activeWindow));
+                        if (this.lastMouseX >= x || this.lastMouseY >= y) {
+                            this.PushCoalescedMove(-1, -1, 0);
+                        }
+                    } else if (this.lastMouseX >= x || this.lastMouseY >= y) {
+                        this.lastMouseX = -1;
+                        this.lastMouseY = -1;
                     }
                 }
                 continue;
             }
             if (!emitEvents) { continue; }
             if (kind == WasmDevice.EvMove) {
-                NativeEvent ev = NativeEvent.Of(NativeEvent.KindMove, x, y, this.activeWindow);
-                ev.Modifiers = mods;
-                this.drained.Add(ev);
+                if (x < 0 || y < 0 || x >= this.widthPx || y >= this.heightPx) {
+                    this.PushCoalescedMove(-1, -1, mods);
+                } else {
+                    this.PushCoalescedMove(x, y, mods);
+                }
             } else if (kind == WasmDevice.EvDown) {
+                if (x >= 0 && y >= 0 && x < this.widthPx && y < this.heightPx && (x != this.lastMouseX || y != this.lastMouseY)) {
+                    this.PushCoalescedMove(x, y, mods);
+                }
                 int evKind = button == 1 ? NativeEvent.KindRightDown : NativeEvent.KindDown;
                 NativeEvent ev = NativeEvent.Of(evKind, x, y, this.activeWindow);
                 ev.Modifiers = mods;
@@ -233,14 +274,28 @@ public class WindowHost : IWindowHost {
                 if (vk >= 112 && vk <= 123) { vk = NativeEvent.KeyF1 + (vk - 112); }
                 this.drained.Add(NativeEvent.KeyMod(vk, mods, this.activeWindow));
             } else if (kind == WasmDevice.EvWheel) {
-                int evKind = (mods & NativeEvent.ModShift) != 0 ? NativeEvent.KindHWheel : NativeEvent.KindWheel;
-                NativeEvent ev = NativeEvent.Of(evKind, x, y, this.activeWindow);
-                ev.KeyCode = code;
-                ev.Modifiers = mods;
-                this.drained.Add(ev);
+                if (x < 0 || y < 0 || x >= this.widthPx || y >= this.heightPx) {
+                    if (this.lastMouseX >= 0 || this.lastMouseY >= 0) {
+                        this.PushCoalescedMove(-1, -1, mods);
+                    }
+                } else {
+                    if (x != this.lastMouseX || y != this.lastMouseY) {
+                        this.PushCoalescedMove(x, y, mods);
+                    }
+                    if (code != 0) {
+                        bool horiz = button == 1 || (mods & NativeEvent.ModShift) != 0;
+                        if (horiz) {
+                            this.PushCoalescedWheel(NativeEvent.KindHWheel, code, 0, mods);
+                        } else {
+                            this.PushCoalescedWheel(NativeEvent.KindWheel, 0, code, mods);
+                        }
+                    }
+                }
             } else if (kind == WasmDevice.EvClose) {
                 this.drained.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, this.activeWindow));
-            } else if (kind == WasmDevice.RecFocus && code == 0) {
+            } else if (kind == WasmDevice.EvBlur || (kind == WasmDevice.RecFocus && code == 0)) {
+                this.lastMouseX = -1;
+                this.lastMouseY = -1;
                 this.drained.Add(NativeEvent.Of(NativeEvent.KindFocusLost, 0, 0, this.activeWindow));
             } else if (kind == WasmDevice.RecComposition) {
                 this.drained.Add(NativeEvent.ImePreeditOf(payload, this.activeWindow));

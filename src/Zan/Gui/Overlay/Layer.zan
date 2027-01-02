@@ -205,6 +205,14 @@ public static class Layer {
         return LayerManager.ReplaceContent(win, id, content, width, height, focusFirst);
     }
 
+    // 将焦点切到弹层/窗口内指定已注册节点
+    public static bool FocusNode(Window win, Node? node) {
+        if (win == null || win.Closed || node == null || node.SlotId < 0) { return false; }
+        if (win.ResolveSlot(node.SlotId) == null) { return false; }
+        TextEditor.ApplyFocusTransition(win, node.SlotId);
+        return win.FocusedSlot == node.SlotId;
+    }
+
     // 系统级皮肤选择抽屉（零硬编码：自动从当前窗口或主窗口 CSS 主题目录发现全部皮肤并实时预览切换）
     public static int SkinDrawer(Window win) {
         if (win == null) { return 0; }
@@ -400,9 +408,16 @@ public static class Layer {
             if (e.Kind == LayerKind.Popover) {
                 EmitPopover(win, e, overlayCtx, overlayHits, pkt, th, s, topInset, bodyH, baseSlot, rad, focusedSlot);
             } else if (e.Kind == LayerKind.ContextMenu) {
-                int menuW = PixelGrid.Scale(176, s);
-                int itemH = PixelGrid.Scale(30, s);
+                int itemFs = PixelGrid.Scale(13, s);
                 int pad = PixelGrid.Scale(6, s);
+                int menuW = PixelGrid.Scale(176, s);
+                int maxMenuW = ControlMetrics.PopupWidth(PixelGrid.Scale(340, s), pkt.WidthPx, s);
+                for (int k = 0; k < e.Items.Count; k = k + 1) {
+                    int tw = overlayCtx.MeasureText(e.Items[k], itemFs, false) + pad * 2 + PixelGrid.Scale(24, s);
+                    if (tw > menuW) { menuW = tw; }
+                }
+                if (maxMenuW > PixelGrid.Scale(96, s) && menuW > maxMenuW) { menuW = maxMenuW; }
+                int itemH = PixelGrid.Scale(30, s);
                 int menuH = e.Items.Count * itemH + pad * 2;
                 int mx = e.AnchorX;
                 int my = e.AnchorY;
@@ -414,10 +429,12 @@ public static class Layer {
                 FramePacket.AddHitTo(overlayHits, HitKind.ModalBackdrop, 0, topInset, pkt.WidthPx, bodyH, baseSlot, -1, false);
                 Layer.EmitPanel(overlayCtx, mx, my, menuW, menuH, rad, th, s, 6);
                 FramePacket.AddHitTo(overlayHits, HitKind.Blocker, mx, my, menuW, menuH, baseSlot, -1, false);
+                int textRoom = menuW - pad * 2 - PixelGrid.Scale(16, s);
                 for (int k = 0; k < e.Items.Count; k = k + 1) {
                     int iy = my + pad + k * itemH;
+                    string itemLbl = textRoom > itemFs ? TypographyWidget.Ellipsize(e.Items[k], textRoom, itemFs, false) : e.Items[k];
                     overlayCtx.FillInteractiveRoundRect(mx + pad, iy, menuW - pad * 2, itemH - 2, PixelGrid.Scale(6, s), 0, th.RowHover, baseSlot + 3, k);
-                    overlayCtx.DrawText(mx + pad + PixelGrid.Scale(10, s), iy, menuW - pad * 2 - PixelGrid.Scale(16, s), itemH - 2, e.Items[k], th.Text, PixelGrid.Scale(13, s), false, false);
+                    overlayCtx.DrawText(mx + pad + PixelGrid.Scale(10, s), iy, textRoom, itemH - 2, itemLbl, th.Text, itemFs, false, false);
                     FramePacket.AddHitTo(overlayHits, HitKind.SelectOption, mx + pad, iy, menuW - pad * 2, itemH - 2, baseSlot + 3, k, false);
                 }
             } else if (e.Kind == LayerKind.Loading) {
@@ -633,12 +650,21 @@ public static class Layer {
 
     private static void EmitPopover(Window win, LayerEntry e, PaintContext ctx, List<HitRegion> hits,
         FramePacket pkt, Theme th, int s, int topInset, int viewportH, int baseSlot, int rad, int focusedSlot) {
-        if (e.Content == null) { return; }
+        Node? content = e.Content;
+        if (content == null) { return; }
         int edge = PixelGrid.Scale(6, s);
         int w = ControlMetrics.PopupWidth(PixelGrid.Scale(e.Width > 0 ? e.Width : 348, s), pkt.WidthPx, s);
         int maxH = viewportH - edge * 2;
         if (maxH < PixelGrid.Scale(96, s)) { maxH = viewportH; }
+        int pad = PixelGrid.Scale(e.PaddingDp >= 0 ? e.PaddingDp : 12, s);
+        if (pad > w / 6) { pad = w / 6; }
+        int innerW = w - pad * 2;
         int desiredH = PixelGrid.Scale(e.Height > 0 ? e.Height : 384, s);
+        if (innerW > 0 && content.Kind != NodeKind.Scroll) {
+            content.LayoutTheme = th;
+            int naturalH = content.MeasureHeight(innerW, s) + pad * 2;
+            if (naturalH > desiredH) { desiredH = naturalH; }
+        }
         int h = desiredH < maxH ? desiredH : maxH;
         if (w <= 0 || h <= 0) { return; }
 
@@ -664,13 +690,11 @@ public static class Layer {
         Layer.EmitPanel(ctx, px, py, w, h, rad, th, s, 8);
         FramePacket.AddHitTo(hits, HitKind.Blocker, px, py, w, h, baseSlot, e.Id, false);
 
-        int pad = PixelGrid.Scale(e.PaddingDp >= 0 ? e.PaddingDp : 12, s);
-        if (pad > w / 6) { pad = w / 6; }
         if (pad > h / 6) { pad = h / 6; }
-        int innerW = w - pad * 2;
+        innerW = w - pad * 2;
         int innerH = h - pad * 2;
         if (innerW > 0 && innerH > 0) {
-            EmitContent(win, e.Content!, px + pad, py + pad, innerW, innerH, ctx, hits, pkt, th, s, focusedSlot);
+            EmitContent(win, content, px + pad, py + pad, innerW, innerH, ctx, hits, pkt, th, s, focusedSlot);
         }
     }
 }

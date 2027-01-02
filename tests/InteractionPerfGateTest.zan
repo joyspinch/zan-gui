@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Native;
+using Zan.Gui.Overlay;
 using Zan.Gui.Render;
 using Zan.Gui.Runtime;
 
@@ -55,6 +56,17 @@ internal class GateNativeEmbed : NativeEmbed {
 
     public override void OnDetach() {
         this.DetachCount = this.DetachCount + 1;
+    }
+}
+
+internal class PreMountProbeWindow : Window {
+    public int ErrorCount;
+    protected override void SyncGeneratedState() {
+        Node? first = this.Slots[0];
+        if (first != null) { first.Text = "ok"; }
+    }
+    protected override void OnError(Exception ex) {
+        this.ErrorCount = this.ErrorCount + 1;
     }
 }
 
@@ -1073,6 +1085,171 @@ internal static class InteractionPerfGateTest {
         return true;
     }
 
+    private static bool CheckPreMountImeAndEditingGate() {
+        // 1) 视图挂载前调用 SetTheme / SetZoom / SetAnimatedBackdrop 不得触发 Slots[0] 越界异常
+        PreMountProbeWindow pm = new PreMountProbeWindow();
+        pm.SetTheme("obsidian");
+        pm.SetZoom(125);
+        pm.SetAnimatedBackdrop(false);
+        if (pm.ErrorCount != 0) {
+            Console.WriteLine("FAIL: Pre-mount SetTheme/SetZoom triggered SyncGeneratedState error: " + pm.ErrorCount.ToString());
+            pm.Close();
+            return false;
+        }
+        Node dynCol = new Node(NodeKind.Column);
+        Node dynBtn = new Node(NodeKind.Button);
+        dynBtn.Text = "DynAction";
+        dynCol.Add(dynBtn);
+        pm.Slots = new Node?[1];
+        pm.Slots[0] = dynBtn;
+        pm.SetRoot(dynCol);
+        Node? built = pm.BuildHeadlessRoot();
+        if (built == null || dynCol.SlotId < Window.DynamicSlotBase || pm.ErrorCount != 0) {
+            Console.WriteLine("FAIL: BuildHeadlessRoot dynamic slot registration failed: slot=" + dynCol.SlotId.ToString());
+            pm.Close();
+            return false;
+        }
+        pm.Close();
+
+        // 2) macOS 标题栏红绿灯区间悬停 DrawPath (SlotId=SysSlotMinimize..SysSlotClose) 在静态皮肤下必须纳入脏区
+        Theme? porc = BuiltinThemes.Resolve("porcelain");
+        Theme th = porc != null ? porc : new Theme();
+        Window dummyWin = new Window();
+        dummyWin.Closed = true;
+        FramePacket tbPkt = new FramePacket(800, 600, 200, th);
+        tbPkt.AnimatedBackdrop = false;
+        PaintContext tbCtx = new PaintContext(tbPkt.Cmds);
+        tbCtx.DrawPath(28, 30, 16, 16, "x", th.OverlayBackdropStrong, false, 0);
+        DrawCmd gClose = tbPkt.Cmds[0];
+        gClose.Hoverable = true;
+        gClose.SlotId = Window.SysSlotMinimize;
+        gClose.ItemIndex = Window.SysSlotClose;
+        tbPkt.Cmds[0] = gClose;
+        RenderWindowSlot tbSlot = new RenderWindowSlot(77, dummyWin, (nint)77, 800, 600, true);
+        tbSlot.PrevFrame = tbPkt;
+        tbSlot.PrevHoverSlot = -1;
+        tbSlot.HoverSlot = Window.SysSlotClose;
+        int dx0; int dy0; int dx1; int dy1;
+        int closeHoverMode = DirtyTracker.Compute(tbSlot, tbPkt, 2000L, out dx0, out dy0, out dx1, out dy1);
+        tbSlot.Surface.Dispose();
+        if (closeHoverMode != 1) {
+            Console.WriteLine("FAIL: Range-hover DrawPath (SysSlotClose) missed by DirtyTracker: mode=" + closeHoverMode.ToString());
+            return false;
+        }
+
+        // 3) 文本框 Cmd/Ctrl 行首尾/跳词删除、ClearBtn 撤销栈恢复、筛选框粘贴与右键菜单动态宽度
+        Window ew = new Window();
+        Node root = new Node(NodeKind.Column);
+        Node inp = new Node(NodeKind.Input);
+        inp.Clearable = true;
+        inp.Text = "Alpha Beta";
+        Node ta = new Node(NodeKind.Textarea);
+        ta.Text = "LineOne\nLineTwo End";
+        Node sel = new Node(NodeKind.Select);
+        sel.Filterable = true;
+        sel.Expanded = true;
+        sel.Items.Add("外部视觉岗");
+        sel.Items.Add("财务核销岗");
+        Node cp = new Node(NodeKind.CommandPalette);
+        cp.Expanded = true;
+        cp.Items.Add("配置大模型|Cmd+M");
+        root.Add(inp);
+        root.Add(ta);
+        root.Add(sel);
+        root.Add(cp);
+        ew.SetRoot(root);
+        ew.BuildHeadlessRoot();
+
+        ew.HandleFocusSlot(inp.SlotId);
+        ew.HandleImePreedit("nihao");
+        if (inp.ImePreedit != "nihao") {
+            Console.WriteLine("FAIL: Input ImePreedit not recorded");
+            ew.Close();
+            return false;
+        }
+        ew.HandleClearSlot(inp.SlotId);
+        if (inp.Text != "" || inp.ImePreedit != "") {
+            Console.WriteLine("FAIL: HandleClearSlot did not clear text/preedit");
+            ew.Close();
+            return false;
+        }
+        ew.HandleKeyDown(90, NativeEvent.ModCmdCtrl);
+        if (inp.Text != "Alpha Beta") {
+            Console.WriteLine("FAIL: Cmd/Ctrl+Z after ClearSlot did not restore 'Alpha Beta', got '" + inp.Text + "'");
+            ew.Close();
+            return false;
+        }
+        inp.CaretPos = inp.Text.Length;
+        ew.HandleKeyDown(NativeEvent.KeyLeft, PlatformHost.IsMacOS() ? NativeEvent.ModAlt : NativeEvent.ModCmdCtrl);
+        if (inp.CaretPos != 6) {
+            Console.WriteLine("FAIL: Word-left jump expected caret=6, got " + inp.CaretPos.ToString());
+            ew.Close();
+            return false;
+        }
+        if (PlatformHost.IsMacOS()) {
+            ew.HandleKeyDown(NativeEvent.KeyLeft, NativeEvent.ModCmdCtrl);
+            if (inp.CaretPos != 0) {
+                Console.WriteLine("FAIL: macOS Cmd+Left expected caret=0, got " + inp.CaretPos.ToString());
+                ew.Close();
+                return false;
+            }
+            ew.HandleFocusSlot(ta.SlotId);
+            ta.CaretPos = ta.Text.Length;
+            ew.HandleKeyDown(NativeEvent.KeyLeft, NativeEvent.ModCmdCtrl);
+            if (ta.CaretPos != 8) {
+                Console.WriteLine("FAIL: macOS Textarea Cmd+Left expected line start 8, got " + ta.CaretPos.ToString());
+                ew.Close();
+                return false;
+            }
+            ta.CaretPos = ta.Text.Length;
+            ew.HandleKeyDown(NativeEvent.KeyBackspace, NativeEvent.ModCmdCtrl);
+            if (ta.Text != "LineOne\n") {
+                Console.WriteLine("FAIL: macOS Textarea Cmd+Backspace expected 'LineOne\\n', got '" + ta.Text + "'");
+                ew.Close();
+                return false;
+            }
+        }
+
+        PlatformHost.SetClipboardText("核销");
+        ew.HandleFocusSlot(sel.SlotId);
+        sel.Expanded = true;
+        ew.HandleKeyDown(86, NativeEvent.ModCmdCtrl);
+        if (sel.FilterText != "核销") {
+            Console.WriteLine("FAIL: Filterable Select Cmd/Ctrl+V failed: '" + sel.FilterText + "'");
+            ew.Close();
+            return false;
+        }
+        ew.HandleKeyDown(NativeEvent.KeyBackspace, NativeEvent.ModCmdCtrl);
+        if (sel.FilterText != "") {
+            Console.WriteLine("FAIL: Filterable Select Cmd/Ctrl+Backspace failed");
+            ew.Close();
+            return false;
+        }
+        PlatformHost.SetClipboardText("大模型");
+        ew.HandleFocusSlot(cp.SlotId);
+        cp.Expanded = true;
+        ew.HandleKeyDown(86, NativeEvent.ModCmdCtrl);
+        if (cp.FilterText != "大模型") {
+            Console.WriteLine("FAIL: CommandPalette Cmd/Ctrl+V failed: '" + cp.FilterText + "'");
+            ew.Close();
+            return false;
+        }
+
+        List<string> longMenu = new List<string>();
+        longMenu.Add("配置 Zan.Ai 多轮对话与四岗位工具调用大模型端点");
+        Layer.ContextMenu(ew, 20, 40, longMenu, null);
+        FramePacket ctxPkt = new FramePacket(800, 600, 100, th);
+        PaintContext overlayCtx = new PaintContext(ctxPkt.Cmds);
+        Layer.EmitAll(ew, ew.ActiveLayers, overlayCtx, ctxPkt.Hits, ctxPkt, th, 100, -1);
+        int ctxW = InteractionPerfGateTest.MaxPopupPanelWidth(ctxPkt);
+        ew.Close();
+        if (ctxW <= 176) {
+            Console.WriteLine("FAIL: Layer.ContextMenu did not widen for long label: w=" + ctxW.ToString());
+            return false;
+        }
+        return true;
+    }
+
     public static bool Run() {
         if (!InteractionPerfGateTest.CheckTickIntervalGate()) { return false; }
         if (!InteractionPerfGateTest.CheckDirtyTrackerGate()) { return false; }
@@ -1084,7 +1261,8 @@ internal static class InteractionPerfGateTest {
         if (!InteractionPerfGateTest.CheckLargeListCacheAndColdMenuGate()) { return false; }
         if (!InteractionPerfGateTest.CheckPunctuationColdMenuGate()) { return false; }
         if (!InteractionPerfGateTest.CheckMenuScrollWidthStabilityGate(true)) { return false; }
-        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync, hotspot optimization parity, >4096 exact cache invalidation, cold 1000-item & punctuation menu parity, open-session menu scroll width stability)");
+        if (!InteractionPerfGateTest.CheckPreMountImeAndEditingGate()) { return false; }
+        Console.WriteLine("PASS: InteractionPerfGate (250ms tick sleep, partial dirty rect, PaintOverlay Z-order, Surface dirty contract, NativeEmbed KeepAlive, pointer bounds & scroll hover sync, hotspot optimization parity, >4096 exact cache invalidation, cold 1000-item & punctuation menu parity, open-session menu scroll width stability, pre-mount/IME/editing/context-menu gates)");
         return true;
     }
 }

@@ -131,11 +131,19 @@ public partial class Window {
         if (this.RootNode == null) {
             this.BuildGeneratedView();
         }
-        this.SyncGeneratedState();
+        if (this.RootNode != null) {
+            try { this.SyncGeneratedState(); }
+            catch (Exception ex) { this.OnError(ex); }
+        }
         Node? root = this.RootNode;
         if (root != null) {
-            Action<Node> release = (child) => { this.UnregisterDynamicSubtree(child); };
-            CompositeExpander.ExpandTree(root, this.Locale, release);
+            CompositeExpander.ExpandTreeWithSlots(root, this.Locale, this.DynamicSlots, Window.DynamicSlotBase, (int sid) => { this.ReleaseDynamicSlotId(sid); });
+            this.RegisterDynamicSlots(root);
+            Node? tb = this.TitleBarNode;
+            if (tb != null) {
+                CompositeExpander.ExpandTreeWithSlots(tb, this.Locale, this.DynamicSlots, Window.DynamicSlotBase, (int sid) => { this.ReleaseDynamicSlotId(sid); });
+                this.RegisterDynamicSlots(tb);
+            }
             root.LayoutTheme = this.Theme;
             root.LayoutFold = this.CurrentFoldState();
         }
@@ -145,20 +153,7 @@ public partial class Window {
     private void RegisterDynamicSlots(Node node, int contextParent = -1) {
         // 只保存最近的监听者槽位，避免父子节点强引用环。每次同步都重建，允许换父节点。
         node.ContextParentSlot = contextParent;
-        bool interactive = node.OnContextMenu != null || node.OnHoverChanged != null || node.OnClick != null || node.OnToggle != null || node.OnChange != null || node.OnSelect != null || node.OnSubmit != null
-            || node.Kind == NodeKind.Button || node.Kind == NodeKind.PrimaryButton || node.Kind == NodeKind.Checkbox || node.Kind == NodeKind.Switch || node.Kind == NodeKind.Link
-            || node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.Select
-            || node.Kind == NodeKind.Tabs || node.Kind == NodeKind.Segmented || node.Kind == NodeKind.Slider || node.Kind == NodeKind.Stepper
-            || node.Kind == NodeKind.ColorPicker || node.Kind == NodeKind.DatePicker || node.Kind == NodeKind.TimePicker || node.Kind == NodeKind.Popover
-            || node.Kind == NodeKind.Cascader || node.Kind == NodeKind.ButtonGroup || node.Kind == NodeKind.MenuBar || node.Kind == NodeKind.Dropdown
-            || node.Kind == NodeKind.AutoComplete || node.Kind == NodeKind.DateRangePicker || node.Kind == NodeKind.TreeSelect || node.Kind == NodeKind.TagInput || node.Kind == NodeKind.CommandPalette
-            || node.Kind == NodeKind.Scroll || node.Kind == NodeKind.List || node.Kind == NodeKind.Table || node.Kind == NodeKind.Tree || node.Kind == NodeKind.Timeline
-            || node.Kind == NodeKind.Column || node.Kind == NodeKind.Card || node.Kind == NodeKind.Wrap || node.Kind == NodeKind.Grid || node.Kind == NodeKind.Drawer
-            || node.Kind == NodeKind.Modal || node.Kind == NodeKind.ContextMenu || node.Kind == NodeKind.Collapse || node.Kind == NodeKind.Ribbon
-            || node.Kind == NodeKind.Transfer || node.Kind == NodeKind.Calendar || node.Kind == NodeKind.Rating || node.Kind == NodeKind.Pagination
-            || node.Kind == NodeKind.RadioGroup || node.Kind == NodeKind.CheckboxGroup || node.Kind == NodeKind.Breadcrumb || node.Kind == NodeKind.Steps
-            || node.Kind == NodeKind.Carousel || node.Kind == NodeKind.InputOtp || node.Kind == NodeKind.FloatButton || node.Kind == NodeKind.Custom || node.Kind == NodeKind.Split
-            || (node.Kind == NodeKind.Tag && node.Closable);
+        bool interactive = CompositeExpander.NeedsDynamicSlot(node);
         if (node.SlotId >= 0 && node.SlotId < Layer.SlotBase && this.ResolveSlot(node.SlotId) != node) {
             node.SlotId = -1;
         }
@@ -184,6 +179,19 @@ public partial class Window {
         for (int i = 0; i < ch.Count; i = i + 1) {
             if (node.Kind == NodeKind.Pagination) { ch[i].PageOwnerSlot = node.SlotId; }
             this.RegisterDynamicSlots(ch[i], contextParent);
+        }
+    }
+
+    internal void ReleaseDynamicSlotId(int slotId) {
+        if (slotId >= Window.DynamicSlotBase) {
+            int idx = slotId - Window.DynamicSlotBase;
+            if (idx >= 0 && idx < this.DynamicSlots.Count) {
+                if (this.FocusedSlot == slotId) { TextEditor.ApplyFocusTransition(this, -1); }
+                this.DynamicSlots[idx] = null;
+            }
+        }
+        while (this.DynamicSlots.Count > 0 && this.DynamicSlots[this.DynamicSlots.Count - 1] == null) {
+            this.DynamicSlots.RemoveAt(this.DynamicSlots.Count - 1);
         }
     }
 
@@ -623,23 +631,22 @@ public partial class Window {
     }
 
     internal void SyncAndPublish() {
-        if (this.Closed) { return; }
+        if (this.Closed || this.RootNode == null) { return; }
         try { this.SyncGeneratedState(); }
         catch (Exception ex) { this.OnError(ex); }
         Node? root = this.RootNode;
         if (root == null) { return; }
-        Action<Node> release = (child) => { this.UnregisterDynamicSubtree(child); };
-        CompositeExpander.ExpandTree(root, this.Locale, release);
+        CompositeExpander.ExpandTreeWithSlots(root, this.Locale, this.DynamicSlots, Window.DynamicSlotBase, (int sid) => { this.ReleaseDynamicSlotId(sid); });
         this.RegisterDynamicSlots(root);
         Node? tb = this.TitleBarNode;
         if (tb != null) {
-            CompositeExpander.ExpandTree(tb, this.Locale, release);
+            CompositeExpander.ExpandTreeWithSlots(tb, this.Locale, this.DynamicSlots, Window.DynamicSlotBase, (int sid) => { this.ReleaseDynamicSlotId(sid); });
             this.RegisterDynamicSlots(tb);
         }
         for (int li = 0; li < this.ActiveLayers.Count; li = li + 1) {
             Node? lc = this.ActiveLayers[li].Content;
             if (lc != null) {
-                CompositeExpander.ExpandTree(lc, this.Locale, release);
+                CompositeExpander.ExpandTreeWithSlots(lc, this.Locale, this.DynamicSlots, Window.DynamicSlotBase, (int sid) => { this.ReleaseDynamicSlotId(sid); });
                 this.RegisterDynamicSlots(lc);
             }
         }

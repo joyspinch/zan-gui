@@ -881,6 +881,7 @@ public class WindowHost : IWindowHost {
             this.EmitMouseLeaveAllExcept(win);
             rec.PointerInside = true;
             rec.MouseCaptured = true;
+            this.CancelImeComposition(win);
             // 点击落在 Zan 自绘区域（非嵌入原生子视图）时，将 ZanImeView 设为 firstResponder 并激活 NSTextInputContext 中文输入法
             nint hitView = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, rec.ContentView, this.Sel("hitTest:"), lx, ly);
             if (hitView == (nint)0 || hitView == rec.ContentView || hitView == this.imeView) {
@@ -920,6 +921,7 @@ public class WindowHost : IWindowHost {
                 this.EmitMouseLeave(rec);
                 return;
             }
+            this.CancelImeComposition(win);
             this.EmitMouseLeaveAllExcept(win);
             rec.PointerInside = true;
             this.PushCoalescedMove(win, px, py, mods);
@@ -974,6 +976,63 @@ public class WindowHost : IWindowHost {
         this.EmitMouseLeaveAllExcept((nint)0);
     }
 
+    internal void CancelImeComposition(nint hwnd) {
+        if (this.imeMarkedText != "") {
+            nint win = hwnd != (nint)0 ? hwnd : this.imeActiveWin;
+            if (this.imeContext != (nint)0) { this.Send0(this.imeContext, "discardMarkedText"); }
+            this.imeMarkedText = "";
+            this.imeMarkedUtf16Len = 0L;
+            if (win != (nint)0) {
+                this.events.Add(NativeEvent.ImePreeditOf("", win));
+            }
+        }
+    }
+
+    private static int MapMacKeyCodeToAscii(int vk) {
+        if (vk == 0) { return 65; }   // A
+        if (vk == 11) { return 66; }  // B
+        if (vk == 8) { return 67; }   // C
+        if (vk == 2) { return 68; }   // D
+        if (vk == 14) { return 69; }  // E
+        if (vk == 3) { return 70; }   // F
+        if (vk == 5) { return 71; }   // G
+        if (vk == 4) { return 72; }   // H
+        if (vk == 34) { return 73; }  // I
+        if (vk == 38) { return 74; }  // J
+        if (vk == 40) { return 75; }  // K
+        if (vk == 37) { return 76; }  // L
+        if (vk == 46) { return 77; }  // M
+        if (vk == 45) { return 78; }  // N
+        if (vk == 31) { return 79; }  // O
+        if (vk == 35) { return 80; }  // P
+        if (vk == 12) { return 81; }  // Q
+        if (vk == 15) { return 82; }  // R
+        if (vk == 1) { return 83; }   // S
+        if (vk == 17) { return 84; }  // T
+        if (vk == 32) { return 85; }  // U
+        if (vk == 9) { return 86; }   // V
+        if (vk == 13) { return 87; }  // W
+        if (vk == 7) { return 88; }   // X
+        if (vk == 16) { return 89; }  // Y
+        if (vk == 6) { return 90; }   // Z
+        if (vk == 29 || vk == 82) { return 48; } // 0
+        if (vk == 18 || vk == 83) { return 49; } // 1
+        if (vk == 19 || vk == 84) { return 50; } // 2
+        if (vk == 20 || vk == 85) { return 51; } // 3
+        if (vk == 21 || vk == 86) { return 52; } // 4
+        if (vk == 23 || vk == 87) { return 53; } // 5
+        if (vk == 22 || vk == 88) { return 54; } // 6
+        if (vk == 26 || vk == 89) { return 55; } // 7
+        if (vk == 28 || vk == 91) { return 56; } // 8
+        if (vk == 25 || vk == 92) { return 57; } // 9
+        if (vk == 24 || vk == 69) { return 61; } // = / +
+        if (vk == 27 || vk == 78) { return 45; } // -
+        if (vk == 43) { return 44; }  // ,
+        if (vk == 47) { return 46; }  // .
+        if (vk == 44) { return 47; }  // /
+        return 0;
+    }
+
     private bool HandleMacKeyEvent(nint ev, nint win, WinRecord rec, nint selChars, nint selUtf8) {
         // 若当前键盘焦点在嵌入的原生子视图（如 WKWebView / NSTextField）上，则原样交给 AppKit，绝不劫持
         nint fr = this.Send0(win, "firstResponder");
@@ -982,11 +1041,13 @@ public class WindowHost : IWindowHost {
         }
         // NSEventTypeKeyDown: 优先走 NSTextInputContext 原生 IME 组合/上屏，未消费则回退直接字符与控制键路由
         long modFlags = NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("modifierFlags"));
+        int vk = (int)(NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, ev, this.Sel("keyCode")) & 0xFFFFL);
         int mods = 0;
         if (((modFlags & 0x100000L) != 0L) || ((modFlags & 0x40000L) != 0L)) { mods = mods | NativeEvent.ModCmdCtrl; }
         if ((modFlags & 0x20000L) != 0L) { mods = mods | NativeEvent.ModShift; }
         if ((modFlags & 0x80000L) != 0L) { mods = mods | NativeEvent.ModAlt; }
         bool hasCmdCtrl = (mods & NativeEvent.ModCmdCtrl) != 0;
+        bool hasAlt = (mods & NativeEvent.ModAlt) != 0;
         nint nsChars = NativeMemory.InvokeWithCC<nint>("c", this.fnMsgSend, ev, selChars);
         string s = "";
         if (nsChars != (nint)0) {
@@ -998,50 +1059,76 @@ public class WindowHost : IWindowHost {
         }
         int ch0 = s.Length > 0 ? NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, nsChars, this.Sel("characterAtIndex:"), 0L) & 0xFFFF : 0;
         bool functionKey = ch0 >= NativeEvent.KeyF1 && ch0 <= NativeEvent.KeyF12;
-        bool isControlKey = functionKey || ch0 == 127 || ch0 == 8 || ch0 == 9 || ch0 == 25 || ch0 == 13 || ch0 == 10 || ch0 == 27
-            || ch0 == 0xF700 || ch0 == 0xF701 || ch0 == 0xF702 || ch0 == 0xF703
-            || ch0 == 0xF728 || ch0 == 0xF729 || ch0 == 0xF72B || ch0 == 0xF72C || ch0 == 0xF72D;
+        bool physBack = vk == 51;
+        bool physDel = vk == 117 || ch0 == 0xF728;
+        bool physTab = vk == 48;
+        bool physEnter = vk == 36 || vk == 76;
+        bool physEsc = vk == 53;
+        bool physUp = vk == 126 || ch0 == 0xF700;
+        bool physDown = vk == 125 || ch0 == 0xF701;
+        bool physLeft = vk == 123 || ch0 == 0xF702;
+        bool physRight = vk == 124 || ch0 == 0xF703;
+        bool physHome = vk == 115 || ch0 == 0xF729;
+        bool physEnd = vk == 119 || ch0 == 0xF72B;
+        bool physPgUp = vk == 116 || ch0 == 0xF72C;
+        bool physPgDn = vk == 121 || ch0 == 0xF72D;
+        bool isControlKey = functionKey || physBack || physDel || physTab || physEnter || physEsc
+            || physUp || physDown || physLeft || physRight || physHome || physEnd || physPgUp || physPgDn;
+        if (hasCmdCtrl && this.imeMarkedText != "") {
+            this.CancelImeComposition(win);
+        }
         bool imeConsumed = false;
-        if (!hasCmdCtrl && this.imeContext != (nint)0 && (!isControlKey || this.imeMarkedText != "")) {
+        if (!hasCmdCtrl && !hasAlt && this.imeContext != (nint)0 && (!isControlKey || this.imeMarkedText != "")) {
             this.ActivateImeForWindow(win, rec);
             this.imeHandledKey = false;
             this.imeDidCommand = false;
             int handled = NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, this.imeContext, this.Sel("handleEvent:"), ev) & 255;
             imeConsumed = this.imeHandledKey || (handled != 0 && !this.imeDidCommand);
         }
-        if (!imeConsumed && s.Length > 0) {
+        if (!imeConsumed) {
+            if (this.imeMarkedText != "" && (physEsc || physTab)) {
+                this.CancelImeComposition(win);
+            }
             if (functionKey) {
                 this.events.Add(NativeEvent.KeyMod(ch0, mods, win));
-            } else if (ch0 == 127 || ch0 == 8) {
+            } else if (physBack) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyBackspace, mods, win));
-            } else if (ch0 == 9) {
-                this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyTab, mods, win));
-            } else if (ch0 == 25) {
-                this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyTab, mods | NativeEvent.ModShift, win));
-            } else if (ch0 == 13 || ch0 == 10) {
+            } else if (physTab) {
+                this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyTab, ch0 == 25 ? (mods | NativeEvent.ModShift) : mods, win));
+            } else if (physEnter) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEnter, mods, win));
-            } else if (ch0 == 27) {
+            } else if (physEsc) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEsc, mods, win));
-            } else if (ch0 == 0xF700) {
+            } else if (physUp) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyUp, mods, win));
-            } else if (ch0 == 0xF701) {
+            } else if (physDown) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyDown, mods, win));
-            } else if (ch0 == 0xF702) {
+            } else if (physLeft) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyLeft, mods, win));
-            } else if (ch0 == 0xF703) {
+            } else if (physRight) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyRight, mods, win));
-            } else if (ch0 == 0xF728) {
+            } else if (physDel) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyDelete, mods, win));
-            } else if (ch0 == 0xF729) {
+            } else if (physHome) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyHome, mods, win));
-            } else if (ch0 == 0xF72B) {
+            } else if (physEnd) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyEnd, mods, win));
-            } else if (ch0 == 0xF72C) {
+            } else if (physPgUp) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyPageUp, mods, win));
-            } else if (ch0 == 0xF72D) {
+            } else if (physPgDn) {
                 this.events.Add(NativeEvent.KeyMod(NativeEvent.KeyPageDown, mods, win));
             } else if (hasCmdCtrl) {
-                int upper = ch0 >= 97 && ch0 <= 122 ? (ch0 - 32) : ch0;
+                int rawKey = ch0;
+                nint noModChars = this.Send0(ev, "charactersIgnoringModifiers");
+                if (noModChars != (nint)0 && NativeMemory.InvokeWithCC<long>("c", this.fnMsgSend, noModChars, this.Sel("length")) > 0L) {
+                    rawKey = NativeMemory.InvokeWithCC<int>("c", this.fnMsgSend, noModChars, this.Sel("characterAtIndex:"), 0L) & 0xFFFF;
+                }
+                if (rawKey >= 1 && rawKey <= 26) { rawKey = rawKey + 64; }
+                int upper = rawKey >= 97 && rawKey <= 122 ? (rawKey - 32) : rawKey;
+                if (upper < 32 || upper > 126) {
+                    int mappedVk = WindowHost.MapMacKeyCodeToAscii(vk);
+                    if (mappedVk != 0) { upper = mappedVk; }
+                }
                 bool isCmdOnly = (modFlags & 0x100000L) != 0L && (mods & (NativeEvent.ModShift | NativeEvent.ModAlt)) == 0;
                 if (isCmdOnly && upper == 72) {
                     this.Send1(this.nsApp, "hide:", (nint)0);
@@ -1051,10 +1138,10 @@ public class WindowHost : IWindowHost {
                     for (int wi = 0; wi < this.windows.Count; wi = wi + 1) {
                         this.events.Add(NativeEvent.Of(NativeEvent.KindClose, 0, 0, this.windows[wi].NsWindow));
                     }
-                } else {
+                } else if (upper > 0) {
                     this.events.Add(NativeEvent.KeyMod(upper, mods, win));
                 }
-            } else if (ch0 >= 32 && ch0 < 0xF700) {
+            } else if (s.Length > 0 && ch0 >= 32 && ch0 < 0xF700) {
                 this.events.Add(NativeEvent.TextOf(s, win));
             }
         }

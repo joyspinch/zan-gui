@@ -20,13 +20,18 @@ internal static class TextEditor {
 
     internal static void ApplyFocusTransition(Window w, int nextSlot) {
         if (w.FocusedSlot == nextSlot) { return; }
+        bool hadPreedit = false;
         if (w.FocusedSlot >= Layer.SlotBase) {
             int prevId = (w.FocusedSlot - Layer.SlotBase) / 4;
             LayerEntry? prevLayer = w.FindLayerById(prevId);
-            if (prevLayer != null) { prevLayer.ImePreedit = ""; }
+            if (prevLayer != null) {
+                if (prevLayer.ImePreedit != "") { hadPreedit = true; }
+                prevLayer.ImePreedit = "";
+            }
         }
         Node? prev = w.ResolveSlot(w.FocusedSlot);
         if (prev != null) {
+            if (prev.ImePreedit != "") { hadPreedit = true; }
             prev.ClearSelection();
             prev.ImePreedit = "";
             if (prev.Expanded && InteractionRouter.IsCollapsiblePopup(prev.Kind)) {
@@ -48,6 +53,7 @@ internal static class TextEditor {
                 }
             }
         }
+        if (hadPreedit) { WindowRuntime.RequestCancelIme(w.WindowId); }
         w.FocusedSlot = nextSlot;
         Node? next = w.ResolveSlot(nextSlot);
         if (next != null && next.Kind == NodeKind.Custom) {
@@ -80,12 +86,26 @@ internal static class TextEditor {
 
     public static void HandleFocusSlot(Window w, int slotId) {
         if (w.Closed) { return; }
-        InteractionRouter.CollapseAllSelects(w, slotId);
+        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        if (modal != null && slotId >= 0 && !LayerManager.LayerOwnsFocus(modal, slotId)) {
+            return;
+        }
+        if (modal == null && w.PanelSlot >= 0 && slotId >= 0 && !LayerManager.SubtreeContainsSlot(w.ResolveSlot(w.PanelSlot), slotId)) {
+            return;
+        }
+        bool collapsed = InteractionRouter.CollapseAllSelects(w, slotId);
         // 指针和 Tab 可能连续命中同一槽位，焦点未切换时也要更新焦点环。
         Node? pointerTarget = w.ResolveSlot(slotId);
-        if (pointerTarget != null) { pointerTarget.PointerFocused = true; }
+        bool ptrChanged = false;
+        if (pointerTarget != null && !pointerTarget.PointerFocused) {
+            pointerTarget.PointerFocused = true;
+            ptrChanged = true;
+        }
+        int prevFocus = w.FocusedSlot;
         TextEditor.ApplyFocusTransition(w, slotId);
-        if (!w.Closed) { w.SyncAndPublish(); }
+        if (!w.Closed && (w.FocusedSlot != prevFocus || collapsed || ptrChanged)) {
+            w.SyncAndPublish();
+        }
     }
 
     internal static int InputLeftOffset(Node node, int s) {
@@ -98,6 +118,8 @@ internal static class TextEditor {
 
     public static void HandleInputClick(Window w, int slotId, int mouseX, int mouseY) {
         if (w.Closed) { return; }
+        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        if (modal != null && !LayerManager.LayerOwnsFocus(modal, slotId)) { return; }
         InteractionRouter.CollapseAllSelects(w, slotId);
         Node? target = w.ResolveSlot(slotId);
         if (target != null) { target.PointerFocused = true; }
@@ -105,7 +127,10 @@ internal static class TextEditor {
         if (w.Closed) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node != null && !node.Disabled) {
-            node.ImePreedit = "";
+            if (node.ImePreedit != "") {
+                node.ImePreedit = "";
+                WindowRuntime.RequestCancelIme(w.WindowId);
+            }
             int s = w.EffectiveScale();
             if (node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.AutoComplete) {
                 int leftOff = TextEditor.InputLeftOffset(node, s);
@@ -129,12 +154,17 @@ internal static class TextEditor {
 
     public static void HandleInputMultiClick(Window w, int slotId, int mouseX, int clickCount, int mouseY = -1) {
         if (w.Closed) { return; }
+        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        if (modal != null && !LayerManager.LayerOwnsFocus(modal, slotId)) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled) { return; }
         if (node.Kind != NodeKind.Input && node.Kind != NodeKind.Password && node.Kind != NodeKind.Textarea) { return; }
         InteractionRouter.CollapseAllSelects(w, slotId);
         node.PointerFocused = true;
-        node.ImePreedit = "";
+        if (node.ImePreedit != "") {
+            node.ImePreedit = "";
+            WindowRuntime.RequestCancelIme(w.WindowId);
+        }
         TextEditor.ApplyFocusTransition(w, slotId);
         if (w.Closed) { return; }
         string src = node.Text != null ? node.Text : "";
@@ -906,7 +936,7 @@ internal static class TextEditor {
         }
         if (TextEditor.TryHandleSpecialInputKey(w, node, keyCode, cmdCtrl)) { return; }
         bool isText = node.Kind == NodeKind.Input || node.Kind == NodeKind.Password || node.Kind == NodeKind.Textarea || node.Kind == NodeKind.AutoComplete || node.Kind == NodeKind.TagInput;
-        HandleTextEditingKey(w, keyCode, cmdCtrl, shift, node, isText);
+        HandleTextEditingKey(w, keyCode, cmdCtrl, shift, alt, node, isText);
     }
 
     private static void HandlePromptLayerKey(Window w, int keyCode, bool cmdCtrl) {
@@ -949,9 +979,18 @@ internal static class TextEditor {
                 w.SyncAndPublish();
                 return true;
             }
+            if (cmdCtrl && keyCode == 86) {
+                string clip = TextEditor.StripLineBreaks(PlatformHost.GetClipboardText(), true);
+                if (clip != "") {
+                    node.FilterText = node.FilterText + clip;
+                    node.ImePreedit = "";
+                    node.SelectedIndex = 0;
+                    w.SyncAndPublish();
+                }
+                return true;
+            }
             if (keyCode == NativeEvent.KeyBackspace && node.FilterText.Length > 0) {
-                int cut = TextEditor.PrevCharIndex(node.FilterText, node.FilterText.Length);
-                node.FilterText = node.FilterText.Substring(0, cut);
+                node.FilterText = cmdCtrl ? "" : node.FilterText.Substring(0, TextEditor.PrevCharIndex(node.FilterText, node.FilterText.Length));
                 node.ImePreedit = "";
                 node.SelectedIndex = 0;
                 w.SyncAndPublish();
@@ -984,9 +1023,18 @@ internal static class TextEditor {
                 w.SyncAndPublish();
                 return true;
             }
+            if (cmdCtrl && keyCode == 86) {
+                string clip = TextEditor.StripLineBreaks(PlatformHost.GetClipboardText(), true);
+                if (clip != "") {
+                    node.FilterText = node.FilterText + clip;
+                    node.ImePreedit = "";
+                    node.ScrollY = 0;
+                    w.SyncAndPublish();
+                }
+                return true;
+            }
             if (keyCode == NativeEvent.KeyBackspace && node.FilterText.Length > 0) {
-                int cut = TextEditor.PrevCharIndex(node.FilterText, node.FilterText.Length);
-                node.FilterText = node.FilterText.Substring(0, cut);
+                node.FilterText = cmdCtrl ? "" : node.FilterText.Substring(0, TextEditor.PrevCharIndex(node.FilterText, node.FilterText.Length));
                 node.ImePreedit = "";
                 node.ScrollY = 0;
                 w.SyncAndPublish();
@@ -1066,7 +1114,57 @@ internal static class TextEditor {
         return false;
     }
 
-    private static void HandleTextEditingKey(Window w, int keyCode, bool cmdCtrl, bool shift, Node node, bool isText) {
+    private static int StepWordBoundary(string src, int caret, bool left) {
+        int pos = TextEditor.SnapCharBoundary(src, caret);
+        if (left) {
+            while (pos > 0) {
+                int p = TextEditor.PrevCharIndex(src, pos);
+                if (src[p] == '\n' || TextEditor.IsWordByte((int)src[p] & 0xFF)) { break; }
+                pos = p;
+            }
+            if (pos > 0 && src[pos - 1] == '\n') { return pos - 1; }
+            while (pos > 0) {
+                int p = TextEditor.PrevCharIndex(src, pos);
+                if (src[p] == '\n' || !TextEditor.IsWordByte((int)src[p] & 0xFF)) { break; }
+                pos = p;
+            }
+            return pos;
+        }
+        int len = src.Length;
+        while (pos < len && src[pos] != '\n' && !TextEditor.IsWordByte((int)src[pos] & 0xFF)) {
+            pos = TextEditor.NextCharIndex(src, pos);
+        }
+        if (pos < len && src[pos] == '\n') { return pos + 1; }
+        while (pos < len && src[pos] != '\n' && TextEditor.IsWordByte((int)src[pos] & 0xFF)) {
+            pos = TextEditor.NextCharIndex(src, pos);
+        }
+        return pos;
+    }
+
+    private static int FindLineBoundary(string src, int caret, bool start, bool isTextarea) {
+        if (!isTextarea) { return start ? 0 : src.Length; }
+        int pos = TextEditor.SnapCharBoundary(src, caret);
+        if (start) {
+            while (pos > 0 && src[pos - 1] != '\n') { pos = pos - 1; }
+        } else {
+            while (pos < src.Length && src[pos] != '\n') { pos = pos + 1; }
+        }
+        return pos;
+    }
+
+    private static void MoveCaretWithSelection(Window w, Node node, int caret, int targetPos, bool shift) {
+        if (shift) {
+            if (node.SelAnchor < 0) { node.SelAnchor = caret; }
+            node.CaretPos = targetPos;
+        } else {
+            node.CaretPos = targetPos;
+            node.ClearSelection();
+        }
+        if (node.Kind == NodeKind.Textarea) { TextEditor.EnsureTextareaCaretVisible(node, w.EffectiveScale()); }
+        w.SyncAndPublish();
+    }
+
+    private static void HandleTextEditingKey(Window w, int keyCode, bool cmdCtrl, bool shift, bool alt, Node node, bool isText) {
         if (!isText) {
             TextEditor.HandleNonTextKey(w, node, keyCode);
             return;
@@ -1076,6 +1174,31 @@ internal static class TextEditor {
         if (cmdCtrl) {
             TextEditor.HandleTextCmdCtrlKey(w, keyCode, shift, node, cur, caret);
             return;
+        }
+        if (alt && PlatformHost.IsMacOS()) {
+            if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyRight) {
+                int wp = node.Kind == NodeKind.Password ? (keyCode == NativeEvent.KeyLeft ? 0 : cur.Length) : TextEditor.StepWordBoundary(cur, caret, keyCode == NativeEvent.KeyLeft);
+                TextEditor.MoveCaretWithSelection(w, node, caret, wp, shift);
+                return;
+            }
+            if (keyCode == NativeEvent.KeyBackspace && !node.ReadOnly) {
+                if (node.HasSelection()) { TextEditor.ReplaceNodeRange(w, node, node.SelMin(), node.SelMax(), ""); }
+                else if (caret > 0) {
+                    int wp = node.Kind == NodeKind.Password ? 0 : TextEditor.StepWordBoundary(cur, caret, true);
+                    TextEditor.ReplaceNodeRange(w, node, wp, caret, "");
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
+            if (keyCode == NativeEvent.KeyDelete && !node.ReadOnly) {
+                if (node.HasSelection()) { TextEditor.ReplaceNodeRange(w, node, node.SelMin(), node.SelMax(), ""); }
+                else if (caret < cur.Length) {
+                    int wp = node.Kind == NodeKind.Password ? cur.Length : TextEditor.StepWordBoundary(cur, caret, false);
+                    TextEditor.ReplaceNodeRange(w, node, caret, wp, "");
+                }
+                if (!w.Closed) { w.SyncAndPublish(); }
+                return;
+            }
         }
         if (TextEditor.HandleTextCursorKey(w, keyCode, shift, node, cur, caret)) { return; }
         TextEditor.HandleTextMutationKey(w, keyCode, node, cur, caret);
@@ -1097,11 +1220,45 @@ internal static class TextEditor {
             return;
         }
         if (keyCode == NativeEvent.KeyHome || keyCode == NativeEvent.KeyEnd) {
-            if (shift) { if (node.SelAnchor < 0) { node.SelAnchor = caret; } }
-            else { node.ClearSelection(); }
-            node.CaretPos = keyCode == NativeEvent.KeyHome ? 0 : cur.Length;
-            if (node.Kind == NodeKind.Textarea) { TextEditor.EnsureTextareaCaretVisible(node, w.EffectiveScale()); }
-            w.SyncAndPublish();
+            TextEditor.MoveCaretWithSelection(w, node, caret, keyCode == NativeEvent.KeyHome ? 0 : cur.Length, shift);
+            return;
+        }
+        if (keyCode == NativeEvent.KeyLeft || keyCode == NativeEvent.KeyRight) {
+            bool left = keyCode == NativeEvent.KeyLeft;
+            int nextPos = PlatformHost.IsMacOS()
+                ? TextEditor.FindLineBoundary(cur, caret, left, node.Kind == NodeKind.Textarea)
+                : (node.Kind == NodeKind.Password ? (left ? 0 : cur.Length) : TextEditor.StepWordBoundary(cur, caret, left));
+            TextEditor.MoveCaretWithSelection(w, node, caret, nextPos, shift);
+            return;
+        }
+        if (PlatformHost.IsMacOS() && (keyCode == NativeEvent.KeyUp || keyCode == NativeEvent.KeyDown)) {
+            TextEditor.MoveCaretWithSelection(w, node, caret, keyCode == NativeEvent.KeyUp ? 0 : cur.Length, shift);
+            return;
+        }
+        if (keyCode == NativeEvent.KeyBackspace && !node.ReadOnly) {
+            if (node.HasSelection()) {
+                TextEditor.ReplaceNodeRange(w, node, node.SelMin(), node.SelMax(), "");
+            } else if (caret > 0) {
+                int fromPos = PlatformHost.IsMacOS()
+                    ? TextEditor.FindLineBoundary(cur, caret, true, node.Kind == NodeKind.Textarea)
+                    : (node.Kind == NodeKind.Password ? 0 : TextEditor.StepWordBoundary(cur, caret, true));
+                if (fromPos == caret && caret > 0) { fromPos = TextEditor.PrevCharIndex(cur, caret); }
+                TextEditor.ReplaceNodeRange(w, node, fromPos, caret, "");
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
+            return;
+        }
+        if (keyCode == NativeEvent.KeyDelete && !node.ReadOnly) {
+            if (node.HasSelection()) {
+                TextEditor.ReplaceNodeRange(w, node, node.SelMin(), node.SelMax(), "");
+            } else if (caret < cur.Length) {
+                int toPos = PlatformHost.IsMacOS()
+                    ? TextEditor.FindLineBoundary(cur, caret, false, node.Kind == NodeKind.Textarea)
+                    : (node.Kind == NodeKind.Password ? cur.Length : TextEditor.StepWordBoundary(cur, caret, false));
+                if (toPos == caret && caret < cur.Length) { toPos = TextEditor.NextCharIndex(cur, caret); }
+                TextEditor.ReplaceNodeRange(w, node, caret, toPos, "");
+            }
+            if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
         if (keyCode == 67) {
@@ -1212,7 +1369,10 @@ internal static class TextEditor {
         }
         if (keyCode == NativeEvent.KeyEsc) {
             node.ClearSelection();
-            node.ImePreedit = "";
+            if (node.ImePreedit != "") {
+                node.ImePreedit = "";
+                WindowRuntime.RequestCancelIme(w.WindowId);
+            }
             if (node.Kind == NodeKind.AutoComplete) { node.Expanded = false; }
             TextEditor.ApplyFocusTransition(w, -1);
             if (!w.Closed) { w.SyncAndPublish(); }

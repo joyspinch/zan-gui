@@ -300,6 +300,10 @@ internal static class InteractionRouter {
         if (w.Closed) { return; }
         Node? node = w.ResolveSlot(slotId);
         if (node == null || node.Disabled || node.Kind != NodeKind.Custom) { return; }
+        LayerEntry? modal = LayerManager.TopModalLayer(w);
+        if (modal != null && !LayerManager.LayerOwnsFocus(modal, slotId)) {
+            fireClick = false;
+        }
         CustomWidget? cw = node.Widget;
         if (cw != null) {
             cw.HostWindow = w;
@@ -308,12 +312,14 @@ internal static class InteractionRouter {
             cw.CurrentScale = w.EffectiveScale();
             try { cw.OnMouseUp(mouseX - node.X, mouseY - node.Y, node.W, node.H, button, modifiers); }
             catch (Exception ex) { w.NotifyError(ex); }
-            if (fireClick) {
+            LayerEntry? postModal = LayerManager.TopModalLayer(w);
+            if (fireClick && (postModal == null || LayerManager.LayerOwnsFocus(postModal, slotId))) {
                 try { cw.OnClick(mouseX - node.X, mouseY - node.Y, node.W, node.H); }
                 catch (Exception ex) { w.NotifyError(ex); }
             }
         }
-        if (fireClick) {
+        LayerEntry? curModal = LayerManager.TopModalLayer(w);
+        if (fireClick && (curModal == null || LayerManager.LayerOwnsFocus(curModal, slotId))) {
             Action? handler = node.OnClick;
             if (handler != null) {
                 try { handler(); }
@@ -484,12 +490,21 @@ internal static class InteractionRouter {
                 TextEditor.ApplyFocusTransition(w, slotId);
                 if (w.Closed) { return; }
             }
-            node.UndoText = node.Text != null ? node.Text : "";
-            node.CaretPos = 0;
-            node.ClearSelection();
-            node.ImePreedit = "";
+            string prevTxt = node.Text != null ? node.Text : "";
+            if (node.ImePreedit != "") {
+                node.ImePreedit = "";
+                WindowRuntime.RequestCancelIme(w.WindowId);
+            }
+            node.ScrollX = 0;
+            node.ScrollY = 0;
             if (node.Kind == NodeKind.AutoComplete) { node.Expanded = false; }
-            TextEditor.NotifyTextChanged(w, node, "");
+            if (prevTxt != "") {
+                TextEditor.ReplaceNodeRange(w, node, 0, prevTxt.Length, "");
+            } else {
+                node.CaretPos = 0;
+                node.ClearSelection();
+                TextEditor.NotifyTextChanged(w, node, "");
+            }
             if (!w.Closed) { w.SyncAndPublish(); }
             return;
         }
